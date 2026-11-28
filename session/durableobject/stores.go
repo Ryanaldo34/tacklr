@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -369,6 +370,9 @@ func (l *eventLog) commit(id session.ID, evs []storedEvent, ops ...Op) error {
 // then tails until ctx ends or the session's log closes. Retries are not
 // sent.
 func (l *eventLog) Subscribe(ctx context.Context, id session.ID, after session.Seq) (<-chan session.Event, error) {
+	if after > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: after %d is out of range", session.ErrInvalid, after)
+	}
 	t, err := l.tail(ctx, id, after)
 	if err != nil {
 		return nil, err
