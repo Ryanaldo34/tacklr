@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -278,6 +279,18 @@ func EventLog(t *testing.T, newLog func(t *testing.T) session.EventLog) {
 
 		if head != 6 || unknownTrim != nil || !slices.Equal(kept, []string{"4", "5", "6"}) || !slices.Equal(after, []string{"6"}) {
 			t.Fatalf("head %d, trim of an unknown session %v, from the start %v, after 5 %v; want 6, nil, [4 5 6], [6]", head, unknownTrim, kept, after)
+		}
+	})
+	t.Run("a subscription after a sequence beyond the log's range is invalid", func(t *testing.T) {
+		// Arrange
+		log := newLog(t)
+
+		// Act
+		_, err := log.Subscribe(t.Context(), "s", math.MaxUint64)
+
+		// Assert
+		if !errors.Is(err, session.ErrInvalid) {
+			t.Fatalf("subscribe after %d = %v; want it invalid", uint64(math.MaxUint64), err)
 		}
 	})
 }

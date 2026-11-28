@@ -124,7 +124,7 @@ func (b backend) after(ctx context.Context, id session.ID, query string) (sessio
 	if query == "" {
 		return b.sessions.Head(ctx, id)
 	}
-	after, err := strconv.ParseUint(query, 10, 64)
+	after, err := strconv.ParseUint(query, 10, 63)
 	if err != nil {
 		return 0, fmt.Errorf("%w: after: %w", session.ErrInvalid, err)
 	}

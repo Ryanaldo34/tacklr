@@ -2,6 +2,8 @@ package session
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"slices"
 	"sync"
 )
@@ -60,9 +62,12 @@ func (l *MemoryEventLog) Append(_ context.Context, sessionID ID, topic string, e
 // subscriber reads the log at its own pace, so a slow one misses nothing
 // and never blocks Append. Retry entries are not sent.
 func (l *MemoryEventLog) Subscribe(ctx context.Context, sessionID ID, after Seq) (<-chan Event, error) {
+	if after > math.MaxInt {
+		return nil, fmt.Errorf("%w: after %d is out of range", ErrInvalid, after)
+	}
 	s := l.session(sessionID)
 	ch := make(chan Event, 64)
-	next := int(after) //nolint:gosec // G115: EventLog seq is well below MaxInt
+	next := int(after)
 	go func() {
 		defer close(ch)
 		for {
