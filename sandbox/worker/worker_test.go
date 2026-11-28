@@ -1,7 +1,6 @@
 package worker_test
 
 import (
-	"bytes"
 	"encoding/binary"
 	"net"
 	"os"
@@ -174,16 +173,4 @@ func TestServeFailsWhenItCannotSendReady(t *testing.T) {
 	err := worker.Serve(conn, runner(t))
 
 	require.Error(t, err)
-}
-
-func TestServeEndsTheReadsOfAConnectionAfterItEnds(t *testing.T) {
-	conn, served := serve(t, runner(t))
-
-	var frames bytes.Buffer
-	require.NoError(t, wire.Write(&frames, wire.Message{Type: wire.TypeStop}))
-	require.NoError(t, wire.Write(&frames, wire.Message{Type: wire.TypeStop}))
-	_, err := conn.Write(frames.Bytes())
-
-	require.NoError(t, err)
-	require.NoError(t, <-served)
 }

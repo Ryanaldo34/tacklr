@@ -68,10 +68,11 @@ diff:
 
 exclude:
   # Repo-relative paths (matched as regexes against file paths).
-  # cmd/*: mains / local harnesses. testkit: test doubles.
+  # cmd/*: mains / local harnesses. testkit/livesess: test doubles.
   paths:
     - cmd/
     - internal/testkit
+    - internal/livesess
     - internal/testdrive
     - internal/testhttp
     # Store isolation contract, run from each store's tests.

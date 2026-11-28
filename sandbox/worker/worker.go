@@ -93,18 +93,15 @@ func (s stream) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// work is a request that the request loop does: the reader answers pings
-// itself.
-type work struct {
-	message wire.Message
-	err     error
-}
+// queuedRuns is how many runs the supervisor may send ahead of the one
+// that goes on. Its client sends one run at a time.
+const queuedRuns = 16
 
 // Serve sends ready, then answers the supervisor's requests on conn until
-// it sends stop or closes the connection. Runs go one at a time, with
-// runner, and the worker answers pings while one goes on. It returns an
-// error if the connection fails or the supervisor sends a frame that is
-// not a request.
+// it sends stop or closes the connection, and returns once the runs it got
+// before have ended. Runs go one at a time, with runner, and Serve answers
+// pings while one goes on. It returns an error if the connection fails or
+// the supervisor sends a frame that is not a request.
 func Serve(conn io.ReadWriter, runner Runner) error {
 	var mu sync.Mutex
 	send := func(write func(io.Writer) error) error {
@@ -118,57 +115,57 @@ func Serve(conn io.ReadWriter, runner Runner) error {
 	if err := reply(wire.Message{Type: wire.TypeReady}); err != nil {
 		return err
 	}
-	requests := make(chan work)
-	done := make(chan struct{})
-	defer close(done)
-	go read(conn, reply, requests, done)
-	for request := range requests {
-		if request.err != nil {
-			return request.err
+	runs := make(chan wire.Message, queuedRuns)
+	ran := make(chan error, 1)
+	go func() {
+		var failed error
+		for m := range runs {
+			if failed == nil {
+				failed = run(m, runner, send, reply)
+			}
 		}
-		if request.message.Type == wire.TypeStop {
-			return nil
-		}
-		m := wire.Message{Type: wire.TypeDone, ID: request.message.ID}
-		code, err := runner.Run(request.message.Script, func(kind byte, data []byte) error {
-			return send(func(w io.Writer) error { return wire.WriteData(w, kind, data) })
-		})
-		m.Code = &code
-		if err != nil {
-			m.Error = err.Error()
-		}
-		if err := reply(m); err != nil {
-			return err
-		}
-	}
-	return nil
+		ran <- failed
+	}()
+	err := read(conn, reply, runs)
+	close(runs)
+	return errors.Join(err, <-ran)
 }
 
-// read reads the supervisor's frames: it answers pings, and sends stop,
-// run and the error that ends the reads to requests. It closes requests at
-// the end of the connection, and stops when done closes.
-func read(conn io.Reader, reply func(wire.Message) error, requests chan<- work, done <-chan struct{}) {
+// run runs the script of m and replies done.
+func run(m wire.Message, runner Runner, send func(func(io.Writer) error) error, reply func(wire.Message) error) error {
+	done := wire.Message{Type: wire.TypeDone, ID: m.ID}
+	code, err := runner.Run(m.Script, func(kind byte, data []byte) error {
+		return send(func(w io.Writer) error { return wire.WriteData(w, kind, data) })
+	})
+	done.Code = &code
+	if err != nil {
+		done.Error = err.Error()
+	}
+	return reply(done)
+}
+
+// read reads the supervisor's frames until stop or the end of the
+// connection: it answers pings, and queues runs on runs. It returns the
+// error of a frame that is not a request, or of the connection.
+func read(conn io.Reader, reply func(wire.Message) error, runs chan<- wire.Message) error {
 	for {
 		f, err := wire.Read(conn)
 		m := f.Message
 		switch {
 		case errors.Is(err, io.EOF):
-			close(requests)
-			return
-		case err == nil && f.Kind == wire.KindControl && m.Type == wire.TypePing:
+			return nil
+		case err != nil:
+			return err
+		case f.Kind != wire.KindControl:
+			return fmt.Errorf("%w: kind %d", errNotARequest, f.Kind)
+		case m.Type == wire.TypePing:
 			_ = reply(wire.Message{Type: wire.TypePong, ID: m.ID})
-			continue
-		case err == nil && f.Kind == wire.KindControl && (m.Type == wire.TypeStop || m.Type == wire.TypeRun):
-		case err == nil:
-			err = fmt.Errorf("%w: kind %d, type %q", errNotARequest, f.Kind, m.Type)
-		}
-		select {
-		case requests <- work{message: m, err: err}:
-		case <-done:
-			return
-		}
-		if err != nil {
-			return
+		case m.Type == wire.TypeRun:
+			runs <- m
+		case m.Type == wire.TypeStop:
+			return nil
+		default:
+			return fmt.Errorf("%w: type %q", errNotARequest, m.Type)
 		}
 	}
 }
