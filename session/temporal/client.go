@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -135,8 +136,8 @@ func Open(c client.Client, cfg Config) *Client {
 // CreateSession implements session.Client. A worker name no worker
 // registered fails the session when it runs.
 func (r *Client) CreateSession(ctx context.Context, req session.CreateSession) (session.ID, error) {
-	if req.Worker != "" && req.Specialist != "" {
-		return "", fmt.Errorf("%w: specialist and worker are exclusive", session.ErrInvalid)
+	if err := req.Validate(); err != nil {
+		return "", err
 	}
 	id := req.SessionID
 	if id == "" {
@@ -290,6 +291,9 @@ func (r *Client) Head(ctx context.Context, sessionID session.ID) (session.Seq, e
 // its stream or the fallback log, with its deltas from the live endpoint
 // of the worker that holds its harness between them.
 func (r *Client) Subscribe(ctx context.Context, sessionID session.ID, after session.Seq) (session.Subscription, error) {
+	if after > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: after %d is out of range", session.ErrInvalid, after)
+	}
 	subCtx, cancel := context.WithCancel(ctx)
 	s := &sub{cancel: cancel}
 	ch := make(chan session.Event, 64)

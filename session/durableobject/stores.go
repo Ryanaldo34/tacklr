@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -186,8 +187,6 @@ func (st *snapshots) Delete(_ context.Context, id session.ID) error {
 	return nil
 }
 
-var _ session.Store = (*snapshots)(nil)
-
 // forget drops id's revision from memory, when its checkpoint was deleted
 // in a write of the object's.
 func (st *snapshots) forget(id session.ID) {
@@ -282,8 +281,6 @@ func (st *secretStore) Delete(_ context.Context, id session.ID) error {
 	return st.s.Write(del(key(kindSecrets, id)))
 }
 
-var _ session.SecretStorage = (*secretStore)(nil)
-
 // eventLog is session.EventLog on an object's storage. Appends are numbered
 // without gaps; subscribers read storage at their own pace and wait on
 // changed for the next append.
@@ -373,6 +370,9 @@ func (l *eventLog) commit(id session.ID, evs []storedEvent, ops ...Op) error {
 // then tails until ctx ends or the session's log closes. Retries are not
 // sent.
 func (l *eventLog) Subscribe(ctx context.Context, id session.ID, after session.Seq) (<-chan session.Event, error) {
+	if after > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: after %d is out of range", session.ErrInvalid, after)
+	}
 	t, err := l.tail(ctx, id, after)
 	if err != nil {
 		return nil, err
@@ -511,5 +511,3 @@ func (l *eventLog) CloseSession(_ context.Context, id session.ID) error {
 	}
 	return nil
 }
-
-var _ session.EventLog = (*eventLog)(nil)

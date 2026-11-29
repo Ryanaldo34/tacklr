@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,9 @@ func (l *EventLog) Append(ctx context.Context, sessionID session.ID, topic strin
 // nothing and never blocks Append. Retry entries are not sent. The channel
 // closes when ctx ends, the session is closed, or the EventLog is.
 func (l *EventLog) Subscribe(ctx context.Context, sessionID session.ID, after session.Seq) (<-chan session.Event, error) {
+	if after > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: after %d is out of range", session.ErrInvalid, after)
+	}
 	t := l.add(sessionID)
 	ch := make(chan session.Event, 64)
 	go func() {
@@ -282,5 +286,3 @@ func (l *EventLog) wakeAll() {
 		}
 	}
 }
-
-var _ session.EventLog = (*EventLog)(nil)

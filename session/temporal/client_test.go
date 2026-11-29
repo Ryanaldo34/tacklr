@@ -3,6 +3,7 @@ package temporal_test
 import (
 	"bytes"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -82,6 +83,7 @@ func TestClient_failsWithTheErrorOfASecretStoreOrServerThatIsDown(t *testing.T) 
 	_, statusErr := rt.Status(t.Context(), "s")
 	cancelErr := rt.Cancel(t.Context(), "s")
 	_, createErr := rt.CreateSession(t.Context(), session.CreateSession{})
+	_, rangeErr := streams.Subscribe(t.Context(), "s", math.MaxUint64)
 	sub, err := streams.Subscribe(t.Context(), "s", 0)
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +92,9 @@ func TestClient_failsWithTheErrorOfASecretStoreOrServerThatIsDown(t *testing.T) 
 	}
 
 	// Assert
+	if !errors.Is(rangeErr, session.ErrInvalid) {
+		t.Errorf("a stream after %d = %v; want it invalid", uint64(math.MaxUint64), rangeErr)
+	}
 	if promptErr == nil || resumeErr == nil {
 		t.Fatalf("prompt %v, resume %v; want both to fail on the secret store", promptErr, resumeErr)
 	}
