@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -26,26 +27,17 @@ type incompleteDetail struct {
 	Reason string `json:"reason"`
 }
 
-// extractErrorMessage attempts to parse the OpenAI error payload from a non-200 response body.
-func extractErrorMessage(body []byte) string {
-	var errResp struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(body, &errResp) == nil && errResp.Error.Message != "" {
-		return errResp.Error.Message
-	}
-	return string(body)
-}
-
-// classifyProviderFailure maps an HTTP status + body to a typed error.
-// High-confidence refusal / max-token signals wrap tacklr stop-reason sentinels;
-// everything else is *APIStatusError.
+// classifyProviderFailure is the error of an HTTP error answer: its
+// error object's message, code and type, or the body when it has none.
+// High-confidence refusal and limit signals wrap the session stop-reason
+// sentinels; everything else is *APIStatusError.
 func classifyProviderFailure(status int, body []byte) error {
-	msg := extractErrorMessage(body)
-	code, errType := parseAPIErrorMeta(body)
-	return classifyAPIStatus(&APIStatusError{Status: status, Body: msg, Code: code}, errType)
+	var answer struct {
+		Error apiErrorDetail `json:"error"`
+	}
+	_ = json.Unmarshal(body, &answer)
+	e := answer.Error
+	return classifyAPIStatus(&APIStatusError{Status: status, Body: cmp.Or(e.Message, string(body)), Code: e.Code}, e.Type)
 }
 
 // classifyAPIStatus applies refusal/max-token signals to a structured provider error.
@@ -77,16 +69,6 @@ func classifyIncompleteReason(reason string) error {
 		return fmt.Errorf("%w: response incomplete (%s)", session.ErrModelRefused, reason)
 	}
 	return fmt.Errorf("response incomplete (%s)", reason)
-}
-
-func parseAPIErrorMeta(body []byte) (code, errType string) {
-	var errResp struct {
-		Error apiErrorDetail `json:"error"`
-	}
-	if json.Unmarshal(body, &errResp) == nil {
-		return errResp.Error.Code, errResp.Error.Type
-	}
-	return "", ""
 }
 
 func isRefusalSignal(lower string) bool {

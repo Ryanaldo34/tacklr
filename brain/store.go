@@ -33,7 +33,7 @@ type RecordSearch struct {
 	Query string
 	// Filters apply to the record a row belongs to: a part matches when its
 	// parent does.
-	Filters Filter
+	Filters FilterPlan
 	// Exact asks for literal matching only: no semantic channel, and an
 	// exact title match ranks first.
 	Exact bool
@@ -53,14 +53,19 @@ type RecordSearch struct {
 // implement it, and brain/storetest is the contract a store must pass. A
 // backend without a feature returns ErrUnsupported from that method.
 //
+// Engine is the only caller, and validates every call first: the scope's
+// namespace is valid, an object has an id, a kind and a namespace inside the
+// scope, a tree's parts carry their parent's namespace and unique ids, and a
+// session save names its session and key and has messages with JSON
+// bodies. A store relies on that and checks only what needs its rows.
+//
 // Reads return only rows the scope can read (Scope.CanRead) that are not
 // soft-deleted, and omit the rest as if missing. When Scope.SessionID is
 // set, Get, GetMany and Search also reach that session's saved messages.
 //
-// Every write is guarded by scope: the object's namespace must lie inside
-// scope, and a row that already has the id must be visible under scope.
-// Otherwise the write changes nothing and returns ErrNotFound, so one tenant
-// never overwrites another tenant's row by reusing its id.
+// A write to an id held by a row the scope cannot read changes nothing and
+// returns ErrNotFound, so one tenant never overwrites another tenant's row
+// by reusing its id.
 type Store interface {
 	Get(ctx context.Context, scope Scope, id uuid.UUID) (Object, error)
 	// GetMany returns the objects for ids in the same order, omitting ids

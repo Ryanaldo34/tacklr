@@ -10,7 +10,7 @@ import (
 // filterSQL compiles plan into a WHERE fragment that begins with AND, and its
 // bound arguments from $startArg on. col maps a column (kind, title,
 // properties, created_at, updated_at) to the SQL expression to test.
-// Property keys are safe in SQL: Filter.Compile accepts only letters,
+// Property keys are safe in SQL: Filter.Plan accepts only letters,
 // digits and underscores.
 func filterSQL(plan brain.FilterPlan, col func(string) string, startArg int) (string, []any) {
 	var b strings.Builder
@@ -19,7 +19,7 @@ func filterSQL(plan brain.FilterPlan, col func(string) string, startArg int) (st
 		args = append(args, v)
 		return fmt.Sprintf("$%d", startArg+len(args)-1)
 	}
-	for _, c := range plan.Conditions() {
+	for _, c := range plan {
 		expr := col(c.Field)
 		if c.Property {
 			expr = col("properties") + "->>'" + c.Field + "'"
@@ -30,14 +30,12 @@ func filterSQL(plan brain.FilterPlan, col func(string) string, startArg int) (st
 			b.WriteString(expr + " >= " + arg(c.Time))
 		case brain.OpLt:
 			b.WriteString(expr + " < " + arg(c.Time))
-		case brain.OpIn:
+		default:
 			ph := make([]string, len(c.Values))
 			for i, v := range c.Values {
 				ph[i] = arg(sqlText(v))
 			}
 			b.WriteString(expr + " IN (" + strings.Join(ph, ", ") + ")")
-		default:
-			b.WriteString(expr + " = " + arg(sqlText(c.Values[0])))
 		}
 	}
 	return b.String(), args

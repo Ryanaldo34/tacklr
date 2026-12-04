@@ -18,20 +18,6 @@ import (
 // every message's SearchText in one call first; when that fails the window
 // is saved without vectors, so it is still found by its words.
 func (s *Store) SaveSessionMessages(ctx context.Context, host brain.Namespace, sessionID, generationKey string, messages []brain.SessionMessage) (int, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	generationKey = strings.TrimSpace(generationKey)
-	if sessionID == "" {
-		return 0, fmt.Errorf("%w: session id is required", brain.ErrInvalid)
-	}
-	if generationKey == "" {
-		return 0, fmt.Errorf("%w: generation key is required", brain.ErrInvalid)
-	}
-	if len(messages) == 0 {
-		return 0, fmt.Errorf("%w: window is empty", brain.ErrInvalid)
-	}
-	if err := host.Validate(); err != nil {
-		return 0, err
-	}
 	ns := host.ForSession(sessionID)
 	texts := make([]string, len(messages))
 	for i, msg := range messages {
@@ -80,10 +66,7 @@ func (s *Store) SaveSessionMessages(ctx context.Context, host brain.Namespace, s
 			errs = append(errs, err)
 		}
 		errs = append(errs, br.QueryRow().Scan(&gen), br.Close())
-		if err := cmp.Or(errs...); err != nil {
-			return fmt.Errorf("postgres: session save: %w", err)
-		}
-		return nil
+		return cmp.Or(errs...)
 	})
 	if err != nil {
 		return 0, err
@@ -116,10 +99,6 @@ func (s *Store) readSessionMessages(ctx context.Context, scope brain.Scope, ids 
 
 // DeleteSessionMessages implements brain.Store.
 func (s *Store) DeleteSessionMessages(ctx context.Context, host brain.Namespace, sessionID string) error {
-	if err := host.Validate(); err != nil {
-		return err
-	}
-	sessionID = strings.TrimSpace(sessionID)
 	if _, err := s.db.Exec(ctx, `DELETE FROM session_messages WHERE session_id = $1 AND namespace = $2::jsonb`,
 		sessionID, host.ForSession(sessionID)); err != nil {
 		return fmt.Errorf("postgres: session delete: %w", err)
@@ -129,9 +108,6 @@ func (s *Store) DeleteSessionMessages(ctx context.Context, host brain.Namespace,
 
 // PurgeSessionMessages implements brain.Store.
 func (s *Store) PurgeSessionMessages(ctx context.Context, host brain.Namespace, before time.Time) (int, error) {
-	if err := host.Validate(); err != nil {
-		return 0, err
-	}
 	tag, err := s.db.Exec(ctx, `DELETE FROM session_messages WHERE created_at < $1 AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb`, before, host)
 	if err != nil {
 		return 0, fmt.Errorf("postgres: session purge: %w", err)

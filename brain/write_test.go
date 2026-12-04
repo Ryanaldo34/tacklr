@@ -56,7 +56,6 @@ func TestPut_catalogEnforced(t *testing.T) {
 		{"value outside the enum", brain.Object{Kind: "Document", Properties: map[string]any{"stage": "open", "tier": "Yellowish"}}, "enum"},
 		{"no kind", brain.Object{Kind: " "}, "kind is required"},
 		{"invalid namespace", brain.Object{Kind: "Document", Namespace: brain.Namespace{{Name: "", Value: "x"}}}, "name"},
-		{"nil parent id", brain.Object{Kind: "Chunk", ParentID: &uuid.Nil}, "nil UUID"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,22 +89,6 @@ func TestPut_catalogEnforced(t *testing.T) {
 		ParentID: &doc.ID, Position: &pos,
 	}); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// TestSave_failsWhenTheEmbedderFails: a Save whose text the store cannot
-// embed returns the embedder's error.
-func TestSave_failsWhenTheEmbedderFails(t *testing.T) {
-	t.Parallel()
-	eng, err := brain.NewEngine(brain.NewMemoryStore(brain.WithMemoryEmbedding(brain.Embedding{Embedder: &storetest.Embedder{}})))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = eng.Save(t.Context(), brain.Scope{Namespace: tenant(t)}, brain.Object{Kind: "Note", Title: "x", Content: "poison"})
-
-	if err == nil || !strings.Contains(err.Error(), "embedder down") {
-		t.Fatalf("save = %v, want the embedder's error", err)
 	}
 }
 

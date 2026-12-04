@@ -66,6 +66,7 @@ func modelIdentityFromContext(ctx context.Context) ModelIdentity {
 // ProviderStatus is HTTP metadata a provider error may carry. A model span
 // reads it with errors.As when the request fails.
 type ProviderStatus interface {
+	error
 	ProviderHTTPStatus() int
 	ProviderErrorCode() string
 }
@@ -82,34 +83,28 @@ func inferProviderName(baseURL string) string {
 	}
 }
 
-// ClassifyErrorClass buckets err into a closed error.class enum.
-func ClassifyErrorClass(err error, httpStatus int) string {
-	if err == nil {
-		return ErrorClassOK
-	}
-	if errors.Is(err, context.Canceled) {
-		return ErrorClassCancelled
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return ErrorClassTimeout
-	}
-	if httpStatus >= 400 && httpStatus < 500 {
-		return ErrorClassProvider4xx
-	}
-	if httpStatus >= 500 {
-		return ErrorClassProvider5xx
-	}
-	msg := strings.ToLower(err.Error())
+// ClassedError is an error that names its class, for the error.type of
+// the span or log that records it.
+type ClassedError interface {
+	error
+	ErrorClass() string
+}
+
+// ErrorType is err's error.type: a cancelled or timed-out context, the
+// class err names (ClassedError), or other.
+func ErrorType(err error) string {
+	classed, ok := errors.AsType[ClassedError](err)
 	switch {
-	case strings.Contains(msg, "context canceled") || strings.Contains(msg, "cancelled"):
+	case err == nil:
+		return ErrorClassOK
+	case errors.Is(err, context.Canceled):
 		return ErrorClassCancelled
-	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline"):
+	case errors.Is(err, context.DeadlineExceeded):
 		return ErrorClassTimeout
-	case strings.Contains(msg, "max_output_tokens") || strings.Contains(msg, "max tokens") || strings.Contains(msg, "max_tokens"):
-		return ErrorClassMaxTokens
-	default:
-		return ErrorClassOther
+	case ok:
+		return classed.ErrorClass()
 	}
+	return ErrorClassOther
 }
 
 // TokenUsage is provider-reported token consumption for one model invoke.
@@ -168,22 +163,17 @@ func (m *ModelSpan) End(err error, usage TokenUsage) {
 	outcome, errType := OutcomeOK, ""
 	attrs := []attribute.KeyValue{}
 	if err != nil {
-		httpStatus, errorCode := 0, ""
-		var ps ProviderStatus
-		if errors.As(err, &ps) {
-			httpStatus, errorCode = ps.ProviderHTTPStatus(), ps.ProviderErrorCode()
+		errType = ErrorType(err)
+		attrs = append(attrs, attribute.String(AttrErrorType, errType))
+		if ps, ok := errors.AsType[ProviderStatus](err); ok {
+			attrs = append(attrs, attribute.Int(AttrHTTPStatus, ps.ProviderHTTPStatus()))
+			if code := ps.ProviderErrorCode(); code != "" {
+				attrs = append(attrs, attribute.String(AttrErrorCode, code[:min(len(code), 64)]))
+			}
 		}
-		errType = ClassifyErrorClass(err, httpStatus)
 		outcome = OutcomeError
 		if errType == ErrorClassCancelled {
 			outcome = OutcomeCancelled
-		}
-		attrs = append(attrs, attribute.String(AttrErrorType, errType))
-		if httpStatus > 0 {
-			attrs = append(attrs, attribute.Int(AttrHTTPStatus, httpStatus))
-		}
-		if errorCode != "" {
-			attrs = append(attrs, attribute.String(AttrErrorCode, errorCode[:min(len(errorCode), 64)]))
 		}
 		m.span.RecordError(err)
 		m.span.SetStatus(codes.Error, errType)

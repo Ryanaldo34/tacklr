@@ -507,15 +507,11 @@ func valueToken(key string, v any) (string, bool) {
 	return token("prop", key, k), ok
 }
 
-// filterPredicates translates filters into node predicates, applied before
+// filterPredicates translates plan into node predicates, applied before
 // ranking.
-func filterPredicates(filters brain.Filter) ([]helix.Predicate, error) {
-	plan, err := filters.Compile()
-	if err != nil {
-		return nil, err
-	}
+func filterPredicates(plan brain.FilterPlan) []helix.Predicate {
 	var preds []helix.Predicate
-	for _, c := range plan.Conditions() {
+	for _, c := range plan {
 		var alts []helix.Predicate
 		switch {
 		case c.Property:
@@ -546,7 +542,7 @@ func filterPredicates(filters brain.Filter) ([]helix.Predicate, error) {
 		}
 		preds = append(preds, helix.PredOr(alts...))
 	}
-	return preds, nil
+	return preds
 }
 
 // Remove implements brain.Graph. Helix drops incident edges with the node.
@@ -663,10 +659,7 @@ func (r edgeRow) meta() brain.EdgeMeta {
 // tenant-wide scope with no filters or ids ranks from the index (see
 // visiblePlan); otherwise Helix ranks within the readable candidates.
 func (g *Graph) FindObjects(ctx context.Context, sq brain.ObjectSearch) ([]brain.ScoredID, error) {
-	extra, err := filterPredicates(sq.Filters)
-	if err != nil {
-		return nil, err
-	}
+	extra := filterPredicates(sq.Filters)
 	vec := g.queryVector(ctx, sq.Query)
 	q := helix.ReadQuery("brain_find_objects")
 	scope := newScopeFilter(q.ParamString, sq.Namespace, sq.Principals)

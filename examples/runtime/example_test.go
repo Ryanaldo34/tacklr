@@ -29,7 +29,6 @@ import (
 	"github.com/ryanaldo34/tacklr/sandbox"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/session"
-	sessionpg "github.com/ryanaldo34/tacklr/session/postgres"
 )
 
 const token = "operator-token"
@@ -58,17 +57,9 @@ func deploy(t *testing.T, model tacklr.Model, sandboxed bool) deployment {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	schema := pgtest.Schema(t)
-	ledger, err := ledgerpg.New(pool, ledgerpg.Options{Schema: schema})
+	ledger, err := ledgerpg.New(pool, ledgerpg.Options{Schema: pgtest.Schema(t)})
 	if err == nil {
 		err = ledger.Setup(ctx)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := sessionpg.New(pool, sessionpg.Options{Schema: schema})
-	if err == nil {
-		err = db.Setup(ctx)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +74,7 @@ func deploy(t *testing.T, model tacklr.Model, sandboxed bool) deployment {
 	if sandboxed {
 		opts.Tools = append(opts.Tools, sandbox.RunCommand(sandboxtest.Client(t, agent.Tree(dir))))
 	}
-	runtimeCfg := engine.Config{Agent: opts, Ledger: ledger, Secrets: db.Secrets(sealer), Addr: "runtime-1"}
+	runtimeCfg := engine.Config{Agent: opts, Ledger: ledger, Secrets: &session.SealedSecrets{Store: ledger, Sealer: sealer}, Addr: "runtime-1"}
 
 	var current atomic.Pointer[engine.Engine]
 	start := func() {

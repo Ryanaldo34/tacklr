@@ -199,11 +199,24 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	refuse := func(status int, message string) {
 		send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeRefused, Code: &status, Error: message}})
 	}
-	tokens := newTokens(send)
+	var tokens wire.Calls
+	refresh := func(ctx context.Context, b mount.Binding) (mount.Credential, error) {
+		b.Auth = mount.Credential{}
+		m, err := tokens.Call(ctx, func(id uint64) {
+			send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeToken, ID: id, Binding: &b}})
+		})
+		switch {
+		case err != nil:
+			return mount.Credential{}, err
+		case m.Credential == nil:
+			return mount.Credential{}, fmt.Errorf("supervisor: the client did not refresh the token of %s: %s", b.Provider, m.Error)
+		}
+		return *m.Credential, nil
+	}
 	done := make(chan struct{})
 	defer close(done)
-	client := receive(r.Body, done, tokens.deliver)
-	ms, err := s.config.Workspace(r.Context(), open.Message.Session, vfs.Request{Bindings: open.Message.Bindings, Refresh: tokens.refresh})
+	client := receive(r.Body, done, tokens.Reply)
+	ms, err := s.config.Workspace(r.Context(), open.Message.Session, vfs.Request{Bindings: open.Message.Bindings, Refresh: refresh})
 	if err != nil {
 		refuse(http.StatusBadGateway, "the workspace could not open: "+err.Error())
 		return
@@ -234,58 +247,6 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	s.relay(r.Context(), client, send, p)
 }
 
-// tokens asks the client of one stream for new credentials of its
-// bindings, and routes the client's replies.
-type tokens struct {
-	mu      sync.Mutex
-	send    func(wire.Frame)
-	nextID  uint64
-	pending map[uint64]chan wire.Message
-}
-
-// newTokens asks over send, which writes a frame to the client.
-func newTokens(send func(wire.Frame)) *tokens {
-	return &tokens{send: send, pending: map[uint64]chan wire.Message{}}
-}
-
-// refresh asks the client for a new credential of b and waits for the
-// reply, or for ctx, which ends with the stream. b goes without its token.
-func (t *tokens) refresh(ctx context.Context, b mount.Binding) (mount.Credential, error) {
-	b.Auth = mount.Credential{}
-	t.mu.Lock()
-	t.nextID++
-	id := t.nextID
-	reply := make(chan wire.Message, 1)
-	t.pending[id] = reply
-	t.send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeToken, ID: id, Binding: &b}})
-	t.mu.Unlock()
-	defer func() {
-		t.mu.Lock()
-		delete(t.pending, id)
-		t.mu.Unlock()
-	}()
-	select {
-	case m := <-reply:
-		if m.Credential == nil {
-			return mount.Credential{}, fmt.Errorf("supervisor: the client did not refresh the token of %s: %s", b.Provider, m.Error)
-		}
-		return *m.Credential, nil
-	case <-ctx.Done():
-		return mount.Credential{}, ctx.Err()
-	}
-}
-
-// deliver hands the client's reply m to the refresh that waits for it.
-func (t *tokens) deliver(m wire.Message) {
-	t.mu.Lock()
-	reply := t.pending[m.ID]
-	delete(t.pending, m.ID)
-	t.mu.Unlock()
-	if reply != nil {
-		reply <- m
-	}
-}
-
 // relay moves frames between the client's stream and the guest until one
 // of them ends.
 func (s *Supervisor) relay(ctx context.Context, client <-chan received, send func(wire.Frame), p *process) {
@@ -298,37 +259,31 @@ func (s *Supervisor) relay(ctx context.Context, client <-chan received, send fun
 			stopTimeout = time.After(s.config.StopTimeout)
 		}
 	}
-	ready, runs := false, 0
+	var stream protocol
 	for {
 		select {
 		case r := <-client:
-			forward, valid := fromClient(r.frame)
+			forward, valid := stream.fromClient(r.frame)
 			if r.err != nil || !valid {
 				return
 			}
-			switch forward.Message.Type {
-			case wire.TypeStop:
+			if forward.Message.Type == wire.TypeStop {
 				startStopTimeout()
-			case wire.TypeRun:
-				runs++
 			}
 			_ = writeFrame(p.conn, forward)
 		case r := <-worker:
-			forward, valid := fromWorker(r.frame, ready, runs)
-			switch {
-			case errors.Is(r.err, io.EOF):
+			if errors.Is(r.err, io.EOF) {
 				worker = nil
 				startStopTimeout()
-			case r.err != nil || !valid:
+				continue
+			}
+			forward, valid := stream.fromWorker(r.frame)
+			if r.err != nil || !valid {
 				p.kill()
 				worker = nil
-			default:
-				ready = true
-				if forward.Message.Type == wire.TypeDone {
-					runs--
-				}
-				send(forward)
+				continue
 			}
+			send(forward)
 		case <-stopTimeout:
 			p.kill()
 		case <-p.exited:
@@ -340,22 +295,54 @@ func (s *Supervisor) relay(ctx context.Context, client <-chan received, send fun
 	}
 }
 
-// fromClient returns the frame to send to the worker for a frame from the
+// protocol is what each side of one worker's stream may send now. The
+// guest sends ready once and first, then pongs, and the output and done of
+// the runs the client started. Each frame it lets through carries only the
+// fields of its type.
+type protocol struct {
+	ready bool
+	runs  int
+}
+
+// fromClient returns the frame to send to the guest for a frame from the
 // client, and false if the client may not send f.
-func fromClient(f wire.Frame) (wire.Frame, bool) {
+func (p *protocol) fromClient(f wire.Frame) (wire.Frame, bool) {
 	m := f.Message
-	control := func(m wire.Message) (wire.Frame, bool) {
-		return wire.Frame{Kind: wire.KindControl, Message: m}, true
-	}
 	switch {
 	case m.Type == wire.TypePing && m.ID != 0:
 		return control(wire.Message{Type: wire.TypePing, ID: m.ID})
 	case m.Type == wire.TypeStop:
 		return control(wire.Message{Type: wire.TypeStop})
-	case m.Type == wire.TypeRun && m.ID != 0 && m.Script != "":
+	case m.Type == wire.TypeRun && m.ID != 0:
+		p.runs++
 		return control(wire.Message{Type: wire.TypeRun, ID: m.ID, Script: m.Script})
 	}
 	return wire.Frame{}, false
+}
+
+// fromWorker returns the frame to send to the client for a frame from the
+// guest, and false if the guest may not send f now. Ready goes on with the
+// supervisor's enforcement.
+func (p *protocol) fromWorker(f wire.Frame) (wire.Frame, bool) {
+	m := f.Message
+	switch {
+	case f.Kind != wire.KindControl && p.ready && p.runs > 0:
+		return f, true
+	case m.Type == wire.TypeReady && !p.ready:
+		p.ready = true
+		return control(wire.Message{Type: wire.TypeReady, Enforcement: &enforcement})
+	case m.Type == wire.TypePong && p.ready && m.ID != 0:
+		return control(wire.Message{Type: wire.TypePong, ID: m.ID})
+	case m.Type == wire.TypeDone && p.ready && p.runs > 0 && m.ID != 0 && m.Code != nil:
+		p.runs--
+		return control(wire.Message{Type: wire.TypeDone, ID: m.ID, Code: m.Code, Error: m.Error})
+	}
+	return wire.Frame{}, false
+}
+
+// control is m as a frame the protocol lets through.
+func control(m wire.Message) (wire.Frame, bool) {
+	return wire.Frame{Kind: wire.KindControl, Message: m}, true
 }
 
 // writeFrame writes f as its kind.
@@ -364,28 +351,6 @@ func writeFrame(w io.Writer, f wire.Frame) error {
 		return wire.Write(w, f.Message)
 	}
 	return wire.WriteData(w, f.Kind, f.Data)
-}
-
-// fromWorker returns the frame to send to the client for a frame from the
-// guest, and false if the guest may not send f now. Ready goes on with the
-// supervisor's enforcement. ready tells if the
-// worker has sent ready, and runs how many runs it has not finished.
-func fromWorker(f wire.Frame, ready bool, runs int) (wire.Frame, bool) {
-	m := f.Message
-	control := func(m wire.Message) (wire.Frame, bool) {
-		return wire.Frame{Kind: wire.KindControl, Message: m}, true
-	}
-	switch {
-	case f.Kind != wire.KindControl:
-		return f, ready && runs > 0
-	case m.Type == wire.TypeReady && !ready:
-		return control(wire.Message{Type: wire.TypeReady, Enforcement: &enforcement})
-	case m.Type == wire.TypePong && ready && m.ID != 0:
-		return control(wire.Message{Type: wire.TypePong, ID: m.ID})
-	case m.Type == wire.TypeDone && runs > 0 && m.ID != 0 && m.Code != nil:
-		return control(wire.Message{Type: wire.TypeDone, ID: m.ID, Code: m.Code, Error: m.Error})
-	}
-	return wire.Frame{}, false
 }
 
 // received is one result of a read: a frame, or the error that ended the

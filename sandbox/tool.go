@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
@@ -51,59 +50,33 @@ May pause for execute permission. Returns stdout/stderr. A non-zero exit is stil
 				return "", err
 			}
 			defer worker.Close()
-			budget := outputBudget{remaining: outputCap}
-			stdout, stderr := budget.writer(), budget.writer()
+			budget := outputCap
+			stdout, stderr := &capped{left: &budget}, &capped{left: &budget}
 			code, err := worker.Run(ctx, command, stdout, stderr)
 			if err != nil {
 				return "", err
 			}
-			return formatResult(code, budget.truncated, stdout, stderr), nil
+			out := stdout.Bytes()
+			if len(out) > 0 && out[len(out)-1] != '\n' {
+				out = append(out, '\n')
+			}
+			return fmt.Sprintf("exit=%d truncated=%v\n--- stdout ---\n%s--- stderr ---\n%s", code, stdout.truncated || stderr.truncated, out, stderr.Bytes()), nil
 		},
 	})
 }
 
-func formatResult(exit int, truncated bool, stdout, stderr *budgetWriter) string {
-	var builder strings.Builder
-	fmt.Fprintf(&builder, "exit=%d truncated=%v\n", exit, truncated)
-	if truncated {
-		builder.WriteString("output truncated\n")
-	}
-	builder.WriteString("--- stdout ---\n")
-	out := stdout.buf.Bytes()
-	builder.Write(out)
-	if len(out) > 0 && out[len(out)-1] != '\n' {
-		builder.WriteByte('\n')
-	}
-	builder.WriteString("--- stderr ---\n")
-	builder.Write(stderr.buf.Bytes())
-	return builder.String()
-}
-
-// outputBudget is the bytes of output one call keeps, shared by its stdout
-// and stderr.
-type outputBudget struct {
-	mu        sync.Mutex
-	remaining int
+// capped keeps what is written to it while the budget it shares with the
+// call's other output lasts, and drops the rest.
+type capped struct {
+	bytes.Buffer
+	left      *int
 	truncated bool
 }
 
-type budgetWriter struct {
-	budget *outputBudget
-	buf    bytes.Buffer
-}
-
-func (b *outputBudget) writer() *budgetWriter {
-	return &budgetWriter{budget: b}
-}
-
-func (w *budgetWriter) Write(value []byte) (int, error) {
-	w.budget.mu.Lock()
-	defer w.budget.mu.Unlock()
-	take := min(len(value), w.budget.remaining)
-	if take < len(value) {
-		w.budget.truncated = true
-	}
-	_, _ = w.buf.Write(value[:take])
-	w.budget.remaining -= take
-	return len(value), nil
+func (c *capped) Write(p []byte) (int, error) {
+	take := min(len(p), *c.left)
+	c.truncated = c.truncated || take < len(p)
+	*c.left -= take
+	_, _ = c.Buffer.Write(p[:take])
+	return len(p), nil
 }

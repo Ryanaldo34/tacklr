@@ -2,10 +2,7 @@ package vfs
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"io/fs"
-	"os"
 )
 
 func (r Route) Stat(ctx context.Context) (FileInfo, error) {
@@ -31,47 +28,17 @@ func (r Route) Open(ctx context.Context) (File, error) {
 	if r.Provider == nil {
 		return nil, ErrNotExist
 	}
-	return r.Provider.OpenFile(ctx, r.Rel, os.O_RDONLY, 0)
+	return r.Provider.Open(ctx, r.Rel)
 }
 
+// ReadFile reads the whole file, up to MaxReadFileBytes.
 func (r Route) ReadFile(ctx context.Context) ([]byte, error) {
-	if r.err != nil {
-		return nil, r.err
-	}
 	f, err := r.Open(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if fi, stErr := f.Stat(); stErr == nil && fi.Size >= 0 {
-		if fi.Size > int64(MaxReadFileBytes) {
-			return nil, errFileExceeds(MaxReadFileBytes)
-		}
-		if fi.Size == 0 {
-			return []byte{}, nil
-		}
-		rd, ok := f.(io.Reader)
-		if !ok {
-			return nil, fmt.Errorf("vfs: file is not readable")
-		}
-		data := make([]byte, fi.Size)
-		if _, err := io.ReadFull(rd, data); err != nil {
-			return nil, err
-		}
-		return data, nil
-	}
-	rd, ok := f.(io.Reader)
-	if !ok {
-		return nil, fmt.Errorf("vfs: file is not readable")
-	}
-	data, err := io.ReadAll(io.LimitReader(rd, int64(MaxReadFileBytes)+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > MaxReadFileBytes {
-		return nil, errFileExceeds(MaxReadFileBytes)
-	}
-	return data, nil
+	return readAll(f, f.Stat().Size)
 }
 
 func (r Route) WriteFile(ctx context.Context, data []byte) error {
@@ -90,23 +57,7 @@ func (r Route) WriteFile(ctx context.Context, data []byte) error {
 	if len(data) > MaxReadFileBytes {
 		return errFileExceeds(MaxReadFileBytes)
 	}
-	if putter, ok := r.Provider.(filePutter); ok {
-		return putter.PutFile(ctx, r.Rel, data)
-	}
-	f, err := r.Provider.OpenFile(ctx, r.Rel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if len(data) == 0 {
-		return nil
-	}
-	w, ok := f.(io.Writer)
-	if !ok {
-		return ErrReadOnly
-	}
-	_, err = w.Write(data)
-	return err
+	return r.Provider.Put(ctx, r.Rel, data)
 }
 
 func (r Route) ReadDir(ctx context.Context) ([]DirEntry, error) {
@@ -157,29 +108,27 @@ func (r Route) MkdirAll(ctx context.Context) error {
 	if r.Spec.ReadOnly {
 		return ErrReadOnly
 	}
-	return r.Provider.MkdirAll(ctx, r.Rel, 0o755)
+	return r.Provider.MkdirAll(ctx, r.Rel)
 }
 
-// OpenDocument decodes the file with the session's codecs.
+// OpenDocument decodes the file with the session's codec for its media
+// type: ErrNoCodec when there is none, and the file is not read.
 func (r Route) OpenDocument(ctx context.Context) (Document, error) {
-	if r.err != nil {
-		return nil, r.err
-	}
-	if r.Rel == "" {
-		return nil, ErrIsDir
-	}
-	if r.Provider == nil {
-		return nil, ErrNotExist
-	}
-	db, ok := r.Provider.(documentBackend)
-	if !ok {
-		return nil, ErrNotSupported
-	}
-	doc, err := db.OpenDocument(ctx, r.Rel, r.sess.codecs)
+	f, err := r.Open(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return bindDocument(doc, r.virtual()), nil
+	defer f.Close()
+	st := f.Stat()
+	c, ok := r.sess.codecs.Lookup(st.MediaType)
+	if !ok {
+		return nil, ErrNoCodec
+	}
+	data, err := readAll(f, st.Size)
+	if err != nil {
+		return nil, err
+	}
+	return c.Decode(ctx, r.virtual(), normalizeMediaType(st.MediaType), data)
 }
 
 func (r Route) ReadText(ctx context.Context) (Textual, error) {

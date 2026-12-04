@@ -1,14 +1,11 @@
 package brain
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"iter"
 	"maps"
-	"slices"
-	"strings"
 
 	"github.com/google/uuid"
 )
@@ -85,10 +82,10 @@ const maxFacetValues = 5
 // and evidence, not rows, and for Related the cursor of its graph walk, so
 // it stays small. Next reads its next page from the store, continuing the
 // walk when the ids run out. It marshals to JSON, so a caller can keep it
-// across processes (a SearchContext does, for the agent tools).
+// across processes (the agent tools keep it in the session checkpoint).
 type Rest struct {
 	refs      []ref
-	filter    Filter
+	filter    FilterPlan
 	walk      *walkRest
 	truncated bool
 }
@@ -120,11 +117,20 @@ func (r ref) key() string {
 	return r.ID.String()
 }
 
+// mergeRef folds a later source's copy of a result into a: a keeps the first
+// evidence, and stays a graph hit to check only when every copy is one.
+func mergeRef(a *ref, b ref) {
+	if a.Evidence == nil {
+		a.Evidence = b.Evidence
+	}
+	a.Check = a.Check && b.Check
+}
+
 type restJSON struct {
-	Refs      []ref     `json:"refs,omitempty"`
-	Filter    Filter    `json:"filter,omitzero"`
-	Walk      *walkRest `json:"walk,omitempty"`
-	Truncated bool      `json:"truncated,omitempty"`
+	Refs      []ref      `json:"refs,omitempty"`
+	Filter    FilterPlan `json:"filter,omitempty"`
+	Walk      *walkRest  `json:"walk,omitempty"`
+	Truncated bool       `json:"truncated,omitempty"`
 }
 
 // Empty reports whether r holds no results.
@@ -158,10 +164,6 @@ func (e *Engine) Next(ctx context.Context, scope Scope, rest Rest, limit int) (P
 // out. A result whose row the scope cannot read, or a graph hit whose
 // stored row fails the filter, is skipped.
 func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (Page, error) {
-	plan, err := rest.filter.Compile()
-	if err != nil {
-		return Page{}, err
-	}
 	var results Results
 	refs, walk, truncated := rest.refs, rest.walk, rest.truncated
 	for len(results) < limit && (len(refs) > 0 || walk != nil) {
@@ -178,7 +180,7 @@ func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (P
 		}
 		batch := refs[:min(limit-len(results), len(refs))]
 		refs = refs[len(batch):]
-		got, err := e.read(ctx, scope, batch, plan)
+		got, err := e.read(ctx, scope, batch, rest.filter)
 		if err != nil {
 			return Page{}, err
 		}
@@ -284,44 +286,4 @@ func (e *Engine) facets(results Results) Facets {
 		f.Properties = nil
 	}
 	return f
-}
-
-// source is one ranked list a search or related call fuses, with its weight.
-// fuse merges ranked lists by reciprocal rank fusion: a result scores the
-// sum of 1/(k+rank) over the lists that rank it, so the backends' scores,
-// which are not comparable, play no part. The first list that ranks a
-// result supplies its evidence and relation. Ties sort by key, so the order
-// is deterministic.
-func fuse(k int, lists ...[]ref) []ref {
-	type acc struct {
-		ref   ref
-		score float64
-	}
-	byKey := map[string]*acc{}
-	var order []string
-	for _, list := range lists {
-		for rank, r := range list {
-			key := r.key()
-			a, ok := byKey[key]
-			if !ok {
-				a = &acc{ref: r}
-				byKey[key] = a
-				order = append(order, key)
-			} else if a.ref.Evidence == nil {
-				a.ref.Evidence = r.Evidence
-			}
-			a.ref.Check = a.ref.Check && r.Check
-			a.score += 1 / float64(k+rank+1)
-		}
-	}
-	out := make([]ref, len(order))
-	for i, key := range order {
-		a := byKey[key]
-		a.ref.Score = a.score
-		out[i] = a.ref
-	}
-	slices.SortStableFunc(out, func(a, b ref) int {
-		return cmp.Or(cmp.Compare(b.Score, a.Score), strings.Compare(a.key(), b.key()))
-	})
-	return out
 }

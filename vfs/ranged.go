@@ -12,8 +12,8 @@ import (
 // offset reads (FUSE) cost one request per window instead of one per call.
 const readAhead = 1 << 20
 
-// fetchRange opens n bytes of a remote object from off. n < 0 reads to the
-// end; callers never pass n == 0.
+// fetchRange opens n bytes of a remote object from off. n < 0 opens the
+// whole object (off is 0); callers never pass n == 0.
 type fetchRange func(ctx context.Context, off, n int64) (io.ReadCloser, error)
 
 // remoteFile is a read handle on a remote object. Read streams one body,
@@ -35,7 +35,7 @@ func newRemoteFile(ctx context.Context, info FileInfo, fetch fetchRange) *remote
 	return &remoteFile{ctx: ctx, info: info, fetch: fetch}
 }
 
-func (f *remoteFile) Stat() (FileInfo, error) { return f.info, nil }
+func (f *remoteFile) Stat() FileInfo { return f.info }
 
 func (f *remoteFile) Read(p []byte) (int, error) {
 	f.mu.Lock()

@@ -20,8 +20,8 @@ import (
 // Hosts pass awss3.API{Client: c} (package vfs/awss3) or their own adapter.
 type S3API interface {
 	Head(ctx context.Context, bucket, key string) (S3Object, error)
-	// Get opens n bytes of the object from off. n < 0 reads to the end; n is
-	// never 0.
+	// Get opens n bytes of the object from off. n < 0 opens the whole
+	// object (off is 0); n is never 0.
 	Get(ctx context.Context, bucket, key string, off, n int64) (io.ReadCloser, error)
 	Put(ctx context.Context, bucket, key string, body io.Reader, size int64) error
 	Delete(ctx context.Context, bucket, key string) error
@@ -47,12 +47,6 @@ type s3Provider struct {
 	prefix string // no leading or trailing slash; may be empty
 }
 
-// Validate implements Provider. S3 and Blob check the bucket and prefix
-// when they open.
-func (p s3Provider) Validate(context.Context) error {
-	return nil
-}
-
 // keyOf is the key of a clean relative name. The mount root's key is the
 // prefix itself.
 func (p s3Provider) keyOf(rel string) string {
@@ -74,18 +68,13 @@ func dirPrefix(key string) string {
 	return key + "/"
 }
 
-// Stat implements Provider.
+// Stat implements Provider. A key with no object is a directory when
+// keys (a marker of its own, or children) are under it.
 func (p s3Provider) Stat(ctx context.Context, name string) (FileInfo, error) {
-	return p.stat(ctx, p.keyOf(name))
-}
-
-// stat is Stat of the key keyOf made.
-func (p s3Provider) stat(ctx context.Context, key string) (FileInfo, error) {
+	key := p.keyOf(name)
 	if key == p.prefix {
-		return FileInfo{Name: ".", Mode: fs.ModeDir | 0o755, IsDir: true, ModTime: time.Now().UTC()}, nil
+		return FileInfo{Name: ".", Mode: fs.ModeDir | 0o755, IsDir: true}, nil
 	}
-
-	// Try object first.
 	obj, err := p.api.Head(ctx, p.bucket, key)
 	if err == nil {
 		base := path.Base(key)
@@ -101,161 +90,101 @@ func (p s3Provider) stat(ctx context.Context, key string) (FileInfo, error) {
 	if !errors.Is(err, ErrNotExist) {
 		return FileInfo{}, err
 	}
-
-	// Directory: marker key or any children under prefix.
-	dirKey := dirPrefix(key)
-	if obj, err := p.api.Head(ctx, p.bucket, dirKey); err == nil {
-		return FileInfo{
-			Name:    path.Base(key),
-			Size:    obj.Size,
-			Mode:    fs.ModeDir | 0o755,
-			ModTime: obj.ModTime,
-			IsDir:   true,
-		}, nil
-	} else if !errors.Is(err, ErrNotExist) {
-		return FileInfo{}, err
-	}
-	keys, dirs, err := p.api.List(ctx, p.bucket, dirKey)
+	keys, dirs, err := p.api.List(ctx, p.bucket, key+"/")
 	if err != nil {
 		return FileInfo{}, err
 	}
 	if len(keys) == 0 && len(dirs) == 0 {
 		return FileInfo{}, ErrNotExist
 	}
-	return FileInfo{Name: path.Base(key), Mode: fs.ModeDir | 0o755, IsDir: true, ModTime: time.Now().UTC()}, nil
+	return FileInfo{Name: path.Base(key), Mode: fs.ModeDir | 0o755, IsDir: true}, nil
 }
 
-// PutFile writes a whole object with one Put.
-func (p s3Provider) PutFile(ctx context.Context, name string, data []byte) error {
+// Put implements Provider with one Put of the whole object.
+func (p s3Provider) Put(ctx context.Context, name string, data []byte) error {
 	return p.api.Put(ctx, p.bucket, p.keyOf(name), bytes.NewReader(data), int64(len(data)))
 }
 
-// OpenDocument translates an S3 object into Document IR.
-func (p s3Provider) OpenDocument(ctx context.Context, name string, reg *ContentRegistry) (Document, error) {
-	key := p.keyOf(name)
-	fi, err := p.stat(ctx, key)
+// Open implements Provider.
+func (p s3Provider) Open(ctx context.Context, name string) (File, error) {
+	fi, err := p.Stat(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	if fi.IsDir {
 		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
 	}
-	if fi.Size > int64(MaxReadFileBytes) {
-		return nil, errFileExceeds(MaxReadFileBytes)
-	}
-	body, err := p.api.Get(ctx, p.bucket, key, 0, -1)
-	if err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(io.LimitReader(body, int64(MaxReadFileBytes)+1))
-	_ = body.Close()
-	if err != nil {
-		return nil, err
-	}
-	return decodeProviderDocument(ctx, name, fi, data, reg)
-}
-
-// OpenFile implements Provider. It opens files for reading only, whatever
-// the flags; MountSession writes with PutFile.
-func (p s3Provider) OpenFile(ctx context.Context, name string, _ int, _ fs.FileMode) (File, error) {
 	key := p.keyOf(name)
-	fi, err := p.stat(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	if fi.IsDir {
-		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
-	}
 	return newRemoteFile(ctx, fi, func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
 		return p.api.Get(ctx, p.bucket, key, off, n)
 	}), nil
 }
 
-// ReadDir implements Provider.
+// ReadDir implements Provider. It lists first, and stats only a prefix
+// with nothing under it, which is a file, a missing path or an empty root.
 func (p s3Provider) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
-	key := p.keyOf(name)
-	st, err := p.stat(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	if !st.IsDir {
-		return nil, ErrNotDir
-	}
-	prefix := dirPrefix(key)
+	prefix := dirPrefix(p.keyOf(name))
 	keys, dirs, err := p.api.List(ctx, p.bucket, prefix)
 	if err != nil {
 		return nil, err
 	}
+	if len(keys) == 0 && len(dirs) == 0 && name != "" {
+		st, err := p.Stat(ctx, name)
+		if err == nil && !st.IsDir {
+			err = ErrNotDir
+		}
+		return nil, err
+	}
 	seen := make(map[string]DirEntry, len(keys)+len(dirs))
-	for _, d := range dirs {
-		// d is full key prefix ending in /
-		name := strings.Trim(strings.TrimPrefix(d, prefix), "/")
-		if name == "" || strings.Contains(name, "/") {
+	for _, k := range append(dirs, keys...) {
+		name, dir := strings.CutSuffix(strings.TrimPrefix(k, prefix), "/")
+		if _, ok := seen[name]; ok || name == "" {
 			continue
 		}
-		seen[name] = DirEntry{Name: name, IsDir: true, Type: fs.ModeDir}
-	}
-	for _, k := range keys {
-		k = strings.Trim(strings.TrimPrefix(k, prefix), "/")
-		if k == "" || strings.Contains(k, "/") {
-			continue // only immediate children
+		e := DirEntry{Name: name, IsDir: dir}
+		if dir {
+			e.Type = fs.ModeDir
 		}
-		// Skip directory markers (empty name after trim of trailing slash keys already handled)
-		if _, ok := seen[k]; !ok {
-			seen[k] = DirEntry{Name: k, IsDir: false, Type: 0}
-		}
+		seen[name] = e
 	}
 	return slices.Collect(maps.Values(seen)), nil
 }
 
-// Remove implements Provider (single object; directory only if empty).
+// Remove implements Provider: an object, or a directory with nothing under
+// it but its marker.
 func (p s3Provider) Remove(ctx context.Context, name string) error {
-	key := p.keyOf(name)
-	st, err := p.stat(ctx, key)
+	st, err := p.Stat(ctx, name)
 	if err != nil {
 		return err
 	}
+	key := p.keyOf(name)
 	if !st.IsDir {
 		return p.api.Delete(ctx, p.bucket, key)
 	}
-	prefix := dirPrefix(key)
-	keys, dirs, err := p.api.List(ctx, p.bucket, prefix)
+	keys, dirs, err := p.api.List(ctx, p.bucket, key+"/")
 	if err != nil {
 		return err
 	}
-	// Allow only the optional directory marker under this prefix.
-	if len(dirs) > 0 || slices.ContainsFunc(keys, func(k string) bool { return k != prefix }) {
+	if len(dirs) > 0 || slices.ContainsFunc(keys, func(k string) bool { return k != key+"/" }) {
 		return fmt.Errorf("vfs: directory not empty")
 	}
-	// Delete the marker if present.
-	_ = p.api.Delete(ctx, p.bucket, prefix)
-	return nil
+	return p.api.Delete(ctx, p.bucket, key+"/")
 }
 
-// MkdirAll implements Provider using zero-byte directory marker objects.
-func (p s3Provider) MkdirAll(ctx context.Context, name string, _ fs.FileMode) error {
-	var cur string
-	for part := range strings.SplitSeq(name, "/") {
-		cur = path.Join(cur, part)
-		key := p.keyOf(cur)
-		marker := key + "/"
-		// Skip if already exists as object or marker.
-		if _, err := p.api.Head(ctx, p.bucket, marker); err == nil {
-			continue
-		} else if !errors.Is(err, ErrNotExist) {
-			return err
-		}
-		if _, err := p.api.Head(ctx, p.bucket, key); err == nil {
-			// Exists as file — cannot mkdir through a file.
-			return ErrNotDir
-		} else if !errors.Is(err, ErrNotExist) {
-			return err
-		}
-		if err := p.api.Put(ctx, p.bucket, marker, bytes.NewReader(nil), 0); err != nil {
-			return err
-		}
-	}
-	return nil
+// MkdirAll implements Provider with a zero-byte marker object for each
+// missing directory.
+func (p s3Provider) MkdirAll(ctx context.Context, name string) error {
+	_, err := mkdirs(ctx, "", name,
+		func(ctx context.Context, parent, name string) (string, bool, error) {
+			rel := path.Join(parent, name)
+			st, err := p.Stat(ctx, rel)
+			return rel, st.IsDir, err
+		},
+		func(ctx context.Context, parent, name string) (string, error) {
+			rel := path.Join(parent, name)
+			return rel, p.api.Put(ctx, p.bucket, p.keyOf(rel)+"/", bytes.NewReader(nil), 0)
+		})
+	return err
 }
 
 func validateS3Prefix(prefix string) error {

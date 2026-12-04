@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"slices"
 	"strings"
 
@@ -20,7 +19,8 @@ type unionProvider struct {
 }
 
 // Union merges backends into one read-only Open. Skill packs use
-// Tree(At("skills", Union(...))) when skills live on the workspace.
+// Tree(At("skills", Union(...))) when skills live on the workspace. A
+// first-level name that two members have fails the open.
 func Union(opens ...Open) Open {
 	return func(ctx context.Context, sessionID string, b mount.Binding) (Provider, error) {
 		if len(opens) == 0 {
@@ -40,18 +40,12 @@ func Union(opens ...Open) Open {
 			}
 			members = append(members, p)
 		}
-		return unionProvider{members: members}, nil
-	}
-}
-
-func (p unionProvider) Validate(ctx context.Context) error {
-	for _, m := range p.members {
-		if err := m.Validate(ctx); err != nil {
-			return err
+		u := unionProvider{members: members}
+		if _, err := u.mergeRoot(ctx); err != nil {
+			return nil, err
 		}
+		return u, nil
 	}
-	_, err := p.mergeRoot(ctx)
-	return err
 }
 
 func (p unionProvider) Stat(ctx context.Context, name string) (FileInfo, error) {
@@ -65,15 +59,12 @@ func (p unionProvider) Stat(ctx context.Context, name string) (FileInfo, error) 
 	return m.Stat(ctx, name)
 }
 
-func (p unionProvider) OpenFile(ctx context.Context, name string, flag int, perm fs.FileMode) (File, error) {
-	if openWrites(flag) {
-		return nil, ErrReadOnly
-	}
+func (p unionProvider) Open(ctx context.Context, name string) (File, error) {
 	m, err := p.owner(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	return m.OpenFile(ctx, name, flag, perm)
+	return m.Open(ctx, name)
 }
 
 func (p unionProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
@@ -87,25 +78,9 @@ func (p unionProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, er
 	return m.ReadDir(ctx, name)
 }
 
-func (p unionProvider) Remove(context.Context, string) error {
-	return ErrReadOnly
-}
-
-func (p unionProvider) MkdirAll(context.Context, string, fs.FileMode) error {
-	return ErrReadOnly
-}
-
-func (p unionProvider) OpenDocument(ctx context.Context, name string, reg *ContentRegistry) (Document, error) {
-	m, err := p.owner(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	db, ok := m.(documentBackend)
-	if !ok {
-		return nil, ErrNotSupported
-	}
-	return db.OpenDocument(ctx, name, reg)
-}
+func (unionProvider) Put(context.Context, string, []byte) error { return ErrReadOnly }
+func (unionProvider) Remove(context.Context, string) error      { return ErrReadOnly }
+func (unionProvider) MkdirAll(context.Context, string) error    { return ErrReadOnly }
 
 func (p unionProvider) mergeRoot(ctx context.Context) ([]DirEntry, error) {
 	seen := make(map[string]DirEntry)
@@ -149,8 +124,4 @@ func (p unionProvider) owner(ctx context.Context, rel string) (Provider, error) 
 		return nil, ErrNotExist
 	}
 	return hit, nil
-}
-
-func openWrites(flag int) bool {
-	return flag&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_CREATE|os.O_TRUNC) != 0
 }

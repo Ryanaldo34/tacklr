@@ -4,7 +4,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,6 +24,8 @@ func filesSession(t *testing.T) (*vfs.MountSession, vfs.Files) {
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644))
 	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "big.bin"), nil, 0o644))
+	require.NoError(t, os.Truncate(filepath.Join(dir, "big.bin"), vfs.MaxReadFileBytes+1))
 	ms, err := vfs.Tree(
 		vfs.At("work", vfs.Local(dir)),
 		vfs.At("ro", vfs.Local(ro)).ReadOnly(),
@@ -149,6 +150,8 @@ func TestFiles_refusesWhatTheViewCannotDo(t *testing.T) {
 		{"a move out of the root", files.Rename(ctx, "/workspace", "/workspace/work/x"), vfs.ErrPermission},
 		{"a move of a missing file", files.Rename(ctx, "/workspace/work/none", "/workspace/work/x"), vfs.ErrNotExist},
 		{"a move into a read-only mount", files.Rename(ctx, "/workspace/work/note.txt", "/workspace/ro/note.txt"), vfs.ErrReadOnly},
+		{"a move of a document", files.Rename(ctx, "/workspace/work/Spec.docx", "/workspace/work/Old.docx"), vfs.ErrReadOnly},
+		{"a move to a document's name", files.Rename(ctx, "/workspace/work/note.txt", "/workspace/work/note.docx"), vfs.ErrReadOnly},
 		{"a file created beside the mounts", open("/x.txt", vfs.OpenMode{Create: true}), vfs.ErrNotMounted},
 		{"a new document", open("/workspace/work/new.docx", vfs.OpenMode{Create: true}), vfs.ErrReadOnly},
 		{"a file created in a read-only mount", open("/workspace/ro/x.txt", vfs.OpenMode{Create: true}), vfs.ErrReadOnly},
@@ -176,9 +179,11 @@ func TestFiles_refusesAFileLargerThanTheLimit(t *testing.T) {
 
 	_, writeErr := note.WriteAt([]byte("x"), vfs.MaxReadFileBytes)
 	truncateErr := note.Truncate(vfs.MaxReadFileBytes + 1)
+	renameErr := files.Rename(ctx, "/workspace/work/big.bin", "/workspace/work/moved.bin")
 
 	require.ErrorIs(t, writeErr, vfs.ErrTooLarge)
 	require.ErrorIs(t, truncateErr, vfs.ErrTooLarge)
+	require.ErrorIs(t, renameErr, vfs.ErrTooLarge)
 	require.NoError(t, note.Close(ctx))
 }
 
@@ -195,17 +200,4 @@ func TestFiles_reportsAChangeItCannotWriteBack(t *testing.T) {
 	err = note.Close(ctx)
 
 	require.Error(t, err)
-}
-
-// TestFiles_refusesAHostFileItCannotReadAtOffsets: a binary host file
-// that only streams cannot be opened for ranged reads.
-func TestFiles_refusesAHostFileItCannotReadAtOffsets(t *testing.T) {
-	t.Parallel()
-	ms := mountHost(t, hostFS{"stream": hostReader{
-		hostFile{info: vfs.FileInfo{Size: 3, MediaType: "application/octet-stream"}}, strings.NewReader("abc"),
-	}})
-
-	_, err := vfs.NewFiles(ms).Open(t.Context(), "/workspace/host/stream", vfs.OpenMode{})
-
-	require.ErrorIs(t, err, vfs.ErrNotSupported)
 }

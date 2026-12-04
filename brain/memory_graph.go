@@ -58,9 +58,6 @@ func NewMemoryGraph(opts MemoryGraphOptions) *MemoryGraph {
 
 // Put implements Graph. It fails when obj.Text does not embed.
 func (g *MemoryGraph) Put(ctx context.Context, in Indexed) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	vec, err := g.opts.Embedding.EmbedOne(ctx, in.Text)
 	if err != nil {
 		return fmt.Errorf("brain: embed node: %w", err)
@@ -73,9 +70,6 @@ func (g *MemoryGraph) Put(ctx context.Context, in Indexed) error {
 
 // Remove implements Graph.
 func (g *MemoryGraph) Remove(ctx context.Context, id uuid.UUID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.removeLocked(id)
@@ -105,9 +99,6 @@ func (g *MemoryGraph) Erase(_ context.Context, scope Scope) error {
 
 // Link implements Graph. It embeds the note of an EdgeRelations edge.
 func (g *MemoryGraph) Link(ctx context.Context, e GraphEdge) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	var vec []float32
 	if slices.Contains(g.opts.EdgeRelations, e.RelationType) {
 		var err error
@@ -129,9 +120,6 @@ func (g *MemoryGraph) Link(ctx context.Context, e GraphEdge) error {
 
 // Unlink implements Graph.
 func (g *MemoryGraph) Unlink(ctx context.Context, from, to uuid.UUID, rel string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.edges, memoryEdgeKey{from, to, rel})
@@ -150,18 +138,11 @@ func (g *MemoryGraph) rank(ctx context.Context, docs []Object, query string) [][
 
 // FindObjects implements Graph.
 func (g *MemoryGraph) FindObjects(ctx context.Context, q ObjectSearch) ([]ScoredID, error) {
-	plan, err := q.Filters.Compile()
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	scope := Scope{Namespace: q.Namespace, Principals: q.Principals}
 	g.mu.RLock()
 	var docs []Object
 	for _, n := range g.nodes {
-		if scope.CanRead(n.obj) && plan.Match(n.obj) && amongIDs(q.IDs, n.obj.ID) {
+		if scope.CanRead(n.obj) && q.Filters.Match(n.obj) && amongIDs(q.IDs, n.obj.ID) {
 			docs = append(docs, Object{ID: n.obj.ID, UpdatedAt: n.obj.UpdatedAt, Content: n.text, Embedding: n.vec, EmbeddingModel: g.opts.Embedding.Model()})
 		}
 	}
@@ -175,9 +156,6 @@ func (g *MemoryGraph) FindObjects(ctx context.Context, q ObjectSearch) ([]Scored
 
 // FindLinks implements Graph.
 func (g *MemoryGraph) FindLinks(ctx context.Context, q LinkSearch) ([]EdgeSearchHit, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	rels := g.opts.EdgeRelations
 	if q.RelationType != "" {
 		rels = []string{q.RelationType}
@@ -294,13 +272,6 @@ func (g *MemoryGraph) Neighborhood(ctx context.Context, q NeighborhoodQuery) (Ne
 			return NeighborPage{}, fmt.Errorf("%w: walk cursor %q", ErrInvalid, q.After)
 		}
 	}
-	plan, err := q.Filters.Compile()
-	if err != nil {
-		return NeighborPage{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return NeighborPage{}, err
-	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	hops := g.walk(q.Walk)
@@ -318,7 +289,7 @@ func (g *MemoryGraph) Neighborhood(ctx context.Context, q NeighborhoodQuery) (Ne
 		var depth []row
 		for id, edges := range hop.reached {
 			obj := g.nodes[id].obj
-			if !plan.Match(obj) {
+			if !q.Filters.Match(obj) {
 				continue
 			}
 			if q.Count {
@@ -357,9 +328,6 @@ func compareCursor(a, b memoryCursor) int {
 
 // Reach implements Graph.
 func (g *MemoryGraph) Reach(ctx context.Context, w Walk) (Reached, error) {
-	if err := ctx.Err(); err != nil {
-		return Reached{}, err
-	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	var out Reached

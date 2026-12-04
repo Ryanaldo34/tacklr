@@ -48,7 +48,7 @@ err = eng.LoadKindsFromStore(ctx)
 - Tacklr has no embedding client. Without an `Embedder`, search ranks by words only.
 - `EmbeddingDim` and `Dimension` must match your embedder. `Setup` fails when the existing vector column has another size.
 - The store and the graph can share one `Embedder`. Each stores the model name with every vector and compares only vectors of the same model.
-- The pool is yours, and `session/postgres` can share it. A transaction-mode pooler must support prepared statements; otherwise use a direct connection.
+- The pool is yours, and `ledger/postgres` can share it. A transaction-mode pooler must support prepared statements; otherwise use a direct connection.
 
 ## Kinds
 
@@ -173,13 +173,13 @@ To delete data, `SoftDelete` hides a record, `PurgeDeleted` and `PurgeSessionMes
 
 ## Write a backend
 
-A backend implements `brain.Store`, and optionally `brain.Graph`. The engine gives a backend whole requests, so a database with native hybrid search, filters, or embedding can use them. For a database that lacks a feature, `brain` has helpers:
+A backend implements `brain.Store`, and optionally `brain.Graph`. The engine gives a backend whole requests, so a database with native hybrid search, filters, or embedding can use them. The engine validates every request first (scope, objects, tree parts, session windows, filters), so a backend checks only what needs its rows, such as an id another tenant already holds. For a database that lacks a feature, `brain` has helpers:
 
 | Missing feature | Helper |
 |---|---|
-| Batched embedding | `brain.Embedding.EmbedBatches` |
-| Rank fusion and recency decay | `brain.Ranking.Fuse`, `FuseEdges` |
-| Native filters | `Filter.Compile()`, a `FilterPlan` that matches in process or lists conditions to translate |
+| Embedding | `brain.Embedding.Index`, `EmbedBatches` |
+| Rank fusion and recency decay | `brain.Ranking.Fuse`, `FuseEdges`, `TitleFirst` |
+| Native filters | The validated `FilterPlan` the engine passes, which matches in process or lists its conditions to translate |
 | Tenant and reader checks | `Scope.CanRead`, `Namespace.Covers` |
 
 Prove a backend with the shared contract tests: `storetest.Run(t, newStore)` and `graphtest.Run(t, newGraph)`. The memory store, `brain/postgres`, and `brain/helixgraph` pass them.

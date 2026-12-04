@@ -22,7 +22,7 @@ type Seq uint64
 // or a child session). Protocols map their wire auth into this type.
 // Autonomous hosts set it on the payload that queues the work. Tokens are not
 // stored in the snapshot or the durable history. The runtime writes them to
-// SecretStorage before the work item runs.
+// SealedSecrets before the work item runs.
 type AuthContext struct {
 	// Bindings are this slice's mounts and/or provider tokens. A binding with
 	// an alias upserts the recipe. A binding with only provider+token refreshes
@@ -156,22 +156,10 @@ var (
 // Binding metadata (provider, alias, params, writable) is kept. The input is
 // not modified.
 func (a AuthContext) WithoutSecrets() AuthContext {
-	out := cloneAuth(a)
+	out := AuthContext{Drop: slices.Clone(a.Drop), Bindings: slices.Clone(a.Bindings)}
 	for i := range out.Bindings {
+		out.Bindings[i].Params = maps.Clone(out.Bindings[i].Params)
 		out.Bindings[i].Auth = mount.Credential{}
-	}
-	return out
-}
-
-func cloneAuth(a AuthContext) AuthContext {
-	out := AuthContext{Drop: slices.Clone(a.Drop)}
-	if len(a.Bindings) == 0 {
-		return out
-	}
-	out.Bindings = make([]mount.Binding, len(a.Bindings))
-	for i, b := range a.Bindings {
-		b.Params = maps.Clone(b.Params)
-		out.Bindings[i] = b
 	}
 	return out
 }
@@ -180,9 +168,9 @@ func cloneAuth(a AuthContext) AuthContext {
 // that a client acts on (a refusal, the token limit); its error event names
 // them.
 var (
-	ErrModelRefused = errors.New("model refused")
-	ErrMaxTokens    = errors.New("max tokens reached")
+	ErrModelRefused error = &failure{kind: FailRefused, text: "model refused"}
+	ErrMaxTokens    error = &failure{kind: FailMaxTokens, text: "max tokens reached"}
 	// ErrContextLength is a request the provider refused because it is over
 	// the model's context window. It is also ErrMaxTokens.
-	ErrContextLength = fmt.Errorf("%w: the request is over the context window", ErrMaxTokens)
+	ErrContextLength error = &failure{kind: FailContextLength, text: "max tokens reached: the request is over the context window"}
 )

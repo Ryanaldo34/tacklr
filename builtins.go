@@ -3,13 +3,10 @@ package tacklr
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/message"
-
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 type createTodosArgs struct {
@@ -111,7 +108,7 @@ func newListPlanTool() *Tool {
 		Description: "Return the active todo list exactly as stored: titles, statuses, and descriptions, in order. Call after a handoff or whenever titles or statuses are unclear so later plan edits match exactly. Returns the numbered list. Fails if no plan exists yet.",
 		Category:    message.ToolCategoryRead,
 		Handler: func(ctx context.Context, cc *CallContext) (string, error) {
-			plan, _ := cc.plan()
+			plan := cc.view().Todos
 			if len(plan) == 0 {
 				return "", fmt.Errorf("no plan exists yet; call create_plan first")
 			}
@@ -180,20 +177,6 @@ func (op planOp) change() planChange {
 		return completeTodoChange(*op.Complete)
 	default:
 		return editPlanChange(*op.Edit)
-	}
-}
-
-// replayPlanOp applies op to the committed plan. The plan it ran against
-// may have changed since (another call of the round changed it first): a
-// change that no longer applies is skipped.
-func (s *sessionManager) replayPlanOp(op planOp) {
-	change := op.change()
-	err := s.Plan.Change(func(todos []Todo, doc string) ([]Todo, string, error) {
-		next, nextDoc, _, err := change(todos, doc)
-		return next, nextDoc, err
-	})
-	if err != nil {
-		slog.Warn("plan change skipped at commit", "area", telemetry.AreaHarness, "error", err)
 	}
 }
 

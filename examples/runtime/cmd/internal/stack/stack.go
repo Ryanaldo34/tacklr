@@ -22,7 +22,6 @@ import (
 	ledgerpg "github.com/ryanaldo34/tacklr/ledger/postgres"
 	"github.com/ryanaldo34/tacklr/openai"
 	"github.com/ryanaldo34/tacklr/session"
-	sessionpg "github.com/ryanaldo34/tacklr/session/postgres"
 	"github.com/ryanaldo34/tacklr/telemetry/export"
 )
 
@@ -30,7 +29,7 @@ import (
 type Stack struct {
 	Pool    *pgxpool.Pool
 	Ledger  *ledgerpg.Store
-	Secrets session.SecretStorage
+	Secrets *session.SealedSecrets
 	// flush sends what telemetry holds and stops it.
 	flush func(context.Context) error
 }
@@ -82,18 +81,11 @@ func open(ctx context.Context) (*Stack, error) {
 	if err == nil {
 		err = ledger.Setup(ctx)
 	}
-	var db *sessionpg.DB
-	if err == nil {
-		db, err = sessionpg.New(pool, sessionpg.Options{})
-	}
-	if err == nil {
-		err = db.Setup(ctx)
-	}
 	if err != nil {
 		pool.Close()
 		return nil, err
 	}
-	return &Stack{Pool: pool, Ledger: ledger, Secrets: db.Secrets(sealer)}, nil
+	return &Stack{Pool: pool, Ledger: ledger, Secrets: &session.SealedSecrets{Store: ledger, Sealer: sealer}}, nil
 }
 
 // Close releases the pool, and sends what telemetry holds.

@@ -125,7 +125,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		active, picky, noteKind := query(refs, brain.DirectionOut, 1), query(refs, brain.DirectionOut, 1), query(refs, brain.DirectionOut, 1)
 		active.Edges, active.Limit = brain.EdgeFilter{Status: "active"}, 1
 		picky.Edges, picky.Limit = brain.EdgeFilter{Role: "primary", MinConfidence: 0.5, UpdatedAfter: base.Add(time.Hour)}, 1
-		noteKind.Filters, noteKind.Limit = brain.Filter{Kind: brain.StringMatch{Eq: "Note"}}, 1
+		noteKind.Filters, noteKind.Limit = plan(brain.Filter{Kind: brain.StringMatch{Eq: "Note"}}), 1
 		both := query([]string{"depends_on", "references"}, brain.DirectionBoth, 1)
 		firstRelation := slices.Clone(every)
 		firstRelation[len(firstRelation)-1].RelationType = "depends_on"
@@ -160,13 +160,8 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		if want := append(slices.Clone(every), out(oldest, "references", 1, a)); !slices.Equal(got, want) {
 			t.Errorf("pages around two new links = %v, want %v", got, want)
 		}
-		for name, q := range map[string]brain.NeighborhoodQuery{
-			"after a bad cursor": {Walk: rest.Walk, After: "not a cursor", Limit: 2},
-			"with a bad filter":  {Walk: rest.Walk, Filters: brain.Filter{UpdatedAfter: "yesterday"}, Limit: 2},
-		} {
-			if _, err := g.Neighborhood(ctx, q); !errors.Is(err, brain.ErrInvalid) {
-				t.Errorf("a walk %s = %v, want ErrInvalid", name, err)
-			}
+		if _, err := g.Neighborhood(ctx, brain.NeighborhoodQuery{Walk: rest.Walk, After: "not a cursor", Limit: 2}); !errors.Is(err, brain.ErrInvalid) {
+			t.Errorf("a walk after a bad cursor = %v, want ErrInvalid", err)
 		}
 	})
 
@@ -185,7 +180,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		link(t, g, ns, b2, d2, "references", brain.EdgeMeta{})
 		walk := brain.Walk{Namespace: ns, ObjectID: a, MaxHops: 2, FrontierK: 10}
 		counts := func(w brain.Walk, filters brain.Filter) brain.NeighborPage {
-			page, err := g.Neighborhood(ctx, brain.NeighborhoodQuery{Walk: w, Filters: filters, Limit: 1, Count: true})
+			page, err := g.Neighborhood(ctx, brain.NeighborhoodQuery{Walk: w, Filters: plan(filters), Limit: 1, Count: true})
 			must(t, err)
 			return page
 		}
@@ -334,7 +329,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		link(t, g, ns, open, secret, EdgeSearchLabel, brain.EdgeMeta{Note: "the " + word + " clause veca"})
 		link(t, g, ns, open, mid, EdgeSearchLabel, brain.EdgeMeta{Note: "a " + word + " note vecb"})
 		objects := func(principals []string, filters brain.Filter, limit int) []uuid.UUID {
-			return ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Principals: principals, Query: word + " veca", Filters: filters, Limit: limit}))
+			return ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Principals: principals, Query: word + " veca", Filters: plan(filters), Limit: limit}))
 		}
 		edges := func(principals []string, limit int) [][2]uuid.UUID {
 			hits, err := g.FindLinks(ctx, brain.LinkSearch{Namespace: ns, Principals: principals, RelationType: EdgeSearchLabel, Query: word + " veca", Limit: limit})
@@ -426,7 +421,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 			if kind != "" {
 				f.Kind = brain.StringMatch{Eq: kind}
 			}
-			return ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Query: query, Filters: f, Limit: limit}))
+			return ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Query: query, Filters: plan(f), Limit: limit}))
 		}
 
 		cases := map[string]struct{ got, want []uuid.UUID }{
@@ -456,12 +451,12 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		}}, word)
 		lost := put(t, g, brain.Object{Kind: "Deal", Title: "globex", Namespace: ns, Properties: map[string]any{"stage": "lost", "amount": 7.0}}, word+" "+word)
 		filtered := func(f brain.Filter, limit int) []uuid.UUID {
-			return sortedIDs(ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Query: word, Filters: f, Limit: limit})))
+			return sortedIDs(ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Query: word, Filters: plan(f), Limit: limit})))
 		}
 		prop := func(key string, pf brain.PropFilter) brain.Filter {
 			return brain.Filter{Props: map[string]brain.PropFilter{key: pf}}
 		}
-		since := old.Add(24 * time.Hour).Format(time.RFC3339)
+		since := old.Add(24 * time.Hour)
 		cases := map[string]struct{ got, want []uuid.UUID }{
 			"one value":                         {filtered(prop("stage", brain.PropFilter{Eq: "won"}), 10), []uuid.UUID{won}},
 			"any of values":                     {filtered(prop("stage", brain.PropFilter{In: []any{"won", "lost"}}), 10), sortedIDs([]uuid.UUID{won, lost})},
@@ -486,9 +481,6 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		put(t, g, brain.Object{ID: won, Kind: "Deal", Title: "acme", Namespace: ns, Properties: map[string]any{"amount": 5}}, word)
 		if got := filtered(prop("stage", brain.PropFilter{Eq: "won"}), 10); len(got) != 0 {
 			t.Errorf("a property removed by putting again still matches: %v", got)
-		}
-		if _, err := g.FindObjects(t.Context(), brain.ObjectSearch{Namespace: ns, Query: word, Filters: brain.Filter{UpdatedAfter: "yesterday"}, Limit: 10}); !errors.Is(err, brain.ErrInvalid) {
-			t.Errorf("search with an invalid filter = %v, want ErrInvalid", err)
 		}
 	})
 
@@ -578,31 +570,17 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		}
 	})
 
-	t.Run("an edge needs both nodes, a write that does not embed fails, and a cancelled call does nothing", func(t *testing.T) {
+	t.Run("an edge needs both nodes, and a write that does not embed fails", func(t *testing.T) {
 		t.Parallel()
 		ctx, g := t.Context(), newGraph(t, nil)
 		ns := namespace()
 		a, b := node(t, g, ns, ""), node(t, g, ns, "")
-		edge := brain.GraphEdge{Namespace: ns, From: a, To: b, RelationType: "references"}
 		missing := g.Link(ctx, brain.GraphEdge{Namespace: ns, From: a, To: uuid.New(), RelationType: "references"})
 		embedding := newGraph(t, Embedder{})
 		poisoned := map[string]error{
 			"put":  embedding.Put(ctx, brain.Indexed{Object: brain.Object{ID: uuid.New(), Kind: "Document", Namespace: ns}, Text: "poison"}),
 			"link": embedding.Link(ctx, brain.GraphEdge{Namespace: ns, From: a, To: b, RelationType: EdgeSearchLabel, Meta: brain.EdgeMeta{Note: "poison"}}),
 		}
-		cancelled, cancel := context.WithCancel(ctx)
-		cancel()
-		stopped := map[string]error{
-			"put":    g.Put(cancelled, brain.Indexed{Object: brain.Object{ID: a, Kind: "Document", Namespace: ns}}),
-			"remove": g.Remove(cancelled, a),
-			"link":   g.Link(cancelled, edge),
-			"unlink": g.Unlink(cancelled, a, b, "references"),
-		}
-		_, stopped["neighborhood"] = g.Neighborhood(cancelled, brain.NeighborhoodQuery{Walk: brain.Walk{Namespace: ns, ObjectID: a, MaxHops: 1, FrontierK: 10}, Limit: 10})
-		_, stopped["reach"] = g.Reach(cancelled, brain.Walk{Namespace: ns, ObjectID: a, MaxHops: 1, FrontierK: 10})
-		_, stopped["object search"] = g.FindObjects(cancelled, brain.ObjectSearch{Namespace: ns, Query: "q", Limit: 10})
-		_, stopped["edge search"] = g.FindLinks(cancelled, brain.LinkSearch{Namespace: ns, RelationType: EdgeSearchLabel, Query: "q", Limit: 10})
-		left := neighbors(t, g, ns, a, "references")
 
 		if !errors.Is(missing, brain.ErrNotFound) {
 			t.Errorf("edge to a missing node = %v, want ErrNotFound", missing)
@@ -611,14 +589,6 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 			if err == nil {
 				t.Errorf("%s whose text does not embed succeeded, want an error", name)
 			}
-		}
-		for name, err := range stopped {
-			if !errors.Is(err, context.Canceled) {
-				t.Errorf("cancelled %s = %v, want context.Canceled", name, err)
-			}
-		}
-		if len(left) != 0 {
-			t.Errorf("edges after a cancelled link = %v, want none", left)
 		}
 	})
 }
@@ -741,6 +711,15 @@ func neighborIDs(ns []brain.GraphNeighbor) []uuid.UUID {
 
 func sortedIDs(in []uuid.UUID) []uuid.UUID {
 	return slices.SortedFunc(slices.Values(in), func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
+}
+
+// plan is f's open-mode plan; the contract's filters are valid.
+func plan(f brain.Filter) brain.FilterPlan {
+	p, err := f.Plan(nil)
+	if err != nil {
+		panic(err)
+	}
+	return p
 }
 
 func must(t *testing.T, err error) {

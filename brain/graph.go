@@ -58,7 +58,7 @@ type NeighborhoodQuery struct {
 	Walk
 	// Filters apply to the objects returned, before the limit. The walk
 	// still goes through objects that fail them.
-	Filters Filter
+	Filters FilterPlan
 	// After is the Next of the previous page; empty starts the walk.
 	After string
 	Limit int
@@ -120,9 +120,9 @@ type ObjectSearch struct {
 	Namespace  Namespace
 	Principals []string
 	Query      string
-	// Filters (with Kind holding the requested kinds) apply before ranking,
-	// so a node that fails them takes no slot.
-	Filters Filter
+	// Filters apply before ranking, so a node that fails them takes no
+	// slot.
+	Filters FilterPlan
 	// IDs, when set, ranks only these objects.
 	IDs   []uuid.UUID
 	Limit int

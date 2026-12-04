@@ -40,7 +40,7 @@ func TestCheckpoint_restoresEveryRowItSaved(t *testing.T) {
 	}
 	h := planned(t, "rows", opts, tacklr.Todo{Title: "check"})
 	out := newStream(t).out
-	asked, err := h.Infer(t.Context(), out)
+	asked, _, err := h.Infer(t.Context(), out)
 	if err != nil {
 		t.Fatal(err)
 	}

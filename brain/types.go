@@ -179,6 +179,17 @@ type StringMatch struct {
 
 func (s StringMatch) set() bool { return s.Eq != "" || len(s.In) > 0 }
 
+// values are the strings s matches.
+func (s StringMatch) values() []string {
+	if len(s.In) > 0 {
+		return s.In
+	}
+	if s.Eq != "" {
+		return []string{s.Eq}
+	}
+	return nil
+}
+
 // PropFilter is equality or match-any for one property.
 type PropFilter struct {
 	Eq any
@@ -186,21 +197,23 @@ type PropFilter struct {
 }
 
 // Filter narrows retrieval. Well-known fields plus Props. Eq or list (In).
+// A zero time bound is unset.
 type Filter struct {
 	Kind          StringMatch
 	Title         StringMatch
-	CreatedAfter  string
-	CreatedBefore string
-	UpdatedAfter  string
-	UpdatedBefore string
+	CreatedAfter  time.Time
+	CreatedBefore time.Time
+	UpdatedAfter  time.Time
+	UpdatedBefore time.Time
 	Props         map[string]PropFilter
 }
 
 func (f Filter) empty() bool {
-	return !f.Kind.set() && !f.Title.set() &&
-		f.CreatedAfter == "" && f.CreatedBefore == "" &&
-		f.UpdatedAfter == "" && f.UpdatedBefore == "" &&
-		len(f.Props) == 0
+	return !f.Kind.set() && !f.Title.set() && f.unbounded() && len(f.Props) == 0
+}
+
+func (f Filter) unbounded() bool {
+	return f.CreatedAfter.IsZero() && f.CreatedBefore.IsZero() && f.UpdatedAfter.IsZero() && f.UpdatedBefore.IsZero()
 }
 
 // ScoredID is a candidate from a retrieval channel before fusion.

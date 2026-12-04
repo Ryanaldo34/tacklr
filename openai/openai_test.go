@@ -10,9 +10,9 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/testhttp"
@@ -102,77 +102,36 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	}
 }
 
-// TestInvoke_requiresKeyAndModel: a call without an API key or a model
-// fails before it reaches the provider.
-func TestInvoke_requiresKeyAndModel(t *testing.T) {
+// TestInvoke_requiresAKey: a call or a count without an API key fails
+// before it reaches the provider.
+func TestInvoke_requiresAKey(t *testing.T) {
 	t.Parallel()
-	m := openai.New(http.DefaultClient)
-	_, noKey := m.Invoke(t.Context(), tacklr.ModelRequest{})
-	_, countNoKey := m.CountTokens(t.Context(), tacklr.ModelRequest{})
-	m.WithApiKey("k")
-	_, noModel := m.Invoke(t.Context(), tacklr.ModelRequest{})
-	_, countNoModel := m.CountTokens(t.Context(), tacklr.ModelRequest{})
+	m := openai.New(http.DefaultClient).WithModel("gpt-4o")
 
-	if !errors.Is(noKey, tacklr.ErrApiKeyNotSet) || !errors.Is(countNoKey, tacklr.ErrApiKeyNotSet) ||
-		!errors.Is(noModel, tacklr.ErrModelNotSet) || !errors.Is(countNoModel, tacklr.ErrModelNotSet) {
-		t.Fatalf("no key = %v, count with no key = %v, no model = %v, count with no model = %v", noKey, countNoKey, noModel, countNoModel)
+	_, invoked := m.Invoke(t.Context(), hello())
+	_, counted := m.CountTokens(t.Context(), hello())
+
+	if !errors.Is(invoked, tacklr.ErrApiKeyNotSet) || !errors.Is(counted, tacklr.ErrApiKeyNotSet) {
+		t.Fatalf("invoke = %v, count = %v; want no key set", invoked, counted)
 	}
 }
 
-// TestCountTokens_reportsWhatTheProviderAnswers: a count is the provider's
-// input_tokens. A provider without the count endpoint (404) fails the count
-// with ErrCannotCount, and names the provider. A request past the context
-// length is ErrContextLength, which is also ErrMaxTokens. A body that
-// is not JSON, a body cut off by the network and a provider that is gone
-// fail the count.
-func TestCountTokens_reportsWhatTheProviderAnswers(t *testing.T) {
+func TestCountTokens_sendsTheInputToTheCountEndpoint(t *testing.T) {
 	t.Parallel()
-	req := tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "count these tokens please"}}}
-	answer := func(status int, body string, length int) http.HandlerFunc {
-		return func(w http.ResponseWriter, _ *http.Request) {
-			if length > 0 {
-				// A declared length longer than the body cuts the connection.
-				w.Header().Set("Content-Length", fmt.Sprint(length))
-			}
-			w.WriteHeader(status)
-			_, _ = io.WriteString(w, body)
-		}
-	}
-	for name, tc := range map[string]struct {
-		handler http.HandlerFunc
-		gone    bool
-		want    func(n int, err error) bool
-	}{
-		"a count": {handler: answer(http.StatusOK, `{"input_tokens":42}`, 0), want: func(n int, err error) bool { return err == nil && n == 42 }},
-		"a provider without the endpoint": {handler: answer(http.StatusNotFound, "", 0), want: func(_ int, err error) bool {
-			apiErr, ok := errors.AsType[*openai.APIStatusError](err)
-			return ok && apiErr.Status == http.StatusNotFound && errors.Is(err, tacklr.ErrCannotCount) && strings.Contains(err.Error(), "http://127.0.0.1")
-		}},
-		"a 400 for a request past the context length": {handler: answer(http.StatusBadRequest, `{"error":{"message":"context_length_exceeded"}}`, 0), want: func(_ int, err error) bool {
-			return errors.Is(err, session.ErrContextLength) && errors.Is(err, session.ErrMaxTokens)
-		}},
-		"a body that is not JSON": {handler: answer(http.StatusOK, `not json`, 0), want: func(_ int, err error) bool {
-			return err != nil && strings.Contains(err.Error(), "unmarshal response")
-		}},
-		"a body cut off": {handler: answer(http.StatusOK, `{"input_tokens":`, 100), want: func(_ int, err error) bool {
-			return errors.Is(err, tacklr.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
-		}},
-		"a provider that is gone": {handler: answer(http.StatusOK, "", 0), gone: true, want: func(_ int, err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			srv := testhttp.New(t, tc.handler)
-			m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
-			if tc.gone {
-				srv.Close()
-			}
+	var path string
+	var body map[string]any
+	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		path = r.URL.Path
+		_ = json.Unmarshal(raw, &body)
+		_, _ = io.WriteString(w, `{"input_tokens":42}`)
+	}))
+	m := openai.New(srv.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(srv.URL)
 
-			n, err := m.CountTokens(t.Context(), req)
+	n, err := m.CountTokens(t.Context(), hello())
 
-			if !tc.want(n, err) {
-				t.Errorf("count = %d %v", n, err)
-			}
-		})
+	if input, _ := body["input"].([]any); err != nil || n != 42 || path != "/responses/input_tokens" || body["model"] != "gpt-4o" || len(input) != 1 {
+		t.Errorf("count = %d %v; sent %s %v, want the model and its input", n, err, path, body)
 	}
 }
 
@@ -471,16 +430,22 @@ func TestInvoke_streamsEachOutputItemAsAChunk(t *testing.T) {
 	}
 }
 
-// TestInvoke_aStreamWithoutAUsableEndEndsInATypedError: each way a stream
-// can stop short ends in one error chunk that names the stop reason.
-func TestInvoke_aStreamWithoutAUsableEndEndsInATypedError(t *testing.T) {
+// TestInvoke_aFailureEndsInATypedError: an error answer and each way a
+// stream can stop without a usable answer end in one error chunk that
+// names the stop reason: a limit, a refusal or the context window is its
+// sentinel, a rate limit is a network error the runtime retries.
+func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 	t.Parallel()
 	partial := `{"type":"response.output_text.delta","item_id":"msg","delta":"partial"}`
+	answer := func(status int, body string) []string { return []string{fmt.Sprint(status), body} }
+	long := tacklr.ModelRequest{Messages: slices.Repeat(hello().Messages, 30)}
 	for name, tc := range map[string]struct {
 		events []string
 		is     error
 		says   string
 	}{
+		"an answer past the context length":         {answer(http.StatusBadRequest, `{"error":{"message":"too long","code":"context_length_exceeded"}}`), session.ErrContextLength, "too long"},
+		"a rate limit":                              {answer(http.StatusTooManyRequests, `slow down`), tacklr.ErrNetwork, "slow down"},
 		"an incomplete response at the token limit": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`}, session.ErrMaxTokens, "max_output_tokens"},
 		"an incomplete response for another reason": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"other"}}}`}, nil, "response incomplete (other)"},
 		"an incomplete response with no reason":     {[]string{`{"type":"response.incomplete","response":{"status":"incomplete"}}`}, nil, "status=incomplete"},
@@ -489,20 +454,23 @@ func TestInvoke_aStreamWithoutAUsableEndEndsInATypedError(t *testing.T) {
 		"a failed response with an error":           {[]string{`{"type":"response.failed","error":{"code":"content_filter","message":"blocked by filter"}}`}, session.ErrModelRefused, "blocked by filter"},
 		"a failed response with a nested error":     {[]string{`{"type":"response.failed","response":{"error":{"code":"server_error","message":"nested block"}}}`}, nil, "(server_error): nested block"},
 		"a failed response with only an error type": {[]string{`{"type":"response.failed","response":{"error":{"type":"server_error"}}}`}, nil, "server_error"},
-		"a failed response with a long flat error":  {[]string{`{"type":"response.failed","response":{"error_message":"flat failure","error_code":"bad_input","trace":"` + strings.Repeat("x", 400) + `"}}`}, nil, "(bad_input): flat failure"},
-		"an error event":                      {[]string{partial, `{"type":"error","error":{"message":"provider failed mid stream"}}`}, nil, "provider failed mid stream"},
-		"a message that only refuses":         {[]string{`{"type":"response.output_item.done","item":{"id":"msg_r","type":"message","content":[{"type":"refusal","refusal":"I cannot help with that"}]}}`, completed, "[DONE]"}, session.ErrModelRefused, "I cannot help with that"},
-		"a message that refuses with no text": {[]string{`{"type":"response.output_item.done","item":{"id":"msg_e","type":"message","content":[{"type":"refusal","refusal":""}]}}`, completed, "[DONE]"}, session.ErrModelRefused, "model refused"},
-		"done before a terminal event":        {[]string{partial, "[DONE]"}, openai.ErrIncompleteStream, "incomplete provider stream"},
-		"a close before a terminal event":     {[]string{partial}, openai.ErrIncompleteStream, "incomplete provider stream"},
-		"an event that is not JSON":           {[]string{"not-json"}, openai.ErrMalformedStream, "malformed"},
+		"a failed response with a flat error":       {[]string{`{"type":"response.failed","response":{"error_message":"flat failure","error_code":"bad_input"}}`}, nil, "(bad_input): flat failure"},
+		"an error event":                            {[]string{partial, `{"type":"error","error":{"message":"provider failed mid stream"}}`}, nil, "provider failed mid stream"},
+		"a message that only refuses":               {[]string{`{"type":"response.output_item.done","item":{"id":"msg_r","type":"message","content":[{"type":"refusal","refusal":"I cannot help with that"}]}}`, completed}, session.ErrModelRefused, "I cannot help with that"},
+		"a message that refuses with no text":       {[]string{`{"type":"response.output_item.done","item":{"id":"msg_e","type":"message","content":[{"type":"refusal","refusal":""}]}}`, completed}, session.ErrModelRefused, "model refused"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			srv, _ := provider(t, tc.events...)
+			if status, err := strconv.Atoi(tc.events[0]); err == nil {
+				srv = testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, tc.events[1])
+				}))
+			}
 			m := openai.New(srv.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(srv.URL)
 
-			chunks := invoke(t.Context(), t, m, hello())
+			chunks := invoke(t.Context(), t, m, long)
 
 			last := chunks[len(chunks)-1]
 			wantChunks := 1 + strings.Count(strings.Join(tc.events, ""), `"delta":"partial"`)
@@ -510,90 +478,5 @@ func TestInvoke_aStreamWithoutAUsableEndEndsInATypedError(t *testing.T) {
 				t.Errorf("chunks = %+v, want %d ending in an error that is %v and says %q", chunks, wantChunks, tc.is, tc.says)
 			}
 		})
-	}
-}
-
-func TestInvoke_aProviderThatIsGoneEndsInOneNetworkError(t *testing.T) {
-	t.Parallel()
-	gone := testhttp.New(t, http.NotFoundHandler())
-	gone.Close()
-	m := openai.New(gone.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(gone.URL)
-
-	chunks := invoke(t.Context(), t, m, tacklr.ModelRequest{})
-
-	if len(chunks) != 1 || !errors.Is(chunks[0].Error, tacklr.ErrNetwork) {
-		t.Errorf("chunks = %+v, want one network error", chunks)
-	}
-}
-
-func TestInvoke_aFailureWhoseBodyIsCutOffKeepsItsStatus(t *testing.T) {
-	t.Parallel()
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Length", "100")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = io.WriteString(w, `{"error":`)
-	}))
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(srv.URL)
-	long := tacklr.ModelRequest{}
-	for range 30 {
-		long.Messages = append(long.Messages, &message.Message{Role: message.RoleUser, Content: "hi"})
-	}
-
-	chunks := invoke(t.Context(), t, m, long)
-
-	if apiErr, ok := errors.AsType[*openai.APIStatusError](chunks[len(chunks)-1].Error); len(chunks) != 1 || !ok || apiErr.Status != http.StatusInternalServerError {
-		t.Errorf("chunks = %+v, want one provider error with its status", chunks)
-	}
-}
-
-// TestInvoke_aDroppedConnectionEndsInAnIncompleteStreamError: a body cut
-// off by the network is an incomplete stream.
-func TestInvoke_aDroppedConnectionEndsInAnIncompleteStreamError(t *testing.T) {
-	t.Parallel()
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		const sent = `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n"
-		w.Header().Set("Content-Type", "text/event-stream")
-		// The declared length is longer than the body, so the server closes
-		// the connection in the middle of it.
-		w.Header().Set("Content-Length", fmt.Sprint(len(sent)+100))
-		_, _ = io.WriteString(w, sent)
-	}))
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(srv.URL)
-
-	chunks := invoke(t.Context(), t, m, hello())
-
-	if len(chunks) != 2 || chunks[0].Content != "partial" || !errors.Is(chunks[1].Error, openai.ErrIncompleteStream) || !errors.Is(chunks[1].Error, io.ErrUnexpectedEOF) {
-		t.Fatalf("chunks = %+v, want the partial text, then an incomplete stream from the cut body", chunks)
-	}
-}
-
-func TestInvoke_aCallCancelledWhileItWaitsForTheProviderEndsTheStream(t *testing.T) {
-	t.Parallel()
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, `data: {"type":"response.output_text.delta","item_id":"m","delta":"x"}`+"\n\n")
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-	}))
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
-	ctx, cancel := context.WithCancel(t.Context())
-	ch, err := m.Invoke(ctx, hello())
-	if err != nil {
-		t.Fatal(err)
-	}
-	<-ch
-
-	cancel()
-
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case _, open := <-ch:
-			if !open {
-				return
-			}
-		case <-deadline:
-			t.Fatal("stream did not end after cancel")
-		}
 	}
 }

@@ -61,6 +61,21 @@ func (e Embedding) Embed(ctx context.Context, texts []string) ([][]float32, erro
 	return vecs, nil
 }
 
+// Index returns in's object with the embedding of its text (none without an
+// Embedder or a text), ready to store.
+func (e Embedding) Index(ctx context.Context, in Indexed) (Object, error) {
+	obj := in.Object
+	vec, err := e.EmbedOne(ctx, in.Text)
+	if err != nil {
+		return Object{}, fmt.Errorf("brain: embed object: %w", err)
+	}
+	obj.Embedding, obj.EmbeddingModel = vec, ""
+	if vec != nil {
+		obj.EmbeddingModel = e.Model()
+	}
+	return obj, nil
+}
+
 // EmbedOne embeds text, or returns nil without an Embedder or text.
 func (e Embedding) EmbedOne(ctx context.Context, text string) ([]float32, error) {
 	if text == "" {

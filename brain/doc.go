@@ -31,7 +31,7 @@
 // every result from the store (the source of truth), promoting parts to
 // their records, paging, reranking and audit. Backend authors can reuse
 // Embedding (batched, bounded embedding with EmbedBatches for tree writes),
-// Ranking (RRF fusion with recency decay) and Filter.Compile / FilterPlan
+// Ranking (RRF fusion with recency decay) and the FilterPlan Engine passes
 // (filter evaluation and translation).
 //
 // This package does not import postgres, helixgraph, the harness, session,
@@ -47,8 +47,8 @@
 // object; a query in double quotes is matched literally. Filters test the
 // record (for a part, its parent). Each page carries facets (the kinds and
 // common field values among its objects) and a Rest that Next pages
-// through; a SearchContext keeps the last Rest of each tool, so a tool call
-// with more continues it, across checkpoints too.
+// through; the agent tools keep the last Rest of each tool in the session's
+// checkpoint, so a tool call with more continues it.
 //
 // Related returns a record's children (or a part's parent and nearby parts)
 // and, with a graph, the records its relations reach, each tagged with how

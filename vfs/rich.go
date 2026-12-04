@@ -12,8 +12,6 @@ const (
 	mimeGoogleFolder   = "application/vnd.google-apps.folder"
 	mimeGoogleShortcut = "application/vnd.google-apps.shortcut"
 	mimeExportHTMLZip  = "application/zip"
-	// MaxDocsExportBytes is the Drive files.export limit.
-	MaxDocsExportBytes = 10 << 20
 )
 
 // DocTab is one document tab (Docs includeTabsContent).
@@ -31,6 +29,7 @@ type richBody struct {
 	tabs   []DocTab
 }
 
+// NewRichDocument is a rich document of blocks (Docs, Word).
 func NewRichDocument(path, mediaType string, blocks []Block) *IR {
 	return newRichDocument(path, mediaType, blocks, nil)
 }
@@ -95,11 +94,7 @@ func assignBlockIDs(blocks []Block, tabs []DocTab) []Block {
 		return s
 	}
 	prefix := func(tabID string) string {
-		title := titleOf[tabID]
-		if title == "" {
-			return ""
-		}
-		seg := Slugify(title)
+		seg := Slugify(titleOf[tabID])
 		if seg == "" {
 			return ""
 		}

@@ -9,7 +9,7 @@ import (
 	"fmt"
 )
 
-// Sealer encrypts the secrets a SecretStorage writes. Seal binds the
+// Sealer encrypts the secrets SealedSecrets writes. Seal binds the
 // ciphertext to associated data (the session id), and Open fails unless it
 // gets the same associated data back, so one session's secrets cannot be
 // read as another's. A host can implement it over its KMS (envelope

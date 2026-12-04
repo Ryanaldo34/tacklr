@@ -14,7 +14,6 @@ package worker
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os/exec"
 	"sync"
@@ -27,10 +26,6 @@ import (
 // outputDelay is how long a run waits for its output after bash exits. A
 // background process that keeps the output open does not hold the run.
 const outputDelay = 100 * time.Millisecond
-
-// errNotARequest is the error of a frame from the supervisor that is not a
-// request.
-var errNotARequest = errors.New("worker: the frame is not a request")
 
 // Runner runs scripts with bash.
 type Runner struct {
@@ -101,7 +96,7 @@ const queuedRuns = 16
 // it sends stop or closes the connection, and returns once the runs it got
 // before have ended. Runs go one at a time, with runner, and Serve answers
 // pings while one goes on. It returns an error if the connection fails or
-// the supervisor sends a frame that is not a request.
+// carries a frame it cannot read.
 func Serve(conn io.ReadWriter, runner Runner) error {
 	var mu sync.Mutex
 	send := func(write func(io.Writer) error) error {
@@ -145,27 +140,22 @@ func run(m wire.Message, runner Runner, send func(func(io.Writer) error) error, 
 }
 
 // read reads the supervisor's frames until stop or the end of the
-// connection: it answers pings, and queues runs on runs. It returns the
-// error of a frame that is not a request, or of the connection.
+// connection: it answers pings, and queues runs on runs. The supervisor
+// sends only those, so the worker ignores any other frame. It returns the
+// error of the connection, or of a frame it cannot read.
 func read(conn io.Reader, reply func(wire.Message) error, runs chan<- wire.Message) error {
 	for {
 		f, err := wire.Read(conn)
 		m := f.Message
 		switch {
-		case errors.Is(err, io.EOF):
+		case errors.Is(err, io.EOF), m.Type == wire.TypeStop:
 			return nil
 		case err != nil:
 			return err
-		case f.Kind != wire.KindControl:
-			return fmt.Errorf("%w: kind %d", errNotARequest, f.Kind)
 		case m.Type == wire.TypePing:
 			_ = reply(wire.Message{Type: wire.TypePong, ID: m.ID})
 		case m.Type == wire.TypeRun:
 			runs <- m
-		case m.Type == wire.TypeStop:
-			return nil
-		default:
-			return fmt.Errorf("%w: type %q", errNotARequest, m.Type)
 		}
 	}
 }

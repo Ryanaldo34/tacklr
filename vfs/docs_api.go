@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -11,228 +12,125 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/rest"
 )
 
-// DocsAPI is the Docs subset used by the provider.
-type DocsAPI interface {
-	Get(ctx context.Context, documentID string) (DocsSnapshot, error)
+// NativeAPI reads a native Google file as the JSON of its own API: a Doc
+// from the Docs API, a Sheet from the Sheets API. DocsCodec and SheetsCodec
+// decode it.
+type NativeAPI interface {
+	Get(ctx context.Context, fileID string) ([]byte, error)
 }
 
-// DocsSnapshot is the checkout used to build IR.
-type DocsSnapshot struct {
-	Title string
-	Tabs  []DocTab
-	Body  []DocsSpan
-	Lists map[string]DocsListProps
+// googleNative implements NativeAPI with one GET of path plus the file ID.
+type googleNative struct {
+	c    rest.Client
+	path string
+	q    url.Values
 }
 
-// DocsListProps is list metadata from documents.get: the glyph type of each
-// nesting level ("" where the level has none).
-type DocsListProps struct {
-	GlyphTypes []string
-}
-
-// DocsSpan is one IR-mapped span from a tab body.
-type DocsSpan struct {
-	TabID      string
-	Kind       string
-	ObjectID   string
-	Level      int
-	NamedStyle string
-	ListID     string
-	Nesting    int
-	Text       string
-}
-
-func snapshotToRich(path string, snap DocsSnapshot) *IR {
-	blocks := make([]Block, 0, len(snap.Body))
-	for _, sp := range snap.Body {
-		blocks = append(blocks, spanToBlock(sp, snap.Lists))
-	}
-	return newRichDocument(path, mimeGoogleDocument, blocks, snap.Tabs)
-}
-
-func spanToBlock(sp DocsSpan, lists map[string]DocsListProps) Block {
-	attrs := map[string]string{}
-	if sp.TabID != "" {
-		attrs["tab_id"] = sp.TabID
-	}
-	b := Block{Kind: sp.Kind, Text: sp.Text, Style: StyleMeta{Level: sp.Level, Attributes: attrs}}
-	switch sp.Kind {
-	case "heading":
-		b.Kind = BlockKindHeading
-	case "list_item":
-		b.Kind = BlockKindListItem
-		attrs["list_id"] = sp.ListID
-		lt := "ul"
-		// A level is numbered by its own glyph, or by the list's first level.
-		if g := lists[sp.ListID].GlyphTypes; (sp.Nesting < len(g) && glyphOrdered(g[sp.Nesting])) || (len(g) > 0 && glyphOrdered(g[0])) {
-			lt = "ol"
-		}
-		attrs["list_type"] = lt
-	case "table":
-		b.Kind = BlockKindTable
-		grid, _ := parseTSV(sp.Text)
-		rows, cols := len(grid), 0
-		if rows > 0 {
-			cols = len(grid[0])
-		}
-		attrs["rows"] = strconv.Itoa(rows)
-		attrs["cols"] = strconv.Itoa(cols)
-	case "image":
-		b.Kind = BlockKindImage
-		attrs["object_id"] = sp.ObjectID
-		if sp.NamedStyle != "" && (strings.HasPrefix(sp.NamedStyle, "http://") || strings.HasPrefix(sp.NamedStyle, "https://")) {
-			attrs["content_uri"] = sp.NamedStyle
-		}
-		b.Text = sp.Text
-	default:
-		b.Kind = BlockKindParagraph
-	}
-	return b
-}
-
-func glyphOrdered(glyphType string) bool {
-	switch glyphType {
-	case "DECIMAL", "ZERO_DECIMAL", "UPPER_ALPHA", "ALPHA", "UPPER_ROMAN", "ROMAN",
-		"UPPERALPHA", "UPPERROMAN":
-		return true
-	default:
-		u := strings.ToUpper(glyphType)
-		return strings.Contains(u, "DECIMAL") ||
-			strings.Contains(u, "ALPHA") ||
-			strings.Contains(u, "ROMAN")
+// NewGoogleDocs returns the NativeAPI of Google Docs (documents.get with
+// every tab), which authenticates with holder (required). base is the API
+// root ("" for Google's); httpClient nil is http.DefaultClient.
+func NewGoogleDocs(holder *TokenHolder, base string, httpClient *http.Client) NativeAPI {
+	return googleNative{
+		c:    apiClient(holder, base, "https://docs.googleapis.com/", httpClient, replyErr),
+		path: "v1/documents/",
+		q:    url.Values{"includeTabsContent": {"true"}},
 	}
 }
 
-// googleDocs implements DocsAPI with the Docs v1 REST API.
-type googleDocs struct {
-	c rest.Client
-}
-
-// NewGoogleDocs returns a DocsAPI that authenticates with holder
+// NewGoogleSheets returns the NativeAPI of Google Sheets (spreadsheets.get
+// with grid data and named ranges), which authenticates with holder
 // (required). base is the API root ("" for Google's); httpClient nil is
 // http.DefaultClient.
-func NewGoogleDocs(holder *TokenHolder, base string, httpClient *http.Client) DocsAPI {
-	return googleDocs{c: apiClient(holder, base, "https://docs.googleapis.com/", httpClient, replyErr)}
+func NewGoogleSheets(holder *TokenHolder, base string, httpClient *http.Client) NativeAPI {
+	return googleNative{
+		c:    apiClient(holder, base, "https://sheets.googleapis.com/", httpClient, replyErr),
+		path: "v4/spreadsheets/",
+		q:    url.Values{"includeGridData": {"true"}, "fields": {"sheets.properties,sheets.data,namedRanges"}},
+	}
 }
 
-// Get implements DocsAPI. Always sets includeTabsContent=true.
-func (g googleDocs) Get(ctx context.Context, documentID string) (DocsSnapshot, error) {
+// Get implements NativeAPI.
+func (g googleNative) Get(ctx context.Context, fileID string) ([]byte, error) {
+	res, err := g.c.Media(ctx, g.path+url.PathEscape(fileID), g.q, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	return readAll(res.Body, res.ContentLength)
+}
+
+// looksLikeJSON reports whether data is a JSON object, as the Docs and
+// Sheets APIs answer, rather than an HTML export.
+func looksLikeJSON(data []byte) bool {
+	return strings.HasPrefix(strings.TrimSpace(string(data[:min(len(data), 64)])), "{")
+}
+
+// decodeDocsJSON is the rich document of a documents.get reply: every tab
+// and child tab in order, or the body of a document read without tabs.
+func decodeDocsJSON(virtualPath, mediaType string, data []byte) (Document, error) {
 	var d docs.Document
-	if err := g.c.Call(ctx, http.MethodGet, "v1/documents/"+url.PathEscape(documentID), url.Values{"includeTabsContent": {"true"}}, nil, &d); err != nil {
-		return DocsSnapshot{}, err
+	if err := json.Unmarshal(data, &d); err != nil {
+		return nil, err
 	}
-	return snapshotFromDocument(&d), nil
-}
-
-type tabBody struct {
-	ID    string
-	Title string
-	Index int
-	Body  *docs.Body
-	Lists map[string]docs.List
-	Objs  map[string]docs.InlineObject
-}
-
-func allDocumentTabs(d *docs.Document) []tabBody {
-	if len(d.Tabs) == 0 {
-		if d.Body != nil {
-			return []tabBody{{Body: d.Body, Lists: d.Lists, Objs: d.InlineObjects}}
-		}
-		return nil
+	var blocks []Block
+	var tabs []DocTab
+	if len(d.Tabs) == 0 && d.Body != nil {
+		blocks = docsBlocks("", d.Body.Content, d.Lists, d.InlineObjects)
 	}
-	var out []tabBody
 	var walk func([]*docs.Tab)
 	walk = func(ts []*docs.Tab) {
 		for _, t := range ts {
 			if t == nil {
 				continue
 			}
-			if t.DocumentTab != nil && t.DocumentTab.Body != nil {
-				id, title, idx := "", "", 0
-				if t.TabProperties != nil {
-					id, title = t.TabProperties.TabID, t.TabProperties.Title
-					idx = int(t.TabProperties.Index)
+			if dt := t.DocumentTab; dt != nil && dt.Body != nil {
+				var tab DocTab
+				if tp := t.TabProperties; tp != nil {
+					tab = DocTab{ID: tp.TabID, Title: tp.Title, Index: int(tp.Index)}
 				}
-				out = append(out, tabBody{
-					ID: id, Title: title, Index: idx,
-					Body: t.DocumentTab.Body, Lists: t.DocumentTab.Lists, Objs: t.DocumentTab.InlineObjects,
-				})
+				if tab.ID != "" || tab.Title != "" {
+					tabs = append(tabs, tab)
+				}
+				blocks = append(blocks, docsBlocks(tab.ID, dt.Body.Content, dt.Lists, dt.InlineObjects)...)
 			}
 			walk(t.ChildTabs)
 		}
 	}
 	walk(d.Tabs)
-	return out
+	return newRichDocument(virtualPath, mediaType, blocks, tabs), nil
 }
 
-func snapshotFromDocument(d *docs.Document) DocsSnapshot {
-	snap := DocsSnapshot{
-		Title: d.Title,
-		Lists: map[string]DocsListProps{},
+// docsBlocks is the blocks of the structural elements of one tab: a table
+// as its TSV, a paragraph as a heading, list item or paragraph, and the
+// images it holds.
+func docsBlocks(tabID string, content []*docs.StructuralElement, lists map[string]docs.List, objs map[string]docs.InlineObject) []Block {
+	attrs := func() map[string]string {
+		if tabID == "" {
+			return map[string]string{}
+		}
+		return map[string]string{"tab_id": tabID}
 	}
-	tabs := allDocumentTabs(d)
-	for _, tb := range tabs {
-		if tb.ID != "" || tb.Title != "" {
-			snap.Tabs = append(snap.Tabs, DocTab{ID: tb.ID, Title: tb.Title, Index: tb.Index})
+	var out []Block
+	for _, el := range content {
+		switch {
+		case el == nil:
+		case el.Table != nil:
+			text, rows, cols := docsTable(el.Table)
+			b := Block{Kind: BlockKindTable, Text: text, Style: StyleMeta{Attributes: attrs()}}
+			b.Style.Attributes["rows"] = strconv.Itoa(rows)
+			b.Style.Attributes["cols"] = strconv.Itoa(cols)
+			out = append(out, b)
+		case el.Paragraph != nil:
+			out = append(out, docsParagraph(el.Paragraph, attrs, lists, objs)...)
 		}
-		mergeListProps(snap.Lists, tb.Lists)
-		if tb.Lists == nil {
-			tb.Lists = d.Lists
-		}
-		if tb.Objs == nil {
-			tb.Objs = d.InlineObjects
-		}
-		snap.Body = append(snap.Body, walkBodySpans(tb)...)
-	}
-	return snap
-}
-
-func mergeListProps(dst map[string]DocsListProps, src map[string]docs.List) {
-	for id, l := range src {
-		p := DocsListProps{}
-		if l.ListProperties != nil {
-			for i, nl := range l.ListProperties.NestingLevels {
-				if nl == nil {
-					continue
-				}
-				for len(p.GlyphTypes) <= i {
-					p.GlyphTypes = append(p.GlyphTypes, "")
-				}
-				p.GlyphTypes[i] = nl.GlyphType
-			}
-		}
-		dst[id] = p
-	}
-}
-
-// walkBodySpans is the spans of tb's body, which allDocumentTabs never
-// leaves nil.
-func walkBodySpans(tb tabBody) []DocsSpan {
-	out := make([]DocsSpan, 0, len(tb.Body.Content))
-	for _, el := range tb.Body.Content {
-		if el == nil {
-			continue
-		}
-		out = append(out, structuralToSpans(el, tb)...)
 	}
 	return out
 }
 
-func structuralToSpans(el *docs.StructuralElement, tb tabBody) []DocsSpan {
-	switch {
-	case el.Table != nil:
-		return []DocsSpan{tableSpan(el, tb)}
-	case el.Paragraph != nil:
-		return paragraphSpans(el, tb)
-	default:
-		return nil
-	}
-}
-
-func tableSpan(el *docs.StructuralElement, tb tabBody) DocsSpan {
-	t := el.Table
-	span := DocsSpan{TabID: tb.ID, Kind: "table"}
-	var rows [][]string
+// docsTable is a table as TSV (the first paragraph of each cell), and its
+// rows and widest row.
+func docsTable(t *docs.Table) (text string, rows, cols int) {
+	var grid [][]string
 	for r, row := range t.TableRows {
 		if row == nil {
 			continue
@@ -241,90 +139,82 @@ func tableSpan(el *docs.StructuralElement, tb tabBody) DocsSpan {
 			if cell == nil {
 				continue
 			}
-			text := firstCellParagraph(cell)
-			for len(rows) <= r {
-				rows = append(rows, nil)
+			first := ""
+			for _, el := range cell.Content {
+				if el != nil && el.Paragraph != nil {
+					first = docsParagraphText(el.Paragraph)
+					break
+				}
 			}
-			for len(rows[r]) <= c {
-				rows[r] = append(rows[r], "")
+			for len(grid) <= r {
+				grid = append(grid, nil)
 			}
-			rows[r][c] = sanitizeCell(text)
+			for len(grid[r]) <= c {
+				grid[r] = append(grid[r], "")
+			}
+			grid[r][c] = sanitizeCell(first)
+			cols = max(cols, c+1)
 		}
 	}
-	span.Text = encodeTSV(rows)
-	return span
+	return encodeTSV(grid), len(grid), cols
 }
 
-func firstCellParagraph(cell *docs.TableCell) string {
-	for _, el := range cell.Content {
-		if el == nil || el.Paragraph == nil {
-			continue
-		}
-		return paragraphText(el.Paragraph)
-	}
-	return ""
-}
-
-func paragraphSpans(el *docs.StructuralElement, tb tabBody) []DocsSpan {
-	p := el.Paragraph
-	text := paragraphText(p)
-	var images []DocsSpan
-	onlyImage := true
+// docsParagraph is a paragraph's block and then its images, or only its
+// images when it has no text.
+func docsParagraph(p *docs.Paragraph, attrs func() map[string]string, lists map[string]docs.List, objs map[string]docs.InlineObject) []Block {
+	text := docsParagraphText(p)
+	var images []Block
 	for _, e := range p.Elements {
-		if e == nil {
+		if e == nil || e.InlineObjectElement == nil {
 			continue
 		}
-		if e.InlineObjectElement != nil {
-			oid := e.InlineObjectElement.InlineObjectID
-			img := DocsSpan{TabID: tb.ID, Kind: "image", ObjectID: oid}
-			if obj, ok := tb.Objs[oid]; ok && obj.InlineObjectProperties != nil &&
-				obj.InlineObjectProperties.EmbeddedObject != nil &&
-				obj.InlineObjectProperties.EmbeddedObject.ImageProperties != nil {
-				img.Text = obj.InlineObjectProperties.EmbeddedObject.Title
-				img.NamedStyle = obj.InlineObjectProperties.EmbeddedObject.ImageProperties.ContentURI
+		img := Block{Kind: BlockKindImage, Style: StyleMeta{Attributes: attrs()}}
+		img.Style.Attributes["object_id"] = e.InlineObjectElement.InlineObjectID
+		if p := objs[e.InlineObjectElement.InlineObjectID].InlineObjectProperties; p != nil && p.EmbeddedObject != nil && p.EmbeddedObject.ImageProperties != nil {
+			img.Text = p.EmbeddedObject.Title
+			if uri := p.EmbeddedObject.ImageProperties.ContentURI; strings.HasPrefix(uri, "http://") || strings.HasPrefix(uri, "https://") {
+				img.Style.Attributes["content_uri"] = uri
 			}
-			images = append(images, img)
-			continue
 		}
-		if e.TextRun != nil && strings.TrimSpace(strings.TrimSuffix(e.TextRun.Content, "\n")) != "" {
-			onlyImage = false
-		} else if e.TextRun == nil && e.InlineObjectElement == nil {
-			onlyImage = false
-		}
+		images = append(images, img)
 	}
-	if onlyImage && len(images) > 0 && strings.TrimSpace(text) == "" {
+	if len(images) > 0 && strings.TrimSpace(text) == "" {
 		return images
 	}
-	span := DocsSpan{TabID: tb.ID, Text: text}
+	b := Block{Kind: BlockKindParagraph, Text: text, Style: StyleMeta{Attributes: attrs()}}
 	named := ""
 	if p.ParagraphStyle != nil {
 		named = p.ParagraphStyle.NamedStyleType
 	}
-	span.NamedStyle = named
 	switch {
 	case p.Bullet != nil:
-		span.Kind = "list_item"
-		span.ListID = p.Bullet.ListID
-		span.Nesting = int(p.Bullet.NestingLevel)
-		span.Level = span.Nesting + 1
+		nesting := int(p.Bullet.NestingLevel)
+		b.Kind, b.Style.Level = BlockKindListItem, nesting+1
+		b.Style.Attributes["list_id"] = p.Bullet.ListID
+		b.Style.Attributes["list_type"] = "ul"
+		var levels []*docs.NestingLevel
+		if lp := lists[p.Bullet.ListID].ListProperties; lp != nil {
+			levels = lp.NestingLevels
+		}
+		ordered := func(i int) bool { return i < len(levels) && levels[i] != nil && glyphOrdered(levels[i].GlyphType) }
+		if ordered(nesting) || ordered(0) {
+			b.Style.Attributes["list_type"] = "ol"
+		}
 	case strings.HasPrefix(named, "HEADING_"):
-		span.Kind = "heading"
 		n, _ := strconv.Atoi(strings.TrimPrefix(named, "HEADING_"))
-		if n < 1 {
-			n = 1
-		}
-		if n > 6 {
-			n = 6
-		}
-		span.Level = n
-	default:
-		span.Kind = "paragraph"
+		b.Kind, b.Style.Level = BlockKindHeading, min(max(n, 1), 6)
 	}
-	out := []DocsSpan{span}
-	return append(out, images...)
+	return append([]Block{b}, images...)
 }
 
-func paragraphText(p *docs.Paragraph) string {
+func glyphOrdered(glyphType string) bool {
+	u := strings.ToUpper(glyphType)
+	return strings.Contains(u, "DECIMAL") || strings.Contains(u, "ALPHA") || strings.Contains(u, "ROMAN")
+}
+
+// docsParagraphText is the text of p's runs with their inline marks. A
+// heading's bold is its style, not a mark.
+func docsParagraphText(p *docs.Paragraph) string {
 	heading := p.ParagraphStyle != nil && strings.HasPrefix(p.ParagraphStyle.NamedStyleType, "HEADING_")
 	var runs []Run
 	for _, e := range p.Elements {

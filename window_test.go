@@ -108,16 +108,15 @@ func TestCommit_collapsesAWindowOverPressureIntoASavedSummary(t *testing.T) {
 func TestCommit_aFailureDuringWindowUpkeepFailsTheCommitAndKeepsTheWindow(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name     string
-		count    func([]*message.Message) (int, error)
-		reply    tacklr.LLMResponseChunk
-		ends     bool
-		collapse bool
-		fail     string
+		name  string
+		count func([]*message.Message) (int, error)
+		reply tacklr.LLMResponseChunk
+		ends  bool
+		fail  string
 	}{
 		{name: "a count", count: failAfter(3), reply: text("summary"), fail: "count tokens"},
 		{name: "a save", count: windowTokens, reply: text("summary"), ends: true, fail: "save session messages"},
-		{name: "a summary request", count: windowTokens, reply: failure(fmt.Errorf("%w: stream failed", tacklr.ErrNetwork)), collapse: true, fail: "context compress stream failed"},
+		{name: "a summary request", count: windowTokens, reply: failure(fmt.Errorf("%w: stream failed", tacklr.ErrNetwork)), fail: "context compress stream failed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,9 +130,6 @@ func TestCommit_aFailureDuringWindowUpkeepFailsTheCommitAndKeepsTheWindow(t *tes
 			h := overPressure(t, tc.count, v, []tacklr.LLMResponseChunk{tc.reply})
 			before := contents(checkpoint(t, h).window)
 			in := tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}
-			if tc.collapse {
-				in = tacklr.CommitIn{Collapse: true}
-			}
 
 			_, err := h.Commit(ctx, in, newStream(t).out)
 
@@ -292,7 +288,7 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	h := newHarness(t, "uncounted", tacklr.AgentOptions{Model: model, MaxWindowSize: window, Tools: []*tacklr.Tool{big}})
 	prompt(t, h, "go")
 	out := newStream(t).out
-	reading, err := h.Infer(t.Context(), out)
+	reading, _, err := h.Infer(t.Context(), out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +297,7 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	}
 
 	// Act
-	big1, err := h.Infer(t.Context(), out)
+	big1, _, err := h.Infer(t.Context(), out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,31 +315,36 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	}
 }
 
-// TestCommit_aCollapseAfterARefusedRequestSummarizesTheWindow: after the
-// provider refused a request as over the context window, a collapse with
-// no counted request after the goal summarizes everything after it. A
-// window of only the goal has nothing to collapse.
-func TestCommit_aCollapseAfterARefusedRequestSummarizesTheWindow(t *testing.T) {
+// TestInfer_aRequestOverTheWindowCollapsesItAndAsksOnceMore: a request
+// the provider refuses as over the context window collapses everything
+// after the goal into a summary, which the step returns as checkpoint
+// rows, and is asked once more. A window of only the goal has nothing to
+// collapse, and a second refusal or a summary that fails fails the step
+// and keeps the window.
+func TestInfer_aRequestOverTheWindowCollapsesItAndAsksOnceMore(t *testing.T) {
 	t.Parallel()
+	over := failure(session.ErrContextLength)
 	for _, tc := range []struct {
 		name    string
-		summary []tacklr.LLMResponseChunk
+		replies [][]tacklr.LLMResponseChunk
 		answer  bool
 		want    []string
 		fail    error
 	}{
-		{name: "summarized", summary: []tacklr.LLMResponseChunk{text("summary")}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}},
-		{name: "only the goal", want: []string{"go"}, fail: session.ErrContextLength},
+		{name: "summarized", replies: [][]tacklr.LLMResponseChunk{{text("done")}, {over}, {text("summary")}, {text("fits")}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}},
+		{name: "refused again", replies: [][]tacklr.LLMResponseChunk{{text("done")}, {over}, {text("summary")}, {over}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}, fail: session.ErrContextLength},
+		{name: "only the goal", replies: [][]tacklr.LLMResponseChunk{{over}}, want: []string{"go"}, fail: session.ErrContextLength},
+		{name: "a summary that fails", replies: [][]tacklr.LLMResponseChunk{{text("done")}, {over}, {failure(session.ErrModelRefused)}}, answer: true, want: []string{"go", "done", "next"}, fail: session.ErrModelRefused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			// Arrange
-			model, _ := scripted(t, []tacklr.LLMResponseChunk{text("done")}, tc.summary)
+			model, _ := scripted(t, tc.replies...)
 			h := newHarness(t, "refit", tacklr.AgentOptions{Model: model, MaxWindowSize: 100_000})
 			prompt(t, h, "go")
 			out := newStream(t).out
 			if tc.answer {
-				done, err := h.Infer(t.Context(), out)
+				done, _, err := h.Infer(t.Context(), out)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -354,11 +355,14 @@ func TestCommit_aCollapseAfterARefusedRequestSummarizesTheWindow(t *testing.T) {
 			}
 
 			// Act
-			_, err := h.Commit(t.Context(), tacklr.CommitIn{Collapse: true}, out)
+			got, changes, err := h.Infer(t.Context(), out)
 
 			// Assert
-			if got := contents(checkpoint(t, h).window); !errors.Is(err, tc.fail) || !slices.Equal(got, tc.want) {
-				t.Fatalf("collapse = %v with window %q, want %v and %q", err, got, tc.fail, tc.want)
+			if window := contents(checkpoint(t, h).window); !errors.Is(err, tc.fail) || !slices.Equal(window, tc.want) {
+				t.Fatalf("infer = %v with window %q, want %v and %q", err, window, tc.fail, tc.want)
+			}
+			if tc.fail == nil && (got.Result != "fits" || len(changes) == 0) {
+				t.Fatalf("reply %q with %d changed rows; want the answer and the collapse's rows", got.Result, len(changes))
 			}
 		})
 	}

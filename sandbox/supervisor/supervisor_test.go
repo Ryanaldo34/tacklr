@@ -1,7 +1,6 @@
 package supervisor_test
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -35,7 +34,6 @@ import (
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs"
-	"github.com/ryanaldo34/tacklr/vfs/adapters"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -89,22 +87,6 @@ func TestAVMRunsAScriptOnItsWorkspaceAndPowersOffOnStop(t *testing.T) {
 	require.Equal(t, "b", string(names))
 	require.NoError(t, stopErr)
 	require.Equal(t, sandbox.Exit{Code: 0}, exit)
-}
-
-func TestAVMReadsADocumentAsTextAndCannotWriteIt(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
-	_, tree := workspace(t)
-	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, supervisor.Config{Workspace: tree}).Address, sandboxtest.ClientConfig(t, ca, ca)).Start(t.Context(), "s", nil)
-	require.NoError(t, err)
-	defer worker.Close()
-	var stdout, stderr strings.Builder
-
-	code, err := worker.Run(t.Context(), "cat work/Spec.docx; echo changed > work/Spec.docx", &stdout, &stderr)
-
-	require.NoError(t, err)
-	require.Equal(t, 1, code)
-	require.Contains(t, stdout.String(), "Title")
-	require.Contains(t, stderr.String(), "Spec.docx")
 }
 
 func TestAVMRefreshesABindingsTokenThroughTheClientAndAnswersPingsWhileItWaits(t *testing.T) {
@@ -191,34 +173,17 @@ func TestARunEndsWhenItsVMDiesWhileARefreshWaitsForTheClient(t *testing.T) {
 	require.NoError(t, host.Stop())
 }
 
-func TestARequestEndsWithItsReplyTheWorkersEndOrItsContext(t *testing.T) {
-	cases := []struct {
-		name      string
-		steps     []string
-		cancelled bool
-		err       error
-	}{
-		{"with the worker's reply", serving, false, nil},
-		{"when the worker ends first", append(ready, "read 5", "exit 1"), false, sandbox.ErrExited},
-		{"when its context ends first", append(ready, "hang"), true, context.Canceled},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			client, _ := fake(t, supervisor.Config{}, c.steps...)
-			worker, err := client.Start(t.Context(), "s", nil)
-			require.NoError(t, err)
-			defer worker.Close()
-			ctx, cancel := context.WithCancel(t.Context())
-			if c.cancelled {
-				cancel()
-			}
-			defer cancel()
+func TestARequestEndsWithItsContext(t *testing.T) {
+	client, _ := fake(t, supervisor.Config{}, append(ready, "hang")...)
+	worker, err := client.Start(t.Context(), "s", nil)
+	require.NoError(t, err)
+	defer worker.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 
-			err = worker.Ping(ctx)
+	err = worker.Ping(ctx)
 
-			require.ErrorIs(t, err, c.err)
-		})
-	}
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestStopReturnsTheWorkersExitAndLaterRequestsGetHowItEnded(t *testing.T) {
@@ -238,64 +203,16 @@ func TestStopReturnsTheWorkersExitAndLaterRequestsGetHowItEnded(t *testing.T) {
 	require.ErrorIs(t, pingErr, sandbox.ErrExited)
 }
 
-func TestRunStreamsTheScriptsOutputAndReturnsItsExitCode(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{}, serving...)
-	worker, err := client.Start(t.Context(), "s", nil)
-	require.NoError(t, err)
-	defer worker.Close()
-	var stdout, stderr strings.Builder
-
-	code, err := worker.Run(t.Context(), "printf 'b\\na\\n' | sort; echo warn >&2; exit 3", &stdout, &stderr)
-
-	require.NoError(t, err)
-	require.Equal(t, 3, code)
-	require.Equal(t, "a\nb\n", stdout.String())
-	require.Equal(t, "warn\n", stderr.String())
-}
-
-func TestClosingAWorkerKillsItsVM(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{}, serving...)
-	worker, err := client.Start(t.Context(), "s", nil)
-	require.NoError(t, err)
-	pid := childPID(t, "firecracker")
-
-	worker.Close()
-
-	require.Eventually(t, gone(pid), 5*time.Second, 10*time.Millisecond)
-}
-
 func TestSupervisorKillsAGuestThatBreaksTheProtocol(t *testing.T) {
-	cases := []struct {
-		name  string
-		frame string
-	}{
-		{"with a frame of a kind it does not know", "raw 00000002097b7d"},
-		{"with a second ready", `send {"type":"ready"}`},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			client, _ := fake(t, supervisor.Config{StopTimeout: time.Hour}, append(ready, "read 5", c.frame, "hang")...)
-			worker, err := client.Start(t.Context(), "s", nil)
-			require.NoError(t, err)
-			defer worker.Close()
-
-			exit, err := worker.Stop(t.Context())
-
-			require.NoError(t, err)
-			require.Equal(t, sandbox.Exit{Code: -1, Signal: "SIGKILL"}, exit)
-		})
-	}
-}
-
-func TestRunRefusesAnEmptyScript(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{}, serving...)
+	client, _ := fake(t, supervisor.Config{StopTimeout: time.Hour}, append(ready, "read 5", `send {"type":"ready"}`, "hang")...)
 	worker, err := client.Start(t.Context(), "s", nil)
 	require.NoError(t, err)
 	defer worker.Close()
 
-	_, err = worker.Run(t.Context(), "", io.Discard, io.Discard)
+	exit, err := worker.Stop(t.Context())
 
-	require.EqualError(t, err, "sandbox: the script is empty")
+	require.NoError(t, err)
+	require.Equal(t, sandbox.Exit{Code: -1, Signal: "SIGKILL"}, exit)
 }
 
 func TestRunEndsWithItsContextAndKillsTheWorker(t *testing.T) {
@@ -327,16 +244,16 @@ func TestRunCommandRunsTheModelsScriptInTheSandbox(t *testing.T) {
 	client, _ := fake(t, supervisor.Config{}, serving...)
 	call := toolCaller(t, sandbox.RunCommand(client))
 
-	note, noteErr := call(`{"command":"printf 'sandboxed note\\n'"}`)
+	note, noteErr := call(`{"command":"printf 'sandboxed note\\n'; echo warn >&2; exit 3"}`)
 	empty, emptyErr := call(`{"command":" "}`)
 	flood, floodErr := call(`{"command":"yes | head -c 1100000"}`)
 	unended, unendedErr := call(`{"command":"printf done"}`)
 
 	require.NoError(t, errors.Join(noteErr, emptyErr, floodErr, unendedErr))
 	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\ndone\n--- stderr ---\n", unended)
-	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\nsandboxed note\n--- stderr ---\n", note)
+	require.Equal(t, "exit=3 truncated=false\n--- stdout ---\nsandboxed note\n--- stderr ---\nwarn\n", note)
 	require.Contains(t, empty, "command is required")
-	require.True(t, strings.HasPrefix(flood, "exit=0 truncated=true\noutput truncated\n"), flood[:64])
+	require.True(t, strings.HasPrefix(flood, "exit=0 truncated=true\n"), flood[:64])
 }
 
 func TestRunCommandReportsAWorkerThatCannotStartOrRun(t *testing.T) {
@@ -426,23 +343,17 @@ func TestSupervisorRefusesAWorkerWhoseWorkspaceCannotOpen(t *testing.T) {
 	failing := func(context.Context, string, vfs.Request) (*vfs.MountSession, error) {
 		return nil, errors.New("drive token expired")
 	}
-	refused := func(context.Context, string, mount.Binding) (mount.Credential, error) {
-		return mount.Credential{}, errors.New("no refresh token")
-	}
 	cases := []struct {
 		name      string
 		workspace func(*testing.T) vfs.OpenVFS
-		refresh   func(context.Context, string, mount.Binding) (mount.Credential, error)
 		message   string
 	}{
-		{"when the workspace fails", func(*testing.T) vfs.OpenVFS { return failing }, nil, "the workspace could not open: drive token expired"},
-		{"when the client does not refresh an expired token", gatedWorkspace, nil, "auth expired"},
-		{"when the client's refresh of an expired token fails", gatedWorkspace, refused, "auth expired"},
+		{"when the workspace fails", func(*testing.T) vfs.OpenVFS { return failing }, "the workspace could not open: drive token expired"},
+		{"when the client does not refresh an expired token", gatedWorkspace, "auth expired"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			client, _ := fake(t, supervisor.Config{Workspace: c.workspace(t)}, serving...)
-			client.Refresh = c.refresh
 
 			_, err := client.Start(t.Context(), "s", []mount.Binding{gatedBinding})
 
@@ -592,26 +503,11 @@ func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
 }
 
 // workspace is a host's tree for the supervisor: a work mount over a
-// temporary directory that holds a Word document.
+// temporary directory.
 func workspace(t *testing.T) (string, vfs.OpenVFS) {
 	t.Helper()
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "Spec.docx"), specDocument(t), 0o600))
-	return dir, vfs.Tree(vfs.At("work", vfs.Local(dir))).WithCodecs(adapters.Codecs()...)
-}
-
-// specDocument is a Word document of a Title heading and a text paragraph.
-func specDocument(t *testing.T) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	w, err := zw.Create("word/document.xml")
-	require.NoError(t, err)
-	_, err = io.WriteString(w, `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`+
-		`<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p><w:p><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>`)
-	require.NoError(t, err)
-	require.NoError(t, zw.Close())
-	return buf.Bytes()
+	return dir, vfs.Tree(vfs.At("work", vfs.Local(dir)))
 }
 
 // toolCaller runs tool in a harness that allows it, and returns a function

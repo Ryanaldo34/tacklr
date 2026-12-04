@@ -120,7 +120,8 @@ func openTodos(plan []Todo) int {
 // handoff hands off the remaining todos: the window becomes the goal, the
 // plan document and a handoff the model writes (handoffText).
 func (a *Harness) handoff(ctx context.Context) error {
-	plan, planDoc := a.session.Plan.Get(), a.session.Plan.Document()
+	c := a.session.get()
+	plan, planDoc := c.Todos, c.Document
 	open := openTodos(plan)
 	ctx, span := telemetry.StartHandoffSpan(ctx, open)
 	usedFallback := false

@@ -160,9 +160,12 @@ func TestCodecs_registerWordAndExcel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = reg.Decode(context.Background(), "/x.xlsx", XLSXMediaType, []byte("not-zip"))
-	if err == nil || errors.Is(err, vfs.ErrNoCodec) {
-		t.Fatalf("xlsx must be registered: %v", err)
+	xlsx, ok := reg.Lookup(XLSXMediaType)
+	if !ok {
+		t.Fatal("xlsx must be registered")
+	}
+	if _, err := xlsx.Decode(t.Context(), "/x.xlsx", XLSXMediaType, []byte("not-zip")); err == nil {
+		t.Fatal("a broken workbook decoded")
 	}
 	if !reg.Projected(DOCXMediaType) {
 		t.Fatal("docx must be a projected type")
@@ -231,11 +234,9 @@ func TestMountSession_readsAWorkbookAndKeepsHTMLAsText(t *testing.T) {
 func TestXLSX_readsUsedRangeFormulasAndFormats(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	reg, err := vfs.NewContentRegistry(Codecs()...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	doc, decodeErr := reg.Decode(ctx, "/work/Budget.xlsx", XLSXMediaType, xlsxOf(t, budgetWorkbook))
+	xlsx := vfs.TabularCodec{Types: []string{XLSXMediaType}, Normalizer: XLSX{}}
+
+	doc, decodeErr := xlsx.Decode(ctx, "/work/Budget.xlsx", XLSXMediaType, xlsxOf(t, budgetWorkbook))
 
 	if decodeErr != nil {
 		t.Fatalf("decode %v", decodeErr)

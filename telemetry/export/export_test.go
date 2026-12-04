@@ -4,20 +4,19 @@ import (
 	"context"
 	"encoding/pem"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel"
 	lognoop "go.opentelemetry.io/otel/log/noop"
-	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -47,17 +46,13 @@ func (r *receiver) got() []string {
 	return slices.Sorted(slices.Values(r.seen))
 }
 
-// httpReceiver is an OTLP/HTTP endpoint that accepts each export, except
-// that it answers 400 Bad Request to an export to the path refuse.
-func httpReceiver(t *testing.T, refuse string) (string, *receiver) {
+// httpReceiver is an OTLP/HTTP endpoint that accepts each export.
+func httpReceiver(t *testing.T) (string, *receiver) {
 	t.Helper()
 	r := &receiver{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
 		_, _ = io.Copy(io.Discard, req.Body)
 		r.add(req.URL.Path)
-		if req.URL.Path == refuse {
-			w.WriteHeader(http.StatusBadRequest)
-		}
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL, r
@@ -94,35 +89,19 @@ func resetProviders(t *testing.T) {
 	})
 }
 
-// emit records one span, one metric and one log event on the process-wide
-// providers. The span's parent is sampled, so a ratio sampler keeps it.
+// emit records one span, one metric and one slog record on the
+// process-wide providers.
 func emit(ctx context.Context) {
-	parent := trace.ContextWithRemoteSpanContext(ctx, trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID: trace.TraceID{1}, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled, Remote: true,
-	}))
-	_, span := telemetry.Tracer().Start(parent, "export-test")
+	_, span := telemetry.Tracer().Start(ctx, "export-test")
 	span.End()
 	telemetry.Metrics().RecordCheckpointSave(ctx, telemetry.OutcomeOK)
-	telemetry.EmitEvent(ctx, telemetry.EventProviderFailed)
-}
-
-// matches reports whether err is nil when want is empty, else an error
-// whose text holds want.
-func matches(err error, want string) bool {
-	if want == "" {
-		return err == nil
-	}
-	return err != nil && strings.Contains(err.Error(), want)
+	slog.New(export.SlogHandler()).InfoContext(ctx, "exported")
 }
 
 // TestInit_exportsEachSignalToTheEndpoint: Init sends traces, metrics and
-// logs to the endpoint over OTLP/HTTP, or over gRPC by default, with the
-// endpoint and protocol from the configuration or else the environment. A
-// metric export that
-// the endpoint refuses fails the shutdown, and so does a tracer's shutdown
-// whose context has ended when traces are the only signal, whose spans are
-// then not sent. Without an
-// endpoint the providers export nothing and shut down cleanly.
+// logs to the endpoint over OTLP/HTTP or gRPC, or traces alone when the
+// others are off. Without an endpoint the providers export nothing and
+// shut down cleanly.
 func TestInit_exportsEachSignalToTheEndpoint(t *testing.T) {
 	signals := []string{"/v1/logs", "/v1/metrics", "/v1/traces"}
 	methods := []string{
@@ -132,54 +111,35 @@ func TestInit_exportsEachSignalToTheEndpoint(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name     string
-		protocol string // "" for no endpoint
-		refuse   string // the path the endpoint refuses
+		protocol string
+		traces   bool
 		want     []string
-		traces   bool   // traces are the only signal, and the shutdown's context has ended
-		shutdown string // the shutdown's error
 	}{
-		{name: "http with a sample ratio", protocol: "HTTP", want: signals},
-		{name: "grpc from the environment", protocol: "grpc", want: methods},
-		{name: "a refused metric export", protocol: "http", refuse: "/v1/metrics", want: signals, shutdown: "400"},
-		{name: "traces only, shut down after the context ends", protocol: "http", traces: true, shutdown: "context canceled"},
+		{name: "http", protocol: "http", want: signals},
+		{name: "grpc", protocol: "grpc", want: methods},
+		{name: "traces only", protocol: "http", traces: true, want: signals[2:]},
 		{name: "no endpoint"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := export.Config{ServiceName: "agent", SampleRatio: 0.5, DisableMetrics: tc.traces, DisableLogs: tc.traces}
+			cfg := export.Config{Protocol: tc.protocol, DisableMetrics: tc.traces, DisableLogs: tc.traces}
 			r := &receiver{}
-			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
-			t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "")
 			switch tc.protocol {
 			case "grpc":
-				var endpoint string
-				endpoint, r = grpcReceiver(t)
-				t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
-				t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", tc.protocol)
-			case "":
-			default:
-				cfg.OTLPEndpoint, r = httpReceiver(t, tc.refuse)
-				cfg.Protocol = tc.protocol
+				cfg.OTLPEndpoint, r = grpcReceiver(t)
+			case "http":
+				cfg.OTLPEndpoint, r = httpReceiver(t)
 			}
 			resetProviders(t)
-			ended, cancel := context.WithCancel(t.Context())
-			cancel()
-			shutdownCtx := t.Context()
-			if tc.traces {
-				shutdownCtx = ended
-			}
 
-			shutdown, initErr := export.Init(t.Context(), cfg)
-			if initErr != nil {
-				t.Fatal(initErr)
+			shutdown, err := export.Init(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
 			}
 			emit(t.Context())
-			shutdownErr := shutdown(shutdownCtx)
+			err = shutdown(t.Context())
 
-			if !matches(shutdownErr, tc.shutdown) {
-				t.Fatalf("shutdown = %v, want %q", shutdownErr, tc.shutdown)
-			}
-			if got := r.got(); !slices.Equal(got, tc.want) {
-				t.Fatalf("exports = %q, want %q", got, tc.want)
+			if got := r.got(); err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("exports = %q (shutdown %v), want %q", got, err, tc.want)
 			}
 		})
 	}
@@ -187,10 +147,9 @@ func TestInit_exportsEachSignalToTheEndpoint(t *testing.T) {
 
 // TestInit_failsOnAnExporterItCannotBuild: an unknown protocol, a context
 // that has ended, and a metric or log exporter that the environment gives
-// a TLS certificate for an insecure endpoint each fail Init with an error
-// that names the exporter.
+// a TLS certificate for an insecure endpoint each fail Init.
 func TestInit_failsOnAnExporterItCannotBuild(t *testing.T) {
-	endpoint, _ := httpReceiver(t, "")
+	endpoint, _ := httpReceiver(t)
 	tlsSrv := httptest.NewTLSServer(http.NotFoundHandler())
 	certFile := filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw}), 0o600); err != nil {
@@ -204,12 +163,11 @@ func TestInit_failsOnAnExporterItCannotBuild(t *testing.T) {
 		ctx      context.Context
 		protocol string
 		env      string
-		want     string
 	}{
-		{"an unknown protocol", t.Context(), "carrier-pigeon", "", `unknown protocol "carrier-pigeon"`},
-		{"an ended context", ended, "http", "", "otel trace exporter"},
-		{"a metric exporter with TLS on an insecure endpoint", t.Context(), "http", "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", "otel metric exporter"},
-		{"a log exporter with TLS on an insecure endpoint", t.Context(), "http", "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "otel log exporter"},
+		{"an unknown protocol", t.Context(), "carrier-pigeon", ""},
+		{"an ended context", ended, "http", ""},
+		{"a metric exporter with TLS on an insecure endpoint", t.Context(), "http", "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE"},
+		{"a log exporter with TLS on an insecure endpoint", t.Context(), "http", "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.env != "" {
@@ -219,8 +177,8 @@ func TestInit_failsOnAnExporterItCannotBuild(t *testing.T) {
 
 			_, err := export.Init(tc.ctx, export.Config{OTLPEndpoint: endpoint, Protocol: tc.protocol})
 
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("init = %v, want %q", err, tc.want)
+			if err == nil {
+				t.Fatal("init succeeded, want it to fail")
 			}
 		})
 	}

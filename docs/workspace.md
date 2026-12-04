@@ -71,7 +71,7 @@ func open(ctx context.Context, id string, req vfs.Request) (*vfs.MountSession, e
 }
 ```
 
-The token goes to `session.SecretStorage`, sealed. It is never in the session's log or its checkpoint. It reaches the supervisor only for the length of a `run_command`, and never the VM. See [Sessions in production](session.md#credentials).
+The token goes to `session.SealedSecrets`, sealed. It is never in the session's log or its checkpoint. It reaches the supervisor only for the length of a `run_command`, and never the VM. See [Sessions in production](session.md#credentials).
 
 When a token is near expiry, or Drive or Microsoft 365 refuses it, the supervisor asks the session runtime for a new one on the `run_command` stream. Set `sandbox.Client.Refresh` to answer: it gets the session ID and the binding (without its token) and returns a new `mount.Credential`, for example from your identity provider. Without `Refresh`, a source with an expired token fails, and a workspace that cannot open refuses the worker.
 
@@ -141,13 +141,13 @@ A source is a `vfs.Open` function that returns a `vfs.Provider`:
 
 ```go
 type Provider interface {
-	Validate(ctx context.Context) error
 	Stat(ctx context.Context, name string) (FileInfo, error)
-	OpenFile(ctx context.Context, name string, flag int, perm fs.FileMode) (File, error)
+	Open(ctx context.Context, name string) (File, error)
+	Put(ctx context.Context, name string, data []byte) error
 	ReadDir(ctx context.Context, name string) ([]DirEntry, error)
 	Remove(ctx context.Context, name string) error
-	MkdirAll(ctx context.Context, name string, perm fs.FileMode) error
+	MkdirAll(ctx context.Context, name string) error
 }
 ```
 
-A `File` adds `io.Reader`, `io.ReaderAt`, or `io.Writer` when the source supports them. `Stat` must set `FileInfo.MediaType` on files, and should set `Version`. Keep your clients and credentials in the `Open` closure, not in the mount, so they never reach a checkpoint.
+A `File` is an `io.ReadCloser` and an `io.ReaderAt` with a `Stat() FileInfo`. `Stat` must set `FileInfo.MediaType` on files, and should set `Version`. Your `Open` checks that the root is a directory it can reach. Keep your clients and credentials in the `Open` closure, not in the mount, so they never reach a checkpoint.

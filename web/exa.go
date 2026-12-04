@@ -1,15 +1,16 @@
 package web
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/ryanaldo34/tacklr/internal/rest"
 )
 
 const (
@@ -30,33 +31,26 @@ type StatusError struct {
 }
 
 func (e *StatusError) Error() string {
-	if e == nil {
-		return "exa: status error"
-	}
 	return fmt.Sprintf("exa %s: status %d: %s", e.Op, e.Status, e.Body)
 }
 
 func (e *StatusError) Unwrap() error {
-	if e != nil && (e.Status == 401 || e.Status == 403 || e.Status == 429 || e.Status >= 500) {
+	if e.Status == 401 || e.Status == 403 || e.Status == 429 || e.Status >= 500 {
 		return ErrService
 	}
 	return nil
 }
 
 func (e *StatusError) QueryFixable() bool {
-	return e != nil && e.Status >= 400 && e.Status < 500 && e.Status != 401 && e.Status != 403 && e.Status != 429
+	return e.Status >= 400 && e.Status < 500 && e.Status != 401 && e.Status != 403 && e.Status != 429
 }
 
 func (e *StatusError) PublicationDomain() bool {
-	if e == nil {
-		return false
-	}
-	low := strings.ToLower(e.Body)
 	return strings.Contains(e.Body, "UNSUPPORTED_PUBLICATION") ||
-		strings.Contains(low, "not supported for category=publication")
+		strings.Contains(strings.ToLower(e.Body), "not supported for category=publication")
 }
 
-// Exa calls Exa’s Search and Contents APIs.
+// Exa calls Exa’s Search and Contents APIs. NewExa sets its fields.
 type Exa struct {
 	APIKey     string
 	BaseURL    string
@@ -66,24 +60,19 @@ type Exa struct {
 // NewExa builds a client for the given API key.
 func NewExa(apiKey string) *Exa {
 	return &Exa{
-		APIKey:  strings.TrimSpace(apiKey),
-		BaseURL: defaultBaseURL,
-		HTTPClient: &http.Client{
-			Timeout: defaultTimeout,
-		},
+		APIKey:     strings.TrimSpace(apiKey),
+		BaseURL:    defaultBaseURL,
+		HTTPClient: &http.Client{Timeout: defaultTimeout},
 	}
 }
 
 // Search performs POST /search. req.Query must be non-empty.
 func (c *Exa) Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
-	if err := c.requireKey(); err != nil {
-		return nil, err
-	}
 	if strings.TrimSpace(req.Query) == "" {
 		return nil, fmt.Errorf("exa: query is required")
 	}
 	var out SearchResponse
-	if err := c.postJSON(ctx, "/search", req, &out); err != nil {
+	if err := c.post(ctx, "search", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -92,9 +81,6 @@ func (c *Exa) Search(ctx context.Context, req SearchRequest) (*SearchResponse, e
 // Contents performs POST /contents for known URLs (or prior result ids).
 // Provide at least one of URLs or IDs.
 func (c *Exa) Contents(ctx context.Context, req ContentsRequest) (*ContentsResponse, error) {
-	if err := c.requireKey(); err != nil {
-		return nil, err
-	}
 	if len(req.URLs) == 0 && len(req.IDs) == 0 {
 		return nil, fmt.Errorf("exa: urls or ids is required")
 	}
@@ -102,72 +88,36 @@ func (c *Exa) Contents(ctx context.Context, req ContentsRequest) (*ContentsRespo
 		return nil, fmt.Errorf("exa: provide urls or ids, not both")
 	}
 	var out ContentsResponse
-	if err := c.postJSON(ctx, "/contents", req, &out); err != nil {
+	if err := c.post(ctx, "contents", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Exa) requireKey() error {
-	if c == nil {
-		return fmt.Errorf("exa: client is nil")
-	}
-	if strings.TrimSpace(c.APIKey) == "" {
+// post sends req to op and decodes the answer into out. An error status
+// is a *StatusError; any other failure, such as a network failure or an
+// answer that does not decode, is ErrService.
+func (c *Exa) post(ctx context.Context, op string, req, out any) error {
+	if c.APIKey == "" {
 		return fmt.Errorf("exa: API key is required")
 	}
-	return nil
-}
-
-func (c *Exa) postJSON(ctx context.Context, path string, req any, out any) error {
-	body, _ := json.Marshal(req) // SearchRequest or ContentsRequest: plain fields only
-
-	base := c.BaseURL
-	if base == "" {
-		base = defaultBaseURL
+	api := rest.Client{
+		Base:   strings.TrimRight(c.BaseURL, "/") + "/",
+		HTTP:   c.HTTPClient,
+		Header: http.Header{"X-Api-Key": {c.APIKey}, "Accept": {"application/json"}},
+		MapError: func(e *rest.Error) error {
+			body := strings.TrimSpace(string(e.Body))
+			if len(body) > maxErrorBody {
+				body = body[:maxErrorBody] + "…"
+			}
+			return &StatusError{Op: op, Status: e.Code, Body: cmp.Or(body, http.StatusText(e.Code))}
+		},
 	}
-	base = strings.TrimRight(base, "/")
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("exa: build request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-api-key", c.APIKey)
-	httpReq.Header.Set("Accept", "application/json")
-
-	hc := c.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: defaultTimeout}
-	}
-
-	op := strings.TrimPrefix(path, "/")
-
-	resp, err := hc.Do(httpReq)
-	if err != nil {
+	err := api.Call(ctx, http.MethodPost, op, nil, req, out)
+	if _, ok := errors.AsType[*StatusError](err); err != nil && !ok {
 		return fmt.Errorf("exa %s: %w", op, errors.Join(ErrService, err))
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
-		if err != nil {
-			return fmt.Errorf("exa %s: read body: %w", op, errors.Join(ErrService, err))
-		}
-		msg := strings.TrimSpace(string(raw))
-		if len(msg) > maxErrorBody {
-			msg = msg[:maxErrorBody] + "…"
-		}
-		if msg == "" {
-			msg = resp.Status
-		}
-		return &StatusError{Op: op, Status: resp.StatusCode, Body: msg}
-	}
-
-	limited := io.LimitReader(resp.Body, 8<<20) // 8 MiB safety cap
-	if err := json.NewDecoder(limited).Decode(out); err != nil {
-		return fmt.Errorf("exa %s: decode response: %w", op, err)
-	}
-	return nil
+	return err
 }
 
 // SearchRequest is the subset of POST /search we use for agent tools.

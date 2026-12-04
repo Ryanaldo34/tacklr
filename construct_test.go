@@ -148,7 +148,7 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	for range 2 {
 		h := newHarness(t, "prefix", opts)
 		prompt(t, h, "go")
-		if _, err := h.Infer(t.Context(), newStream(t).out); err != nil {
+		if _, _, err := h.Infer(t.Context(), newStream(t).out); err != nil {
 			t.Fatal(err)
 		}
 		skill = append(skill, result(t, h, call("s1", "read_skill", `{"name":"research"}`)), result(t, h, call("s2", "read_skill", `{"name":"missing"}`)))

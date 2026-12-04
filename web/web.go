@@ -115,7 +115,6 @@ func mapExaErr(name string, err error) error {
 		if st.Status == 401 {
 			return fmt.Errorf("%s: credentials expired: %w", name, errors.Join(tacklr.ErrAuthExpired, err))
 		}
-		return fmt.Errorf("%s: the search provider failed: %w", name, errors.Join(tacklr.ErrFailed, err))
 	}
 	if errors.Is(err, ErrService) {
 		return fmt.Errorf("%s: the search provider failed: %w", name, errors.Join(tacklr.ErrFailed, err))

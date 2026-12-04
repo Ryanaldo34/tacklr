@@ -24,22 +24,13 @@ import (
 // only that record's parts and leaves out session messages. An empty query
 // lists the records the filters match, newest first, in one indexed query.
 func (s *Store) Search(ctx context.Context, scope brain.Scope, q brain.RecordSearch) ([]brain.ScoredID, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return nil, err
-	}
-	if q.Limit <= 0 {
-		return nil, nil
-	}
-	plan, err := q.Filters.Compile()
-	if err != nil {
-		return nil, err
-	}
+	plan := q.Filters
 	query := strings.TrimSpace(q.Query)
 	if query == "" {
 		return s.listRecords(ctx, scope, plan, q.IDs, q.Limit)
 	}
 	join := ""
-	if len(plan.Conditions()) > 0 {
+	if len(plan) > 0 {
 		join = " LEFT JOIN objects par ON par.id = o.parent_id"
 	}
 	b := &pgx.Batch{}
@@ -78,13 +69,14 @@ func (s *Store) Search(ctx context.Context, scope brain.Scope, q brain.RecordSea
 	lists := make([][]brain.ScoredID, b.Len())
 	for i := range lists {
 		rows, _ := br.Query()
+		var err error
 		if lists[i], err = pgx.CollectRows(rows, scanHit); err != nil {
 			return nil, fmt.Errorf("postgres: search: %w", err)
 		}
 	}
 	fused := s.ranking.Fuse(lists...)
 	if q.Exact {
-		fused = titleFirst(fused, query)
+		fused = brain.TitleFirst(fused, query)
 	}
 	return fused[:min(len(fused), q.Limit)], nil
 }
@@ -211,19 +203,4 @@ func scanHit(row pgx.CollectableRow) (brain.ScoredID, error) {
 	var h brain.ScoredID
 	err := row.Scan(&h.ID, &h.Title, &h.Content, &h.ParentID, &h.Position, &h.UpdatedAt, &h.Score)
 	return h, err
-}
-
-// titleFirst moves hits whose title is the query to the front, keeping the
-// order otherwise.
-func titleFirst(hits []brain.ScoredID, query string) []brain.ScoredID {
-	out := make([]brain.ScoredID, 0, len(hits))
-	var rest []brain.ScoredID
-	for _, h := range hits {
-		if strings.EqualFold(strings.TrimSpace(h.Title), query) {
-			out = append(out, h)
-		} else {
-			rest = append(rest, h)
-		}
-	}
-	return append(out, rest...)
 }

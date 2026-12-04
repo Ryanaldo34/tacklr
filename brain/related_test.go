@@ -16,8 +16,8 @@ import (
 // TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts: Related lists
 // a record's parts in order, counted and in pages, or a part's record and the
 // parts next to it, which a filter narrows; a graph relation with no graph
-// lists nothing; an unknown id is not found, no id, an empty relation, an
-// unknown direction or a bad filter is invalid, and a cancelled call stops.
+// lists nothing; an unknown id is not found, and no id, an empty relation,
+// an unknown direction or a bad filter is invalid.
 func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -33,8 +33,6 @@ func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
 
 	children, childrenErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Count: true})
 	first, firstErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"contains"}, Limit: 3})
@@ -46,8 +44,7 @@ func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T)
 	_, noID := eng.Related(ctx, scope, brain.RelatedRequest{})
 	_, emptyRelation := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{" "}})
 	_, sideways := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Direction: "sideways"})
-	_, badFilter := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Filters: brain.Filter{UpdatedAfter: "yesterday"}})
-	_, stopped := eng.Related(cancelled, scope, brain.RelatedRequest{ID: doc.ID})
+	_, badFilter := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Filters: storetest.Filter(t, map[string]any{"due-date": "x"})})
 
 	got := slices.Collect(children.Results.Objects())
 	if childrenErr != nil || !slices.Equal(idsOf(got), idsOf(objectsOfParts(parts))) || got[0].Relation.Type != brain.RelationChild {
@@ -72,8 +69,8 @@ func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T)
 	if relationErr != nil || len(byRelation.Results) != 0 {
 		t.Errorf("a graph relation without a graph = %+v %v, want nothing", byRelation.Results, relationErr)
 	}
-	if !errors.Is(missing, brain.ErrNotFound) || !errors.Is(stopped, context.Canceled) {
-		t.Errorf("missing %v, cancelled %v", missing, stopped)
+	if !errors.Is(missing, brain.ErrNotFound) {
+		t.Errorf("missing = %v, want ErrNotFound", missing)
 	}
 	for name, err := range map[string]error{"no id": noID, "an empty relation": emptyRelation, "an unknown direction": sideways, "a bad filter": badFilter} {
 		if !errors.Is(err, brain.ErrInvalid) {

@@ -145,7 +145,7 @@ func TestSheetsHTML_decodesZipAndTable(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := (TabularCodec{Types: []string{mimeGoogleSpreadsheet}, Normalizer: SheetsHTML{}}).Decode(canceled, "/x", "", nil); err == nil {
+	if _, err := (SheetsCodec{}).Decode(canceled, "/x", "", nil); err == nil {
 		t.Fatal("canceled decode")
 	}
 
@@ -302,20 +302,20 @@ func tabZip(t *testing.T, parts ...tabZipPart) []byte {
 	return buf.Bytes()
 }
 
-// TestTabularCodec_decodeEdges: a tabular codec refuses a missing
-// normalizer and bytes past MaxReadFileBytes. With no media type it takes its first type (or text/plain when it
-// has none). The Sheets codec refuses bytes that are not UTF-8, a broken
-// zip, a zip part that is not UTF-8, has an unknown method, fails its
-// checksum or is too large, and a zip with no HTML. A page with no body or
+// TestSheetsCodec_decodeEdges: the Sheets codec refuses bytes that are not
+// UTF-8, a broken zip, a zip part that is not UTF-8, has an unknown method,
+// fails its checksum or is too large, a zip with no HTML, HTML nested past
+// the parser's limit, broken JSON, and JSON of a grid that starts before
+// its sheet or has more cells than MaxSheetCells. A page with no body or
 // title is one sheet "Sheet1", and an empty table is no table.
-func TestTabularCodec_decodeEdges(t *testing.T) {
+func TestSheetsCodec_decodeEdges(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	sheets := TabularCodec{Types: []string{mimeGoogleSpreadsheet}, Normalizer: SheetsHTML{}}
 	page := "<table><tr><td>A</td></tr></table>"
-	decode := func(c TabularCodec, mediaType string, data []byte) func() (string, error) {
+	wide := `{"sheets": [{"properties": {"sheetId": 1}, "data": [{"rowData": [{"values": [` + strings.Repeat(`{},`, MaxSheetCells) + `{}]}]}]}]}`
+	decode := func(data []byte) func() (string, error) {
 		return func() (string, error) {
-			doc, err := c.Decode(ctx, "/x", mediaType, data)
+			doc, err := SheetsCodec{}.Decode(ctx, "/x", mimeGoogleSpreadsheet, data)
 			if err != nil {
 				return "", err
 			}
@@ -330,19 +330,19 @@ func TestTabularCodec_decodeEdges(t *testing.T) {
 		wantErr error
 		errMsg  string
 	}{
-		{name: "decode with no normalizer", run: decode(TabularCodec{}, "", nil), errMsg: "normalizer required"},
-		{name: "bytes past the cap", run: decode(sheets, "", make([]byte, MaxReadFileBytes+1)), wantErr: ErrTooLarge},
-		{name: "no media type", run: decode(sheets, "", []byte(page)), want: mimeGoogleSpreadsheet + ":Sheet1"},
-		{name: "no media type and no types", run: decode(TabularCodec{Normalizer: SheetsHTML{}}, "", []byte(page)), want: "text/plain:Sheet1"},
-		{name: "bytes that are not UTF-8", run: decode(sheets, "", []byte("\xff<table>")), wantErr: ErrInvalidUTF8},
-		{name: "a broken zip", run: decode(sheets, "", []byte("PK\x03\x04 broken")), errMsg: "zip"},
-		{name: "a zip part that is not UTF-8", run: decode(sheets, "", tabZip(t, tabZipPart{name: "a.html", body: "\xff"})), wantErr: ErrInvalidUTF8},
-		{name: "a zip part with an unknown method", run: decode(sheets, "", tabZip(t, tabZipPart{name: "a.html", body: page, method: 99})), wantErr: zip.ErrAlgorithm},
-		{name: "a zip part that fails its checksum", run: decode(sheets, "", tabZip(t, tabZipPart{name: "a.html", body: page, crc: 1})), wantErr: zip.ErrChecksum},
-		{name: "a zip part that is too large", run: decode(sheets, "", tabZip(t, tabZipPart{name: "a.html", body: page, size: MaxReadFileBytes + 1})), wantErr: ErrTooLarge},
-		{name: "a zip with no HTML", run: decode(sheets, "", tabZip(t, tabZipPart{name: "a.txt", body: "x"})), wantErr: ErrNotSupported},
-		{name: "a page with no body or title", run: decode(sheets, "", []byte("<frameset></frameset>")), want: mimeGoogleSpreadsheet + ":Sheet1"},
-		{name: "an empty table", run: decode(sheets, "", []byte("<title>T</title><table></table>")), want: mimeGoogleSpreadsheet + ":T"},
+		{name: "broken JSON", run: decode([]byte(`{"sheets": [}`)), errMsg: "invalid"},
+		{name: "deep HTML", run: decode([]byte(strings.Repeat("<div>", 600))), errMsg: "stack"},
+		{name: "a grid before its sheet", run: decode([]byte(`{"sheets": [{"properties": {"sheetId": 1}, "data": [{"startRow": -1}]}]}`)), wantErr: ErrTooLarge},
+		{name: "a grid over the cell cap", run: decode([]byte(wide)), wantErr: ErrTooLarge},
+		{name: "bytes that are not UTF-8", run: decode([]byte("\xff<table>")), wantErr: ErrInvalidUTF8},
+		{name: "a broken zip", run: decode([]byte("PK\x03\x04 broken")), errMsg: "zip"},
+		{name: "a zip part that is not UTF-8", run: decode(tabZip(t, tabZipPart{name: "a.html", body: "\xff"})), wantErr: ErrInvalidUTF8},
+		{name: "a zip part with an unknown method", run: decode(tabZip(t, tabZipPart{name: "a.html", body: page, method: 99})), wantErr: zip.ErrAlgorithm},
+		{name: "a zip part that fails its checksum", run: decode(tabZip(t, tabZipPart{name: "a.html", body: page, crc: 1})), wantErr: zip.ErrChecksum},
+		{name: "a zip part that is too large", run: decode(tabZip(t, tabZipPart{name: "a.html", body: page, size: MaxReadFileBytes + 1})), wantErr: ErrTooLarge},
+		{name: "a zip with no HTML", run: decode(tabZip(t, tabZipPart{name: "a.txt", body: "x"})), wantErr: ErrNotSupported},
+		{name: "a page with no body or title", run: decode([]byte("<frameset></frameset>")), want: mimeGoogleSpreadsheet + ":Sheet1"},
+		{name: "an empty table", run: decode([]byte("<title>T</title><table></table>")), want: mimeGoogleSpreadsheet + ":T"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

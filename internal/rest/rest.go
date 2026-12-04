@@ -15,14 +15,17 @@ import (
 )
 
 // Client calls one API. Base is the API root and ends in "/"; relative
-// paths resolve against it. Token, Refresh and MapError are required.
+// paths resolve against it. HTTP and MapError are required.
 type Client struct {
 	Base string
 	HTTP *http.Client
-	// Token is the bearer token a request sends. Its error ends the call
-	// before anything is sent.
+	// Header is sent with every request, such as an API key.
+	Header http.Header
+	// Token is the bearer token a request sends; nil sends none. Its error
+	// ends the call before anything is sent.
 	Token func(ctx context.Context) (string, error)
-	// Refresh replaces stale, a token the API refused with 401. The request
+	// Refresh replaces stale, a token the API refused with 401, and is
+	// required with Token. The request
 	// then goes once more with the new token, unless its body cannot be
 	// sent again (a stream that is not a bytes or strings reader). Its
 	// error ends the call.
@@ -31,11 +34,13 @@ type Client struct {
 	MapError func(*Error) error
 }
 
-// Error is a non-2xx reply: the HTTP status and the API's error message.
-// Google and Graph both send {"error": {"message": "..."}}.
+// Error is a non-2xx reply: the HTTP status, the API's error message
+// (Google and Graph both send {"error": {"message": "..."}}), and the
+// reply's body as far as it was read, up to 64 KiB.
 type Error struct {
 	Code    int
 	Message string
+	Body    []byte
 }
 
 func (e *Error) Error() string {
@@ -87,23 +92,27 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range header {
-		req.Header[k] = v
+	for _, h := range []http.Header{c.Header, header} {
+		for k, v := range h {
+			req.Header[k] = v
+		}
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
 	var res *http.Response
 	for sent := false; ; sent = true {
-		token, err := c.Token(ctx)
-		if err != nil {
-			return nil, err
+		token := ""
+		if c.Token != nil {
+			if token, err = c.Token(ctx); err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
 		if res, err = c.HTTP.Do(req); err != nil {
 			return nil, err
 		}
-		if sent || res.StatusCode != http.StatusUnauthorized || (req.Body != nil && req.GetBody == nil) {
+		if sent || c.Token == nil || res.StatusCode != http.StatusUnauthorized || (req.Body != nil && req.GetBody == nil) {
 			break
 		}
 		_ = res.Body.Close()
@@ -125,7 +134,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 	}
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	_ = json.Unmarshal(b, &reply)
-	return nil, c.MapError(&Error{Code: res.StatusCode, Message: reply.Error.Message})
+	return nil, c.MapError(&Error{Code: res.StatusCode, Message: reply.Error.Message, Body: b})
 }
 
 // resolve is path's URL. An absolute URL must be under Base, so the bearer

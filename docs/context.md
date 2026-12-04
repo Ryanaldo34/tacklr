@@ -40,8 +40,8 @@ These replace the window, so the round that asks for them goes in without a fit:
 
 The bound can be too low, for example when a message refers to a file that is larger in tokens than in bytes. When the provider refuses a request as too long (`session.ErrContextLength`):
 
-1. The turn collapses the window. The summary covers the messages that the last counted request carried, which the provider accepted, so the summary request fits.
-2. The model is asked again, once.
+1. The `Infer` step collapses the window. The summary covers the messages that the last counted request carried, which the provider accepted, so the summary request fits.
+2. The same step asks the model again, once, and returns the checkpoint rows the collapse changed for the runtime to store.
 
 A second refusal, or a window with nothing to collapse, fails the turn with `session.ErrContextLength`.
 

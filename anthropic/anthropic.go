@@ -6,10 +6,7 @@ package anthropic
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
 	"strings"
 
@@ -138,86 +135,35 @@ func (m *Model) SupportsMIME(mimeType string) bool {
 }
 
 // CountTokens counts req's input tokens with the count endpoint. A gateway
-// without the endpoint (HTTP 404) fails with tacklr.ErrCannotCount.
+// without the endpoint fails with tacklr.ErrCannotCount.
 func (m *Model) CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, error) {
-	if err := m.ready(); err != nil {
+	if err := provider.Ready(m.apiKey, m.model); err != nil {
 		return 0, err
 	}
-	body, _ := json.Marshal(m.request(ctx, req).counted())
-	resp, err := provider.Post(ctx, m.httpClient, m.url("/messages/count_tokens"), m.header(), body)
-	if err != nil {
-		return 0, fmt.Errorf("count tokens: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return 0, tacklr.Network(fmt.Errorf("read token count: %w", err))
-	}
-	if resp.StatusCode != http.StatusOK {
-		failed := classifyStatus(resp.StatusCode, raw)
-		if resp.StatusCode == http.StatusNotFound {
-			return 0, fmt.Errorf("anthropic: the API at %s has no count_tokens endpoint: %w: %w", m.baseURL, tacklr.ErrCannotCount, failed)
-		}
-		return 0, failed
-	}
-	var count struct {
-		InputTokens int `json:"input_tokens"`
-	}
-	if err := json.Unmarshal(raw, &count); err != nil {
-		return 0, fmt.Errorf("decode token count: %w", err)
-	}
-	return count.InputTokens, nil
+	return provider.Count(ctx, m.post("/messages/count_tokens", m.request(ctx, req).counted()))
 }
 
 // Invoke streams one response to req.
 func (m *Model) Invoke(ctx context.Context, req tacklr.ModelRequest) (chan tacklr.LLMResponseChunk, error) {
-	if err := m.ready(); err != nil {
+	if err := provider.Ready(m.apiKey, m.model); err != nil {
 		return nil, err
 	}
 	wire := m.request(ctx, req)
-	body, _ := json.Marshal(wire)
-	summary := wire.summary()
 	chunks := provider.NewChunks(ctx)
-	go func() {
-		defer close(chunks.C)
-		resp, err := provider.Post(ctx, m.httpClient, m.url("/messages"), m.header(), body)
-		if err != nil {
-			slog.ErrorContext(ctx, "model provider request failed", "error", err)
-			chunks.Fail(err)
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			raw, readErr := io.ReadAll(resp.Body)
-			if readErr != nil {
-				slog.WarnContext(ctx, "could not read provider error body", "error", readErr, "http_status", resp.StatusCode)
-			}
-			failed := classifyStatus(resp.StatusCode, raw)
-			provider.EmitFailed(ctx, failed, resp.StatusCode, summary)
-			chunks.Fail(failed)
-			return
-		}
-		(&stream{ctx: ctx, chunks: chunks, summary: summary}).read(resp.Body)
-	}()
+	s := &stream{chunks: chunks, blocks: map[int]*block{}}
+	provider.Stream(ctx, chunks, m.post("/messages", wire), wire.summary(), s.handle)
 	return chunks.C, nil
 }
 
-func (m *Model) ready() error {
-	if m.apiKey == "" {
-		return tacklr.ErrApiKeyNotSet
+// post is body sent to path of the API.
+func (m *Model) post(path string, body any) provider.Request {
+	return provider.Request{
+		Client:   m.httpClient,
+		URL:      strings.TrimRight(m.baseURL, "/") + path,
+		Header:   http.Header{"X-Api-Key": {m.apiKey}, "Anthropic-Version": {apiVersion}},
+		Body:     encode(body),
+		Classify: classifyStatus,
 	}
-	if m.model == "" {
-		return tacklr.ErrModelNotSet
-	}
-	return nil
-}
-
-func (m *Model) url(path string) string {
-	return strings.TrimRight(m.baseURL, "/") + path
-}
-
-func (m *Model) header() http.Header {
-	return http.Header{"X-Api-Key": {m.apiKey}, "Anthropic-Version": {apiVersion}}
 }
 
 // request is req on the wire, with this model's settings.

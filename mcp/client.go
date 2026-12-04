@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -58,7 +59,7 @@ func (c *client) buildTransport() (mcpsdk.Transport, error) {
 			return nil, fmt.Errorf("mcp server %q: command is required for stdio transport", c.config.Name)
 		}
 		cmd := exec.Command(c.config.Command, c.config.Args...)
-		cmd.Env = commandEnvironment(c.config)
+		cmd.Env = environment(os.Environ(), c.config)
 		return &mcpsdk.CommandTransport{Command: cmd}, nil
 	case session.MCPHTTP:
 		if c.config.URL == "" {
@@ -81,31 +82,19 @@ func (c *client) buildTransport() (mcpsdk.Transport, error) {
 	}
 }
 
-var defaultMCPHostEnvironment = []string{
-	"HOME",
-	"LANG",
-	"LC_ALL",
-	"PATH",
-	"SystemRoot",
-	"TEMP",
-	"TMP",
-	"TMPDIR",
-}
+// defaultMCPHostEnvironment are the host variables every stdio server gets.
+var defaultMCPHostEnvironment = []string{"HOME", "LANG", "LC_ALL", "PATH", "TMPDIR"}
 
-func commandEnvironment(config session.MCPServer) []string {
-	if config.InheritHostEnv {
-		return appendExplicitEnvironment(os.Environ(), config.Env)
-	}
-
-	names := append([]string(nil), defaultMCPHostEnvironment...)
-	names = append(names, config.HostEnv...)
-	values := make(map[string]string, len(names)+len(config.Env))
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		if name == "" || strings.Contains(name, "=") {
-			continue
-		}
-		if value, ok := os.LookupEnv(name); ok {
+// environment is the sorted environment of a stdio server's command, from
+// host (KEY=value entries): every host variable when the server inherits
+// the host's, else only the default ones and those it names, then its own
+// variables over them. A variable of its own whose name is empty or holds
+// "=" is left out.
+func environment(host []string, config session.MCPServer) []string {
+	allowed := append(slices.Clone(defaultMCPHostEnvironment), config.HostEnv...)
+	values := map[string]string{}
+	for _, entry := range host {
+		if name, value, _ := strings.Cut(entry, "="); config.InheritHostEnv || slices.Contains(allowed, name) {
 			values[name] = value
 		}
 	}
@@ -114,39 +103,9 @@ func commandEnvironment(config session.MCPServer) []string {
 			values[env.Name] = env.Value
 		}
 	}
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	out := make([]string, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, key+"="+values[key])
-	}
-	return out
-}
-
-func appendExplicitEnvironment(base []string, explicit []session.MCPEnv) []string {
-	values := make(map[string]string, len(base)+len(explicit))
-	for _, entry := range base {
-		name, value, ok := strings.Cut(entry, "=")
-		if ok {
-			values[name] = value
-		}
-	}
-	for _, env := range explicit {
-		if env.Name != "" && !strings.Contains(env.Name, "=") {
-			values[env.Name] = env.Value
-		}
-	}
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	out := make([]string, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, key+"="+values[key])
+	out := make([]string, 0, len(values))
+	for _, name := range slices.Sorted(maps.Keys(values)) {
+		out = append(out, name+"="+values[name])
 	}
 	return out
 }

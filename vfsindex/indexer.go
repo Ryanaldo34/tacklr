@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"path"
 	"slices"
@@ -89,29 +88,18 @@ const (
 	PathDirectory PathIndexResult = "directory"
 )
 
-func (x *MountIndexer) readyPath(ctx context.Context, virtualPath string) (string, PathIndexResult, error) {
-	if err := ctx.Err(); err != nil {
-		return "", "", err
-	}
-	cleaned, err := vfs.CleanPath(virtualPath)
-	if err != nil {
-		return "", "", err
-	}
-	if x.skipIndex(cleaned) {
-		return cleaned, PathSkipped, nil
-	}
-	return cleaned, "", nil
-}
-
 // IndexFile indexes a path already known to exist (caller Stat'd).
 // It does not Stat again, so batch tools can validate once then index.
 func (x *MountIndexer) IndexFile(ctx context.Context, virtualPath string, st vfs.FileInfo) (PathIndexResult, error) {
-	cleaned, skip, err := x.readyPath(ctx, virtualPath)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	cleaned, err := vfs.CleanPath(virtualPath)
 	if err != nil {
 		return "", err
 	}
-	if skip != "" {
-		return skip, nil
+	if spec, err := x.VFS.SpecAt(cleaned); err == nil && spec.NotIndexed {
+		return PathSkipped, nil
 	}
 	if st.IsDir {
 		return PathDirectory, nil
@@ -123,56 +111,35 @@ func (x *MountIndexer) IndexFile(ctx context.Context, virtualPath string, st vfs
 // touching the VFS file. Returns true when a mirror was present and removed,
 // false when nothing was indexed (idempotent noop).
 func (x *MountIndexer) UnindexPath(ctx context.Context, virtualPath string) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
 	cleaned, err := vfs.CleanPath(virtualPath)
 	if err != nil {
 		return false, err
 	}
-	parentID := x.DocumentID(cleaned)
-	if _, err := x.Brain.Get(ctx, x.Scope, parentID); err != nil {
-		if errors.Is(err, brain.ErrNotFound) {
-			return false, nil
-		}
-		return false, err
+	err = x.Brain.SoftDelete(ctx, x.Scope, x.DocumentID(cleaned))
+	if errors.Is(err, brain.ErrNotFound) {
+		return false, nil
 	}
-	if err := x.removeIndex(ctx, cleaned); err != nil {
-		return false, err
-	}
-	return true, nil
+	return err == nil, err
 }
 
-func (x *MountIndexer) skipIndex(virtualPath string) bool {
-	spec, err := x.VFS.SpecAt(virtualPath)
-	return err == nil && spec.NotIndexed
-}
-
-// IndexPath indexes one virtual file, or removes its mirror when the file is missing.
+// IndexPath indexes one virtual file (Stat, then IndexFile), or removes
+// its mirror when the file is missing.
 func (x *MountIndexer) IndexPath(ctx context.Context, virtualPath string) (PathIndexResult, error) {
-	cleaned, skip, err := x.readyPath(ctx, virtualPath)
+	cleaned, err := vfs.CleanPath(virtualPath)
 	if err != nil {
 		return "", err
 	}
-	if skip != "" {
-		return skip, nil
-	}
-
-	st, err := x.VFS.Route(ctx, cleaned).
-		Stat(ctx)
-	if err != nil {
-		if errors.Is(err, vfs.ErrNotExist) {
-			if err := x.removeIndex(ctx, cleaned); err != nil {
-				return "", err
-			}
-			return PathRemoved, nil
+	st, err := x.VFS.Route(ctx, cleaned).Stat(ctx)
+	switch {
+	case errors.Is(err, vfs.ErrNotExist):
+		if _, err := x.UnindexPath(ctx, cleaned); err != nil {
+			return "", err
 		}
+		return PathRemoved, nil
+	case err != nil:
 		return "", err
 	}
-	if st.IsDir {
-		return PathDirectory, nil
-	}
-	return x.indexFile(ctx, cleaned, st)
+	return x.IndexFile(ctx, cleaned, st)
 }
 
 func (x *MountIndexer) indexFile(ctx context.Context, vpath string, st vfs.FileInfo) (PathIndexResult, error) {
@@ -271,10 +238,10 @@ func (x *MountIndexer) writeFile(ctx context.Context, vpath string, doc brain.Ob
 		return "", err
 	}
 	var parts iter.Seq2[brain.Object, error]
+	var sample []byte
 	if structured != nil {
-		if text := structured.Text(); isBinarySample([]byte(text[:min(len(text), 512)])) {
-			return PathSkipped, nil
-		}
+		text := structured.Text()
+		sample = []byte(text[:min(len(text), 512)])
 		doc.ContentType = cmp.Or(structured.MediaType(), doc.ContentType)
 		doc.Properties[PropMediaType] = doc.ContentType
 		parts = blockParts(ctx, doc.Title, kind, structured, sizes, x.VFS.Codecs().Projected(structured.MediaType()))
@@ -284,15 +251,12 @@ func (x *MountIndexer) writeFile(ctx context.Context, vpath string, doc brain.Ob
 			return "", err
 		}
 		defer f.Close()
-		r, ok := f.(io.Reader)
-		if !ok {
-			return "", fmt.Errorf("vfsindex: file is not readable")
-		}
-		br := bufio.NewReaderSize(r, 64<<10)
-		if sample, _ := br.Peek(512); isBinarySample(sample) {
-			return PathSkipped, nil
-		}
+		br := bufio.NewReaderSize(f, 64<<10)
+		sample, _ = br.Peek(512)
 		parts = streamParts(chunks(ctx, br, sizes, cmp.Or(x.MaxIndexBytes, DefaultMaxIndexBytes)), kind)
+	}
+	if isBinarySample(sample) {
+		return PathSkipped, nil
 	}
 	if _, err := x.Brain.PutTree(ctx, x.Scope, doc, parts); err != nil {
 		return "", err
@@ -302,8 +266,8 @@ func (x *MountIndexer) writeFile(ctx context.Context, vpath string, doc brain.Ob
 
 // readStructured decodes a file whose media type has a block tree. It
 // returns nil, so the file streams as plain text, for other types and for
-// files the document path cannot read: over vfs.MaxReadFileBytes, not
-// UTF-8, or on a backend without documents.
+// files its codec cannot read: over vfs.MaxReadFileBytes, not UTF-8, or not
+// supported.
 func (x *MountIndexer) readStructured(ctx context.Context, vpath, mt string) (vfs.Textual, error) {
 	if !x.VFS.Codecs().HasStructure(mt) {
 		return nil, nil
@@ -355,9 +319,6 @@ func blockParts(ctx context.Context, base, kind string, doc vfs.Textual, sizes C
 			start, end := b.Style.Span.StartLine, b.Style.Span.EndLine
 			seg, offset := b.Text, int64(0)
 			if !projected {
-				// Clamp the span to the body, so a malformed block reads as empty.
-				start = min(max(start, 1), len(starts))
-				end = min(max(end, start), len(starts)+1)
 				seg, offset = lineSpan(body, starts, start, end), int64(starts[start-1])
 			}
 			title := base + "#" + b.ID
@@ -412,22 +373,12 @@ func lineStarts(text string) []int {
 }
 
 // lineSpan returns body lines [start, end) as a substring of body (1-based
-// half-open). blockParts clamps start to [1, len(starts)] and end to
-// [start, len(starts)+1], so only an empty span needs a guard.
+// half-open). A Markdown section spans at least its heading line, and ends
+// at the line after the body at most.
 func lineSpan(body string, starts []int, start, end int) string {
-	if end == start {
-		return ""
-	}
 	if end > len(starts) {
 		return body[starts[start-1]:]
 	}
 	// Drop the '\n' that ends the last included line.
 	return body[starts[start-1] : starts[end-1]-1]
-}
-
-func (x *MountIndexer) removeIndex(ctx context.Context, vpath string) error {
-	if err := x.Brain.SoftDelete(ctx, x.Scope, x.DocumentID(vpath)); err != nil && !errors.Is(err, brain.ErrNotFound) {
-		return err
-	}
-	return nil
 }

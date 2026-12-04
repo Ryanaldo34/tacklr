@@ -28,23 +28,17 @@ var stagingCols = []string{
 // staged parts the parent's only parts. Parts staged by a write that fails
 // stay until PurgeDeleted drops them.
 func (s *Store) PutTree(ctx context.Context, scope brain.Scope, parent brain.Indexed, parts iter.Seq2[brain.Indexed, error]) (brain.Object, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return brain.Object{}, err
-	}
-	p, err := s.embedded(ctx, parent)
+	p, err := s.embedding.Index(ctx, parent)
 	if err != nil {
 		return brain.Object{}, err
 	}
-	upsert, args, err := upsertObject(scope, p)
-	if err != nil {
-		return brain.Object{}, err
-	}
+	upsert, args := upsertObject(scope, p)
 	rev, live, err := s.treeState(ctx, scope, p.ID)
 	if err != nil {
 		return brain.Object{}, err
 	}
 	run := uuid.New()
-	_, err = s.embedding.EmbedBatches(ctx, checkedParts(scope, parts), func(id uuid.UUID) bool {
+	_, err = s.embedding.EmbedBatches(ctx, parts, func(id uuid.UUID) bool {
 		_, ok := live[id]
 		return ok
 	}, func(ctx context.Context, batch []brain.TreePart) error {
@@ -54,29 +48,6 @@ func (s *Store) PutTree(ctx context.Context, scope brain.Scope, parent brain.Ind
 		return brain.Object{}, err
 	}
 	return s.commitTree(ctx, run, rev, p.ID, upsert, args)
-}
-
-// checkedParts yields parts and fails at the first one that is invalid, lies
-// outside scope, or repeats an earlier id.
-func checkedParts(scope brain.Scope, parts iter.Seq2[brain.Indexed, error]) iter.Seq2[brain.Indexed, error] {
-	return func(yield func(brain.Indexed, error) bool) {
-		seen := map[uuid.UUID]struct{}{}
-		for p, err := range parts {
-			if err == nil {
-				err = p.ValidateIdentity()
-			}
-			if err == nil && !scope.Namespace.Covers(p.Namespace) {
-				err = fmt.Errorf("%w: part namespace is outside scope", brain.ErrInvalid)
-			}
-			if _, dup := seen[p.ID]; err == nil && dup {
-				err = fmt.Errorf("%w: part %s appears twice", brain.ErrInvalid, p.ID)
-			}
-			seen[p.ID] = struct{}{}
-			if !yield(p, err) || err != nil {
-				return
-			}
-		}
-	}
 }
 
 // treeState returns parentID's tree revision and its live parts that the

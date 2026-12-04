@@ -54,13 +54,10 @@ type sess struct {
 	state   *sessionState
 	steps   []step
 	partial map[int]recordedCall
-	// end is how the session ended, once it did. What it owes once it ended
-	// is done when its markers are logged: delivered, its parent has its
-	// end; cleaned, its close's cleanup ran.
-	end       *ended
-	closed    bool
-	delivered bool
-	cleaned   bool
+	// ended says the session ended: it takes no wake but a close. closed
+	// says it got that close.
+	ended  bool
+	closed bool
 }
 
 var (
@@ -90,20 +87,12 @@ func (s *sess) load(ctx context.Context) error {
 	if err := json.Unmarshal(entries[0].Value, &sus); err != nil {
 		return fmt.Errorf("session %s entry %d: %w", s.id, entries[0].Seq, err)
 	}
-	mail, taken := sus.Mail, map[session.Seq]bool{}
+	mail, taken, ended := sus.Mail, map[session.Seq]bool{}, sus.State.Ended
 	var steps []step
 	var calls map[int]recordedCall
-	var end *ended
-	closed, delivered, cleaned := false, false, false
 	for _, en := range entries[1:] {
 		switch en.Kind {
 		case kindEvent:
-		case kindClosed:
-			closed = true
-		case kindDelivered:
-			delivered = true
-		case kindCleaned:
-			cleaned = true
 		case kindWake:
 			var w session.Wake
 			err = json.Unmarshal(en.Value, &w)
@@ -115,10 +104,8 @@ func (s *sess) load(ctx context.Context) error {
 				calls = map[int]recordedCall{}
 			}
 			calls[c.Index] = c
-		case kindEnd:
-			end = &ended{}
-			err = json.Unmarshal(en.Value, end)
 		default:
+			ended = ended || en.Kind == kindEnd
 			st := step{kind: en.Kind}
 			err = json.Unmarshal(en.Value, &st.rec)
 			for _, n := range st.rec.Taken {
@@ -133,14 +120,12 @@ func (s *sess) load(ctx context.Context) error {
 			return fmt.Errorf("session %s entry %d: %w", s.id, en.Seq, err)
 		}
 	}
+	closeWake := slices.ContainsFunc(mail, func(q queued) bool { return q.Wake.Kind == session.WakeClose })
 	s.rec, s.tail, s.recent, s.recentFrom = rec, rec.Tail, nil, rec.Tail+1
 	s.mail = slices.DeleteFunc(mail, func(q queued) bool { return taken[q.Seq] })
 	s.state, s.steps, s.partial = sus.State, steps, calls
-	s.end, s.closed, s.delivered, s.cleaned = end, closed, delivered, cleaned
+	s.ended, s.closed = ended, ended && (sus.State.Phase == phaseClosed || closeWake)
 	s.status = sus.State.status()
-	if end != nil {
-		s.status = end.Status
-	}
 	return nil
 }
 
@@ -199,18 +184,10 @@ func (s *sess) append(entries []ledger.Entry, taken []session.Seq) error {
 func (s *sess) deliver(w session.Wake) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.end != nil {
-		switch {
-		case w.Kind != session.WakeClose:
-			return fmt.Errorf("%w: session %s ended", session.ErrNotFound, s.id)
-		case s.closed:
-			return nil
-		}
-		if err := s.append([]ledger.Entry{{Kind: kindClosed}}, nil); err != nil {
-			return err
-		}
-		s.closed = true
-		s.startLocked()
+	switch {
+	case s.ended && w.Kind != session.WakeClose:
+		return fmt.Errorf("%w: session %s ended", session.ErrNotFound, s.id)
+	case s.closed:
 		return nil
 	}
 	seq := s.tail + 1
@@ -218,6 +195,7 @@ func (s *sess) deliver(w session.Wake) error {
 		return err
 	}
 	s.mail = append(s.mail, queued{Seq: seq, Wake: w})
+	s.closed = s.ended
 	if w.Kind == session.WakeCancel && s.stepCancel != nil {
 		s.stepCancel()
 	}
@@ -225,17 +203,10 @@ func (s *sess) deliver(w session.Wake) error {
 	return nil
 }
 
-// owes reports whether the session ended and did not yet do all it owes:
-// tell its parent how it ended, or clean up after its close. Call it with
-// s.mu held.
-func (s *sess) owes() bool {
-	return s.end != nil && (s.end.Job != nil && !s.delivered || s.closed && !s.cleaned)
-}
-
-// startLocked starts the session's goroutine when it does not run and has
-// work: a run, or what it owes. Call it with s.mu held.
+// startLocked starts the session's goroutine when it does not run. Call
+// it with s.mu held.
 func (s *sess) startLocked() {
-	if s.running || s.end != nil && !s.owes() {
+	if s.running {
 		return
 	}
 	s.running = true
@@ -285,113 +256,21 @@ func (s *sess) restart(err error, delay time.Duration) bool {
 }
 
 // runOnce is one run of the session: it replays the steps it starts with,
-// then runs live until the session suspends or ends. Its turns run
-// on a goroutine of its own, which a step that cannot go on ends (run.exit)
-// with why. again says the session suspended with wakes in its mailbox, so
-// it runs again at once.
+// then runs live until the session suspends. Its turns run on a goroutine
+// of its own, which a step that cannot go on ends (run.exit) with why.
+// again says the session suspended with wakes in its mailbox, so it runs
+// again at once.
 func (s *sess) runOnce() (again bool, err error) {
 	s.mu.Lock()
-	if s.end != nil {
-		s.mu.Unlock()
-		return s.settle()
-	}
 	r := &run{e: s.e, s: s, root: s.rec.Root, state: s.state, steps: s.steps, partial: s.partial}
 	s.state, s.steps, s.partial = nil, nil, nil
 	s.mu.Unlock()
-	var result string
-	var runErr error
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer r.drop()
-		result, runErr = r.turns()
+		r.turns()
 	}()
 	<-done
-	if r.stopped != nil {
-		return false, r.stopped
-	}
-	if errors.Is(runErr, errSuspended) {
-		return s.suspend(r.state)
-	}
-	if err := s.finish(r.state, result, runErr); err != nil {
-		return false, err
-	}
-	return s.settle()
-}
-
-// suspend logs the session's State and the wakes it did not take, so the
-// next run starts from them. again says wakes came in meanwhile.
-func (s *sess) suspend(st *sessionState) (again bool, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := ledger.Entry{Kind: kindSuspend, Value: encode(suspended{State: st, Mail: s.mail})}
-	if err := s.append([]ledger.Entry{entry}, nil); err != nil {
-		return false, err
-	}
-	s.state, s.status = st, st.status()
-	s.running = len(s.mail) > 0
-	return s.running, nil
-}
-
-// finish logs how the session ended, and whether it closed, which a close
-// that came in after the session's last wake does too.
-func (s *sess) finish(st *sessionState, result string, runErr error) error {
-	end := ended{Status: st.status()}
-	if st.Parent != "" {
-		job := jobEnd(s.id, result, runErr)
-		end.Job = &job
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	closed := st.Phase == phaseClosed || slices.ContainsFunc(s.mail, func(q queued) bool { return q.Wake.Kind == session.WakeClose })
-	entries := []ledger.Entry{{Kind: kindEnd, Value: encode(end)}}
-	if closed {
-		entries = append(entries, ledger.Entry{Kind: kindClosed})
-	}
-	if err := s.append(entries, nil); err != nil {
-		return err
-	}
-	s.end, s.closed, s.status = &end, closed, end.Status
-	return nil
-}
-
-// settle does what the ended session owes, logging each once it is done:
-// a task session tells its parent how it ended; a closed one closes its
-// children, forgets the messages it saved in the agent's brain, and
-// deletes its credentials. One that fails stops the run, which does it
-// again after a backoff. again says a close came in meanwhile.
-func (s *sess) settle() (again bool, err error) {
-	s.mu.Lock()
-	end, parent, deliver, clean := s.end, s.rec.Parent, s.end.Job != nil && !s.delivered, s.closed && !s.cleaned
-	s.mu.Unlock()
-	if deliver {
-		err = s.e.wake(parent, session.Wake{Kind: session.WakeJob, Job: *end.Job})
-		if err == nil {
-			err = s.mark(kindDelivered, &s.delivered)
-		}
-	}
-	if clean && err == nil {
-		err = s.e.cleanUp(s.id)
-		if err == nil {
-			err = s.mark(kindCleaned, &s.cleaned)
-		}
-	}
-	if err != nil {
-		return false, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.running = s.owes()
-	return s.running, nil
-}
-
-// mark logs a marker of kind and sets done once it is logged.
-func (s *sess) mark(kind ledger.Kind, done *bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.append([]ledger.Entry{{Kind: kind}}, nil); err != nil {
-		return err
-	}
-	*done = true
-	return nil
+	return r.again, r.stopped
 }

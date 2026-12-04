@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 	"time"
 )
@@ -19,69 +17,46 @@ const (
 	filterUpdatedBefore = "updated_before"
 )
 
-// DecodeFilter maps a JSON object (tool boundary) onto Filter.
+// DecodeFilter maps a JSON object (tool boundary) onto Filter. It fails only
+// on what Filter cannot hold: a kind or title that is not text, or a time
+// that is not RFC3339 or YYYY-MM-DD. Filter.Plan checks the rest. Every
+// failure wraps ErrInvalid.
 func DecodeFilter(m map[string]any) (Filter, error) {
-	if len(m) == 0 {
-		return Filter{}, nil
-	}
 	var f Filter
 	for key, val := range m {
 		k := strings.TrimSpace(key)
-		if k == "" {
-			return Filter{}, fmt.Errorf("%w: filter key is required", ErrInvalid)
-		}
+		var err error
 		switch k {
 		case filterKind:
-			sm, err := decodeStringMatch(k, val)
-			if err != nil {
-				return Filter{}, err
-			}
-			f.Kind = sm
+			f.Kind, err = decodeStringMatch(k, val)
 		case filterTitle:
-			sm, err := decodeStringMatch(k, val)
-			if err != nil {
-				return Filter{}, err
-			}
-			f.Title = sm
-		case filterCreatedAfter, filterCreatedBefore, filterUpdatedAfter, filterUpdatedBefore:
-			s, ok := val.(string)
-			if !ok {
-				return Filter{}, fmt.Errorf("%w: filter %q: want RFC3339 string, got %T", ErrInvalid, k, val)
-			}
-			if _, err := parseFilterTime(s); err != nil {
-				return Filter{}, fmt.Errorf("%w: filter %q: %w", ErrInvalid, k, err)
-			}
-			switch k {
-			case filterCreatedAfter:
-				f.CreatedAfter = s
-			case filterCreatedBefore:
-				f.CreatedBefore = s
-			case filterUpdatedAfter:
-				f.UpdatedAfter = s
-			case filterUpdatedBefore:
-				f.UpdatedBefore = s
-			}
+			f.Title, err = decodeStringMatch(k, val)
+		case filterCreatedAfter:
+			f.CreatedAfter, err = decodeFilterTime(k, val)
+		case filterCreatedBefore:
+			f.CreatedBefore, err = decodeFilterTime(k, val)
+		case filterUpdatedAfter:
+			f.UpdatedAfter, err = decodeFilterTime(k, val)
+		case filterUpdatedBefore:
+			f.UpdatedBefore, err = decodeFilterTime(k, val)
 		default:
-			if !validPropertyKey(k) {
-				return Filter{}, fmt.Errorf("%w: filter %q is not a valid property key", ErrInvalid, k)
-			}
-			pf, err := decodePropFilter(k, val)
-			if err != nil {
-				return Filter{}, err
-			}
 			if f.Props == nil {
 				f.Props = map[string]PropFilter{}
 			}
-			f.Props[k] = pf
+			if items, ok := val.([]any); ok {
+				f.Props[k] = PropFilter{In: items}
+			} else {
+				f.Props[k] = PropFilter{Eq: val}
+			}
+		}
+		if err != nil {
+			return Filter{}, err
 		}
 	}
 	return f, nil
 }
 
 func decodeStringMatch(key string, val any) (StringMatch, error) {
-	if err := validateEqValue(key, val); err != nil {
-		return StringMatch{}, err
-	}
 	switch v := val.(type) {
 	case string:
 		return StringMatch{Eq: v}, nil
@@ -100,155 +75,99 @@ func decodeStringMatch(key string, val any) (StringMatch, error) {
 	}
 }
 
-func decodePropFilter(key string, val any) (PropFilter, error) {
-	if err := validateEqValue(key, val); err != nil {
-		return PropFilter{}, err
+func decodeFilterTime(key string, val any) (time.Time, error) {
+	s, ok := val.(string)
+	if !ok {
+		return time.Time{}, fmt.Errorf("%w: filter %q: want RFC3339 string, got %T", ErrInvalid, key, val)
 	}
-	if items, ok := val.([]any); ok {
-		return PropFilter{In: items}, nil
+	t, err := parseFilterTime(s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: filter %q: %w", ErrInvalid, key, err)
 	}
-	return PropFilter{Eq: val}, nil
+	return t, nil
 }
 
-// Validate checks well-known fields and property value shapes. Empty is valid.
-func (f Filter) Validate() error {
-	for _, pair := range []struct {
-		key string
-		val string
-	}{
-		{filterCreatedAfter, f.CreatedAfter},
-		{filterCreatedBefore, f.CreatedBefore},
-		{filterUpdatedAfter, f.UpdatedAfter},
-		{filterUpdatedBefore, f.UpdatedBefore},
-	} {
-		if strings.TrimSpace(pair.val) == "" {
-			continue
-		}
-		if _, err := parseFilterTime(pair.val); err != nil {
-			return fmt.Errorf("%w: filter %q: %w", ErrInvalid, pair.key, err)
-		}
-	}
-	for k, pf := range f.Props {
-		if !validPropertyKey(k) {
-			return fmt.Errorf("%w: filter %q is not a valid property key", ErrInvalid, k)
-		}
-		if len(pf.In) > 0 {
-			if err := validateEqValue(k, any(pf.In)); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := validateEqValue(k, pf.Eq); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// ValidateAgainst runs structural validation, then catalog rules when non-empty.
-func (f Filter) ValidateAgainst(cat *KindCatalog) error {
-	if err := f.Validate(); err != nil {
-		return err
-	}
-	if cat == nil || cat.Empty() {
-		return nil
-	}
-
-	kinds := f.kindValues()
+// Plan validates f and compiles it into the conditions a backend applies.
+// A property key is letters, digits and underscores, and its value a scalar
+// or a non-empty list of scalars (any of them). With registered kinds in cat,
+// every kind named must be registered, and a property filter needs kinds
+// that each define the field with the value's type. Every failure wraps
+// ErrInvalid.
+func (f Filter) Plan(cat *KindCatalog) (FilterPlan, error) {
+	closed := cat != nil && !cat.Empty()
 	var specs []KindSpec
-	if len(kinds) > 0 {
-		specs = make([]KindSpec, len(kinds))
-		for i, name := range kinds {
-			spec, ok := cat.Get(name)
-			if !ok {
-				return fmt.Errorf("%w: unknown kind %q; kinds: %s", ErrInvalid, name, strings.Join(cat.RecordKinds(), ", "))
-			}
-			specs[i] = spec
+	var plan FilterPlan
+	for _, name := range f.Kind.values() {
+		if !closed {
+			break
+		}
+		spec, ok := cat.Get(name)
+		if !ok {
+			return nil, fmt.Errorf("%w: unknown kind %q; kinds: %s", ErrInvalid, name, strings.Join(cat.RecordKinds(), ", "))
+		}
+		specs = append(specs, spec)
+	}
+	if f.Kind.set() {
+		plan = append(plan, inCondition(FieldKind, f.Kind.values()))
+	}
+	if f.Title.set() {
+		plan = append(plan, inCondition(FieldTitle, f.Title.values()))
+	}
+	for _, bound := range []FilterCondition{
+		{Field: FieldCreatedAt, Op: OpGte, Time: f.CreatedAfter},
+		{Field: FieldCreatedAt, Op: OpLt, Time: f.CreatedBefore},
+		{Field: FieldUpdatedAt, Op: OpGte, Time: f.UpdatedAfter},
+		{Field: FieldUpdatedAt, Op: OpLt, Time: f.UpdatedBefore},
+	} {
+		if !bound.Time.IsZero() {
+			plan = append(plan, bound)
 		}
 	}
-
 	for key, pf := range f.Props {
-		if len(specs) == 0 {
-			return fmt.Errorf("%w: filter %q needs a kind; kinds: %s", ErrInvalid, key, strings.Join(cat.RecordKinds(), ", "))
+		if !validPropertyKey(key) {
+			return nil, fmt.Errorf("%w: filter %q is not a valid property key", ErrInvalid, key)
 		}
-		val := propFilterValue(pf)
+		list, values := len(pf.In) > 0, pf.In
+		if !list {
+			values = []any{pf.Eq}
+		}
+		for _, v := range values {
+			if v == nil {
+				return nil, fmt.Errorf("%w: filter %q value is required", ErrInvalid, key)
+			}
+			if !isFilterScalar(v) {
+				return nil, fmt.Errorf("%w: filter %q has unsupported type %T", ErrInvalid, key, v)
+			}
+		}
+		if closed && len(specs) == 0 {
+			return nil, fmt.Errorf("%w: filter %q needs a kind; kinds: %s", ErrInvalid, key, strings.Join(cat.RecordKinds(), ", "))
+		}
 		for _, spec := range specs {
 			fs, ok := spec.Field(key)
 			if !ok {
-				return fmt.Errorf("%w: unknown filter %q for %s; filterable: %s", ErrInvalid, key, spec.Kind, cmp.Or(strings.Join(spec.fieldNames(), ", "), "none"))
+				return nil, fmt.Errorf("%w: unknown filter %q for %s; filterable: %s", ErrInvalid, key, spec.Kind, cmp.Or(strings.Join(spec.fieldNames(), ", "), "none"))
 			}
-			if err := checkFilterField(key, val, fs); err != nil {
-				return err
+			if list && fs.Type == FieldTypeBoolean {
+				return nil, fmt.Errorf("%w: filter %q does not support list values for boolean fields", ErrInvalid, key)
 			}
-		}
-	}
-	return nil
-}
-
-func propFilterValue(pf PropFilter) any {
-	if len(pf.In) > 0 {
-		return pf.In
-	}
-	return pf.Eq
-}
-
-func (f Filter) kindValues() []string {
-	if len(f.Kind.In) > 0 {
-		return f.Kind.In
-	}
-	if f.Kind.Eq != "" {
-		return []string{f.Kind.Eq}
-	}
-	return nil
-}
-
-func checkFilterField(key string, val any, fs FieldSpec) error {
-	if items, ok := val.([]any); ok {
-		if fs.Type == FieldTypeBoolean {
-			return fmt.Errorf("%w: filter %q does not support list values for boolean fields", ErrInvalid, key)
-		}
-		for i, item := range items {
-			if err := checkFieldValue(item, fs.Type); err != nil {
-				return fmt.Errorf("%w: filter %q: %w (list[%d])", ErrInvalid, key, err, i)
+			for _, v := range values {
+				if err := checkFieldValue(v, fs.Type); err != nil {
+					return nil, fmt.Errorf("%w: filter %q: %w", ErrInvalid, key, err)
+				}
 			}
 		}
-		return nil
+		plan = append(plan, FilterCondition{Field: key, Property: true, Op: OpIn, Values: values})
 	}
-	if err := checkFieldValue(val, fs.Type); err != nil {
-		return fmt.Errorf("%w: filter %q: %w", ErrInvalid, key, err)
-	}
-	return nil
+	return plan, nil
 }
 
-func (f Filter) withKindAllowList(cat *KindCatalog) Filter {
-	if f.Kind.set() {
-		return f
+// inCondition is the condition that field is one of values.
+func inCondition(field string, values []string) FilterCondition {
+	c := FilterCondition{Field: field, Op: OpIn, Values: make([]any, len(values))}
+	for i, v := range values {
+		c.Values[i] = v
 	}
-	out := f
-	out.Kind = StringMatch{In: cat.Names()}
-	return out
-}
-
-func validateEqValue(key string, val any) error {
-	if val == nil {
-		return fmt.Errorf("%w: filter %q value is required", ErrInvalid, key)
-	}
-	if isFilterScalar(val) {
-		return nil
-	}
-	items, ok := val.([]any)
-	if !ok {
-		return fmt.Errorf("%w: filter %q has unsupported type %T", ErrInvalid, key, val)
-	}
-	if len(items) == 0 {
-		return fmt.Errorf("%w: filter %q list is empty", ErrInvalid, key)
-	}
-	for i, item := range items {
-		if !isFilterScalar(item) {
-			return fmt.Errorf("%w: filter %q list[%d] has unsupported type %T", ErrInvalid, key, i, item)
-		}
-	}
-	return nil
+	return c
 }
 
 func isFilterScalar(v any) bool {
@@ -273,18 +192,6 @@ func parseFilterTime(s string) (time.Time, error) {
 		}
 	}
 	return t.UTC(), nil
-}
-
-func matchFilterValue(got, want any) bool {
-	if items, ok := want.([]any); ok {
-		for _, item := range items {
-			if valuesEqual(got, item) {
-				return true
-			}
-		}
-		return false
-	}
-	return valuesEqual(got, want)
 }
 
 func valuesEqual(a, b any) bool {
@@ -357,15 +264,3 @@ func checkFieldValue(val any, t FieldType) error {
 	}
 	return nil
 }
-
-func (f Filter) clone() Filter {
-	out := f
-	out.Kind.In = slices.Clone(f.Kind.In)
-	out.Title.In = slices.Clone(f.Title.In)
-	if f.Props != nil {
-		out.Props = maps.Clone(f.Props)
-	}
-	return out
-}
-
-// fieldNames are spec's field names, sorted; "none" when it has none.

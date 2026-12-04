@@ -140,27 +140,13 @@ func (r *ContentRegistry) HasStructure(mediaType string) bool {
 
 // Lookup returns the codec bound to mediaType, if any.
 func (r *ContentRegistry) Lookup(mediaType string) (Codec, bool) {
-	return r.codec(mediaType)
+	c, ok := r.codecs[normalizeMediaType(mediaType)]
+	return c, ok
 }
 
 func normalizeMediaType(mediaType string) string {
 	mediaType, _, _ = strings.Cut(mediaType, ";")
 	return strings.ToLower(strings.TrimSpace(mediaType))
-}
-
-func (r *ContentRegistry) codec(mediaType string) (Codec, bool) {
-	c, ok := r.codecs[normalizeMediaType(mediaType)]
-	return c, ok
-}
-
-// Decode looks up a codec for mediaType and decodes data.
-func (r *ContentRegistry) Decode(ctx context.Context, path, mediaType string, data []byte) (Document, error) {
-	mediaType = normalizeMediaType(mediaType)
-	c, ok := r.codec(mediaType)
-	if !ok {
-		return nil, ErrNoCodec
-	}
-	return c.Decode(ctx, path, mediaType, data)
 }
 
 // DetectMediaType is a helper for providers filling FileInfo.MediaType.

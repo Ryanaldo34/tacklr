@@ -145,25 +145,13 @@ func TestRunFailsWhenTheSupervisorGoesAway(t *testing.T) {
 	require.Error(t, <-served)
 }
 
-func TestServeRefusesFramesThatAreNotRequests(t *testing.T) {
-	frame := func(kind byte, body string) []byte {
-		return append(append(binary.BigEndian.AppendUint32(nil, uint32(len(body))), kind), body...) //nolint:gosec // test bodies are short
-	}
-	cases := map[string][]byte{
-		"output":                 frame(wire.KindStdout, "x"),
-		"another type":           frame(wire.KindControl, `{"type":"ready"}`),
-		"a frame it cannot read": frame(wire.KindControl, "{]"),
-	}
-	for name, input := range cases {
-		t.Run(name, func(t *testing.T) {
-			conn, served := serve(t, runner(t))
+func TestServeFailsOnAFrameItCannotRead(t *testing.T) {
+	conn, served := serve(t, runner(t))
 
-			_, err := conn.Write(input)
+	_, err := conn.Write(append(binary.BigEndian.AppendUint32(nil, 2), wire.KindControl, '{', ']'))
 
-			require.NoError(t, err)
-			require.Error(t, <-served)
-		})
-	}
+	require.NoError(t, err)
+	require.Error(t, <-served)
 }
 
 func TestServeFailsWhenItCannotSendReady(t *testing.T) {

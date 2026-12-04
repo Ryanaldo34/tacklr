@@ -61,23 +61,20 @@ func (a *Harness) Checkpoint() ([]session.CheckpointEntry, error) {
 		return nil
 	}
 	rows = append(rows, a.window.rows()...)
-	todos, plan := a.session.Plan.snapshot()
-	for i, td := range todos {
+	c := a.session.get()
+	for i, td := range c.Todos {
 		_ = add(rowTodo, position(i), td) // strings only
 	}
-	if plan != "" {
-		rows = append(rows, session.CheckpointEntry{Kind: rowPlan, Value: []byte(plan)})
+	if c.Document != "" {
+		rows = append(rows, session.CheckpointEntry{Kind: rowPlan, Value: []byte(c.Document)})
 	}
-	for tool, d := range sortedMap(a.session.Permissions.snapshot()) {
+	for tool, d := range sortedMap(c.Permissions) {
 		_ = add(rowPermission, tool, d) // an int
 	}
-	for name, r := range sortedMap(a.session.Search.Rests()) {
+	for name, r := range sortedMap(c.Rests) {
 		_ = add(rowRest, name, r) // ids, scores and evidence
 	}
-	sm := a.session
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-	for k, v := range sortedMap(sm.userState) {
+	for k, v := range sortedMap(c.State) {
 		if err := add(rowState, k, v); err != nil {
 			return nil, err
 		}
@@ -103,13 +100,9 @@ func (a *Harness) RestoreCheckpoint(rows []session.CheckpointEntry) error {
 		return cmp.Or(cmp.Compare(x.Kind, y.Kind), cmp.Compare(x.Key, y.Key))
 	})
 	var (
-		version     int
-		window      []session.CheckpointEntry
-		todos       []Todo
-		plan        string
-		permissions = map[string]permissionDecision{}
-		rests       = map[string]brain.Rest{}
-		userState   = map[string]any{}
+		version int
+		window  []session.CheckpointEntry
+		c       = newCommitted()
 	)
 	for _, r := range rows {
 		var err error
@@ -121,21 +114,21 @@ func (a *Harness) RestoreCheckpoint(rows []session.CheckpointEntry) error {
 		case rowTodo:
 			var td Todo
 			err = json.Unmarshal(r.Value, &td)
-			todos = append(todos, td)
+			c.Todos = append(c.Todos, td)
 		case rowPlan:
-			plan = string(r.Value)
+			c.Document = string(r.Value)
 		case rowPermission:
 			var d permissionDecision
 			err = json.Unmarshal(r.Value, &d)
-			permissions[r.Key] = d
+			c.Permissions[r.Key] = d
 		case rowRest:
 			var rest brain.Rest
 			err = json.Unmarshal(r.Value, &rest)
-			rests[r.Key] = rest
+			c.Rests[r.Key] = rest
 		case rowState:
 			var v any
 			err = json.Unmarshal(r.Value, &v)
-			userState[r.Key] = v
+			c.State[r.Key] = v
 		default:
 			err = fmt.Errorf("unknown row kind %q", r.Kind)
 		}
@@ -149,13 +142,7 @@ func (a *Harness) RestoreCheckpoint(rows []session.CheckpointEntry) error {
 	if err := a.window.restore(window); err != nil {
 		return err
 	}
-	a.session.Plan.restore(todos, plan)
-	a.session.Permissions.restore(permissions)
-	a.session.Search.SetRests(rests)
-	sm := a.session
-	sm.mu.Lock()
-	sm.userState = userState
-	sm.mu.Unlock()
+	a.session.set(c)
 	a.committed = digestOf(rows)
 	return nil
 }

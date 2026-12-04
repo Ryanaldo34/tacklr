@@ -90,6 +90,9 @@ func (m Member) NotIndexed() Member {
 // Hosts omit user-cloud members they did not construct from this turn's bind.
 func Tree(members ...Member) OpenVFS {
 	return func(ctx context.Context, sessionID string, req Request) (*MountSession, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		ms, err := NewMountSession(sessionID)
 		if err != nil {
 			return nil, err
@@ -133,9 +136,7 @@ func Tree(members ...Member) OpenVFS {
 				Profile:    m.name,
 				NotIndexed: m.notIndexed,
 			}
-			if err := ms.mount(ctx, spec, p); err != nil {
-				return nil, err
-			}
+			ms.mount(spec, p)
 		}
 		return ms, nil
 	}

@@ -13,14 +13,12 @@ pool, err := pgxpool.NewWithConfig(ctx, cfg)
 
 ledger, err := ledgerpg.New(pool, ledgerpg.Options{}) // schema "tacklr"
 err = ledger.Setup(ctx)                                // creates what is missing; run on each deploy
-db, err := sessionpg.New(pool, sessionpg.Options{})
-err = db.Setup(ctx)
 sealer, err := session.NewAESGCM(key) // 32 bytes, or your own session.Sealer over a KMS
 
 sessions, err := engine.New(engine.Config{
 	Agent:   agent,
 	Ledger:  ledger,
-	Secrets: db.Secrets(sealer),
+	Secrets: &session.SealedSecrets{Store: ledger, Sealer: sealer},
 	Addr:    "runtime-1", // this process, as its sessions' owner
 })
 err = sessions.Recover(ctx) // take back the sessions this address owned
@@ -39,9 +37,9 @@ defer sessions.Shutdown(ctx)
 | Store | Holds |
 |---|---|
 | `ledger.Store` | Each session's log, and its checkpoint (its context window, plan, state, and permission answers) as rows the log's commits change. A commit writes only the rows that changed. `ledger/postgres` keeps it in Postgres, and `ledger/memory` in the process, for tests. |
-| `session.SecretStorage` | The credentials users send, sealed with the session id, so one session's row cannot be opened as another's. `session/postgres` keeps them in Postgres. |
+| `session.SealedStore` | The credentials users send, which `session.SealedSecrets` seals with the session id, so one session's row cannot be opened as another's. `ledger/postgres` keeps them in Postgres beside the ledger, and `session.NewMemorySecretStorage` in the process, for tests. |
 
-To use your own database, implement the interfaces, and run the shared contract tests in `ledger/ledgertest` and `session/storetest`.
+To use your own database, implement the interfaces, and run the shared contract tests in `ledger/ledgertest`.
 
 ## Credentials
 
@@ -52,9 +50,9 @@ Credentials belong to the work, not to the connection. A client sends them with 
 | `CreateSession.Mounts` | Recipes for the user's folders: provider, name, and folder ids. No secrets. |
 | `Prompt.Auth`, `Resume.Auth` | Access tokens, and folders to add or drop. |
 
-The engine puts tokens in `SecretStorage` before it logs the wake, so tokens are never in the log or the checkpoint. A session reads them when it builds its harness, and a child session without its own falls back to its root session's. `Close` deletes them.
+The engine puts tokens in `SealedSecrets` before it logs the wake, so tokens are never in the log or the checkpoint. A session reads them when it builds its harness, and a child session without its own falls back to its root session's. `Close` deletes them.
 
-`SecretStorage` holds only these session credentials, such as a user's Google Drive token. Your own service credentials stay in the sources and tools you build.
+`SealedSecrets` holds only these session credentials, such as a user's Google Drive token. Your own service credentials stay in the sources and tools you build.
 
 When a token expires during a turn, the step fails on its first attempt, and the client sends a new token with the next prompt. For MCP servers, inline `Env` and `Headers` are never stored; a `CredentialRef` is resolved by `AgentOptions.MCPCredentialResolver` when the server connects.
 

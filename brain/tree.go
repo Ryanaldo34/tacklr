@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"iter"
 	"slices"
-	"strings"
 
 	"github.com/google/uuid"
 )
@@ -89,29 +88,17 @@ func (e *Engine) preparePart(parent Object, p Object, i int) (Indexed, error) {
 	if p.ID != uuid.Nil {
 		return Indexed{}, fmt.Errorf("%w: part ids come from content; leave ID empty", ErrInvalid)
 	}
-	if p.DeletedAt != nil {
-		return Indexed{}, fmt.Errorf("%w: put refuses soft-deleted objects; use SoftDelete", ErrInvalid)
-	}
 	if !p.Namespace.Empty() && !p.Namespace.Equal(parent.Namespace) {
 		return Indexed{}, fmt.Errorf("%w: part namespace %s is not the parent's %s", ErrInvalid, p.Namespace, parent.Namespace)
 	}
-	now := e.cfg.Now()
 	p.ParentID = &parent.ID
 	p.Namespace = parent.Namespace.Clone()
 	p.Readers = slices.Clone(parent.Readers)
 	if p.Position == nil {
 		p.Position = new(i)
 	}
-	if p.Properties == nil {
-		p.Properties = map[string]any{}
-	}
-	if p.CreatedAt.IsZero() {
-		p.CreatedAt = now
-	}
-	p.UpdatedAt = now
-	p.Kind = strings.TrimSpace(p.Kind)
-	p.Embedding, p.EmbeddingModel = nil, ""
-	if err := p.Validate(e.catalog); err != nil {
+	p, err := e.prepare(p)
+	if err != nil {
 		return Indexed{}, err
 	}
 	return Indexed{Object: p, Text: e.indexText(p, &parent)}, nil

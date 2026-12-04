@@ -92,14 +92,10 @@ const (
 
 // KindOf is the kind of failure err is, or empty.
 func KindOf(err error) FailKind {
-	switch {
-	case errors.Is(err, ErrModelRefused):
-		return FailRefused
-	case errors.Is(err, ErrContextLength):
-		return FailContextLength
-	case errors.Is(err, ErrMaxTokens):
-		return FailMaxTokens
-	case errors.Is(err, context.Canceled):
+	if f, ok := errors.AsType[*failure](err); ok {
+		return f.kind
+	}
+	if errors.Is(err, context.Canceled) {
 		return FailCancelled
 	}
 	return ""
@@ -120,27 +116,39 @@ func FailureEvent(err error) Event {
 // sentinel after the failure crossed a step boundary or a wire as text.
 // With no kind it is an error with text.
 func (k FailKind) WithText(text string) error {
-	sentinel, ok := kindSentinels[k]
-	if !ok {
+	if k == "" {
 		return errors.New(text)
 	}
-	return kindError{text: text, kind: sentinel}
+	return &failure{kind: k, text: text}
 }
 
-// kindSentinels is the sentinel each failure kind names.
-var kindSentinels = map[FailKind]error{
-	FailRefused:       ErrModelRefused,
-	FailMaxTokens:     ErrMaxTokens,
-	FailContextLength: ErrContextLength,
-	FailCancelled:     context.Canceled,
-}
-
-// kindError is a failure's text that unwraps to its kind's sentinel.
-type kindError struct {
+// failure is a failure of a kind: the sentinels, and their text after a
+// wire. It is the one owner of each kind: errors.Is matches it by kind, a
+// request over the context window is also over the token limit, a cancel
+// is context.Canceled, and ErrorClass names the kind for telemetry.
+type failure struct {
+	kind FailKind
 	text string
-	kind error
 }
 
-func (e kindError) Error() string { return e.text }
+func (f *failure) Error() string { return f.text }
 
-func (e kindError) Unwrap() error { return e.kind }
+// Is matches a failure of the same kind.
+func (f *failure) Is(target error) bool {
+	t, ok := target.(*failure)
+	return ok && t.kind == f.kind
+}
+
+// Unwrap is the failure f also is.
+func (f *failure) Unwrap() error {
+	switch f.kind {
+	case FailContextLength:
+		return ErrMaxTokens
+	case FailCancelled:
+		return context.Canceled
+	}
+	return nil
+}
+
+// ErrorClass implements telemetry.ClassedError: the failure's kind.
+func (f *failure) ErrorClass() string { return string(f.kind) }

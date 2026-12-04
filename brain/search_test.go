@@ -31,8 +31,8 @@ func docWithParts(t *testing.T, eng *brain.Engine, scope brain.Scope, title stri
 
 // TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant: a search returns the
 // caller's records found by their own words, their parts' words, a filter on
-// the record, a kind, an id or an exact phrase; an empty query, a bad filter
-// or no scope is invalid.
+// the record, a kind, an id or an exact phrase; an empty query or a bad
+// filter is invalid.
 func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -61,8 +61,7 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	byID := search(brain.SearchRequest{Query: policy.ID.String()})
 	exact := search(brain.SearchRequest{Query: `"Refund policy"`})
 	_, emptyErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "  "})
-	_, filterErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "q", Filters: brain.Filter{Props: map[string]brain.PropFilter{"": {Eq: "x"}}}})
-	_, noScope := eng.Search(ctx, brain.Scope{}, brain.SearchRequest{Query: "q"})
+	_, filterErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "q", Filters: storetest.Filter(t, map[string]any{"due-date": "x"})})
 
 	if len(byPart) != 1 || byPart[0].ID != guide.ID || len(byPart[0].Evidence) == 0 || byPart[0].Content != "" {
 		t.Errorf("search by a part's words = %+v, want the guide alone, with evidence and without content", byPart)
@@ -79,8 +78,8 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	if !slices.Equal(idsOf(byID), []uuid.UUID{policy.ID}) || len(exact) == 0 || exact[0].ID != policy.ID {
 		t.Errorf("search by id = %v, exact = %v, want the policy", titlesOf(byID), titlesOf(exact))
 	}
-	if !errors.Is(emptyErr, brain.ErrInvalid) || !errors.Is(filterErr, brain.ErrInvalid) || !errors.Is(noScope, brain.ErrInvalid) {
-		t.Errorf("empty query %v, bad filter %v, no scope %v, want ErrInvalid", emptyErr, filterErr, noScope)
+	if !errors.Is(emptyErr, brain.ErrInvalid) || !errors.Is(filterErr, brain.ErrInvalid) {
+		t.Errorf("empty query %v, bad filter %v, want ErrInvalid", emptyErr, filterErr)
 	}
 }
 
@@ -171,9 +170,8 @@ func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 }
 
 // TestSearch_morePagesThroughTheRestEvenAfterACheckpoint: Next pages through
-// every result once, also from a rest restored from a checkpoint; a
-// restored rest whose filter is no longer valid is invalid, and a rest that
-// does not parse does not load.
+// every result once, also from a rest restored from a checkpoint, and a rest
+// that does not parse does not load.
 func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -185,30 +183,20 @@ func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	for i := range 5 {
 		save(t, eng, scope, brain.Object{Kind: "Note", Title: fmt.Sprintf("shared retrieval note %d", i)})
 	}
-	sc := brain.NewSearchContext()
-
 	first, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared retrieval", Limit: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc.SetRest("search", first.Rest)
-	checkpoint, err := json.Marshal(sc.Rests())
+	checkpoint, err := json.Marshal(first.Rest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rests map[string]brain.Rest
-	if err := json.Unmarshal(checkpoint, &rests); err != nil {
+	var restored brain.Rest
+	if err := json.Unmarshal(checkpoint, &restored); err != nil {
 		t.Fatal(err)
 	}
-	restored := brain.NewSearchContext()
-	restored.SetRests(rests)
-	second, secondErr := eng.Next(ctx, scope, restored.Rest("search"), 2)
+	second, secondErr := eng.Next(ctx, scope, restored, 2)
 	last, lastErr := eng.Next(ctx, scope, second.Rest, 10)
-	var stale map[string]brain.Rest
-	if err := json.Unmarshal([]byte(`{"search":{"refs":[{"id":"`+uuid.NewString()+`"}],"filter":{"CreatedAfter":"yesterday"}}}`), &stale); err != nil {
-		t.Fatal(err)
-	}
-	_, staleErr := eng.Next(ctx, scope, stale["search"], 1)
 	var corrupt map[string]brain.Rest
 	corruptErr := json.Unmarshal([]byte(`{"search":{"refs":"not a list"}}`), &corrupt)
 
@@ -221,9 +209,6 @@ func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	}
 	if !last.Rest.Empty() {
 		t.Errorf("the last page's rest = %+v, want none", last.Rest)
-	}
-	if !errors.Is(staleErr, brain.ErrInvalid) {
-		t.Errorf("more from a checkpoint whose filter no longer validates = %v, want ErrInvalid", staleErr)
 	}
 	if corruptErr == nil {
 		t.Error("a checkpoint whose rest does not parse loaded, want an error")

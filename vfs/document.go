@@ -197,8 +197,6 @@ func (d *IR) Lines(start, end int) ([]string, error) {
 	return out, nil
 }
 
-func (d *IR) bindPath(virtual string) { d.path = virtual }
-
 func lineAt(text string, starts []int, i int) string {
 	start := starts[i]
 	if i+1 < len(starts) {

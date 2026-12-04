@@ -1,71 +1,39 @@
 package vfs
 
 import (
-	"context"
+	"cmp"
+	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/google/sheets"
-	"github.com/ryanaldo34/tacklr/internal/rest"
 )
 
-// SheetsAPI is the Sheets subset used by the provider. NewGoogleSheets
-// talks to the service.
-type SheetsAPI interface {
-	Get(ctx context.Context, spreadsheetID string) (SheetsSnapshot, error)
-}
-
-// SheetsSnapshot is the checkout used to build TabularDocument.
-type SheetsSnapshot struct {
-	Sheets []Sheet
-	Named  []NamedRange
-}
-
-// googleSheets implements SheetsAPI with the Sheets v4 REST API.
-type googleSheets struct {
-	c rest.Client
-}
-
-// NewGoogleSheets returns a SheetsAPI that authenticates with holder
-// (required). base is the API root ("" for Google's); httpClient nil is
-// http.DefaultClient.
-func NewGoogleSheets(holder *TokenHolder, base string, httpClient *http.Client) SheetsAPI {
-	return googleSheets{c: apiClient(holder, base, "https://sheets.googleapis.com/", httpClient, replyErr)}
-}
-
-func (g googleSheets) Get(ctx context.Context, spreadsheetID string) (SheetsSnapshot, error) {
-	var meta sheets.Spreadsheet
-	q := url.Values{
-		"includeGridData": {"true"},
-		"fields":          {"sheets.properties,sheets.data,namedRanges"},
+// decodeSheetsJSON is the sheets and named ranges of a spreadsheets.get
+// reply with grid data.
+func decodeSheetsJSON(data []byte) ([]Sheet, []NamedRange, error) {
+	var book sheets.Spreadsheet
+	if err := json.Unmarshal(data, &book); err != nil {
+		return nil, nil, err
 	}
-	if err := g.c.Call(ctx, http.MethodGet, "v4/spreadsheets/"+url.PathEscape(spreadsheetID), q, nil, &meta); err != nil {
-		return SheetsSnapshot{}, err
-	}
-	var snap SheetsSnapshot
-	for i, sh := range meta.Sheets {
+	var out []Sheet
+	for i, sh := range book.Sheets {
 		if sh == nil || sh.Properties == nil {
 			continue
 		}
-		title := sh.Properties.Title
-		id := strconv.FormatInt(sh.Properties.SheetID, 10)
 		item := Sheet{
-			ID:    id,
-			Title: title,
-			Index: int(sh.Properties.Index),
-		}
-		if item.Index == 0 {
-			item.Index = i
+			ID:    strconv.FormatInt(sh.Properties.SheetID, 10),
+			Title: sh.Properties.Title,
+			Index: cmp.Or(int(sh.Properties.Index), i),
 		}
 		if err := fillSheetGrid(&item, sh.Data); err != nil {
-			return SheetsSnapshot{}, err
+			return nil, nil, err
 		}
-		snap.Sheets = append(snap.Sheets, item)
+		out = append(out, item)
 	}
-	for _, nr := range meta.NamedRanges {
+	var named []NamedRange
+	for _, nr := range book.NamedRanges {
 		if nr == nil {
 			continue
 		}
@@ -74,9 +42,9 @@ func (g googleSheets) Get(ctx context.Context, spreadsheetID string) (SheetsSnap
 			n.SheetID = strconv.FormatInt(nr.Range.SheetID, 10)
 			n.A1 = gridRangeA1(nr.Range)
 		}
-		snap.Named = append(snap.Named, n)
+		named = append(named, n)
 	}
-	return snap, nil
+	return out, named, nil
 }
 
 // fillSheetGrid lays the grid data blocks of one sheet into sh.Cells.

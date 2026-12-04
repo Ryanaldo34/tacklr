@@ -1,7 +1,6 @@
 package vfs
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -36,18 +35,6 @@ func NewLocalProvider(dir string) (Provider, error) {
 	return localProvider{root: root}, nil
 }
 
-// Validate implements Provider.
-func (p localProvider) Validate(context.Context) error {
-	info, err := os.Stat(p.root)
-	if err != nil {
-		return fmt.Errorf("vfs: local root %q: %w", p.root, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("vfs: local root is not a directory")
-	}
-	return nil
-}
-
 // in runs fn on an os.Root of the provider's directory with name relative
 // to it, and returns fn's error as the vfs error the agent can act on.
 func (p localProvider) in(name string, fn func(r *os.Root, rel string) error) error {
@@ -67,66 +54,45 @@ func (p localProvider) Stat(_ context.Context, name string) (fi FileInfo, err er
 		if err != nil {
 			return err
 		}
-		fi = localFileInfo(info, func() (io.ReaderAt, func() error, error) {
-			f, err := r.Open(rel)
-			if err != nil {
-				return nil, nil, err
-			}
-			return f, f.Close, nil
+		var opened *os.File
+		fi = localFileInfo(info, func() (io.ReaderAt, error) {
+			opened, err = r.Open(rel)
+			return opened, err
 		})
+		if opened != nil {
+			_ = opened.Close()
+		}
 		return nil
 	})
 	return fi, err
 }
 
-// OpenFile implements Provider. A directory is no file to open, as on
-// every other backend.
-func (p localProvider) OpenFile(_ context.Context, name string, flag int, perm fs.FileMode) (f File, err error) {
+// Open implements Provider. A directory is no file to open, as on every
+// other backend.
+func (p localProvider) Open(_ context.Context, name string) (f File, err error) {
 	err = p.in(name, func(r *os.Root, rel string) error {
-		osf, err := r.OpenFile(rel, flag, perm)
+		osf, err := r.Open(rel)
 		if err != nil {
 			return err
 		}
-		if fi, err := osf.Stat(); err == nil && fi.IsDir() {
-			_ = osf.Close()
-			return fmt.Errorf("%w: %s", ErrIsDir, name)
+		info, err := osf.Stat()
+		if err == nil && info.IsDir() {
+			err = fmt.Errorf("%w: %s", ErrIsDir, name)
 		}
-		f = &localFile{File: osf}
+		if err != nil {
+			return errors.Join(err, osf.Close())
+		}
+		f = localFile{File: osf, info: localFileInfo(info, func() (io.ReaderAt, error) { return osf, nil })}
 		return nil
 	})
 	return f, err
 }
 
-// PutFile writes a whole file in one call.
-func (p localProvider) PutFile(_ context.Context, name string, data []byte) error {
+// Put implements Provider.
+func (p localProvider) Put(_ context.Context, name string, data []byte) error {
 	return p.in(name, func(r *os.Root, rel string) error {
 		return r.WriteFile(rel, data, 0o644) //nolint:gosec // G306: agent workspace files are group/world-readable by design
 	})
-}
-
-// OpenDocument translates local file bytes into Document IR.
-func (p localProvider) OpenDocument(ctx context.Context, name string, reg *ContentRegistry) (doc Document, err error) {
-	err = p.in(name, func(r *os.Root, rel string) error {
-		info, err := r.Stat(rel)
-		switch {
-		case err != nil:
-			return err
-		case info.IsDir():
-			return fmt.Errorf("%w: %s", ErrIsDir, name)
-		case info.Size() > int64(MaxReadFileBytes):
-			return errFileExceeds(MaxReadFileBytes)
-		}
-		data, err := r.ReadFile(rel)
-		if err != nil {
-			return err
-		}
-		fi := localFileInfo(info, func() (io.ReaderAt, func() error, error) {
-			return bytes.NewReader(data), func() error { return nil }, nil
-		})
-		doc, err = decodeProviderDocument(ctx, name, fi, data, reg)
-		return err
-	})
-	return doc, err
 }
 
 // ReadDir implements Provider.
@@ -156,8 +122,8 @@ func (p localProvider) Remove(_ context.Context, name string) error {
 }
 
 // MkdirAll implements Provider.
-func (p localProvider) MkdirAll(_ context.Context, name string, perm fs.FileMode) error {
-	return p.in(name, func(r *os.Root, rel string) error { return r.MkdirAll(rel, perm) })
+func (p localProvider) MkdirAll(_ context.Context, name string) error {
+	return p.in(name, func(r *os.Root, rel string) error { return r.MkdirAll(rel, 0o755) })
 }
 
 // safeSegment rejects a session id or member name that would leave its
@@ -187,20 +153,6 @@ func canonicalizeDir(dir string) (string, error) {
 	return dir, nil
 }
 
-func fileInfoFromOS(info os.FileInfo) FileInfo {
-	fi := FileInfo{
-		Name:    info.Name(),
-		Size:    info.Size(),
-		Mode:    info.Mode(),
-		ModTime: info.ModTime(),
-		IsDir:   info.IsDir(),
-	}
-	if !fi.IsDir {
-		fi.Version = localVersion(info)
-	}
-	return fi
-}
-
 // localVersion is size, mtime in nanoseconds and inode (where the OS has
 // one), base 36. A write changes the size or mtime; a replace by rename
 // changes the inode.
@@ -213,24 +165,21 @@ func localVersion(info os.FileInfo) string {
 }
 
 // localFileInfo is info as a FileInfo. A file with no known extension is
-// peeked through open, so README (no suffix) can still be text.
-func localFileInfo(info os.FileInfo, open func() (io.ReaderAt, func() error, error)) FileInfo {
-	fi := fileInfoFromOS(info)
+// sniffed from its first bytes, which open gives, so README (no suffix) can
+// still be text.
+func localFileInfo(info os.FileInfo, open func() (io.ReaderAt, error)) FileInfo {
+	fi := FileInfo{Name: info.Name(), Size: info.Size(), Mode: info.Mode(), ModTime: info.ModTime(), IsDir: info.IsDir()}
 	if fi.IsDir {
 		return fi
 	}
+	fi.Version = localVersion(info)
 	fi.MediaType = DetectMediaType(info.Name(), nil)
 	if fi.MediaType != "application/octet-stream" {
 		return fi
 	}
-	f, done, err := open()
-	if err != nil {
-		return fi
-	}
-	defer func() { _ = done() }()
-	var buf [512]byte
-	n, _ := f.ReadAt(buf[:], 0)
-	if n > 0 {
+	if at, err := open(); err == nil {
+		var buf [512]byte
+		n, _ := at.ReadAt(buf[:], 0)
 		fi.MediaType = DetectMediaType(info.Name(), buf[:n])
 	}
 	return fi
@@ -264,17 +213,13 @@ func mapOSError(err error) error {
 	return err
 }
 
-type localFile struct{ *os.File }
-
-func (f *localFile) Stat() (FileInfo, error) {
-	info, err := f.File.Stat()
-	if err != nil {
-		return FileInfo{}, mapOSError(err)
-	}
-	return localFileInfo(info, func() (io.ReaderAt, func() error, error) {
-		return f.File, func() error { return nil }, nil
-	}), nil
+// localFile is an open host file and its info at open.
+type localFile struct {
+	*os.File
+	info FileInfo
 }
+
+func (f localFile) Stat() FileInfo { return f.info }
 
 // Local opens providers under a fixed jail. Params: "subpath" (optional),
 // "session_scoped=true" (optional: the session's own directory, as

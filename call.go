@@ -34,27 +34,21 @@ type CallContext struct {
 	// call is the call the run changes: its body (park, layers, writes),
 	// the jobs it starts and cancels, and the job it waits on.
 	call Call
-	// user is the call's own user-state values by key, as its tools set
-	// them; a deleted key maps to deleted.
-	user map[string]userValue
 }
 
-type userValue struct {
-	value   any
-	deleted bool
-}
-
-// newCallContext opens a run of c on turn. It reads and keeps what c's
-// earlier runs wrote (before a park).
+// newCallContext opens a run of c on turn, with what c's earlier runs
+// wrote (before a park).
 func newCallContext(out chan session.Event, turn *Harness, c Call, running []string, maxChildren int) *CallContext {
-	cc := &CallContext{out: out, turn: turn, session: turn.session, running: running, maxChildren: maxChildren, call: c, user: map[string]userValue{}}
-	for _, w := range c.Body.writes.State {
-		v := userValue{deleted: w.Deleted}
-		// The value is JSON a StateSet of this call encoded.
-		_ = json.Unmarshal(w.Value, &v.value)
-		cc.user[w.Key] = v
-	}
-	return cc
+	return &CallContext{out: out, turn: turn, session: turn.session, running: running, maxChildren: maxChildren, call: c}
+}
+
+// view is the session's committed state as the call sees it: its own
+// writes on top, as Commit will apply them.
+func (cc *CallContext) view() committed {
+	cc.mu.Lock()
+	w := cc.call.Body.writes
+	cc.mu.Unlock()
+	return cc.session.get().apply(w)
 }
 
 // CurrentToolCallID is this call's id. A runtime may run a call's step
@@ -86,8 +80,7 @@ func (cc *CallContext) Bindings() []mount.Binding {
 // Plan is the session's plan as the call sees it: the committed todos with
 // this call's own plan changes on top.
 func (cc *CallContext) Plan() []Todo {
-	todos, _ := cc.plan()
-	return slices.Clone(todos)
+	return cc.view().Todos
 }
 
 // EmitUpdate sends a non-blocking progress update for the call.
@@ -98,15 +91,11 @@ func (cc *CallContext) EmitUpdate(message string) {
 	}
 }
 
-// StateGet reads the call's own write of key first, then committed state.
+// StateGet reads key as the call sees it: its own write, else the
+// committed value, as JSON gives it back.
 func (cc *CallContext) StateGet(key string) (any, bool) {
-	cc.mu.Lock()
-	v, ok := cc.user[key]
-	cc.mu.Unlock()
-	if ok {
-		return v.value, !v.deleted
-	}
-	return cc.session.state(key)
+	v, ok := cc.view().State[key]
+	return v, ok
 }
 
 // StateSet records a write of key on the call; Commit applies it.
@@ -117,7 +106,6 @@ func (cc *CallContext) StateSet(key string, value any) error {
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.user[key] = userValue{value: value}
 	cc.call.Body.writes.State = append(cc.call.Body.writes.State, stateWrite{Key: key, Value: raw})
 	return nil
 }
@@ -126,7 +114,6 @@ func (cc *CallContext) StateSet(key string, value any) error {
 func (cc *CallContext) StateDelete(key string) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.user[key] = userValue{deleted: true}
 	cc.call.Body.writes.State = append(cc.call.Body.writes.State, stateWrite{Key: key, Deleted: true})
 }
 
@@ -196,18 +183,10 @@ func (cc *CallContext) recordLayer(l onCallLayer) {
 	cc.call.Body.layers = append(cc.call.Body.layers, l)
 }
 
-// decision is the permission answer for the tool qualified-named name: the
-// call's own answer, else the committed one.
+// decision is the permission answer for the tool qualified-named name, as
+// the call sees it.
 func (cc *CallContext) decision(name string) permissionDecision {
-	cc.mu.Lock()
-	for i := len(cc.call.Body.writes.Permissions) - 1; i >= 0; i-- {
-		if w := cc.call.Body.writes.Permissions[i]; w.Tool == name {
-			cc.mu.Unlock()
-			return w.Decision
-		}
-	}
-	cc.mu.Unlock()
-	return cc.session.Permissions.Decision(name)
+	return cc.session.decision(cc.view(), name)
 }
 
 // rememberAnswer keeps the always-answer a resolved permission prompt
@@ -227,18 +206,10 @@ func (cc *CallContext) rememberAnswer(perm *ToolPermissionInterrupt) {
 	cc.call.Body.writes.Permissions = append(cc.call.Body.writes.Permissions, permissionWrite{Tool: perm.ToolName, Decision: d})
 }
 
-// rest is the ranked remainder of the last call of tool: the call's own,
-// else the committed one.
+// rest is the ranked remainder of the last call of tool, as the call
+// sees it.
 func (cc *CallContext) rest(tool string) brain.Rest {
-	cc.mu.Lock()
-	for i := len(cc.call.Body.writes.Rests) - 1; i >= 0; i-- {
-		if w := cc.call.Body.writes.Rests[i]; w.Key == tool {
-			cc.mu.Unlock()
-			return w.Rest
-		}
-	}
-	cc.mu.Unlock()
-	return cc.session.Search.Rest(tool)
+	return cc.view().Rests[tool]
 }
 
 func (cc *CallContext) setRest(tool string, rest brain.Rest) {
@@ -247,25 +218,11 @@ func (cc *CallContext) setRest(tool string, rest brain.Rest) {
 	cc.call.Body.writes.Rests = append(cc.call.Body.writes.Rests, restWrite{Key: tool, Rest: rest})
 }
 
-// plan is the plan the call sees: the committed plan with the call's own
-// plan changes on top.
-func (cc *CallContext) plan() ([]Todo, string) {
-	todos, doc := cc.session.Plan.snapshot()
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	for _, op := range cc.call.Body.writes.Plan {
-		if next, nextDoc, _, err := op.change()(todos, doc); err == nil {
-			todos, doc = next, nextDoc
-		}
-	}
-	return todos, doc
-}
-
 // changePlan applies a plan tool's change to the plan the call sees and
 // keeps it for Commit, which replays it on the committed plan.
 func (cc *CallContext) changePlan(op planOp) (ToolOutcome, error) {
-	todos, doc := cc.plan()
-	_, _, out, err := op.change()(todos, doc)
+	v := cc.view()
+	_, _, out, err := op.change()(v.Todos, v.Document)
 	if err != nil {
 		return ToolOutcome{}, err
 	}

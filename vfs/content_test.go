@@ -44,12 +44,8 @@ func TestContentRegistry_builtinsOwnTextTypes(t *testing.T) {
 			t.Fatalf("Identity or Projected(%q) = true, want neither", mt)
 		}
 	}
-	if c, ok := r.Lookup("text/plain"); !ok || c == nil {
-		t.Fatal("no codec for text/plain")
-	}
-	doc, err := r.Decode(t.Context(), "/x.go", "text/x-go; charset=utf-8", []byte("package x\n"))
-	if err != nil || doc.MediaType() != "text/x-go" {
-		t.Fatalf("decoded %+v err=%v, want text/x-go", doc, err)
+	if c, ok := r.Lookup("text/x-go; charset=utf-8"); !ok || c != (vfs.TextCodec{}) {
+		t.Fatal("no text codec for text/x-go with a charset")
 	}
 	for _, mt := range []string{"", "application/octet-stream"} {
 		doc, err := (vfs.TextCodec{}).Decode(t.Context(), "/x", mt, []byte("hi"))
@@ -62,8 +58,9 @@ func TestContentRegistry_builtinsOwnTextTypes(t *testing.T) {
 	}
 }
 
-// A host codec with no codec value, no types or a blank type is refused. A type with no codec and a decode with a canceled
-// context fail.
+// A host codec with no codec value, no types or a blank type is refused. A
+// type has no codec until one registers it, and a decode with a canceled
+// context fails.
 func TestNewContentRegistry_refusesBadCodecsAndUnknownTypes(t *testing.T) {
 	t.Parallel()
 	for name, codec := range map[string]vfs.Codec{
@@ -79,8 +76,8 @@ func TestNewContentRegistry_refusesBadCodecsAndUnknownTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Decode(t.Context(), "/x.bin", "application/x-unknown", []byte(`{}`)); !errors.Is(err, vfs.ErrNoCodec) {
-		t.Fatalf("unregistered decode = %v, want ErrNoCodec", err)
+	if _, ok := r.Lookup("application/x-unknown"); ok {
+		t.Fatal("an unregistered type has a codec")
 	}
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -89,21 +86,18 @@ func TestNewContentRegistry_refusesBadCodecsAndUnknownTypes(t *testing.T) {
 	}
 }
 
-// A BlockCodec reports its types. It fails without a normalizer and when
-// the normalizer cannot decode the bytes.
-func TestBlockCodec_failsWithoutAUsableNormalizer(t *testing.T) {
+// A BlockCodec reports its types, and fails when its normalizer cannot
+// decode the bytes.
+func TestBlockCodec_failsWhenItsNormalizerCannotDecode(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	empty := vfs.BlockCodec{Types: []string{adapters.DOCXMediaType}}
 	docx := vfs.BlockCodec{Types: []string{adapters.DOCXMediaType}, Normalizer: adapters.DOCX{}}
 
-	_, emptyDecodeErr := empty.Decode(ctx, "/x", adapters.DOCXMediaType, nil)
-	_, badZipErr := docx.Decode(ctx, "/x", adapters.DOCXMediaType, []byte("not a zip"))
+	_, badZipErr := docx.Decode(t.Context(), "/x", adapters.DOCXMediaType, []byte("not a zip"))
 
 	if got := docx.MediaTypes(); len(got) != 1 || got[0] != adapters.DOCXMediaType {
 		t.Fatalf("MediaTypes = %v", got)
 	}
-	if emptyDecodeErr == nil || badZipErr == nil {
-		t.Fatalf("errors: decode without normalizer=%v, bad zip=%v", emptyDecodeErr, badZipErr)
+	if badZipErr == nil {
+		t.Fatal("a bad zip decoded")
 	}
 }

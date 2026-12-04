@@ -16,12 +16,12 @@ import (
 	"github.com/ryanaldo34/tacklr/brain"
 )
 
-// brainTools closes over the engine and the session's SearchContext (the
-// host namespace ceiling, the principals, and each tool's ranked rest for
-// more).
+// brainTools closes over the engine and the host's scope (the namespace
+// ceiling and the principals). Each tool's ranked rest for more is the
+// call's committed state.
 type brainTools struct {
 	engine    *brain.Engine
-	sc        *brain.SearchContext
+	host      brain.Scope
 	sessionID string
 }
 
@@ -35,7 +35,7 @@ func (b brainTools) scope(call []brain.Attr) (brain.Scope, error) {
 			return brain.Scope{}, fmt.Errorf("%w: namespace attr %q is reserved", brain.ErrInvalid, brain.SessionTailName)
 		}
 	}
-	scope := b.sc.Scope()
+	scope := brain.Scope{Namespace: b.host.Namespace.Clone(), Principals: b.host.Principals}
 	ns, err := scope.Namespace.Bind(call)
 	if err != nil {
 		return brain.Scope{}, err
@@ -467,9 +467,9 @@ func formatBrainJSON(v any) (string, error) {
 
 // newBrainTools builds the knowledge tools: search, open and related; save
 // when writeKinds is not empty; link when the engine has a graph. Caller
-// must pass a non-nil engine and SearchContext.
-func newBrainTools(engine *brain.Engine, sc *brain.SearchContext, sessionID string, writeKinds []string, relations []brain.RelationSpec) []*Tool {
-	b := brainTools{engine: engine, sc: sc, sessionID: sessionID}
+// must pass a non-nil engine.
+func newBrainTools(engine *brain.Engine, host brain.Scope, sessionID string, writeKinds []string, relations []brain.RelationSpec) []*Tool {
+	b := brainTools{engine: engine, host: host, sessionID: sessionID}
 	tools := []*Tool{b.newSearchTool(), b.newOpenTool(), b.newRelatedTool()}
 	var kinds []string
 	for _, k := range writeKinds {

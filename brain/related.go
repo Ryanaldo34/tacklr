@@ -50,23 +50,23 @@ func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (
 	if err != nil {
 		return Page{}, err
 	}
-	if err := req.Filters.ValidateAgainst(e.catalog); err != nil {
+	plan, err := req.Filters.Plan(e.catalog)
+	if err != nil {
 		return Page{}, err
 	}
-	plan, _ := req.Filters.Compile() // ValidateAgainst checked it
 	tree, err := e.store.GetTree(ctx, scope, req.ID, 0)
 	if err != nil {
 		return Page{}, err
 	}
 	limit := e.normalizeLimit(req.Limit)
-	rest := Rest{filter: req.Filters}
+	rest := Rest{filter: plan}
 	var counts *Counts
 	if children {
 		rest.refs = e.containment(tree, plan)
 		counts = containmentCounts(rest.refs)
 	}
 	if e.graph != nil && (len(req.Relations) == 0 || len(walk.Relations) > 0) {
-		first, err := e.graph.Neighborhood(ctx, e.walkQuery(scope, walk, req.Filters, limit, req.Count))
+		first, err := e.graph.Neighborhood(ctx, e.walkQuery(scope, walk, plan, limit, req.Count))
 		switch {
 		case err == nil:
 			rest.refs = append(rest.refs, neighborRefs(first.Neighbors)...)
@@ -194,7 +194,7 @@ func (e *Engine) walk(scope Scope, w *walkRest) Walk {
 }
 
 // walkQuery is the page of w under scope after w.After.
-func (e *Engine) walkQuery(scope Scope, w *walkRest, filters Filter, limit int, count bool) NeighborhoodQuery {
+func (e *Engine) walkQuery(scope Scope, w *walkRest, filters FilterPlan, limit int, count bool) NeighborhoodQuery {
 	return NeighborhoodQuery{Walk: e.walk(scope, w), Filters: filters, After: w.After, Limit: limit, Count: count}
 }
 

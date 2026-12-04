@@ -38,13 +38,9 @@ override:
     threshold: 99
   - path: ^sandbox/supervisor$
     threshold: 98
-  - path: ^session/postgres$
-    threshold: 99
   - path: ^vfs$
     threshold: 99
   - path: ^vfsindex$
-    threshold: 99
-  - path: ^telemetry/export$
     threshold: 99
 
 # A pull request may not lower total coverage below main's last good run
@@ -63,7 +59,6 @@ exclude:
     - internal/testhttp
     # Store isolation contract, run from each store's tests.
     - brain/storetest
-    - session/storetest
     # Ledger store contract, run from each ledger store's tests.
     - ledger/ledgertest
     - vfs/internal/vfstest

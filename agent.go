@@ -34,7 +34,9 @@ type Harness struct {
 	mcpCredentialResolver session.MCPCredentialResolver
 	instructions          string
 	session               *sessionManager
-	specialists           map[string]*Specialist
+	// scope is the host's search namespace and principals.
+	scope       brain.Scope
+	specialists map[string]*Specialist
 	// jobs are the Runtime job workers tools may Schedule.
 	jobs            []string
 	skills          skills.Provider
@@ -224,9 +226,9 @@ func (a *Harness) applyEffect(ctx context.Context, effect ToolResultEffect) erro
 	if effect == EffectHandoff {
 		return a.handoff(ctx)
 	}
-	plan := a.session.Plan.Get()
-	err := a.window.InstallPlan(a.session.Plan.Document())
-	telemetry.PlanInstalled(ctx, len(plan), openTodos(plan), err)
+	c := a.session.get()
+	err := a.window.InstallPlan(c.Document)
+	telemetry.PlanInstalled(ctx, len(c.Todos), openTodos(c.Todos), err)
 	return err
 }
 
@@ -257,8 +259,7 @@ func (a *Harness) archive(ctx context.Context, window []*message.Message) (bool,
 			SearchText: messageSearchText(m),
 		})
 	}
-	host, _ := a.session.Search.Namespace()
-	if _, err := a.brain.SaveSessionMessages(ctx, host, a.sessionId, hex.EncodeToString(hash.Sum(nil)), msgs); err != nil {
+	if _, err := a.brain.SaveSessionMessages(ctx, a.scope.Namespace, a.sessionId, hex.EncodeToString(hash.Sum(nil)), msgs); err != nil {
 		return false, fmt.Errorf("save session messages: %w", err)
 	}
 	return true, nil
@@ -379,7 +380,7 @@ func (a *Harness) emitToolResult(out chan<- session.Event, tc message.ToolCall, 
 
 // emitPlanUpdate streams plan_update when a plan tool changed the todos.
 func (a *Harness) emitPlanUpdate(out chan<- session.Event) {
-	todos, ok := a.session.Plan.ConsumeTodosUpdated()
+	todos, ok := a.session.takeTodosUpdated()
 	if !ok {
 		return
 	}
@@ -455,7 +456,7 @@ func (a *Harness) keepSpecialistResult(ctx context.Context, output string) {
 	if a.brain == nil || output == "" {
 		return
 	}
-	scope := a.session.Search.Scope()
+	scope := brain.Scope{Namespace: a.scope.Namespace.Clone(), Principals: a.scope.Principals}
 	if sid := a.sessionId; sid != "" && !strings.Contains(sid, ".") {
 		scope.Namespace = append(scope.Namespace, brain.Attr{Name: brain.SessionTailName, Value: sid})
 	}

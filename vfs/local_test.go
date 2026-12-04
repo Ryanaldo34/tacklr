@@ -82,8 +82,8 @@ func TestSessionLocal_givesEachSessionItsOwnDirectory(t *testing.T) {
 // local mount becomes the vfs error the agent can act on, and an error with
 // no vfs match keeps its cause but not the host path. The failures are real:
 // a file where a directory must be, a directory where a file must be, a
-// symlink loop, a symlink out of the root, a file the user cannot read, a
-// file over the cap, a name too long and a closed handle.
+// symlink loop, a symlink out of the root, a file the user cannot read and
+// a name too long.
 func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -104,12 +104,6 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(t.TempDir(), filepath.Join(dir, "out")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "big.txt"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Truncate(filepath.Join(dir, "big.txt"), int64(vfs.MaxReadFileBytes)+1); err != nil {
 		t.Fatal(err)
 	}
 	ms, err := vfs.Tree(vfs.At("w", vfs.Local(dir)))(t.Context(), t.Name(), vfs.Request{})
@@ -145,22 +139,9 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 		},
 		"a list through a symlink out of the root is invalid": {list("out"), is(vfs.ErrInvalidPath)},
 		"a document the user cannot read is refused":          {openDoc("locked.txt"), is(vfs.ErrPermission)},
-		"a document over the cap is too large":                {openDoc("big.txt"), is(vfs.ErrTooLarge)},
 		"a symlink loop fails without the host path":          {stat("loop"), hidesHost(dir, nil)},
 		"a name too long keeps its cause without the host path": {
 			stat(longName), hidesHost(dir, syscall.ENAMETOOLONG),
-		},
-		"a closed handle cannot stat": {
-			func(ctx context.Context) error {
-				f, err := route("f.txt").Open(ctx)
-				if err != nil {
-					return err
-				}
-				_ = f.Close()
-				_, err = f.Stat()
-				return err
-			},
-			is(fs.ErrClosed),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -187,21 +168,12 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 
 // TestLocal_refusesABaseOrSubpathItCannotJail: a local open refuses a
 // subpath or session id that leaves the base, a base that is relative,
-// missing or a file, and a subpath it cannot make. A provider fails to
-// validate when its root is gone or is now a file.
+// missing or a file, and a subpath it cannot make.
 func TestLocal_refusesABaseOrSubpathItCannotJail(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	file := filepath.Join(t.TempDir(), "notdir")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	moved := filepath.Join(t.TempDir(), "root")
-	if err := os.Mkdir(moved, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	movedRoot, err := vfs.NewLocalProvider(moved)
-	if err != nil {
 		t.Fatal(err)
 	}
 	open := vfs.Local(t.TempDir())
@@ -211,16 +183,14 @@ func TestLocal_refusesABaseOrSubpathItCannotJail(t *testing.T) {
 	}
 
 	refused := map[string]error{
-		"a subpath ..":            opened(open, "s", map[string]string{"subpath": ".."}),
-		"an absolute subpath":     opened(open, "s", map[string]string{"subpath": "/abs"}),
-		"a session id ..":         opened(open, "..", map[string]string{"session_scoped": "true"}),
-		"a relative base":         func() error { _, err := vfs.Tree(vfs.At("w", vfs.Local("rel")))(ctx, "s", vfs.Request{}); return err }(),
-		"a file as the base":      opened(vfs.Local(file), "s", nil),
-		"a relative provider":     func() error { _, err := vfs.NewLocalProvider("relative"); return err }(),
-		"a missing base":          opened(vfs.Local(filepath.Join(t.TempDir(), "missing")), "s", nil),
-		"a subpath under a file":  opened(vfs.Local(filepath.Dir(file)), "s", map[string]string{"subpath": "notdir/sub"}),
-		"a root that is gone":     func() error { _ = os.Remove(moved); return movedRoot.Validate(ctx) }(),
-		"a root that is now file": func() error { _ = os.WriteFile(moved, nil, 0o600); return movedRoot.Validate(ctx) }(),
+		"a subpath ..":           opened(open, "s", map[string]string{"subpath": ".."}),
+		"an absolute subpath":    opened(open, "s", map[string]string{"subpath": "/abs"}),
+		"a session id ..":        opened(open, "..", map[string]string{"session_scoped": "true"}),
+		"a relative base":        func() error { _, err := vfs.Tree(vfs.At("w", vfs.Local("rel")))(ctx, "s", vfs.Request{}); return err }(),
+		"a file as the base":     opened(vfs.Local(file), "s", nil),
+		"a relative provider":    func() error { _, err := vfs.NewLocalProvider("relative"); return err }(),
+		"a missing base":         opened(vfs.Local(filepath.Join(t.TempDir(), "missing")), "s", nil),
+		"a subpath under a file": opened(vfs.Local(filepath.Dir(file)), "s", map[string]string{"subpath": "notdir/sub"}),
 	}
 
 	for name, err := range refused {

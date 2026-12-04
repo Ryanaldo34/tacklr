@@ -1,10 +1,12 @@
 package vfsindex_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,7 +17,9 @@ import (
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 	"github.com/ryanaldo34/tacklr/vfsindex"
 )
 
@@ -152,85 +156,123 @@ func TestMountIndexer_aReindexThatAnotherIndexerCommitsFirstIsRetried(t *testing
 	}
 }
 
-func TestMountIndexer_chunkSizesOutOfOrderFailTheIndex(t *testing.T) {
+// TestMountIndexer_aCollaboratorErrorFailsTheIndexAndKeepsThePreviousOne:
+// an index fails with the error of the mount, the brain, the chunker or the
+// host's funcs it called, and an index that fails keeps the chunks of the
+// version before while the file is there.
+func TestMountIndexer_aCollaboratorErrorFailsTheIndexAndKeepsThePreviousOne(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t)
-	h.write(t, "a.txt", "text\n")
-	h.idx.Chunking = vfsindex.ChunkSizes{Min: 64, Avg: 32}
-
-	_, err := h.idx.IndexPath(t.Context(), "/workspace/work/a.txt")
-
-	if err == nil || !strings.Contains(err.Error(), "Min < Avg <= Max") {
-		t.Fatalf("index with Min > Avg = %v", err)
+	small := "# Small\n\nshort body\n"
+	big := "# Big\n\n" + strings.Repeat("section body words\n", 20)
+	failOn := func(op brain.AuditOp) brain.EngineOption {
+		return brain.WithAudit(func(_ context.Context, ev brain.AuditEvent) error {
+			if ev.Op == op {
+				return errors.New("audit sink down")
+			}
+			return nil
+		})
 	}
-}
-
-func TestMountIndexer_aFileThatCannotBeReadOrChunkedFailsTheIndexAndKeepsThePreviousOne(t *testing.T) {
-	t.Parallel()
-	const vpath = "/workspace/work/a.txt"
+	chmod := func(t *testing.T, h harness, name string) {
+		t.Helper()
+		if err := os.Chmod(filepath.Join(h.dir, name), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(h.dir, name), 0o755) })
+	}
+	unknownKind := func(t *testing.T, _ context.CancelFunc, h harness) {
+		if err := h.eng.ApplyKinds(t.Context(), vfsindex.MountIndexKinds()...); err != nil {
+			t.Fatal(err)
+		}
+		h.idx.ChunkKind, h.idx.Chunking = "Unregistered", tinyChunks
+	}
 	for name, tc := range map[string]struct {
-		arrange func(*testing.T, context.CancelFunc, harness)
-		want    string
+		file, body string
+		opts       []brain.EngineOption
+		arrange    func(*testing.T, context.CancelFunc, harness)
+		op         func(*testing.T, context.Context, harness, string) error
+		want       string
 	}{
-		"the file cannot be opened": {func(t *testing.T, _ context.CancelFunc, h harness) {
-			if err := os.Chmod(filepath.Join(h.dir, "a.txt"), 0); err != nil {
+		"a file that cannot be opened":        {file: "a.txt", arrange: func(t *testing.T, _ context.CancelFunc, h harness) { chmod(t, h, "a.txt") }, want: vfs.ErrPermission.Error()},
+		"a Markdown file that cannot be read": {file: "guide.md", body: big, arrange: func(t *testing.T, _ context.CancelFunc, h harness) { chmod(t, h, "guide.md") }, want: vfs.ErrPermission.Error()},
+		"a directory that cannot be listed":   {file: "d/a.txt", arrange: func(t *testing.T, _ context.CancelFunc, h harness) { chmod(t, h, "d") }, want: vfs.ErrPermission.Error()},
+		"a body the server cuts in the middle": {file: "a.txt", op: func(t *testing.T, ctx context.Context, h harness, _ string) error {
+			body := strings.Repeat("a line of text to index\n", 1<<15)
+			fx := testdrive.Tree()
+			fx.Add("root-b", vfs.DriveMeta{ID: "log", Name: "log.txt", MimeType: "text/plain", Size: int64(len(body))}, []byte(body))
+			fx.Fail(testdrive.Fault{Call: "files.media", ID: "log", Cut: true})
+			ms, err := vfs.Tree(vfs.At("notes", testdrive.Open(t, fx, nil)))(ctx, t.Name(), vfs.Request{Bindings: []mount.Binding{{
+				Provider: "notes", Params: map[string]string{mount.ParamFolderID: "root-b"}, Auth: mount.Credential{Token: "t"},
+			}}})
+			if err != nil {
 				t.Fatal(err)
 			}
-		}, vfs.ErrPermission.Error()},
+			h.idx.VFS = ms
+			_, err = h.idx.IndexPath(ctx, "/workspace/notes/log.txt")
+			return err
+		}, want: "unexpected EOF"},
+		"chunk sizes out of order": {file: "a.txt", arrange: func(_ *testing.T, _ context.CancelFunc, h harness) {
+			h.idx.Chunking = vfsindex.ChunkSizes{Min: 64, Avg: 32}
+		}, want: "Min < Avg <= Max"},
+		"a readers func that fails": {file: "a.txt", arrange: func(_ *testing.T, _ context.CancelFunc, h harness) {
+			h.idx.Readers = func(context.Context, string, vfs.FileInfo) ([]string, error) {
+				return nil, errors.New("sharing refused")
+			}
+		}, want: "readers for /workspace/work/a.txt: sharing refused"},
 		// The parent embeds first, so the read finds the context ended.
-		"the caller cancels before the read": {func(_ *testing.T, cancel context.CancelFunc, h harness) { h.emb.hook = cancel }, "context canceled"},
-		"the caller cancels while chunks embed": {func(_ *testing.T, cancel context.CancelFunc, h harness) {
+		"the caller cancels before the read": {file: "a.txt", arrange: func(_ *testing.T, cancel context.CancelFunc, h harness) { h.emb.hook = cancel }, want: "context canceled"},
+		"the caller cancels while chunks embed": {file: "a.txt", arrange: func(_ *testing.T, cancel context.CancelFunc, h harness) {
 			h.emb.trigger, h.emb.hook = "records", cancel
-		}, "context canceled"},
-		"the chunk kind is unknown": {func(t *testing.T, _ context.CancelFunc, h harness) {
-			if err := h.eng.ApplyKinds(t.Context(), vfsindex.MountIndexKinds()...); err != nil {
+		}, want: "context canceled"},
+		"the caller cancels before a big section is read": {file: "guide.md", body: big, arrange: func(_ *testing.T, cancel context.CancelFunc, h harness) {
+			h.idx.Chunking, h.emb.hook = tinyChunks, cancel
+		}, want: "context canceled"},
+		"an unknown chunk kind":                    {file: "a.txt", arrange: unknownKind, want: "Unregistered"},
+		"a small section of an unknown chunk kind": {file: "guide.md", body: small, arrange: unknownKind, want: "Unregistered"},
+		"a big section of an unknown chunk kind":   {file: "guide.md", body: big, arrange: unknownKind, want: "Unregistered"},
+		"a version check the brain refuses":        {file: "a.txt", opts: []brain.EngineOption{failOn(brain.AuditRead)}, want: "audit sink down"},
+		"a removal the brain refuses": {file: "a.txt", opts: []brain.EngineOption{failOn(brain.AuditDelete)}, op: func(t *testing.T, ctx context.Context, h harness, vpath string) error {
+			if err := h.ms.Route(ctx, vpath).Remove(ctx); err != nil {
 				t.Fatal(err)
 			}
-			h.idx.ChunkKind = "Unregistered"
-		}, "Unregistered"},
+			_, err := h.idx.IndexPath(ctx, vpath)
+			return err
+		}, want: "audit sink down"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			h := newHarness(t)
-			h.write(t, "a.txt", numberedLines(100))
+			h := newHarness(t, tc.opts...)
+			vpath := "/workspace/work/" + tc.file
+			if err := h.ms.Route(ctx, path.Dir(vpath)).MkdirAll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			h.write(t, tc.file, numberedLines(100))
 			if _, err := h.idx.IndexPath(ctx, vpath); err != nil {
 				t.Fatal(err)
 			}
-			h.write(t, "a.txt", numberedLines(3000))
-			tc.arrange(t, cancel, h)
+			before := h.stored(vpath)
+			h.write(t, tc.file, cmp.Or(tc.body, numberedLines(3000)))
+			if tc.arrange != nil {
+				tc.arrange(t, cancel, h)
+			}
+			op := tc.op
+			if op == nil {
+				op = func(_ *testing.T, ctx context.Context, h harness, vpath string) error {
+					_, err := h.idx.IndexPath(ctx, vpath)
+					return err
+				}
+			}
 
-			_, err := h.idx.IndexPath(ctx, vpath)
+			err := op(t, ctx, h, vpath)
 
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("index = %v, want %q", err, tc.want)
 			}
-			if h.stored(vpath) != strings.TrimSuffix(numberedLines(100), "\n") {
-				t.Errorf("the previous chunks were replaced")
+			if _, statErr := os.Stat(filepath.Join(h.dir, tc.file)); statErr == nil && h.stored(vpath) != before {
+				t.Errorf("the previous chunks of a file that is still there were replaced")
 			}
 		})
-	}
-}
-
-func TestMountIndexer_anAuditFailureOnTheVersionCheckFailsTheIndex(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	h := newHarness(t, brain.WithAudit(func(_ context.Context, ev brain.AuditEvent) error {
-		if ev.Op == brain.AuditRead {
-			return errors.New("audit sink down")
-		}
-		return nil
-	}))
-	h.write(t, "a.txt", "text\n")
-	if _, err := h.idx.IndexPath(ctx, "/workspace/work/a.txt"); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err := h.idx.IndexPath(ctx, "/workspace/work/a.txt")
-
-	if err == nil || !strings.Contains(err.Error(), "audit sink down") {
-		t.Fatalf("re-index with a failing audit sink = %v", err)
 	}
 }
 

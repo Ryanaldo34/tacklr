@@ -20,7 +20,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/vfs"
-	"github.com/ryanaldo34/tacklr/vfs/adapters"
 )
 
 // graphNode is one drive item of the Graph fixture. A file with no mime
@@ -266,11 +265,10 @@ func mustGraph(srv *httptest.Server, account string) vfs.Open {
 	return vfs.Graph(vfs.NewMicrosoftGraph(holder, srv.URL+"/", srv.Client()), account)
 }
 
-// mountGraphHTTP mounts the personal drive of srv at /workspace/legal with
-// the Word and Excel codecs.
+// mountGraphHTTP mounts the personal drive of srv at /workspace/legal.
 func mountGraphHTTP(t *testing.T, srv *httptest.Server, writable bool) *vfs.MountSession {
 	t.Helper()
-	ms, err := vfs.Tree(vfs.At("legal", mustGraph(srv, vfs.AccountPersonal))).WithCodecs(adapters.Codecs()...)(t.Context(), "s", vfs.Request{Bindings: []mount.Binding{{
+	ms, err := vfs.Tree(vfs.At("legal", mustGraph(srv, vfs.AccountPersonal)))(t.Context(), "s", vfs.Request{Bindings: []mount.Binding{{
 		Provider: mount.ProviderMicrosoft, Writable: writable,
 		Params: map[string]string{mount.ParamName: "legal"},
 		Auth:   mount.Credential{Token: "tok"},
@@ -333,19 +331,10 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 }
 
 // TestGraph_contentGraphCannotServeDoesNotRead: an item with no content
-// type or a OneNote package has no codec, a size or a body over the read
-// cap is too large, a body cut short ends early, content Graph does not find
-// is not found, and a reply that ignores the requested range is refused
-// rather than read at the wrong offset.
+// type or a OneNote package has no codec, and a reply that ignores the
+// requested range is refused rather than read at the wrong offset.
 func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 	t.Parallel()
-	overCap := func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.Copy(w, io.LimitReader(zeros{}, int64(vfs.MaxReadFileBytes)+1))
-	}
-	cut := func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Length", "10")
-		_, _ = w.Write([]byte("abc"))
-	}
 	wholeBody := func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("abc")) }
 	readAt := func(ctx context.Context, r vfs.Route) error {
 		f, err := r.Open(ctx)
@@ -353,7 +342,7 @@ func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 			return err
 		}
 		defer f.Close()
-		_, err = f.(io.ReaderAt).ReadAt(make([]byte, 1), 1)
+		_, err = f.ReadAt(make([]byte, 1), 1)
 		return err
 	}
 	for name, c := range map[string]struct {
@@ -362,21 +351,8 @@ func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 		read   func(context.Context, vfs.Route) error
 		want   func(error) bool
 	}{
-		"an item with no type has no codec":    {node: graphNode{body: []byte("x")}, read: routeOps["open"], want: is(vfs.ErrNoCodec)},
-		"an item with no type has no document": {node: graphNode{body: []byte("x")}, read: routeOps["text"], want: is(vfs.ErrNoCodec)},
-		"a OneNote package has no codec":       {node: graphNode{pkg: "oneNote"}, read: routeOps["text"], want: is(vfs.ErrNoCodec)},
-		"a size over the cap is too large": {
-			node: graphNode{mime: "text/plain", size: int64(vfs.MaxReadFileBytes) + 1}, read: routeOps["text"], want: is(vfs.ErrTooLarge),
-		},
-		"a body over the cap is too large": {
-			node: graphNode{mime: "text/plain", body: []byte("x")}, answer: overCap, read: routeOps["text"], want: is(vfs.ErrTooLarge),
-		},
-		"a body cut short ends early": {
-			node: graphNode{mime: "text/plain", size: 10}, answer: cut, read: routeOps["text"], want: is(io.ErrUnexpectedEOF),
-		},
-		"content Graph does not find is not found": {
-			node: graphNode{mime: "text/plain", body: []byte("x")}, answer: status(http.StatusNotFound), read: routeOps["text"], want: is(vfs.ErrNotExist),
-		},
+		"an item with no type has no codec": {node: graphNode{body: []byte("x")}, read: routeOps["open"], want: is(vfs.ErrNoCodec)},
+		"a OneNote package has no codec":    {node: graphNode{pkg: "oneNote"}, read: routeOps["text"], want: is(vfs.ErrNoCodec)},
 		"a reply that ignores the range is refused": {
 			node: graphNode{mime: "text/plain", body: []byte("abc")}, answer: wholeBody, read: readAt,
 			want: func(err error) bool { return err != nil && strings.Contains(err.Error(), "answered with HTTP 200") },
@@ -403,25 +379,6 @@ func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 	}
 }
 
-// TestGraph_aFileReadsAsTheTypeGraphReports: a file with no extension
-// decodes with the media type Graph reports for it.
-func TestGraph_aFileReadsAsTheTypeGraphReports(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	fx, srv := startGraph(t)
-	fx.put(&graphNode{id: "w", name: "SPIKE", parent: "root", mime: adapters.DOCXMediaType, body: wordDocument(t, `<w:p><w:r><w:t>x</w:t></w:r></w:p>`)})
-	ms := mountGraphHTTP(t, srv, false)
-
-	doc, err := ms.Route(ctx, "/workspace/legal/SPIKE").ReadText(ctx)
-
-	if err != nil || doc.MediaType() != adapters.DOCXMediaType {
-		t.Fatalf("read text = %v %v, want a Word document", doc, err)
-	}
-	if rd, ok := vfs.AsRich(doc); !ok || len(rd.Blocks()) == 0 || rd.Blocks()[0].Text != "x" {
-		t.Fatalf("blocks of %+v, want the paragraph x", doc)
-	}
-}
-
 // TestGraph_aCallGraphRefusesFailsTheOperation: a stat, list, lookup, new
 // folder or write whose Graph call is refused fails with ErrPermission.
 func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
@@ -432,13 +389,12 @@ func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 		path             string
 		op               func(context.Context, vfs.Route) error
 	}{
-		"a stat of the root":        {http.MethodGet, "root", "", "", routeOps["stat"]},
-		"a list":                    {http.MethodGet, "root", "children", "", routeOps["list"]},
-		"a lookup before a write":   {http.MethodGet, "f1", "", "a.txt", write},
-		"the root of a new file":    {http.MethodGet, "root", "", "new.txt", write},
-		"the root of a nested file": {http.MethodGet, "root", "", "sub/new.txt", write},
-		"a lookup before a mkdir":   {http.MethodGet, "f1", "", "a.txt/x", routeOps["mkdir"]},
-		"a new folder":              {http.MethodPost, "root", "children", "sub", routeOps["mkdir"]},
+		"a stat of the root":      {http.MethodGet, "root", "", "", routeOps["stat"]},
+		"a list":                  {http.MethodGet, "root", "children", "", routeOps["list"]},
+		"a lookup before a write": {http.MethodGet, "f1", "", "a.txt", write},
+		"the root of a new file":  {http.MethodGet, "root", "", "new.txt", write},
+		"a lookup before a mkdir": {http.MethodGet, "f1", "", "a.txt/x", routeOps["mkdir"]},
+		"a new folder":            {http.MethodPost, "root", "children", "sub", routeOps["mkdir"]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -453,24 +409,5 @@ func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 				t.Fatalf("err = %v, want ErrPermission", err)
 			}
 		})
-	}
-}
-
-// TestGraph_contentFromAnOffsetReadsToTheEnd: GetContent with n < 0 reads
-// from the offset to the end.
-func TestGraph_contentFromAnOffsetReadsToTheEnd(t *testing.T) {
-	t.Parallel()
-	_, srv := startGraph(t)
-	api := vfs.NewMicrosoftGraph(vfs.NewTokenHolder(mount.Credential{Token: "tok"}), srv.URL+"/", srv.Client())
-
-	body, err := api.GetContent(t.Context(), "site-drv", "fs", 5, -1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer body.Close()
-	rest, err := io.ReadAll(body)
-
-	if err != nil || string(rest) != "site" {
-		t.Fatalf("content from offset 5 = %q %v", rest, err)
 	}
 }

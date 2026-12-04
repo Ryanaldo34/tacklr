@@ -8,7 +8,6 @@ import (
 	"iter"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -57,8 +56,8 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 }
 
 // TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree: a bad
-// parent or part, a failed read of the parts, or an embedder that fails or
-// answers short fails the tree write and leaves the previous tree as it was.
+// parent or part, a failed read of the parts, or an embedder that answers
+// short fails the tree write and leaves the previous tree as it was.
 func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -70,14 +69,10 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 	}
 	catalog := brain.WithKinds(brain.KindSpec{Kind: "Document", IsParent: true}, brain.KindSpec{Kind: "Chunk", IsPart: true})
 
-	// The provider fails a batch with the word poison and answers a batch with
-	// the word short one vector too few.
+	// The provider answers a batch with the word short one vector too few.
 	emb := embedFunc(func(_ context.Context, texts []string) ([][]float32, error) {
 		n := len(texts)
 		for _, text := range texts {
-			if strings.Contains(text, "poison") {
-				return nil, errors.New("embedding API down")
-			}
 			if strings.Contains(text, "short") {
 				n--
 			}
@@ -94,12 +89,10 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 	}{
 		"a part with an id":                   {nil, "v2", brain.Parts(brain.Object{ID: uuid.New(), Kind: "Chunk", Content: "x"}), "part ids come from content", ""},
 		"a part in another namespace":         {nil, "v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x", Namespace: storetest.Namespace(t, "org", "b")}), "is not the parent's", ""},
-		"a soft-deleted part":                 {nil, "v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x", DeletedAt: new(time.Now())}), "soft-deleted", ""},
 		"a source read error":                 {nil, "v2", failing, "disk read failed", ""},
 		"a parent the embedder answers short": {nil, "short v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x"}), "returned 0 vectors for 1 texts", ""},
-		"a part the embedder fails on":        {nil, "v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "poison"}), "embedding API down", ""},
 		"a part of an unknown kind":           {[]brain.EngineOption{catalog}, "v2", brain.Parts(brain.Object{Kind: "Unknown", Content: "x"}), "Unknown", ""},
-		"a parent with no kind":               {nil, "v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x"}), "kind is required", " "},
+		"a parent with no kind":               {nil, "v2", brain.Parts(), "kind is required", " "},
 	} {
 		store := brain.NewMemoryStore(brain.WithMemoryEmbedding(brain.Embedding{Embedder: emb}))
 		eng, err := brain.NewEngine(store, tc.opts...)

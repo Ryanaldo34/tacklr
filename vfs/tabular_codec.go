@@ -1,11 +1,10 @@
 package vfs
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
-	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -28,18 +27,6 @@ type TabularCodec struct {
 func (c TabularCodec) MediaTypes() []string { return c.Types }
 
 func (c TabularCodec) Decode(ctx context.Context, virtualPath, mediaType string, data []byte) (Document, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if c.Normalizer == nil {
-		return nil, fmt.Errorf("vfs: sheet normalizer required")
-	}
-	if len(data) > MaxReadFileBytes {
-		return nil, errFileExceeds(MaxReadFileBytes)
-	}
-	if mediaType == "" && len(c.Types) > 0 {
-		mediaType = c.Types[0]
-	}
 	sheets, named, err := c.Normalizer.DecodeSheets(ctx, virtualPath, mediaType, data)
 	if err != nil {
 		return nil, err
@@ -47,22 +34,8 @@ func (c TabularCodec) Decode(ctx context.Context, virtualPath, mediaType string,
 	return adoptTabularDocument(virtualPath, mediaType, sheets, named)
 }
 
-// SheetsHTML decodes Google Sheets HTML ZIP export (Drive RO).
-type SheetsHTML struct{}
-
-func (SheetsHTML) DecodeSheets(_ context.Context, _, _ string, data []byte) ([]Sheet, []NamedRange, error) {
-	sheets, err := decodeSheetsHTML(data)
-	if err != nil {
-		return nil, nil, err
-	}
-	return sheets, nil, nil
-}
-
-func sheetsTabularCodec() TabularCodec {
-	return TabularCodec{Types: []string{mimeGoogleSpreadsheet}, Normalizer: SheetsHTML{}}
-}
-
-// SheetsCodec is the default-registry codec for Google Sheets HTML export.
+// SheetsCodec decodes a Google Sheet: the JSON of the Sheets API
+// (spreadsheets.get with grid data), or its HTML export, zipped or not.
 type SheetsCodec struct{}
 
 func (SheetsCodec) MediaTypes() []string {
@@ -70,82 +43,49 @@ func (SheetsCodec) MediaTypes() []string {
 }
 
 func (SheetsCodec) Decode(ctx context.Context, virtualPath, mediaType string, data []byte) (Document, error) {
-	return sheetsTabularCodec().Decode(ctx, virtualPath, mediaType, data)
-}
-
-func decodeSheetsHTML(data []byte) ([]Sheet, error) {
-	if looksLikeZip(data) {
-		files, err := unzipHTMLFiles(data)
-		if err != nil {
-			return nil, err
-		}
-		var out []Sheet
-		for _, f := range files {
-			if !utf8.Valid(f.body) {
-				return nil, ErrInvalidUTF8
-			}
-			part, err := parseSheetsHTML(f.body, f.title)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, part...)
-		}
-		return out, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if !utf8.Valid(data) {
-		return nil, ErrInvalidUTF8
+	var sheets []Sheet
+	var named []NamedRange
+	var err error
+	if looksLikeJSON(data) {
+		sheets, named, err = decodeSheetsJSON(data)
+	} else {
+		sheets, err = decodeSheetsHTML(data)
 	}
-	return parseSheetsHTML(data, "")
-}
-
-type htmlFile struct {
-	title string
-	body  []byte
-}
-
-func unzipHTMLFiles(data []byte) ([]htmlFile, error) {
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, err
 	}
-	var all, skipIndex []htmlFile
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		base := path.Base(f.Name)
-		lower := strings.ToLower(base)
-		if !strings.HasSuffix(lower, ".html") && !strings.HasSuffix(lower, ".htm") {
-			continue
-		}
-		// The zip reader fails a part that is longer than its header size, so
-		// the header check bounds the read.
-		if f.UncompressedSize64 > uint64(MaxReadFileBytes) {
-			return nil, errFileExceeds(MaxReadFileBytes)
-		}
-		rc, err := f.Open()
+	return adoptTabularDocument(virtualPath, mediaType, sheets, named)
+}
+
+// decodeSheetsHTML is the sheets of an HTML export: each HTML file of a
+// zip but its index, or the one page.
+func decodeSheetsHTML(data []byte) ([]Sheet, error) {
+	files := []htmlFile{{body: data}}
+	if looksLikeZip(data) {
+		all, err := unzipHTML(data)
 		if err != nil {
 			return nil, err
 		}
-		body, err := readCapped(rc, MaxReadFileBytes, zipSizeHint(f.UncompressedSize64, MaxReadFileBytes))
-		_ = rc.Close()
+		files = slices.DeleteFunc(slices.Clone(all), func(f htmlFile) bool { return strings.EqualFold(path.Base(f.name), "index.html") })
+		if len(files) == 0 {
+			files = all
+		}
+	}
+	var out []Sheet
+	for _, f := range files {
+		if !utf8.Valid(f.body) {
+			return nil, ErrInvalidUTF8
+		}
+		part, err := parseSheetsHTML(f.body, f.title)
 		if err != nil {
 			return nil, err
 		}
-		title := strings.TrimSuffix(base, path.Ext(base))
-		hf := htmlFile{title: title, body: body}
-		all = append(all, hf)
-		if !strings.EqualFold(base, "index.html") {
-			skipIndex = append(skipIndex, hf)
-		}
+		out = append(out, part...)
 	}
-	if len(skipIndex) > 0 {
-		return skipIndex, nil
-	}
-	if len(all) == 0 {
-		return nil, ErrNotSupported
-	}
-	return all, nil
+	return out, nil
 }
 
 func parseSheetsHTML(raw []byte, fallback string) ([]Sheet, error) {

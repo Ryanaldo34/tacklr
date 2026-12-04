@@ -82,15 +82,13 @@ const (
 	ToolTypeExtension = "extension"
 )
 
-// Error class buckets for error.type (closed enum).
+// The error.type values telemetry gives on its own: an error of another
+// class names it (ClassedError).
 const (
-	ErrorClassOK          = "ok"
-	ErrorClassProvider4xx = "provider_4xx"
-	ErrorClassProvider5xx = "provider_5xx"
-	ErrorClassMaxTokens   = "max_tokens"
-	ErrorClassCancelled   = "cancelled"
-	ErrorClassTimeout     = "timeout"
-	ErrorClassOther       = "other"
+	ErrorClassOK        = "ok"
+	ErrorClassCancelled = "cancelled"
+	ErrorClassTimeout   = "timeout"
+	ErrorClassOther     = "other"
 )
 
 // Handoff outcome values.

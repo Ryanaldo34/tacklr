@@ -29,6 +29,12 @@ func (a *Harness) Commit(ctx context.Context, in CommitIn, out chan session.Even
 	if err := a.commit(ctx, in, out); err != nil {
 		return nil, err
 	}
+	return a.changes()
+}
+
+// changes are the checkpoint rows that changed since the last time they
+// were taken, or since RestoreCheckpoint.
+func (a *Harness) changes() ([]session.CheckpointChange, error) {
 	rows, err := a.Checkpoint()
 	if err != nil {
 		return nil, err
@@ -52,9 +58,6 @@ func (a *Harness) commit(ctx context.Context, in CommitIn, out chan session.Even
 		if err := a.commitRound(ctx, []*message.Message{user}, EffectNone, 0); err != nil {
 			return err
 		}
-	}
-	if in.Collapse {
-		return a.window.Refit(ctx)
 	}
 	return nil
 }
@@ -83,10 +86,28 @@ func (a *Harness) commitReplyRound(ctx context.Context, r *Round, out chan sessi
 	return a.commitRound(ctx, msgs, effect, r.Reply.InputTokens)
 }
 
-// Infer is the Infer step: one model request on the committed window. It
-// changes no session state: the reply commits as a round once its calls
-// have their results.
-func (a *Harness) Infer(ctx context.Context, out chan session.Event) (Reply, error) {
+// Infer is the Infer step: one model request on the committed window. The
+// reply commits as a round once its calls have their results. A request
+// the provider refuses as over the context window collapses the window
+// (window.Refit) and is made once more: the checkpoint rows the collapse
+// changed are returned, whether the second request succeeds or not, for
+// the runtime to store with the step.
+func (a *Harness) Infer(ctx context.Context, out chan session.Event) (Reply, []session.CheckpointChange, error) {
+	reply, err := a.infer(ctx, out)
+	if !errors.Is(err, session.ErrContextLength) {
+		return reply, nil, err
+	}
+	if err := a.window.Refit(ctx); err != nil {
+		return Reply{}, nil, err
+	}
+	changes, err := a.changes()
+	if err == nil {
+		reply, err = a.infer(ctx, out)
+	}
+	return reply, changes, err
+}
+
+func (a *Harness) infer(ctx context.Context, out chan session.Event) (Reply, error) {
 	afterTools := a.window.afterTools()
 	turnCtx := ctx
 	if afterTools {

@@ -44,7 +44,7 @@ The engine runs a session as three kinds of step:
 
 The **harness** (`tacklr.Harness`) does the work of each step. You do not create it: the engine builds it from your `AgentOptions` and keeps one for each session while it runs.
 
-The engine decides which step comes next, from the session's phase (idle, running, parked on a question, or closed) and the wake it takes. It logs each step's result in the session's log, so a session that runs again replays the steps it has and runs only the rest. What a session owes once it ends (its end to its parent, the cleanup of its close) is retried until it is logged.
+The engine decides which step comes next, from the session's phase (idle, running, parked on a question, or closed) and the wake it takes. It logs each step's result in the session's log, so a session that runs again replays the steps it has and runs only the rest. Ending, telling the parent how the session ended, and cleaning up after a close are steps too. A step that cannot log its result, or cannot reach another session or store, stops the run, which goes on from the log after a backoff.
 
 ## Context window
 

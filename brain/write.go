@@ -198,26 +198,14 @@ func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 // preparePut fills defaults, validates obj against scope and the catalog,
 // and shapes its index text. A part's parent must be visible under scope.
 func (e *Engine) preparePut(ctx context.Context, scope Scope, obj Object) (Indexed, error) {
-	if obj.DeletedAt != nil {
-		return Indexed{}, fmt.Errorf("%w: put refuses soft-deleted objects; use SoftDelete", ErrInvalid)
-	}
-	now := e.cfg.Now()
 	if obj.ID == uuid.Nil {
 		obj.ID = uuid.New()
 	}
 	if obj.Namespace.Empty() {
 		obj.Namespace = scope.Namespace.Clone()
 	}
-	if obj.Properties == nil {
-		obj.Properties = map[string]any{}
-	}
-	if obj.CreatedAt.IsZero() {
-		obj.CreatedAt = now
-	}
-	obj.UpdatedAt = now
-	obj.Kind = strings.TrimSpace(obj.Kind)
-	obj.Embedding, obj.EmbeddingModel = nil, ""
-	if err := obj.Validate(e.catalog); err != nil {
+	obj, err := e.prepare(obj)
+	if err != nil {
 		return Indexed{}, err
 	}
 	if !scope.Namespace.Covers(obj.Namespace) {
@@ -235,6 +223,25 @@ func (e *Engine) preparePut(ctx context.Context, scope Scope, obj Object) (Index
 		parent = &p
 	}
 	return Indexed{Object: obj, Text: e.indexText(obj, parent)}, nil
+}
+
+// prepare stamps obj's times, clears what the store sets, and validates it
+// against the catalog. It refuses a soft-deleted object.
+func (e *Engine) prepare(obj Object) (Object, error) {
+	if obj.DeletedAt != nil {
+		return Object{}, fmt.Errorf("%w: put refuses soft-deleted objects; use SoftDelete", ErrInvalid)
+	}
+	now := e.cfg.Now()
+	if obj.Properties == nil {
+		obj.Properties = map[string]any{}
+	}
+	if obj.CreatedAt.IsZero() {
+		obj.CreatedAt = now
+	}
+	obj.UpdatedAt = now
+	obj.Kind = strings.TrimSpace(obj.Kind)
+	obj.Embedding, obj.EmbeddingModel = nil, ""
+	return obj, obj.Validate(e.catalog)
 }
 
 // IndexText joins non-empty title, summary, and content for corpus part embeds.
@@ -370,9 +377,6 @@ func (obj Object) Validate(cat *KindCatalog) error {
 	if err := obj.Namespace.Validate(); err != nil {
 		return err
 	}
-	if obj.ParentID != nil && *obj.ParentID == uuid.Nil {
-		return fmt.Errorf("brain: parent_id must not be the nil UUID")
-	}
 	if cat == nil || cat.Empty() {
 		return nil
 	}
@@ -434,15 +438,4 @@ func isReservedStoreProp(name string) bool {
 	default:
 		return false
 	}
-}
-
-// ValidateIdentity checks id, kind, and namespace before a store Put.
-func (obj Object) ValidateIdentity() error {
-	if obj.ID == uuid.Nil {
-		return fmt.Errorf("%w: object id is required", ErrInvalid)
-	}
-	if strings.TrimSpace(obj.Kind) == "" {
-		return fmt.Errorf("%w: object kind is required", ErrInvalid)
-	}
-	return obj.Namespace.Validate()
 }

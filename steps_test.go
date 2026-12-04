@@ -41,7 +41,7 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 	prompt(t, h, "go")
 	s := newStream(t)
 
-	got, err := h.Infer(t.Context(), s.out)
+	got, _, err := h.Infer(t.Context(), s.out)
 
 	var roles []message.Role
 	for _, m := range got.Messages {
@@ -75,7 +75,7 @@ func TestInfer_theRequestAfterARoundCarriesItsResults(t *testing.T) {
 	h := newHarness(t, "after-round", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
 	prompt(t, h, "go")
 	out := newStream(t).out
-	first, err := h.Infer(t.Context(), out)
+	first, _, err := h.Infer(t.Context(), out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestInfer_theRequestAfterARoundCarriesItsResults(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	last, err := h.Infer(t.Context(), out)
+	last, _, err := h.Infer(t.Context(), out)
 
 	answered := testkit.LastMessage(provider.sent()[1].msgs)
 	if err != nil || last.Result != "all done" || answered.Role != message.RoleTool || answered.Content != "found" {
@@ -110,7 +110,7 @@ func TestInfer_aRequestAfterToolsTheModelCannotSendFailsWithErrModelAfterTools(t
 		t.Fatal(err)
 	}
 
-	_, err := keyless.Infer(t.Context(), newStream(t).out)
+	_, _, err := keyless.Infer(t.Context(), newStream(t).out)
 
 	if !errors.Is(err, tacklr.ErrModelAfterTools) || !errors.Is(err, tacklr.ErrApiKeyNotSet) {
 		t.Fatalf("infer = %v, want ErrModelAfterTools for the missing key", err)
@@ -135,7 +135,7 @@ func TestInfer_eachRequestPairsEveryCallWithItsResult(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := h.Infer(t.Context(), out)
+	_, _, err := h.Infer(t.Context(), out)
 
 	open := map[string]bool{}
 	for _, m := range provider.sent()[0].msgs {

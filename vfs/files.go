@@ -41,22 +41,22 @@ func (f Files) Stat(ctx context.Context, p string) (FileInfo, error) {
 	return st, err
 }
 
-// stat is Stat, and the text of the file when it has one.
+// stat is Stat, and the text of the file when its codec gives one.
 func (f Files) stat(ctx context.Context, p string) (FileInfo, []byte, error) {
 	st, err := f.ms.Route(ctx, p).Stat(ctx)
-	if err != nil || st.IsDir || (st.Size == 0 && !f.ms.Codecs().Identity(st.MediaType)) {
+	if _, ok := f.ms.Codecs().Lookup(st.MediaType); err != nil || st.IsDir || !ok {
 		return st, nil, err
 	}
 	text, err := f.ms.Route(ctx, p).ReadText(ctx)
 	switch {
-	case err == nil:
-		body := []byte(text.Text())
-		st.Size = int64(len(body))
-		return st, body, nil
-	case !errors.Is(err, ErrNoCodec) && !errors.Is(err, ErrNotTextual) && !errors.Is(err, ErrNotSupported):
+	case errors.Is(err, ErrNotTextual):
+		return st, nil, nil
+	case err != nil:
 		return FileInfo{}, nil, err
 	}
-	return st, nil, nil
+	body := []byte(text.Text())
+	st.Size = int64(len(body))
+	return st, body, nil
 }
 
 // ReadDir lists the directory at p.
@@ -81,12 +81,21 @@ func (f Files) Remove(ctx context.Context, p string) error {
 }
 
 // Rename moves the file at from to to: a copy, then a remove, so it also
-// moves a file from one mount to another.
+// moves a file from one mount to another. A document moves nowhere, and
+// nothing moves to a document's name.
 func (f Files) Rename(ctx context.Context, from, to string) error {
 	if err := errors.Join(f.belowRoot(from), f.belowRoot(to)); err != nil {
 		return ErrPermission
 	}
-	data, err := f.ms.Route(ctx, from).ReadFile(ctx)
+	src, err := f.ms.Route(ctx, from).Open(ctx)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if f.ms.Codecs().Projected(src.Stat().MediaType) || f.ms.Codecs().Projected(DetectMediaType(path.Base(to), nil)) {
+		return ErrReadOnly
+	}
+	data, err := readAll(src, src.Stat().Size)
 	if err != nil {
 		return err
 	}
@@ -124,11 +133,7 @@ func (f Files) Open(ctx context.Context, p string, mode OpenMode) (*OpenFile, er
 	if err != nil {
 		return nil, err
 	}
-	at, ok := bin.(io.ReaderAt)
-	if !ok {
-		return nil, errors.Join(ErrNotSupported, bin.Close())
-	}
-	return &OpenFile{ms: f.ms, path: p, bin: bin, at: at, size: st.Size}, nil
+	return &OpenFile{ms: f.ms, path: p, bin: bin}, nil
 }
 
 // belowRoot refuses p when it is the root or an entry of the root: the
@@ -149,8 +154,6 @@ type OpenFile struct {
 	path   string
 	body   []byte
 	bin    File
-	at     io.ReaderAt
-	size   int64
 	dirty  bool
 	append bool
 }
@@ -159,8 +162,8 @@ type OpenFile struct {
 func (o *OpenFile) ReadAt(p []byte, off int64) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.at != nil {
-		return o.at.ReadAt(p, off)
+	if o.bin != nil {
+		return o.bin.ReadAt(p, off)
 	}
 	if off >= int64(len(o.body)) {
 		return 0, io.EOF
@@ -177,7 +180,7 @@ func (o *OpenFile) ReadAt(p []byte, off int64) (int, error) {
 func (o *OpenFile) WriteAt(p []byte, off int64) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.at != nil {
+	if o.bin != nil {
 		return 0, ErrReadOnly
 	}
 	if o.append {
@@ -200,7 +203,7 @@ func (o *OpenFile) Truncate(size int64) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	switch {
-	case o.at != nil:
+	case o.bin != nil:
 		return ErrReadOnly
 	case size < 0 || size > MaxReadFileBytes:
 		return ErrTooLarge
@@ -217,8 +220,8 @@ func (o *OpenFile) Truncate(size int64) error {
 func (o *OpenFile) Size() int64 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.at != nil {
-		return o.size
+	if o.bin != nil {
+		return o.bin.Stat().Size
 	}
 	return int64(len(o.body))
 }

@@ -9,8 +9,8 @@ import (
 	"github.com/ryanaldo34/tacklr/brain"
 )
 
-// FuzzDecodeFilter: a filter from the tool boundary is either rejected as
-// ErrInvalid or usable by every store (it compiles to SQL).
+// FuzzDecodeFilter: a filter from the tool boundary either plans or is
+// rejected as ErrInvalid.
 func FuzzDecodeFilter(f *testing.F) {
 	for _, seed := range []string{
 		`{}`,
@@ -34,14 +34,11 @@ func FuzzDecodeFilter(f *testing.F) {
 		}
 
 		filter, err := brain.DecodeFilter(m)
-		if err != nil {
-			if !errors.Is(err, brain.ErrInvalid) {
-				t.Fatalf("DecodeFilter(%s) = %v, want ErrInvalid", raw, err)
-			}
-			return
+		if err == nil {
+			_, err = filter.Plan(nil)
 		}
-		if _, err := filter.Compile(); err != nil {
-			t.Fatalf("DecodeFilter accepted %s, but Compile = %v", raw, err)
+		if err != nil && !errors.Is(err, brain.ErrInvalid) {
+			t.Fatalf("filter %s = %v, want ErrInvalid", raw, err)
 		}
 	})
 }

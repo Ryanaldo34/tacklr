@@ -46,9 +46,6 @@ type Exit = wire.Exit
 // ErrExited is the error of a request to a worker that has ended.
 var ErrExited = errors.New("sandbox: the worker has ended")
 
-// errEmptyScript is the error of Run with an empty script.
-var errEmptyScript = errors.New("sandbox: the script is empty")
-
 // errClosed ends the request body when the client closes a worker.
 var errClosed = errors.New("sandbox: the client closed the worker")
 
@@ -86,11 +83,11 @@ func (e *RefusedError) Error() string {
 
 // Client starts workers on one supervisor.
 type Client struct {
-	// Refresh, if set, gets a new credential for one of a worker's
-	// bindings when the supervisor asks: the binding's token is near
-	// expiry, or its source refused it. It gets the worker's session and
-	// the binding without its token. Nil refuses each refresh. Set it
-	// before Start.
+	// Refresh gets a new credential for one of a worker's bindings when
+	// the supervisor asks: the binding's token is near expiry, or its
+	// source refused it. It gets the worker's session and the binding
+	// without its token. NewClient sets one that refuses each refresh.
+	// Set it before Start.
 	Refresh func(ctx context.Context, session string, binding mount.Binding) (mount.Credential, error)
 
 	url  *url.URL
@@ -106,6 +103,9 @@ func NewClient(address string, config *tls.Config) *Client {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	return &Client{
+		Refresh: func(context.Context, string, mount.Binding) (mount.Credential, error) {
+			return mount.Credential{}, errors.New("the session runtime does not refresh tokens")
+		},
 		url: &url.URL{Scheme: "https", Host: address, Path: wire.StreamPath},
 		http: &http.Client{Transport: &http.Transport{
 			TLSClientConfig: clientTLS,
@@ -153,17 +153,8 @@ func (c *Client) Start(ctx context.Context, session string, bindings []mount.Bin
 		cancel()
 		return nil, &RefusedError{StatusCode: response.StatusCode, Message: strings.TrimSpace(string(message))}
 	}
-	ready := make(chan wire.Message, 1)
-	w := &Worker{
-		session: session,
-		refresh: c.Refresh,
-		cancel:  cancel,
-		send:    send,
-		replies: map[uint64]chan wire.Message{0: ready},
-		done:    make(chan struct{}),
-	}
-	go w.read(streamCtx, response.Body)
-	m, err := w.await(ctx, ready)
+	w := &Worker{session: session, refresh: c.Refresh, cancel: cancel, send: send, done: make(chan struct{})}
+	m, err := w.calls.Call(ctx, func(uint64) { go w.read(streamCtx, response.Body) })
 	if err != nil {
 		w.Close()
 		if w.exit != nil {
@@ -185,16 +176,14 @@ type Worker struct {
 	// running lets one run go at a time.
 	running sync.Mutex
 
-	// mu guards send, nextID, replies, stdout, stderr and err. replies
-	// holds the channel of each request that waits for its reply: ready
-	// is the reply to the open, request 0. It is nil once the stream has
-	// ended.
+	// calls pairs requests with their replies: ready is the reply to the
+	// open, call 0.
+	calls wire.Calls
+
+	// mu guards the writes to send, and stdout and stderr.
 	mu             sync.Mutex
 	send           *io.PipeWriter
-	nextID         uint64
-	replies        map[uint64]chan wire.Message
 	stdout, stderr io.Writer
-	err            error
 
 	// done closes when the stream has ended. exit is set before.
 	done chan struct{}
@@ -227,17 +216,14 @@ func (w *Worker) Stop(ctx context.Context) (Exit, error) {
 }
 
 // Run runs script with bash in the worker's /workspace and returns its exit
-// code. The script's stdout and stderr go to stdout and stderr as they come.
-// Runs on one worker go one at a time.
+// code. The script's stdout and stderr go to stdout and stderr as they come,
+// one write at a time. Runs on one worker go one at a time.
 //
 // Run returns a *RunError if the worker's runtime could not run the script,
 // and an error that is ErrExited if the worker ends first. A run cannot be
 // stopped part way: if ctx ends first, Run closes the worker and returns
 // ctx.Err().
 func (w *Worker) Run(ctx context.Context, script string, stdout, stderr io.Writer) (int, error) {
-	if script == "" {
-		return -1, errEmptyScript
-	}
 	w.running.Lock()
 	defer w.running.Unlock()
 	w.mu.Lock()
@@ -254,43 +240,16 @@ func (w *Worker) Run(ctx context.Context, script string, stdout, stderr io.Write
 	return *done.Code, nil
 }
 
-// request sends m with a new ID and waits for the reply with that ID (see
-// await). A request to a worker that has ended gets how it ended.
+// request sends m with a new ID and waits for the reply with that ID. It
+// returns how the worker ended if the stream ends first (ErrExited, or a
+// *RefusedError before ready), and ctx.Err() if ctx ends first.
 func (w *Worker) request(ctx context.Context, m wire.Message) (wire.Message, error) {
-	reply := make(chan wire.Message, 1)
-	w.mu.Lock()
-	if w.replies == nil {
-		err := w.err
-		w.mu.Unlock()
-		return wire.Message{}, err
-	}
-	w.nextID++
-	m.ID = w.nextID
-	w.replies[m.ID] = reply
-	_ = wire.Write(w.send, m)
-	w.mu.Unlock()
-	defer func() {
+	return w.calls.Call(ctx, func(id uint64) {
+		m.ID = id
 		w.mu.Lock()
-		delete(w.replies, m.ID)
+		_ = wire.Write(w.send, m)
 		w.mu.Unlock()
-	}()
-	return w.await(ctx, reply)
-}
-
-// await waits for reply. It returns how the worker ended if the stream
-// ends first (ErrExited, or a *RefusedError before ready), and ctx.Err()
-// if ctx ends first. A reply that comes before the stream ends is
-// returned.
-func (w *Worker) await(ctx context.Context, reply <-chan wire.Message) (wire.Message, error) {
-	select {
-	case m, ok := <-reply:
-		if !ok {
-			return wire.Message{}, w.err
-		}
-		return m, nil
-	case <-ctx.Done():
-		return wire.Message{}, ctx.Err()
-	}
+	})
 }
 
 // Close ends the stream, so the supervisor kills the worker, and waits for
@@ -324,13 +283,7 @@ func (w *Worker) read(ctx context.Context, body io.ReadCloser) {
 		case frame.Kind == wire.KindStderr:
 			_, _ = stderr.Write(frame.Data)
 		case m.Type == wire.TypeReady || m.Type == wire.TypePong || m.Type == wire.TypeDone:
-			w.mu.Lock()
-			reply := w.replies[m.ID]
-			delete(w.replies, m.ID)
-			w.mu.Unlock()
-			if reply != nil {
-				reply <- m
-			}
+			w.calls.Reply(m)
 		case m.Type == wire.TypeToken && m.Binding != nil:
 			go w.answerToken(ctx, m.ID, *m.Binding)
 		case m.Type == wire.TypeExit:
@@ -348,9 +301,7 @@ func (w *Worker) read(ctx context.Context, body io.ReadCloser) {
 // credential of binding from Refresh, or with why there is none.
 func (w *Worker) answerToken(ctx context.Context, id uint64, binding mount.Binding) {
 	reply := wire.Message{Type: wire.TypeToken, ID: id}
-	if w.refresh == nil {
-		reply.Error = "the session runtime does not refresh tokens"
-	} else if credential, err := w.refresh(ctx, w.session, binding); err != nil {
+	if credential, err := w.refresh(ctx, w.session, binding); err != nil {
 		reply.Error = err.Error()
 	} else {
 		reply.Credential = &credential
@@ -363,12 +314,6 @@ func (w *Worker) answerToken(ctx context.Context, id uint64, binding mount.Bindi
 // end records err as how the worker ended, ends each request that waits
 // for a reply, and makes every later send fail.
 func (w *Worker) end(err error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.err = err
-	for _, reply := range w.replies {
-		close(reply)
-	}
-	w.replies = nil
+	w.calls.End(err)
 	_ = w.send.CloseWithError(ErrExited)
 }

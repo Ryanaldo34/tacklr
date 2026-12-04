@@ -114,15 +114,11 @@ func NewHarness(ctx context.Context, opts AgentOptions) (*Harness, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	sm := newSessionManager()
-	if !opts.SearchNamespace.Empty() {
-		sm.Search.SetNamespace(opts.SearchNamespace)
-	}
-	sm.Search.SetPrincipals(opts.SearchPrincipals)
 	h := &Harness{
+		scope:                 brain.Scope{Namespace: opts.SearchNamespace.Clone(), Principals: slices.Clone(opts.SearchPrincipals)},
 		model:                 opts.Model,
 		instructions:          opts.SystemPrompt,
-		session:               sm,
+		session:               newSessionManager(),
 		tools:                 opts.Tools,
 		mcp:                   opts.MCP,
 		mcpConfigs:            opts.MCPConfigs,
@@ -217,7 +213,7 @@ func (a *Harness) injectBuiltinTools() {
 		askUserChoiceTool,
 	)
 	if a.brain != nil {
-		a.tools = append(a.tools, newBrainTools(a.brain, a.session.Search, a.sessionId, a.brainWriteKinds, a.brainRelations)...)
+		a.tools = append(a.tools, newBrainTools(a.brain, a.scope, a.sessionId, a.brainWriteKinds, a.brainRelations)...)
 	}
 	if len(a.specialists) > 0 {
 		a.tools = append(a.tools, a.spawnTool(), a.listChildrenTool(), a.cancelChildTool())
@@ -237,13 +233,13 @@ func (a *Harness) grantTools(names []string) error {
 		}
 		granted[name] = true
 	}
-	a.session.Permissions.granted = granted
+	a.session.granted = granted
 	return nil
 }
 
 // planningWriteLock blocks write tools until create_plan has set a plan.
 func (a *Harness) planningWriteLock(ctx context.Context, inv ToolInvocation, next ToolCallFunc) (ToolOutcome, error) {
-	if inv.Tool.access.Allows(WritePermission) && !a.session.Plan.HasActive() {
+	if inv.Tool.access.Allows(WritePermission) && len(a.session.get().Todos) == 0 {
 		return ToolOutcome{}, fmt.Errorf("%w: write tools are locked until create_plan establishes a todo list", ErrToolPermissionDenied)
 	}
 	return next(ctx, inv)

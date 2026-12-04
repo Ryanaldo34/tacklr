@@ -165,10 +165,7 @@ func (g *Graph) Neighborhood(ctx context.Context, nq brain.NeighborhoodQuery) (b
 	if err != nil {
 		return brain.NeighborPage{}, err
 	}
-	filters, err := filterPredicates(nq.Filters)
-	if err != nil {
-		return brain.NeighborPage{}, err
-	}
+	filters := filterPredicates(nq.Filters)
 	counted := nq.Relations
 	if nq.Count && len(counted) == 0 {
 		if counted, err = g.walkLabels(ctx, nq.Walk); err != nil {

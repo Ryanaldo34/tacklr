@@ -44,7 +44,7 @@ type Config struct {
 	// Ledger keeps the sessions' logs. It is required.
 	Ledger ledger.Store
 	// Secrets keeps each session's credentials. It is required.
-	Secrets session.SecretStorage
+	Secrets *session.SealedSecrets
 	// Addr is this process's stable address: the owner the ledger records
 	// for the sessions it runs, which Recover takes back after a restart.
 	// It is required.
@@ -204,7 +204,7 @@ func (e *Engine) own(ctx context.Context, id session.ID, tok ledger.Token) (*ses
 		e.mu.Unlock()
 		return nil, err
 	}
-	if len(s.steps) > 0 || len(s.mail) > 0 || len(s.partial) > 0 || s.owes() {
+	if len(s.steps) > 0 || len(s.mail) > 0 || len(s.partial) > 0 {
 		s.startLocked()
 	}
 	return s, nil
@@ -443,7 +443,7 @@ func (e *Engine) Jobs(ctx context.Context, parent session.ID) ([]session.Status,
 			continue
 		}
 		s.mu.Lock()
-		st, ended := s.status, s.end != nil
+		st, ended := s.status, s.ended
 		s.mu.Unlock()
 		if !ended {
 			out = append(out, st)

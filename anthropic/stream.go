@@ -2,10 +2,7 @@ package anthropic
 
 import (
 	"cmp"
-	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -18,9 +15,7 @@ import (
 // stream turns a Messages API event stream into response chunks: text
 // and thinking stream as deltas, and each block completes when it stops.
 type stream struct {
-	ctx     context.Context
-	chunks  provider.Chunks
-	summary string
+	chunks provider.Chunks
 
 	id     string
 	blocks map[int]*block
@@ -75,35 +70,9 @@ type event struct {
 	Error *apiError `json:"error"`
 }
 
-func (s *stream) read(body io.Reader) {
-	sse := provider.NewSSE(body)
-	s.blocks = map[int]*block{}
-	for {
-		data, ok := sse.Next()
-		if !ok || s.ctx.Err() != nil {
-			break
-		}
-		var ev event
-		if err := json.Unmarshal([]byte(data), &ev); err != nil {
-			s.fail(fmt.Errorf("%w: %w", ErrMalformedStream, err))
-			return
-		}
-		if done := s.handle(ev); done {
-			return
-		}
-	}
-	if s.ctx.Err() != nil {
-		return
-	}
-	if err := sse.Err(); err != nil {
-		s.fail(tacklr.Network(fmt.Errorf("%w: %w", ErrIncompleteStream, err)))
-		return
-	}
-	s.fail(tacklr.Network(ErrIncompleteStream))
-}
-
-// handle applies one event. It is true when the stream ended.
-func (s *stream) handle(ev event) bool {
+// handle applies one event. It is true when the stream ended, and its
+// error is the stream's failure.
+func (s *stream) handle(ev event) (bool, error) {
 	switch ev.Type {
 	case "message_start":
 		if ev.Message != nil {
@@ -133,13 +102,11 @@ func (s *stream) handle(ev event) bool {
 			s.usage.OutputTokens = ev.Usage.OutputTokens
 		}
 	case "message_stop":
-		s.finish()
-		return true
+		return true, s.finish()
 	case "error":
-		s.fail(classifyError(http.StatusOK, ev.Error))
-		return true
+		return true, classifyError(http.StatusOK, ev.Error)
 	}
-	return false
+	return false, nil
 }
 
 func (s *stream) delta(ev event) {
@@ -219,14 +186,14 @@ func (s *stream) complete(index int, b *block) {
 
 // finish ends a stopped message: a refusal or a limit is the stream's
 // error, anything else completes it with its usage.
-func (s *stream) finish() {
+func (s *stream) finish() error {
 	switch s.stop {
 	case "refusal":
-		s.fail(fmt.Errorf("%w: %s", session.ErrModelRefused, cmp.Or(s.reason, "the model refused")))
+		return fmt.Errorf("%w: %s", session.ErrModelRefused, cmp.Or(s.reason, "the model refused"))
 	case "max_tokens":
-		s.fail(fmt.Errorf("%w: the response reached max_tokens", session.ErrMaxTokens))
+		return fmt.Errorf("%w: the response reached max_tokens", session.ErrMaxTokens)
 	case "model_context_window_exceeded":
-		s.fail(fmt.Errorf("%w: the response reached the context window", session.ErrContextLength))
+		return fmt.Errorf("%w: the response reached the context window", session.ErrContextLength)
 	default:
 		u := s.usage
 		s.chunks.Send(tacklr.LLMResponseChunk{
@@ -239,10 +206,6 @@ func (s *stream) finish() {
 			CachedTokens:     u.CacheReadInputTokens,
 			CacheWriteTokens: u.CacheCreationInputTokens,
 		})
+		return nil
 	}
-}
-
-func (s *stream) fail(err error) {
-	provider.EmitFailed(s.ctx, err, http.StatusOK, s.summary)
-	s.chunks.Fail(err)
 }

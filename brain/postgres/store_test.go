@@ -111,38 +111,6 @@ func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T)
 	}
 }
 
-// TestStore_rejectsInvalidArgumentsBeforeQuerying: each invalid argument
-// fails, or returns nothing, before the store queries.
-func TestStore_rejectsInvalidArgumentsBeforeQuerying(t *testing.T) {
-	t.Parallel()
-	store, _ := testDB(t)
-	ctx := context.Background()
-	scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a")}
-	id := uuid.New()
-
-	if got, err := store.GetMany(ctx, scope, nil); err != nil || got != nil {
-		t.Fatalf("empty ids: %v %v", got, err)
-	}
-	if err := store.SoftDelete(ctx, scope, uuid.Nil); !errors.Is(err, brain.ErrInvalid) {
-		t.Fatalf("nil id: %v", err)
-	}
-	if got, err := store.Search(ctx, scope, brain.RecordSearch{Query: "q"}); err != nil || got != nil {
-		t.Fatalf("search with no limit = %v %v, want nothing", got, err)
-	}
-	if err := store.PutKind(ctx, brain.ObjectKind{}); err == nil {
-		t.Fatal("want empty kind")
-	}
-	if _, err := store.GetByProperty(ctx, scope, "", "v"); err == nil {
-		t.Fatal("want empty property key")
-	}
-	if err := storetest.Put(store, brain.Object{
-		ID: id, Kind: "Document", Namespace: storetest.Namespace(t, "org", "a"),
-		Properties: map[string]any{"ch": make(chan int)},
-	}); err == nil {
-		t.Fatal("want properties marshal error")
-	}
-}
-
 // testDB is a set-up store over its own schema, so a test never sees or
 // resets another test's rows. pool reaches the same schema.
 func testDB(t *testing.T) (*postgres.Store, *pgxpool.Pool) {
@@ -355,6 +323,7 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	_, errs["resolve a path"] = eng.Resolve(ctx, scope, brain.Ref{Path: "/workspace/work/doc.md"})
 	_, errs["engine purge deleted"] = eng.PurgeDeleted(ctx, scope, time.Now())
 	_, errs["engine purge session"] = eng.PurgeSessionMessages(ctx, ns, time.Now())
+	_, errs["engine save"] = eng.Save(ctx, scope, brain.Object{Kind: "Document"})
 
 	for name, err := range errs {
 		if err == nil || !strings.Contains(err.Error(), "closed pool") {

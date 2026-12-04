@@ -80,10 +80,10 @@ func TestKindSpecNormalize_rejectsInvalidFields(t *testing.T) {
 	}
 }
 
-// TestFilterValidateAgainst_catalogRules: under a catalog, a filter is valid
+// TestFilterPlan_catalogRules: under a catalog, a filter is valid
 // only when it names registered kinds and fields of the right type; each case
 // is one return path.
-func TestFilterValidateAgainst_catalogRules(t *testing.T) {
+func TestFilterPlan_catalogRules(t *testing.T) {
 	t.Parallel()
 	store := brain.NewMemoryStore()
 	eng, err := brain.NewEngine(store, brain.WithKinds(
@@ -121,7 +121,7 @@ func TestFilterValidateAgainst_catalogRules(t *testing.T) {
 		{"a boolean field given a list", storetest.Filter(t, map[string]any{"kind": "Document", "signed": []any{true}}), "list values"},
 		{"a datetime field given a number", storetest.Filter(t, map[string]any{"kind": "Document", "due": 5}), "want datetime"},
 		{"a datetime field given an empty string", storetest.Filter(t, map[string]any{"kind": "Document", "due": ""}), "empty time"},
-		{"a list item of the wrong type", storetest.Filter(t, map[string]any{"kind": "Document", "stage": []any{"open", 2}}), "list[1]"},
+		{"a list item of the wrong type", storetest.Filter(t, map[string]any{"kind": "Document", "stage": []any{"open", 2}}), "want string, got int"},
 		{"valid datetime and boolean", storetest.Filter(t, map[string]any{"kind": "Document", "due": "2026-01-02", "signed": true}), ""},
 		{"kind list intersection", storetest.Filter(t, map[string]any{"kind": []any{"Document", "Deal"}, "stage": "open"}), "unknown filter \"stage\" for Deal; filterable: amount"},
 		{"valid single kind", storetest.Filter(t, map[string]any{"kind": "Document", "stage": "open"}), ""},
@@ -132,7 +132,7 @@ func TestFilterValidateAgainst_catalogRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := tc.filters.ValidateAgainst(cat)
+			_, err := tc.filters.Plan(cat)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -282,7 +282,7 @@ func TestApplyKinds_migrationAddAndModify(t *testing.T) {
 
 // TestApplyKinds_invalidBatchFailsClosed: a migration with an invalid or a
 // repeated kind changes neither the catalog nor the store, PersistKinds
-// refuses an invalid kind, a store refuses a kind with no name, and loading
+// refuses an invalid kind, and loading
 // a stored kind that is invalid or has fields that do not parse fails and
 // keeps the catalog.
 func TestApplyKinds_invalidBatchFailsClosed(t *testing.T) {
@@ -312,7 +312,6 @@ func TestApplyKinds_invalidBatchFailsClosed(t *testing.T) {
 	invalidErr := eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Document", IsParent: true}, brain.KindSpec{})
 	repeatedErr := eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Document"}, brain.KindSpec{Kind: "Document"})
 	persistErr := brain.PersistKinds(ctx, store, brain.KindSpec{Kind: "Deal/x"})
-	nameErr := store.PutKind(ctx, brain.ObjectKind{})
 	badNameErr := loadStored(brain.ObjectKind{Kind: "Deal/x"})
 	badFieldsErr := loadStored(brain.ObjectKind{Kind: "Deal", FilterableFields: []byte(`{"not":"a list"}`)})
 
@@ -320,8 +319,8 @@ func TestApplyKinds_invalidBatchFailsClosed(t *testing.T) {
 	if invalidErr == nil || !strings.Contains(repeatedErr.Error(), "duplicate kind") || !eng.Catalog().Empty() || !errors.Is(storedErr, brain.ErrNotFound) {
 		t.Errorf("invalid batch %v, repeated kind %v, then catalog %v and stored %v, want both refused and nothing written", invalidErr, repeatedErr, eng.Catalog().Names(), storedErr)
 	}
-	if persistErr == nil || nameErr == nil {
-		t.Errorf("persist an invalid kind %v, store a kind with no name %v, want both refused", persistErr, nameErr)
+	if persistErr == nil {
+		t.Error("persist an invalid kind succeeded, want it refused")
 	}
 	if badNameErr == nil || badFieldsErr == nil || !strings.Contains(badFieldsErr.Error(), "filterable_fields") {
 		t.Errorf("load a stored kind with a bad name %v, with fields that do not parse %v, want both to fail", badNameErr, badFieldsErr)

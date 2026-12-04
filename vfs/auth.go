@@ -136,9 +136,6 @@ func (h *TokenHolder) Refresh(ctx context.Context, stale string) error {
 // empty) that authenticates with holder and returns the vfs error mapErr
 // gives an error reply.
 func apiClient(holder *TokenHolder, base, def string, httpClient *http.Client, mapErr func(*rest.Error) error) rest.Client {
-	if holder == nil {
-		panic("vfs: an API client requires a TokenHolder")
-	}
 	return rest.Client{
 		Base:     cmp.Or(base, def),
 		HTTP:     cmp.Or(httpClient, http.DefaultClient),

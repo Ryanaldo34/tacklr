@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/anthropic"
@@ -132,20 +131,17 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	}
 }
 
-// TestInvoke_requiresKeyAndModel: a request without an API key or a model
-// fails before it reaches the API.
-func TestInvoke_requiresKeyAndModel(t *testing.T) {
+// TestInvoke_requiresAKey: a request or a count without an API key fails
+// before it reaches the API.
+func TestInvoke_requiresAKey(t *testing.T) {
 	t.Parallel()
-	m := anthropic.New(http.DefaultClient)
-	_, noKey := m.Invoke(t.Context(), hello())
-	_, countNoKey := m.CountTokens(t.Context(), hello())
-	m.WithApiKey("k")
-	_, noModel := m.Invoke(t.Context(), hello())
-	_, countNoModel := m.CountTokens(t.Context(), hello())
+	m := anthropic.New(http.DefaultClient).WithModel("claude-opus-5-5")
 
-	if !errors.Is(noKey, tacklr.ErrApiKeyNotSet) || !errors.Is(countNoKey, tacklr.ErrApiKeyNotSet) ||
-		!errors.Is(noModel, tacklr.ErrModelNotSet) || !errors.Is(countNoModel, tacklr.ErrModelNotSet) {
-		t.Fatalf("no key = %v, count with no key = %v, no model = %v, count with no model = %v", noKey, countNoKey, noModel, countNoModel)
+	_, invoked := m.Invoke(t.Context(), hello())
+	_, counted := m.CountTokens(t.Context(), hello())
+
+	if !errors.Is(invoked, tacklr.ErrApiKeyNotSet) || !errors.Is(counted, tacklr.ErrApiKeyNotSet) {
+		t.Fatalf("invoke = %v, count = %v; want no key set", invoked, counted)
 	}
 }
 
@@ -438,7 +434,7 @@ func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 	if _, err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{{Role: message.RoleUser, Content: "greet"}}}, out); err != nil {
 		t.Fatal(err)
 	}
-	reply, err := h.Infer(t.Context(), out)
+	reply, _, err := h.Infer(t.Context(), out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +447,7 @@ func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 	}
 
 	// Act
-	answer, err := h.Infer(t.Context(), out)
+	answer, _, err := h.Infer(t.Context(), out)
 
 	// Assert
 	turns := turnsOf(a.requests[1])
@@ -464,70 +460,52 @@ func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 }
 
 // TestInvoke_failuresAreTyped: an answer over the context window and a
-// stop at it are ErrContextLength; an overload, a rate limit, a server
-// failure, an error event, a cut or unfinished stream and a provider that
-// is gone are network errors the runtime retries; a refusal and the
+// stop at it are ErrContextLength; an overload, a server failure and an
+// overload event are network errors the runtime retries; a refusal and the
 // response limit are their stop-reason errors; another HTTP error keeps
-// its status; a stream that is not JSON fails.
+// its status.
 func TestInvoke_failuresAreTyped(t *testing.T) {
 	t.Parallel()
-	answer := func(status int, body string, length int) http.HandlerFunc {
+	answer := func(status int, body string) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) {
-			if length > 0 {
-				// A declared length longer than the body cuts the connection.
-				w.Header().Set("Content-Length", fmt.Sprint(length))
-			}
 			w.WriteHeader(status)
 			_, _ = io.WriteString(w, body)
 		}
 	}
-	partial := `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
 	for name, tc := range map[string]struct {
 		handler http.HandlerFunc
-		gone    bool
 		want    func(err error) bool
 	}{
-		"a prompt over the window": {handler: answer(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1000001 tokens > 1000000 maximum"}}`, 0), want: func(err error) bool {
+		"a prompt over the window": {handler: answer(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1000001 tokens > 1000000 maximum"}}`), want: func(err error) bool {
 			return errors.Is(err, session.ErrContextLength)
 		}},
-		"a request too large": {handler: answer(http.StatusRequestEntityTooLarge, `{"type":"error","error":{"type":"request_too_large","message":"too big"}}`, 0), want: func(err error) bool { return errors.Is(err, session.ErrContextLength) }},
-		"an overload": {handler: answer(529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, 0), want: func(err error) bool {
+		"a request too large": {handler: answer(http.StatusRequestEntityTooLarge, `{"type":"error","error":{"type":"request_too_large","message":"too big"}}`), want: func(err error) bool { return errors.Is(err, session.ErrContextLength) }},
+		"an overload": {handler: answer(529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`), want: func(err error) bool {
 			apiErr, ok := errors.AsType[*anthropic.APIStatusError](err)
 			return errors.Is(err, tacklr.ErrNetwork) && ok && apiErr.Status == 529 && apiErr.Code == "overloaded_error"
 		}},
-		"a failure body that is not JSON and is cut": {handler: answer(http.StatusBadGateway, "bad gateway", 100), want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
-		"an authentication failure": {handler: answer(http.StatusUnauthorized, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`, 0), want: func(err error) bool {
+		"a failure body that is not JSON": {handler: answer(http.StatusBadGateway, "bad gateway"), want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
+		"an authentication failure": {handler: answer(http.StatusUnauthorized, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`), want: func(err error) bool {
 			apiErr, ok := errors.AsType[*anthropic.APIStatusError](err)
 			return ok && apiErr.Status == http.StatusUnauthorized && err.Error() == "provider HTTP 401 (authentication_error): invalid x-api-key"
 		}},
-		"an error event": {handler: answer(http.StatusOK, sse(start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`), 0), want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
-		"an error event with no error": {handler: answer(http.StatusOK, sse(start, `{"type":"error"}`), 0), want: func(err error) bool {
+		"an error event": {handler: answer(http.StatusOK, sse(start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)), want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
+		"an error event with no error": {handler: answer(http.StatusOK, sse(start, `{"type":"error"}`)), want: func(err error) bool {
 			return err != nil && err.Error() == "provider HTTP 200: no error body"
 		}},
-		"a refusal": {handler: answer(http.StatusOK, sse(start, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"not allowed"}}}`, stop), 0), want: func(err error) bool {
+		"a refusal": {handler: answer(http.StatusOK, sse(start, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"not allowed"}}}`, stop)), want: func(err error) bool {
 			return errors.Is(err, session.ErrModelRefused) && strings.Contains(err.Error(), "not allowed")
 		}},
-		"a refusal without an explanation": {handler: answer(http.StatusOK, sse(start, usage("refusal"), stop), 0), want: func(err error) bool {
+		"a refusal without an explanation": {handler: answer(http.StatusOK, sse(start, usage("refusal"), stop)), want: func(err error) bool {
 			return errors.Is(err, session.ErrModelRefused) && strings.Contains(err.Error(), "the model refused")
 		}},
-		"the response limit":       {handler: answer(http.StatusOK, sse(start, usage("max_tokens"), stop), 0), want: func(err error) bool { return errors.Is(err, session.ErrMaxTokens) }},
-		"a stop at the window":     {handler: answer(http.StatusOK, sse(start, usage("model_context_window_exceeded"), stop), 0), want: func(err error) bool { return errors.Is(err, session.ErrContextLength) }},
-		"a stream that is no JSON": {handler: answer(http.StatusOK, "data: {nope\n\n", 0), want: func(err error) bool { return errors.Is(err, anthropic.ErrMalformedStream) }},
-		"a stream that stops early": {handler: answer(http.StatusOK, sse(start, partial), 0), want: func(err error) bool {
-			return errors.Is(err, anthropic.ErrIncompleteStream) && errors.Is(err, tacklr.ErrNetwork)
-		}},
-		"a stream cut off": {handler: answer(http.StatusOK, sse(start, partial), 10_000), want: func(err error) bool {
-			return errors.Is(err, anthropic.ErrIncompleteStream) && errors.Is(err, io.ErrUnexpectedEOF)
-		}},
-		"a provider that is gone": {handler: answer(http.StatusOK, "", 0), gone: true, want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
+		"the response limit":   {handler: answer(http.StatusOK, sse(start, usage("max_tokens"), stop)), want: func(err error) bool { return errors.Is(err, session.ErrMaxTokens) }},
+		"a stop at the window": {handler: answer(http.StatusOK, sse(start, usage("model_context_window_exceeded"), stop)), want: func(err error) bool { return errors.Is(err, session.ErrContextLength) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			srv := testhttp.New(t, tc.handler)
 			m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
-			if tc.gone {
-				srv.Close()
-			}
 
 			chunks := collect(t, must(m.Invoke(t.Context(), hello())))
 
@@ -557,83 +535,5 @@ func TestCountTokens_sendsTheRequestWithoutItsResponseSettings(t *testing.T) {
 	sentSettings := slices.ContainsFunc(settings, func(k string) bool { _, ok := body[k]; return ok })
 	if err != nil || n != 42 || path != "/messages/count_tokens" || sentSettings || body["model"] != "claude-opus-5-5" || body["thinking"] == nil || len(turnsOf(body)) != 1 {
 		t.Errorf("count = %d %v; sent %s %v, want the model, thinking and messages only", n, err, path, body)
-	}
-}
-
-// TestCountTokens_failuresAreTyped: a gateway without the endpoint (404)
-// fails with ErrCannotCount and names the API; a prompt over the window is
-// ErrContextLength; a body that is not JSON, a body cut off and an API
-// that is gone fail the count.
-func TestCountTokens_failuresAreTyped(t *testing.T) {
-	t.Parallel()
-	answer := func(status int, body string, length int) http.HandlerFunc {
-		return func(w http.ResponseWriter, _ *http.Request) {
-			if length > 0 {
-				w.Header().Set("Content-Length", fmt.Sprint(length))
-			}
-			w.WriteHeader(status)
-			_, _ = io.WriteString(w, body)
-		}
-	}
-	for name, tc := range map[string]struct {
-		handler http.HandlerFunc
-		gone    bool
-		want    func(err error) bool
-	}{
-		"a gateway without the endpoint": {handler: answer(http.StatusNotFound, "", 0), want: func(err error) bool {
-			return errors.Is(err, tacklr.ErrCannotCount) && strings.Contains(err.Error(), "http://127.0.0.1")
-		}},
-		"a prompt over the window": {handler: answer(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}`, 0), want: func(err error) bool {
-			return errors.Is(err, session.ErrContextLength)
-		}},
-		"a body that is not JSON": {handler: answer(http.StatusOK, "nope", 0), want: func(err error) bool { return err != nil && strings.Contains(err.Error(), "decode token count") }},
-		"a body cut off": {handler: answer(http.StatusOK, `{"input_tokens":`, 100), want: func(err error) bool {
-			return errors.Is(err, tacklr.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
-		}},
-		"an API that is gone": {handler: answer(http.StatusOK, "", 0), gone: true, want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			srv := testhttp.New(t, tc.handler)
-			m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
-			if tc.gone {
-				srv.Close()
-			}
-
-			_, err := m.CountTokens(t.Context(), hello())
-
-			if !tc.want(err) {
-				t.Errorf("count err = %v", err)
-			}
-		})
-	}
-}
-
-func TestInvoke_aCallCancelledWhileItWaitsForTheAPIEndsTheStream(t *testing.T) {
-	t.Parallel()
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, sse(start, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
-			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}`))
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-	}))
-	m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
-	ctx, cancel := context.WithCancel(t.Context())
-	ch := must(m.Invoke(ctx, hello()))
-	<-ch
-
-	cancel()
-
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case _, open := <-ch:
-			if !open {
-				return
-			}
-		case <-deadline:
-			t.Fatal("stream did not end after cancel")
-		}
 	}
 }

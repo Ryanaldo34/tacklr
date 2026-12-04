@@ -1,0 +1,221 @@
+{
+ "sheets": [
+  null,
+  {
+   "properties": null
+  },
+  {
+   "properties": {
+    "sheetId": 1,
+    "title": "Budget"
+   },
+   "data": [
+    null,
+    {
+     "startRow": 0,
+     "startColumn": 0,
+     "rowData": [
+      {
+       "values": [
+        {
+         "userEnteredValue": {
+          "stringValue": "Date"
+         },
+         "formattedValue": "Date"
+        },
+        {
+         "userEnteredValue": {
+          "stringValue": "Amount"
+         },
+         "formattedValue": "Amount"
+        },
+        {
+         "userEnteredValue": {
+          "boolValue": true
+         },
+         "formattedValue": "TRUE"
+        },
+        {
+         "userEnteredValue": {
+          "numberValue": 3.5
+         },
+         "formattedValue": "3.5"
+        },
+        {
+         "userEnteredValue": {
+          "numberValue": 42
+         },
+         "formattedValue": "42"
+        },
+        {
+         "formattedValue": "shown"
+        }
+       ]
+      },
+      {
+       "values": [
+        {
+         "userEnteredValue": {
+          "stringValue": "2026-01-01"
+         },
+         "formattedValue": "2026-01-01"
+        },
+        {
+         "formattedValue": "$42.00",
+         "userEnteredValue": {
+          "stringValue": "42"
+         },
+         "userEnteredFormat": {
+          "numberFormat": {
+           "pattern": "$#,##0.00"
+          },
+          "textFormat": {
+           "bold": true,
+           "italic": true,
+           "strikethrough": true,
+           "underline": true,
+           "foregroundColorStyle": {
+            "rgbColor": {
+             "red": 0,
+             "green": 0.2,
+             "blue": 0.4
+            }
+           }
+          },
+          "horizontalAlignment": "RIGHT",
+          "verticalAlignment": "MIDDLE",
+          "wrapStrategy": "WRAP",
+          "backgroundColorStyle": {
+           "rgbColor": {
+            "red": 1,
+            "green": 0.8,
+            "blue": 0
+           }
+          },
+          "borders": {
+           "top": {
+            "style": "SOLID_MEDIUM",
+            "colorStyle": {
+             "rgbColor": {
+              "red": 0,
+              "green": 0,
+              "blue": 0
+             }
+            }
+           },
+           "bottom": {
+            "style": "SOLID_MEDIUM"
+           },
+           "left": {
+            "style": "SOLID_THICK"
+           },
+           "right": {
+            "style": "DASHED"
+           }
+          }
+         }
+        },
+        {
+         "formattedValue": "clip",
+         "userEnteredValue": {
+          "stringValue": "clip"
+         },
+         "userEnteredFormat": {
+          "wrapStrategy": "CLIP",
+          "verticalAlignment": "TOP",
+          "borders": {
+           "top": {
+            "style": "DOTTED"
+           },
+           "bottom": {
+            "style": "DOUBLE"
+           },
+           "left": {
+            "style": "NONE"
+           },
+           "right": {
+            "style": "SOLID"
+           }
+          }
+         }
+        },
+        {
+         "formattedValue": "overflow",
+         "userEnteredValue": {
+          "stringValue": "overflow"
+         },
+         "userEnteredFormat": {
+          "wrapStrategy": "OVERFLOW_CELL",
+          "verticalAlignment": "BOTTOM"
+         }
+        }
+       ]
+      },
+      {
+       "values": [
+        {
+         "formattedValue": "43",
+         "userEnteredValue": {
+          "formulaValue": "A1+1"
+         }
+        },
+        {
+         "userEnteredValue": {
+          "boolValue": false
+         },
+         "formattedValue": "FALSE"
+        },
+        null,
+        {
+         "userEnteredValue": {},
+         "formattedValue": "#N/A"
+        },
+        {
+         "formattedValue": "plain",
+         "userEnteredFormat": {
+          "borders": {
+           "top": {
+            "style": "NONE"
+           }
+          }
+         }
+        }
+       ]
+      },
+      null
+     ]
+    }
+   ]
+  },
+  {
+   "properties": {
+    "sheetId": 2,
+    "title": "Empty",
+    "index": 1
+   },
+   "data": [
+    {
+     "startRow": 0,
+     "startColumn": 0,
+     "rowData": []
+    }
+   ]
+  }
+ ],
+ "namedRanges": [
+  null,
+  {
+   "name": "Bare"
+  },
+  {
+   "name": "Total",
+   "range": {
+    "sheetId": 1,
+    "startRowIndex": 1,
+    "startColumnIndex": 1,
+    "endRowIndex": 1,
+    "endColumnIndex": 1
+   }
+  }
+ ]
+}

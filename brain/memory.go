@@ -3,7 +3,6 @@ package brain
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"iter"
 	"log/slog"
@@ -58,7 +57,7 @@ func NewMemoryStore(opts ...MemoryOption) *MemoryStore {
 // Put implements Store. It embeds obj.Text before it takes the lock, and
 // clones maps and slices so callers cannot change the store through them.
 func (s *MemoryStore) Put(ctx context.Context, scope Scope, in Indexed) (Object, error) {
-	obj, err := s.indexed(ctx, in)
+	obj, err := s.embedding.Index(ctx, in)
 	if err != nil {
 		return Object{}, err
 	}
@@ -70,28 +69,11 @@ func (s *MemoryStore) Put(ctx context.Context, scope Scope, in Indexed) (Object,
 	return s.storeLocked(obj), nil
 }
 
-// indexed returns in's object with the embedding of its text.
-func (s *MemoryStore) indexed(ctx context.Context, in Indexed) (Object, error) {
-	obj := in.Object
-	vec, err := s.embedding.EmbedOne(ctx, in.Text)
-	if err != nil {
-		return Object{}, fmt.Errorf("brain: embed object: %w", err)
-	}
-	obj.Embedding, obj.EmbeddingModel = vec, ""
-	if vec != nil {
-		obj.EmbeddingModel = s.embedding.Model()
-	}
-	return obj, nil
-}
-
 // PutTree implements Store: it reads the tree's revision and reusable parts,
 // embeds only new parts in batches, then commits under the lock, failing
 // with ErrConflict when another tree write committed first.
 func (s *MemoryStore) PutTree(ctx context.Context, scope Scope, parent Indexed, parts iter.Seq2[Indexed, error]) (Object, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return Object{}, err
-	}
-	p, err := s.indexed(ctx, parent)
+	p, err := s.embedding.Index(ctx, parent)
 	if err != nil {
 		return Object{}, err
 	}
@@ -129,12 +111,6 @@ func (s *MemoryStore) PutTree(ctx context.Context, scope Scope, parent Indexed, 
 	}
 	keep := make(map[uuid.UUID]struct{}, len(staged))
 	for _, part := range staged {
-		if !scope.Namespace.Covers(part.Object.Namespace) {
-			return Object{}, fmt.Errorf("%w: part namespace is outside scope", ErrInvalid)
-		}
-		if _, dup := keep[part.Object.ID]; dup {
-			return Object{}, fmt.Errorf("%w: part %s appears twice", ErrInvalid, part.Object.ID)
-		}
 		keep[part.Object.ID] = struct{}{}
 		if old, ok := s.objects[part.Object.ID]; part.Reused && (!ok || old.ParentID == nil || *old.ParentID != p.ID) {
 			return Object{}, fmt.Errorf("%w: reused part %s is gone", ErrConflict, part.Object.ID)
@@ -160,18 +136,9 @@ func (s *MemoryStore) PutTree(ctx context.Context, scope Scope, parent Indexed, 
 	return stored, nil
 }
 
-// checkPutLocked enforces the Store write guard: obj lies inside scope, and
-// a row that already holds obj.ID is visible under scope.
+// checkPutLocked enforces the Store write guard: a row that already holds
+// obj.ID is visible under scope.
 func (s *MemoryStore) checkPutLocked(scope Scope, obj Object) error {
-	if err := scope.Namespace.Validate(); err != nil {
-		return err
-	}
-	if err := obj.ValidateIdentity(); err != nil {
-		return err
-	}
-	if !scope.Namespace.Covers(obj.Namespace) {
-		return fmt.Errorf("%w: object namespace is outside scope", ErrInvalid)
-	}
 	if old, ok := s.objects[obj.ID]; ok && !scope.CanRead(old) {
 		return fmt.Errorf("%w: %s", ErrNotFound, obj.ID)
 	}
@@ -197,9 +164,6 @@ func (s *MemoryStore) storeLocked(obj Object) Object {
 
 // SoftDelete implements Store.
 func (s *MemoryStore) SoftDelete(_ context.Context, scope Scope, id uuid.UUID) error {
-	if err := scope.Namespace.Validate(); err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	obj, ok := s.objects[id]
@@ -219,9 +183,6 @@ func (s *MemoryStore) SoftDelete(_ context.Context, scope Scope, id uuid.UUID) e
 
 // PurgeDeleted implements Store.
 func (s *MemoryStore) PurgeDeleted(_ context.Context, scope Scope, before time.Time) (int, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return 0, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
@@ -237,9 +198,6 @@ func (s *MemoryStore) PurgeDeleted(_ context.Context, scope Scope, before time.T
 
 // Erase implements Store.
 func (s *MemoryStore) Erase(_ context.Context, scope Scope) ([]uuid.UUID, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return nil, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var parents []uuid.UUID
@@ -263,12 +221,6 @@ func (s *MemoryStore) Erase(_ context.Context, scope Scope) ([]uuid.UUID, error)
 
 // PutKind implements Store.
 func (s *MemoryStore) PutKind(_ context.Context, k ObjectKind) error {
-	if k.Kind == "" {
-		return fmt.Errorf("brain: kind is required")
-	}
-	if len(k.FilterableFields) == 0 {
-		k.FilterableFields = json.RawMessage("[]")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.kinds[k.Kind] = k
@@ -277,9 +229,6 @@ func (s *MemoryStore) PutKind(_ context.Context, k ObjectKind) error {
 
 // Get implements Store.
 func (s *MemoryStore) Get(_ context.Context, scope Scope, id uuid.UUID) (Object, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return Object{}, err
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.getLocked(scope, id)
@@ -287,9 +236,6 @@ func (s *MemoryStore) Get(_ context.Context, scope Scope, id uuid.UUID) (Object,
 
 // GetMany implements Store.
 func (s *MemoryStore) GetMany(_ context.Context, scope Scope, ids []uuid.UUID) ([]Object, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return nil, err
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Object, 0, len(ids))
@@ -307,7 +253,7 @@ func (s *MemoryStore) getLocked(scope Scope, id uuid.UUID) (Object, error) {
 	if obj, ok := s.objects[id]; ok && obj.DeletedAt == nil && scope.CanRead(obj) {
 		return obj.clone(), nil
 	}
-	if sid := strings.TrimSpace(scope.SessionID); sid != "" && s.sessionMsgs != nil {
+	if sid := strings.TrimSpace(scope.SessionID); sid != "" {
 		if row, ok := s.sessionMsgs[id]; ok && row.sessionID == sid {
 			return row.object(), nil
 		}
@@ -317,9 +263,6 @@ func (s *MemoryStore) getLocked(scope Scope, id uuid.UUID) (Object, error) {
 
 // GetByProperty implements Store.
 func (s *MemoryStore) GetByProperty(_ context.Context, scope Scope, key, value string) (Object, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return Object{}, err
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, obj := range s.objects {
@@ -344,9 +287,6 @@ func (s *MemoryStore) GetByProperty(_ context.Context, scope Scope, key, value s
 
 // GetTree implements Store.
 func (s *MemoryStore) GetTree(_ context.Context, scope Scope, id uuid.UUID, limit int) (Tree, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return Tree{}, err
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	obj, err := s.getLocked(scope, id)
@@ -413,26 +353,19 @@ func (s *MemoryStore) ListKinds(_ context.Context) ([]ObjectKind, error) {
 // trigram overlap instead, and puts exact title matches first. The lists
 // are fused by reciprocal rank.
 func (s *MemoryStore) Search(ctx context.Context, scope Scope, q RecordSearch) ([]ScoredID, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return nil, err
-	}
-	plan, err := q.Filters.Compile()
-	if err != nil {
-		return nil, err
-	}
 	if strings.TrimSpace(q.Query) == "" {
-		return s.listRecords(scope, plan, q.IDs, q.Limit), nil
+		return s.listRecords(scope, q.Filters, q.IDs, q.Limit), nil
 	}
 	var vec []float32
 	if !q.Exact {
-		// An embedder that fails answers by the words alone.
+		var err error
 		if vec, err = s.embedding.EmbedOne(ctx, q.Query); err != nil {
 			slog.WarnContext(ctx, "query embed failed; searching text only", "error", err)
 		}
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	parts := s.candidateRows(scope, plan, q.IDs)
+	parts := s.candidateRows(scope, q.Filters, q.IDs)
 	if q.Within != uuid.Nil {
 		record := q.Within
 		if w, ok := s.objects[q.Within]; ok && w.ParentID != nil {
@@ -450,7 +383,7 @@ func (s *MemoryStore) Search(ctx context.Context, scope Scope, q RecordSearch) (
 	}
 	fused := Ranking{}.Fuse(lists...)
 	if q.Exact {
-		fused = titleFirst(fused, q.Query)
+		fused = TitleFirst(fused, q.Query)
 	}
 	return fused[:min(len(fused), max(q.Limit, 0))], nil
 }
@@ -531,21 +464,6 @@ func trigramScores(parts []Object, query string) []ScoredID {
 	}
 	sortScored(scored)
 	return scored
-}
-
-// titleFirst moves hits whose title is the query to the front.
-func titleFirst(hits []ScoredID, query string) []ScoredID {
-	q := strings.ToLower(strings.TrimSpace(query))
-	out := make([]ScoredID, 0, len(hits))
-	var rest []ScoredID
-	for _, h := range hits {
-		if strings.ToLower(strings.TrimSpace(h.Title)) == q {
-			out = append(out, h)
-		} else {
-			rest = append(rest, h)
-		}
-	}
-	return append(out, rest...)
 }
 
 // candidateRows are the live rows scope can read whose record passes plan:

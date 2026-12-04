@@ -3,6 +3,7 @@ package telemetry_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,9 +22,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/openai"
+	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -163,30 +162,6 @@ func (o observed) span(t *testing.T, name string, attrs ...attribute.KeyValue) s
 	return found[0]
 }
 
-// providerError is the error the real OpenAI client gives for a request
-// the provider answers with status and an error code.
-func providerError(t *testing.T, status int, code string) error {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(`{"error":{"message":"slow down","code":"` + code + `"}}`))
-	}))
-	t.Cleanup(srv.Close)
-	model := openai.New(srv.Client()).WithApiKey("test-key").WithModel("gpt-4o").WithURL(srv.URL)
-	ch, err := model.Invoke(t.Context(), tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "hi"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for chunk := range ch {
-		if chunk.Error != nil {
-			return chunk.Error
-		}
-	}
-	t.Fatal("the provider failure gave no error chunk")
-	return nil
-}
-
 // TestModelSpan_recordsTheRequestAndItsOutcome: a model request is a
 // client span named chat and its model, with the provider from the API
 // base URL, the phase, and the session and agent of its step; its window
@@ -197,7 +172,7 @@ func providerError(t *testing.T, status int, code string) error {
 func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 	o := observe(t)
 	code := strings.Repeat("c", 80)
-	rateLimited := providerError(t, http.StatusTooManyRequests, code)
+	rateLimited := fmt.Errorf("invoke: %w", &provider.APIStatusError{Status: http.StatusTooManyRequests, Body: "slow down", Code: code})
 	step := telemetry.Step(t.Context(), nil, "agent-1", "s1")
 	azure := telemetry.ContextWithModelIdentity(step, telemetry.NewModelIdentity("gpt-4o", "https://res.openai.azure.com/"))
 
@@ -229,7 +204,7 @@ func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 	failed := o.span(t, "chat gpt-4o",
 		attribute.String(telemetry.AttrGenAIProviderName, telemetry.GenAIProviderOpenAI),
 		attribute.String(telemetry.AttrOutcome, telemetry.OutcomeError),
-		attribute.String(telemetry.AttrErrorType, telemetry.ErrorClassProvider4xx),
+		attribute.String(telemetry.AttrErrorType, "provider_4xx"),
 		attribute.Int(telemetry.AttrHTTPStatus, http.StatusTooManyRequests),
 		attribute.String(telemetry.AttrErrorCode, code[:64]))
 	if failed.Status().Code != codes.Error {
@@ -254,27 +229,28 @@ func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 	}
 }
 
-// TestClassifyErrorClass_bucketsEachFailure: each failure falls in one
-// closed error class, by its sentinel, its HTTP status, then its text.
-func TestClassifyErrorClass_bucketsEachFailure(t *testing.T) {
+// classed is an error that names its class.
+type classed string
+
+func (c classed) Error() string      { return string(c) }
+func (c classed) ErrorClass() string { return string(c) }
+
+// TestErrorType_isTheContextsOrTheClassTheErrorNames: an error's type is
+// its cancelled or timed-out context, else the class it names, else other.
+func TestErrorType_isTheContextsOrTheClassTheErrorNames(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		err    error
-		status int
-		want   string
+		err  error
+		want string
 	}{
-		{nil, 0, telemetry.ErrorClassOK},
-		{context.Canceled, 0, telemetry.ErrorClassCancelled},
-		{context.DeadlineExceeded, 0, telemetry.ErrorClassTimeout},
-		{errors.New("slow down"), http.StatusTooManyRequests, telemetry.ErrorClassProvider4xx},
-		{errors.New("down"), http.StatusServiceUnavailable, telemetry.ErrorClassProvider5xx},
-		{errors.New("context canceled by peer"), 0, telemetry.ErrorClassCancelled},
-		{errors.New("upstream timeout"), 0, telemetry.ErrorClassTimeout},
-		{errors.New("max_output_tokens exceeded"), 0, telemetry.ErrorClassMaxTokens},
-		{errors.New("weird"), 0, telemetry.ErrorClassOther},
+		{nil, telemetry.ErrorClassOK},
+		{fmt.Errorf("stream: %w", context.Canceled), telemetry.ErrorClassCancelled},
+		{context.DeadlineExceeded, telemetry.ErrorClassTimeout},
+		{fmt.Errorf("stream: %w", classed("max_tokens")), "max_tokens"},
+		{errors.New("upstream timeout"), telemetry.ErrorClassOther},
 	} {
-		if got := telemetry.ClassifyErrorClass(tc.err, tc.status); got != tc.want {
-			t.Errorf("ClassifyErrorClass(%v, %d) = %s, want %s", tc.err, tc.status, got, tc.want)
+		if got := telemetry.ErrorType(tc.err); got != tc.want {
+			t.Errorf("ErrorType(%v) = %s, want %s", tc.err, got, tc.want)
 		}
 	}
 }

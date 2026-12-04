@@ -24,23 +24,18 @@ const (
 	kindSuspend ledger.Kind = "suspend"
 	// kindCall is one call of a Tools step: how its run ended.
 	kindCall ledger.Kind = "call"
-	// kindEnd is how the session ended.
-	kindEnd ledger.Kind = "end"
-	// kindClosed says the session is closed.
-	kindClosed ledger.Kind = "closed"
-	// kindDelivered says a task session's parent has its end.
-	kindDelivered ledger.Kind = "delivered"
-	// kindCleaned says the cleanup of a closed session ran.
-	kindCleaned ledger.Kind = "cleaned"
 
-	kindBegin  ledger.Kind = "begin"
-	kindInfer  ledger.Kind = "infer"
-	kindTools  ledger.Kind = "tools"
-	kindEmit   ledger.Kind = "emit"
-	kindJob    ledger.Kind = "job"
-	kindNext   ledger.Kind = "next"
-	kindStart  ledger.Kind = "start"
-	kindCancel ledger.Kind = "cancel"
+	kindBegin   ledger.Kind = "begin"
+	kindEnd     ledger.Kind = "end"
+	kindDeliver ledger.Kind = "deliver"
+	kindClean   ledger.Kind = "clean"
+	kindInfer   ledger.Kind = "infer"
+	kindTools   ledger.Kind = "tools"
+	kindEmit    ledger.Kind = "emit"
+	kindJob     ledger.Kind = "job"
+	kindNext    ledger.Kind = "next"
+	kindStart   ledger.Kind = "start"
+	kindCancel  ledger.Kind = "cancel"
 )
 
 // record is a step's entry: its result, the error it ended with, and the
@@ -69,13 +64,6 @@ type queued struct {
 type suspended struct {
 	State *sessionState `json:"state"`
 	Mail  []queued      `json:"mail,omitempty"`
-}
-
-// ended is an end entry: the session's status and, for a task session, the
-// end its parent gets.
-type ended struct {
-	Status session.Status  `json:"status"`
-	Job    *session.JobEnd `json:"job,omitempty"`
 }
 
 // stepError is a step's error as the log keeps it: its text, and the kind

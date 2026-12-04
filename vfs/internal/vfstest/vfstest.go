@@ -112,14 +112,10 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = f.Close() })
-		ra, ok := f.(io.ReaderAt)
-		if !ok {
-			t.Fatal("read handle has no ReadAt")
-		}
 		at := make([]byte, 64)
 		off := len(want) - 100
-		n, atErr := ra.ReadAt(at, int64(off))
-		streamed, readErr := io.ReadAll(reader(t, f))
+		n, atErr := f.ReadAt(at, int64(off))
+		streamed, readErr := io.ReadAll(f)
 
 		if atErr != nil || !bytes.Equal(at[:n], want[off:off+64]) {
 			t.Fatalf("ReadAt(%d) = %d bytes, err=%v", off, n, atErr)
@@ -258,7 +254,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 
 		removeErr := b.Session.Route(ctx, name).Remove(ctx)
 		_, statErr := b.Session.Route(ctx, name).Stat(ctx)
-		got, readErr := io.ReadAll(reader(t, f))
+		got, readErr := io.ReadAll(f)
 
 		if removeErr != nil || !errors.Is(statErr, vfs.ErrNotExist) {
 			t.Fatalf("remove = %v, then stat = %v, want ErrNotExist", removeErr, statErr)
@@ -270,16 +266,6 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 			t.Fatalf("read of an open handle after remove = %q %v, want ErrNotExist", got, readErr)
 		}
 	})
-}
-
-// reader is f's streaming read side; every read handle has one.
-func reader(t *testing.T, f vfs.File) io.Reader {
-	t.Helper()
-	r, ok := f.(io.Reader)
-	if !ok {
-		t.Fatal("read handle has no Read")
-	}
-	return r
 }
 
 func mustMkdir(t *testing.T, b Backend, name string) {

@@ -78,7 +78,7 @@ The string the handler returns is the tool's result, which goes into the context
 | `Plan()` | The session's todos as this call sees them. |
 | `EmitUpdate(text)` | Sends progress to the clients that listen. Progress is not stored. |
 | `Park(interrupt)` | Pauses the session to ask the user. See [Ask the user](#ask-the-user). |
-| `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. The host sets initial values with `CreateSession.State`, and later with `Prompt.State` or `Resume.State`. |
+| `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. A call reads its own writes first. Values are stored as JSON, so `StateGet` returns what JSON decodes (a struct comes back as a `map[string]any`). The host sets initial values with `CreateSession.State`, and later with `Prompt.State` or `Resume.State`. |
 | `Schedule(ctx, JobRequest)` | Starts a job: a child session that runs a `session.JobHandler` that the worker registered in `Config.Jobs`. With `Wait`, the job's output is the call's result. |
 | `Jobs`, `CancelJob` | List and stop the session's running jobs. |
 | `CurrentToolCallID` | The call's id. Use it as the idempotency key for a side effect, because a step can run again after a crash. |

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/ledger"
@@ -18,8 +19,12 @@ import (
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
-// run is one run of a session: it drives the session's turns (turns), and
-// carries out each of their steps.
+// toolTimeoutMargin is what a call's step adds to its tool's own timeout:
+// the step also builds or reads the harness around the call.
+const toolTimeoutMargin = time.Minute
+
+// run is one run of a session: it carries out each step the session's
+// state asks for (turns), and feeds its result back.
 //
 // Every step is one entry in the session's log. A run first
 // replays: each call returns its entry instead of acting, until the steps
@@ -37,8 +42,8 @@ type run struct {
 	s     *sess
 	root  session.ID
 	state *sessionState
-	// suspended says a suspend stopped the run.
-	suspended bool
+	// again says the run suspended with wakes in the mailbox.
+	again bool
 
 	mu       sync.Mutex
 	stopped  error
@@ -126,8 +131,10 @@ func (r *run) exit(err error) {
 
 // write appends a step's entry after the entries before it and its durable
 // events, with the checkpoint rows it changed. It returns the error as the
-// log keeps it, so a live call and its replay see the same error. A step
-// that stopped the run, and a failed append, end the run instead.
+// log keeps it, so a live call and its replay see the same error. A
+// suspend's entry is the session's State and the wakes it did not take:
+// with wakes there, the session runs again. A step that stopped the run,
+// and a failed append, end the run instead: the one way a run fails.
 func (r *run) write(kind ledger.Kind, value any, err error, changes []session.CheckpointChange, before ...ledger.Entry) error {
 	r.mu.Lock()
 	stopped := r.stopped
@@ -139,11 +146,19 @@ func (r *run) write(kind ledger.Kind, value any, err error, changes []session.Ch
 	if value != nil {
 		rec.Value = encode(value)
 	}
-	entries := append(append(before, r.events.take()...), ledger.Entry{Kind: kind, Value: encode(rec), Changes: changes})
+	entry := ledger.Entry{Kind: kind, Value: encode(rec), Changes: changes}
 	r.s.mu.Lock()
-	aerr := r.s.append(entries, r.taken)
+	if kind == kindSuspend {
+		entry.Value = encode(suspended{State: r.state, Mail: r.s.mail})
+	}
+	aerr := r.s.append(append(append(before, r.events.take()...), entry), r.taken)
 	if aerr == nil {
-		r.s.status = r.state.status()
+		r.s.status, r.s.ended = r.state.status(), r.state.Ended
+		r.s.closed = r.s.closed || r.state.Ended && r.state.Phase == phaseClosed
+		if kind == kindSuspend {
+			r.s.state, r.s.running = r.state, len(r.s.mail) > 0
+			r.again = r.s.running
+		}
 	}
 	r.s.mu.Unlock()
 	if aerr != nil {
@@ -151,6 +166,17 @@ func (r *run) write(kind ledger.Kind, value any, err error, changes []session.Ch
 	}
 	r.taken = nil
 	return rec.Err.err()
+}
+
+// act is a step that acts on other sessions or stores: one that fails
+// stops the run, which acts again from its log after a backoff.
+func (r *run) act(kind ledger.Kind, fn func() error) {
+	_ = r.do(kind, nil, func() (any, error) {
+		if err := fn(); err != nil {
+			r.exit(err)
+		}
+		return nil, nil
+	})
 }
 
 // do is a step that appends one entry: on replay, its result from the log
@@ -163,36 +189,22 @@ func (r *run) do(kind ledger.Kind, out any, run func() (any, error)) error {
 	return r.write(kind, v, err, nil)
 }
 
-// take is the oldest wake in the mailbox the run has not taken.
-func (r *run) take() (session.Wake, bool) {
+// take takes the wakes in the mailbox the session takes now (see takes).
+func (r *run) take() []session.Wake {
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
-	for _, q := range r.s.mail {
-		if !slices.Contains(r.taken, q.Seq) {
+	var ws []session.Wake
+	for _, q := range r.open() {
+		take, more := r.state.takes(q.Wake)
+		if take {
 			r.taken = append(r.taken, q.Seq)
-			return q.Wake, true
+			ws = append(ws, q.Wake)
+		}
+		if !more {
+			break
 		}
 	}
-	return session.Wake{}, false
-}
-
-// takeCancel reports whether a cancel is in the mailbox and takes the
-// first one, with the prompts queued before it: they steered the turn the
-// cancel ends.
-func (r *run) takeCancel() bool {
-	r.s.mu.Lock()
-	defer r.s.mu.Unlock()
-	open := r.open()
-	i := slices.IndexFunc(open, func(q queued) bool { return q.Wake.Kind == session.WakeCancel })
-	if i < 0 {
-		return false
-	}
-	for j, q := range open[:i+1] {
-		if j == i || q.Wake.Kind == session.WakePrompt {
-			r.taken = append(r.taken, q.Seq)
-		}
-	}
-	return true
+	return ws
 }
 
 // open are the wakes in the mailbox the run has not taken. Call it with
@@ -220,8 +232,9 @@ func (r *run) agent() string {
 }
 
 // wait runs fn in a context that a cancel the session gets stops, and so
-// does one already in its mailbox. cancelled says a cancel stopped it.
-func (r *run) wait(fn func(ctx context.Context) error) (cancelled bool, err error) {
+// does one already in its mailbox. A step a cancel stopped fails with
+// context.Canceled.
+func (r *run) wait(fn func(ctx context.Context) error) error {
 	ctx, cancel := context.WithCancel(r.stepContext())
 	defer cancel()
 	r.mu.Lock()
@@ -233,17 +246,14 @@ func (r *run) wait(fn func(ctx context.Context) error) (cancelled bool, err erro
 		cancel()
 	}
 	r.s.mu.Unlock()
-	err = fn(ctx)
+	err := fn(ctx)
 	r.s.mu.Lock()
 	r.s.stepCancel = nil
 	r.s.mu.Unlock()
 	r.mu.Lock()
 	r.stepStop = nil
 	r.mu.Unlock()
-	if ctx.Err() != nil && r.takeCancel() {
-		return true, context.Canceled
-	}
-	return false, err
+	return cmp.Or(ctx.Err(), err)
 }
 
 // attempt runs fn until it succeeds, fails for good, or ran StepAttempts
@@ -359,22 +369,62 @@ func (r *run) drop() {
 // replay gets the same context and starts no span.
 func (r *run) beginTurn(ts turnStart) telemetry.Carrier {
 	var span telemetry.Carrier
-	if ok, _ := r.replay(kindBegin, &span); ok {
-		return span
-	}
-	turn := telemetry.Turn{Agent: r.agent(), Session: string(r.s.id), Parent: string(r.state.Parent), Kind: ts.Kind}
-	ctx, s := telemetry.StartTurn(ts.Parent.Context(context.Background()), turn, ts.Link)
-	telemetry.TurnStarted(ctx, ts.PromptLen, ts.Resumes)
-	r.span, span = s, telemetry.Inject(ctx)
-	_ = r.write(kindBegin, span, nil, nil)
+	_ = r.do(kindBegin, &span, func() (any, error) {
+		turn := telemetry.Turn{Agent: r.agent(), Session: string(r.s.id), Parent: string(r.state.Parent), Kind: ts.Kind}
+		ctx, s := telemetry.StartTurn(ts.Parent.Context(context.Background()), turn, ts.Link)
+		telemetry.TurnStarted(ctx, ts.PromptLen, ts.Resumes)
+		r.span, span = s, telemetry.Inject(ctx)
+		return span, nil
+	})
 	return span
 }
 
-// endTurn ends the turn's span, when this run started it.
-func (r *run) endTurn() {
-	if r.span != nil {
-		r.span.End(r.state.outcome(), r.state.Err)
-		r.span = nil
+// turns runs the session's steps from its state until it suspends.
+func (r *run) turns() {
+	in := input{Run: true}
+	for {
+		effects, req := r.state.advance(in)
+		for _, ef := range effects {
+			switch {
+			case ef.Emit != nil:
+				r.emit(*ef.Emit)
+			case ef.Start != nil:
+				r.start(*ef.Start)
+			case ef.Cancel != "":
+				r.act(kindCancel, func() error { return r.e.wake(ef.Cancel, session.Wake{Kind: session.WakeCancel}) })
+			case r.span != nil:
+				r.span.End(ef.EndTurn, ef.Err)
+				r.span = nil
+			}
+		}
+		in = input{}
+		switch req.Kind {
+		case reqBegin:
+			in.Span = r.beginTurn(req.Turn)
+		case reqCommit:
+			in.Err = r.commit(req.Commit)
+		case reqInfer:
+			in.Reply, in.Err = r.infer()
+		case reqTools:
+			in.Calls = r.tools(req.Calls)
+		case reqJob:
+			in.Out, in.Err = r.job(req.Job, req.Task)
+		case reqEnd:
+			r.act(kindEnd, func() error { return nil })
+		case reqDeliver:
+			r.act(kindDeliver, func() error {
+				return r.e.wake(r.state.Parent, session.Wake{Kind: session.WakeJob, Job: req.Delivery})
+			})
+		case reqClean:
+			r.act(kindClean, func() error { return r.e.cleanUp(r.s.id) })
+		case reqTake:
+			if in.Wakes = r.next(req.Block); in.Wakes == nil {
+				if r.span != nil {
+					r.span.End(r.state.outcome(), r.state.Err)
+				}
+				return
+			}
+		}
 	}
 }
 
@@ -406,29 +456,33 @@ func (r *run) commit(in tacklr.CommitIn) error {
 	return err
 }
 
-// infer is a model request step.
+// infer is a model request step: the rows a collapse of the window
+// changed go in its entry.
 func (r *run) infer() (tacklr.Reply, error) {
 	var reply tacklr.Reply
-	err := r.do(kindInfer, &reply, func() (any, error) {
-		cancelled, err := r.wait(func(ctx context.Context) error {
-			return r.attempt(ctx, func(ctx context.Context) error {
-				r.events.take()
-				out, stop := tacklr.PipeEvents(r.emitter(&r.events))
-				defer stop()
-				h, err := r.harness(ctx)
-				if err == nil {
-					reply, err = h.Infer(ctx, out)
-				}
-				return err
-			})
-		})
-		if cancelled {
-			reply = tacklr.Reply{}
-			r.events.take()
-		}
+	if ok, err := r.replay(kindInfer, &reply); ok {
 		return reply, err
+	}
+	var changes []session.CheckpointChange
+	err := r.wait(func(ctx context.Context) error {
+		return r.attempt(ctx, func(ctx context.Context) error {
+			r.events.take()
+			out, stop := tacklr.PipeEvents(r.emitter(&r.events))
+			defer stop()
+			var refit []session.CheckpointChange
+			h, err := r.harness(ctx)
+			if err == nil {
+				reply, refit, err = h.Infer(ctx, out)
+			}
+			changes = append(changes, refit...)
+			return err
+		})
 	})
-	return reply, err
+	if errors.Is(err, context.Canceled) {
+		reply = tacklr.Reply{}
+		r.events.take()
+	}
+	return reply, r.write(kindInfer, reply, err, changes)
 }
 
 // tools runs a round's calls as one step: one goroutine per call, at most
@@ -458,7 +512,7 @@ func (r *run) tools(calls []tacklr.Call) []tacklr.Call {
 	}
 	r.partial = nil
 	var mu sync.Mutex
-	cancelled, _ := r.wait(func(ctx context.Context) error {
+	cancelled := r.wait(func(ctx context.Context) error {
 		h, err := r.harness(ctx)
 		sem := make(chan struct{}, r.e.cfg.MaxToolCalls)
 		var wg sync.WaitGroup
@@ -488,7 +542,7 @@ func (r *run) tools(calls []tacklr.Call) []tacklr.Call {
 		if ended[i] {
 			continue
 		}
-		if cancelled {
+		if cancelled != nil {
 			out[i] = calls[i]
 			out[i].Err = context.Canceled
 		}
@@ -549,14 +603,14 @@ func (r *run) job(name, task string) (string, error) {
 		if !found {
 			return out, fmt.Errorf("%w: job %s", tacklr.ErrNotFound, name)
 		}
-		cancelled, err := r.wait(func(ctx context.Context) error {
+		err := r.wait(func(ctx context.Context) error {
 			return r.attempt(ctx, func(ctx context.Context) error {
 				var err error
 				out, err = fn(ctx, task)
 				return err
 			})
 		})
-		if cancelled {
+		if errors.Is(err, context.Canceled) {
 			out = ""
 		}
 		return out, err
@@ -564,47 +618,32 @@ func (r *run) job(name, task string) (string, error) {
 	return out, err
 }
 
-// next is the oldest wake in the mailbox, as a step; a zero Wake when
-// there is none. With block and none there, the run suspends instead of
-// waiting: it ends, and the next wake starts one from its State.
-func (r *run) next(block bool) session.Wake {
-	var w session.Wake
-	_ = r.do(kindNext, &w, func() (any, error) {
-		w, _ = r.take()
-		return w, nil
-	})
-	if block && w.Kind == "" {
-		r.suspended = true
+// next takes the wakes the session takes now, as a step. With block and
+// none there, the run suspends instead of waiting: it logs the session's
+// State and ends, and the next wake starts a run from it. A suspend is
+// nil.
+func (r *run) next(block bool) []session.Wake {
+	ws := []session.Wake{}
+	if ok, _ := r.replay(kindNext, &ws); ok {
+		return ws
 	}
-	return w
+	if ws = append(ws, r.take()...); block && len(ws) == 0 {
+		_ = r.write(kindSuspend, nil, nil, nil)
+		return nil
+	}
+	_ = r.write(kindNext, ws, nil, nil)
+	return ws
 }
 
 // start creates the job's session, as a step: a child of this one with
-// its credentials, whose first wake is its task. A child it cannot create
-// stops the run.
+// its credentials, whose first wake is its task.
 func (r *run) start(js tacklr.JobStart) {
-	_ = r.do(kindStart, nil, func() (any, error) {
-		ident := session.Identity{Parent: r.s.id, Mounts: r.state.Mounts, Task: true}
-		if js.Specialist {
-			ident.Specialist = js.Name
-		} else {
-			ident.Worker = js.Name
-		}
-		id := session.ID(js.ID)
-		task := session.Wake{Kind: session.WakePrompt, Prompt: session.Prompt{Text: js.Task}, Trace: r.state.Span}
-		if err := r.e.startChild(r.root, id, ident, task); err != nil {
-			r.exit(err)
-		}
-		return id, nil
-	})
-}
-
-// cancel sends a cancel wake to the job's session, as a step.
-func (r *run) cancel(id session.ID) {
-	_ = r.do(kindCancel, nil, func() (any, error) {
-		if err := r.e.wake(id, session.Wake{Kind: session.WakeCancel}); err != nil {
-			r.exit(err)
-		}
-		return nil, nil
-	})
+	ident := session.Identity{Parent: r.s.id, Mounts: r.state.Mounts, Task: true}
+	if js.Specialist {
+		ident.Specialist = js.Name
+	} else {
+		ident.Worker = js.Name
+	}
+	task := session.Wake{Kind: session.WakePrompt, Prompt: session.Prompt{Text: js.Task}, Trace: r.state.Span}
+	r.act(kindStart, func() error { return r.e.startChild(r.root, session.ID(js.ID), ident, task) })
 }

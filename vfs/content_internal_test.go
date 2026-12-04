@@ -36,19 +36,21 @@ func TestMediaTypeOf_takesTheDeclaredTypeElseTheNameElseTheBytes(t *testing.T) {
 }
 
 // TestFIFO_dropsTheOldestKeyWhenFull: a full cache drops its oldest key
-// for a new one, and a key that takes a new value keeps its place.
+// for a new one and keeps the others.
 func TestFIFO_dropsTheOldestKeyWhenFull(t *testing.T) {
 	t.Parallel()
 	c := newFIFO[int](2)
-	c.put("a", 1)
-	c.put("b", 2)
-	c.put("a", 3)
+	load := func(key string, v int) int {
+		got, _ := c.load(key, func() (int, error) { return v, nil })
+		return got
+	}
+	load("a", 1)
+	load("b", 2)
+	load("c", 3)
 
-	c.put("c", 4)
+	c3, a4 := load("c", 0), load("a", 4)
 
-	_, hasA := c.get("a")
-	b, hasB := c.get("b")
-	if hasA || !hasB || b != 2 {
-		t.Fatalf("after a third key: a kept = %v, b = %d %v, want a dropped and b kept", hasA, b, hasB)
+	if c3 != 3 || a4 != 4 {
+		t.Fatalf("c = %d, a = %d, want c kept (3) and a dropped and loaded again (4)", c3, a4)
 	}
 }

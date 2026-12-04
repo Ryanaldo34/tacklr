@@ -16,12 +16,6 @@ import (
 // MaxReadFileBytes caps full-file reads and writes.
 const MaxReadFileBytes = 32 << 20 // 32 MiB
 
-// filePutter is a provider that writes a whole file in one call, so
-// WriteFile needs no write handle.
-type filePutter interface {
-	PutFile(ctx context.Context, name string, data []byte) error
-}
-
 // MountSession groups providers for one session. Route returns the provider
 // for a path. The provider reads, writes, and returns the error.
 // Tree creates the session and mounts /workspace. The agent harness only
@@ -55,17 +49,10 @@ func NewMountSession(sessionID string) (*MountSession, error) {
 
 // mount puts p at spec.Point, which Tree builds clean from a checked member
 // name.
-func (m *MountSession) mount(ctx context.Context, spec MountSpec, p Provider) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := p.Validate(ctx); err != nil {
-		return err
-	}
+func (m *MountSession) mount(spec MountSpec, p Provider) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.mounts[spec.Point] = mountEntry{provider: p, spec: cloneSpec(spec)}
-	return nil
 }
 
 // Specs returns the durable mount records (checkpoint-safe; no host paths or secrets).

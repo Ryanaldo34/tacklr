@@ -3,7 +3,6 @@ package postgres
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -38,9 +37,6 @@ const objectSelectCols = `
 
 // Get implements brain.Store.
 func (s *Store) Get(ctx context.Context, scope brain.Scope, id uuid.UUID) (brain.Object, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return brain.Object{}, err
-	}
 	obj, err := scanObject(s.db.QueryRow(ctx, `SELECT `+objectSelectCols+` FROM objects
 		WHERE id = $1 AND deleted_at IS NULL
 		  AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb AND (cardinality(readers) = 0 OR readers && $3::text[])`,
@@ -60,12 +56,6 @@ func (s *Store) Get(ctx context.Context, scope brain.Scope, id uuid.UUID) (brain
 
 // GetMany implements brain.Store.
 func (s *Store) GetMany(ctx context.Context, scope brain.Scope, ids []uuid.UUID) ([]brain.Object, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	if err := scope.Namespace.Validate(); err != nil {
-		return nil, err
-	}
 	found, err := s.queryObjects(ctx, `SELECT `+objectSelectCols+` FROM objects
 		WHERE id = ANY($1) AND deleted_at IS NULL
 		  AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb AND (cardinality(readers) = 0 OR readers && $3::text[])`,
@@ -107,9 +97,6 @@ func (s *Store) GetMany(ctx context.Context, scope brain.Scope, ids []uuid.UUID)
 // record, and the record's parts. A saved session message (Scope.SessionID
 // set) is read when no object has the id.
 func (s *Store) GetTree(ctx context.Context, scope brain.Scope, id uuid.UUID, limit int) (brain.Tree, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return brain.Tree{}, err
-	}
 	var lim *int // LIMIT NULL is no limit
 	if limit > 0 {
 		lim = &limit
@@ -169,14 +156,11 @@ const treeSQL = `
 // update only applies to a row visible under scope, so an id held outside
 // scope updates nothing (ErrNotFound).
 func (s *Store) Put(ctx context.Context, scope brain.Scope, in brain.Indexed) (brain.Object, error) {
-	obj, err := s.embedded(ctx, in)
+	obj, err := s.embedding.Index(ctx, in)
 	if err != nil {
 		return brain.Object{}, err
 	}
-	q, args, err := upsertObject(scope, obj)
-	if err != nil {
-		return brain.Object{}, err
-	}
+	q, args := upsertObject(scope, obj)
 	stored, err := scanObject(s.db.QueryRow(ctx, q, args...))
 	if errors.Is(err, brain.ErrNotFound) {
 		return brain.Object{}, fmt.Errorf("%w: %s", brain.ErrNotFound, obj.ID)
@@ -184,33 +168,10 @@ func (s *Store) Put(ctx context.Context, scope brain.Scope, in brain.Indexed) (b
 	return stored, err
 }
 
-// embedded returns in's object with the embedding of its text.
-func (s *Store) embedded(ctx context.Context, in brain.Indexed) (brain.Object, error) {
-	obj := in.Object
-	vec, err := s.embedding.EmbedOne(ctx, in.Text)
-	if err != nil {
-		return brain.Object{}, fmt.Errorf("postgres: embed object: %w", err)
-	}
-	obj.Embedding, obj.EmbeddingModel = vec, ""
-	if vec != nil {
-		obj.EmbeddingModel = s.embedding.Model()
-	}
-	return obj, nil
-}
-
 // upsertObject is the statement Put and PutTree run to write obj; it
 // returns the stored row. It affects no row when obj.ID is held by a row
 // outside scope.
-func upsertObject(scope brain.Scope, obj brain.Object) (string, []any, error) {
-	if err := obj.ValidateIdentity(); err != nil {
-		return "", nil, err
-	}
-	if err := scope.Namespace.Validate(); err != nil {
-		return "", nil, err
-	}
-	if !scope.Namespace.Covers(obj.Namespace) {
-		return "", nil, fmt.Errorf("%w: object namespace is outside scope", brain.ErrInvalid)
-	}
+func upsertObject(scope brain.Scope, obj brain.Object) (string, []any) {
 	var model *string
 	if len(obj.Embedding) > 0 {
 		model = &obj.EmbeddingModel
@@ -248,17 +209,11 @@ func upsertObject(scope brain.Scope, obj brain.Object) (string, []any, error) {
 		obj.ID, obj.Kind, obj.Title, obj.Summary, obj.Properties, obj.Content, obj.ContentType,
 		obj.ParentID, obj.Position, obj.Embedding, model, obj.Namespace, obj.Readers,
 		cmp.Or(obj.CreatedAt, now), cmp.Or(obj.UpdatedAt, now), scope.Namespace, scope.Principals,
-	}, nil
+	}
 }
 
 // SoftDelete implements brain.Store: id and its parts.
 func (s *Store) SoftDelete(ctx context.Context, scope brain.Scope, id uuid.UUID) error {
-	if id == uuid.Nil {
-		return fmt.Errorf("%w: object id is required", brain.ErrInvalid)
-	}
-	if err := scope.Namespace.Validate(); err != nil {
-		return err
-	}
 	tag, err := s.db.Exec(ctx, `UPDATE objects SET deleted_at = $1, updated_at = $1
 		WHERE (id = $2 OR parent_id = $2) AND deleted_at IS NULL
 		  AND tenant = ($3::jsonb)->0 AND namespace @> $3::jsonb AND (cardinality(readers) = 0 OR readers && $4::text[])`,
@@ -275,9 +230,6 @@ func (s *Store) SoftDelete(ctx context.Context, scope brain.Scope, id uuid.UUID)
 // PurgeDeleted implements brain.Store. It also drops parts staged by tree writes
 // that never committed.
 func (s *Store) PurgeDeleted(ctx context.Context, scope brain.Scope, before time.Time) (int, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return 0, err
-	}
 	tag, err := s.db.Exec(ctx, `
 		WITH staged AS (DELETE FROM objects_staging WHERE staged_at < $1 AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb)
 		DELETE FROM objects WHERE deleted_at < $1 AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb`, before, scope.Namespace)
@@ -289,9 +241,6 @@ func (s *Store) PurgeDeleted(ctx context.Context, scope brain.Scope, before time
 
 // Erase implements brain.Store in one statement.
 func (s *Store) Erase(ctx context.Context, scope brain.Scope) ([]uuid.UUID, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return nil, err
-	}
 	rows, _ := s.db.Query(ctx, `
 		WITH gone AS (DELETE FROM objects WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb RETURNING id, parent_id),
 		     sessions AS (DELETE FROM session_messages WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb),
@@ -318,13 +267,6 @@ func (s *Store) Record(ctx context.Context, ev brain.AuditEvent) error {
 
 // PutKind implements brain.Store.
 func (s *Store) PutKind(ctx context.Context, k brain.ObjectKind) error {
-	if strings.TrimSpace(k.Kind) == "" {
-		return fmt.Errorf("postgres: kind is required")
-	}
-	fields := k.FilterableFields
-	if len(fields) == 0 {
-		fields = json.RawMessage("[]")
-	}
 	const q = `
 		INSERT INTO object_kinds (kind, description, is_part, is_parent, filterable_fields)
 		VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -333,7 +275,7 @@ func (s *Store) PutKind(ctx context.Context, k brain.ObjectKind) error {
 			is_part = EXCLUDED.is_part,
 			is_parent = EXCLUDED.is_parent,
 			filterable_fields = EXCLUDED.filterable_fields`
-	if _, err := s.db.Exec(ctx, q, k.Kind, k.Description, k.IsPart, k.IsParent, []byte(fields)); err != nil {
+	if _, err := s.db.Exec(ctx, q, k.Kind, k.Description, k.IsPart, k.IsParent, []byte(k.FilterableFields)); err != nil {
 		return fmt.Errorf("postgres: put kind: %w", err)
 	}
 	return nil
@@ -354,9 +296,6 @@ func (s *Store) ListKinds(ctx context.Context) ([]brain.ObjectKind, error) {
 
 // GetByProperty implements brain.Store.
 func (s *Store) GetByProperty(ctx context.Context, scope brain.Scope, key, value string) (brain.Object, error) {
-	if err := scope.Namespace.Validate(); err != nil {
-		return brain.Object{}, err
-	}
 	return scanObject(s.db.QueryRow(ctx, `SELECT `+objectSelectCols+` FROM objects
 		WHERE deleted_at IS NULL AND properties->>$1 = $2
 		  AND tenant = ($3::jsonb)->0 AND namespace @> $3::jsonb AND (cardinality(readers) = 0 OR readers && $4::text[])

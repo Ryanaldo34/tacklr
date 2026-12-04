@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -47,8 +48,8 @@ type DriveFinder interface {
 // NewGoogleDrive.
 type DriveAPI interface {
 	GetMeta(ctx context.Context, fileID string) (DriveMeta, error)
-	// GetMedia opens n bytes of the file's content from off. n < 0 reads to
-	// the end; n is never 0.
+	// GetMedia opens n bytes of the file's content from off. n < 0 opens
+	// the whole file (off is 0); n is never 0.
 	GetMedia(ctx context.Context, fileID string, off, n int64) (io.ReadCloser, error)
 	List(ctx context.Context, folderID string) ([]DriveMeta, error)
 	Export(ctx context.Context, fileID, mimeType string) (io.ReadCloser, int64, error)
@@ -64,33 +65,39 @@ func Drive(api DriveAPI) Open {
 	return DriveWith(api, nil, nil)
 }
 
-// DriveWith is Drive plus Docs/Sheets clients for native Google files.
-func DriveWith(api DriveAPI, docs DocsAPI, sheets SheetsAPI) Open {
-	if api == nil {
-		panic("vfs: Drive requires a DriveAPI client")
-	}
-	return func(_ context.Context, _ string, b mount.Binding) (Provider, error) {
+// DriveWith is Drive plus the Docs and Sheets clients a writable mount reads
+// native Google Docs and Sheets with (NewGoogleDocs, NewGoogleSheets). A
+// read-only mount, or one without the client, reads their HTML export.
+// The folder must be a folder the user can reach.
+func DriveWith(api DriveAPI, docs, sheets NativeAPI) Open {
+	return func(ctx context.Context, _ string, b mount.Binding) (Provider, error) {
 		folderID := strings.TrimSpace(b.Params[mount.ParamFolderID])
 		if folderID == "" {
 			folderID = driveMyDriveRoot
 		}
-		return &driveProvider{
-			api: api, docs: docs, sheets: sheets, rootID: folderID, writable: b.Writable,
-			zipCache: newFIFO[[]byte](32), getCache: newFIFO[DocsSnapshot](32),
-			sheetCache: newFIFO[SheetsSnapshot](32),
-		}, nil
+		p := &driveProvider{api: api, rootID: folderID, cache: newFIFO[[]byte](32)}
+		if b.Writable {
+			p.docs, p.sheets = docs, sheets
+		}
+		root, err := p.root(ctx)
+		if err == nil && !root.dir() {
+			err = fmt.Errorf("%w: gdrive folderId is not a folder", ErrNotDir)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
 	}
 }
 
+// driveProvider is a Drive folder. docs and sheets are set on a writable
+// mount only. cache keeps the bytes of native files per modification time.
 type driveProvider struct {
-	api        DriveAPI
-	docs       DocsAPI
-	sheets     SheetsAPI
-	rootID     string
-	writable   bool
-	zipCache   *fifo[[]byte]
-	getCache   *fifo[DocsSnapshot]
-	sheetCache *fifo[SheetsSnapshot]
+	api    DriveAPI
+	docs   NativeAPI
+	sheets NativeAPI
+	rootID string
+	cache  *fifo[[]byte]
 }
 
 // codecs are the codecs of Drive's native Google Docs and Sheets.
@@ -175,12 +182,6 @@ func (p *driveProvider) resolve(ctx context.Context, rel string) (DriveMeta, err
 	return p.walk(ctx, rel, true)
 }
 
-// resolveLeaf is the item at rel, a shortcut itself rather than its
-// target.
-func (p *driveProvider) resolveLeaf(ctx context.Context, rel string) (DriveMeta, error) {
-	return p.walk(ctx, rel, false)
-}
-
 // walk is the item at rel. It follows the shortcuts of the folders on the
 // way, and of the item itself when followLast is set.
 func (p *driveProvider) walk(ctx context.Context, rel string, followLast bool) (DriveMeta, error) {
@@ -211,44 +212,13 @@ func (p *driveProvider) walk(ctx context.Context, rel string, followLast bool) (
 }
 
 func driveFileInfo(meta DriveMeta) FileInfo {
-	mt := ""
-	if !meta.dir() {
-		mt = mediaTypeOf(meta.MimeType, meta.Name, nil)
+	fi := FileInfo{Name: meta.Name, Size: meta.Size, Mode: fs.ModeDir | 0o755, ModTime: meta.ModTime, IsDir: meta.dir()}
+	if !fi.IsDir {
+		fi.Mode = 0o644
+		fi.MediaType = mediaTypeOf(meta.MimeType, meta.Name, nil)
+		fi.Version = cmp.Or(meta.MD5, meta.Version)
 	}
-	mode := fs.FileMode(0o644)
-	if meta.dir() {
-		mode = fs.ModeDir | 0o755
-	}
-	return FileInfo{
-		Name:      meta.Name,
-		Size:      meta.Size,
-		Mode:      mode,
-		ModTime:   meta.ModTime,
-		IsDir:     meta.dir(),
-		MediaType: mt,
-		Version:   driveVersion(meta),
-	}
-}
-
-// driveVersion is the content checksum, or the revision for Google-native
-// files, which have no checksum. Folders have no version.
-func driveVersion(m DriveMeta) string {
-	if m.dir() {
-		return ""
-	}
-	return cmp.Or(m.MD5, driveRevision(m))
-}
-
-// Validate implements Provider.
-func (p *driveProvider) Validate(ctx context.Context) error {
-	meta, err := p.root(ctx)
-	if err != nil {
-		return err
-	}
-	if !meta.dir() {
-		return fmt.Errorf("vfs: gdrive folderId is not a folder")
-	}
-	return nil
+	return fi
 }
 
 // Stat implements Provider.
@@ -260,9 +230,10 @@ func (p *driveProvider) Stat(ctx context.Context, name string) (FileInfo, error)
 	return driveFileInfo(meta), nil
 }
 
-// OpenFile implements Provider. It opens files for reading only, whatever
-// the flags; MountSession writes with PutFile.
-func (p *driveProvider) OpenFile(ctx context.Context, name string, _ int, _ fs.FileMode) (File, error) {
+// Open implements Provider. A native Google Doc or Sheet opens as the
+// bytes its codec reads: the Docs or Sheets API's JSON on a writable
+// mount, else the HTML export. Other native files have no codec.
+func (p *driveProvider) Open(ctx context.Context, name string) (File, error) {
 	meta, err := p.resolve(ctx, name)
 	if err != nil {
 		return nil, err
@@ -270,12 +241,18 @@ func (p *driveProvider) OpenFile(ctx context.Context, name string, _ int, _ fs.F
 	if meta.dir() {
 		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
 	}
-	if isGoogleNativeFile(meta.MimeType) {
-		return nil, ErrNotSupported
+	info := driveFileInfo(meta)
+	if !isGoogleNativeFile(meta.MimeType) {
+		return newRemoteFile(ctx, info, func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
+			return p.api.GetMedia(ctx, meta.ID, off, n)
+		}), nil
 	}
-	return newRemoteFile(ctx, driveFileInfo(meta), func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
-		return p.api.GetMedia(ctx, meta.ID, off, n)
-	}), nil
+	data, err := p.native(ctx, meta)
+	if err != nil {
+		return nil, err
+	}
+	info.Size = int64(len(data))
+	return memFile{Reader: bytes.NewReader(data), info: info}, nil
 }
 
 // ReadDir implements Provider.
@@ -305,56 +282,17 @@ func (p *driveProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, e
 
 // Remove implements Provider. Drive trash; does not follow shortcuts.
 func (p *driveProvider) Remove(ctx context.Context, name string) error {
-	meta, err := p.resolveLeaf(ctx, name)
+	meta, err := p.walk(ctx, name, false)
 	if err != nil {
 		return err
 	}
-	if err := p.api.Trash(ctx, meta.ID); err != nil {
-		return err
-	}
-	p.invalidate(meta.ID)
-	return nil
+	return p.api.Trash(ctx, meta.ID)
 }
 
 // MkdirAll implements Provider.
-func (p *driveProvider) MkdirAll(ctx context.Context, name string, _ fs.FileMode) error {
-	_, err := p.ensureDir(ctx, name)
+func (p *driveProvider) MkdirAll(ctx context.Context, name string) error {
+	_, err := p.mkdirs(ctx, name)
 	return err
-}
-
-// OpenDocument implements documentBackend.
-func (p *driveProvider) OpenDocument(ctx context.Context, name string, reg *ContentRegistry) (Document, error) {
-	meta, err := p.resolve(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if meta.dir() {
-		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
-	}
-	if isGoogleNativeFile(meta.MimeType) {
-		if meta.MimeType == mimeGoogleDocument {
-			return p.openGoogleDoc(ctx, name, meta)
-		}
-		if meta.MimeType == mimeGoogleSpreadsheet {
-			return p.openGoogleSheet(ctx, name, meta)
-		}
-		return nil, ErrNoCodec
-	}
-	if meta.Size > int64(MaxReadFileBytes) {
-		return nil, errFileExceeds(MaxReadFileBytes)
-	}
-	body, err := p.api.GetMedia(ctx, meta.ID, 0, -1)
-	if err != nil {
-		return nil, err
-	}
-	data, err := readCapped(body, MaxReadFileBytes, meta.Size)
-	_ = body.Close()
-	if err != nil {
-		return nil, err
-	}
-	fi := driveFileInfo(meta)
-	fi.Size = int64(len(data))
-	return decodeProviderDocument(ctx, name, fi, data, reg)
 }
 
 const (

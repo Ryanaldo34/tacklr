@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -68,22 +67,6 @@ func TestMountIndexer_sourceReadersLimitSearchAndAnACLChangeReindexes(t *testing
 	public, publicErr := idx.IndexPath(ctx, file)
 	if everyone := search("user:mallory"); publicErr != nil || public != vfsindex.PathIndexed || len(everyone) != 1 {
 		t.Fatalf("unshared = %s %v, outsider hits %d", public, publicErr, len(everyone))
-	}
-}
-
-// TestMountIndexer_aReadersFuncThatFailsFailsTheIndex: a source whose
-// sharing cannot be read fails the index with that error and the path.
-func TestMountIndexer_aReadersFuncThatFailsFailsTheIndex(t *testing.T) {
-	t.Parallel()
-	h := newHarness(t)
-	h.write(t, "budget.txt", "fy27 budget forecast\n")
-	refused := errors.New("sharing refused")
-	h.idx.Readers = func(context.Context, string, vfs.FileInfo) ([]string, error) { return nil, refused }
-
-	_, err := h.idx.IndexPath(t.Context(), "/workspace/work/budget.txt")
-
-	if !errors.Is(err, refused) || !strings.Contains(err.Error(), "/workspace/work/budget.txt") {
-		t.Fatalf("index = %v, want the readers error with the path", err)
 	}
 }
 

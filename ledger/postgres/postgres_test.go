@@ -48,20 +48,62 @@ func TestStore(t *testing.T) {
 	ledgertest.Run(t, func(t *testing.T) ledger.Store { return setUp(t, p) })
 }
 
-// TestSetup_runsAgainOnEachDeploy: Setup on a schema that has the tables
-// already succeeds and keeps what they hold.
-func TestSetup_runsAgainOnEachDeploy(t *testing.T) {
+// TestSetup_deploysThatStartTogetherAllSetUpAndALaterOneKeepsTheData:
+// hosts and workers that start at once each run Setup on a new schema, and
+// each one succeeds; Setup on a schema that has the tables keeps what they
+// hold.
+func TestSetup_deploysThatStartTogetherAllSetUpAndALaterOneKeepsTheData(t *testing.T) {
 	t.Parallel()
-	s := setUp(t, pool(t))
-	if err := s.Create(t.Context(), ledger.Session{ID: "s", Root: "s"}, nil); err != nil {
+	// Arrange
+	s, err := postgres.New(pool(t), postgres.Options{Schema: pgtest.Schema(t)})
+	if err != nil {
 		t.Fatal(err)
 	}
+	errs := make(chan error, 8)
 
-	err := s.Setup(t.Context())
+	// Act
+	for range cap(errs) {
+		go func() { errs <- s.Setup(t.Context()) }()
+	}
+	var concurrent []error
+	for range cap(errs) {
+		concurrent = append(concurrent, <-errs)
+	}
+	createErr := s.Create(t.Context(), ledger.Session{ID: "s", Root: "s"}, nil)
+	again := s.Setup(t.Context())
 	_, getErr := s.Session(t.Context(), "s")
 
-	if err != nil || getErr != nil {
-		t.Fatalf("setup again %v; session after it %v", err, getErr)
+	// Assert
+	if err := errors.Join(concurrent...); err != nil {
+		t.Fatalf("a concurrent setup = %v, want each to succeed", err)
+	}
+	if createErr != nil || again != nil || getErr != nil {
+		t.Fatalf("create %v, setup again %v, session after it %v; want the session kept", createErr, again, getErr)
+	}
+}
+
+// TestSealedStore_keepsTheLastSealedBytesOfASessionUntilDeleted: the
+// sealed bytes of a session are the last put; a session with none, or
+// whose were deleted, has nil.
+func TestSealedStore_keepsTheLastSealedBytesOfASessionUntilDeleted(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	s := setUp(t, pool(t))
+	ctx := t.Context()
+
+	// Act
+	missing, missingErr := s.GetSealed(ctx, "alice")
+	putErr := errors.Join(s.PutSealed(ctx, "alice", []byte("one")), s.PutSealed(ctx, "alice", []byte("two")))
+	kept, keptErr := s.GetSealed(ctx, "alice")
+	deleteErr := s.DeleteSealed(ctx, "alice")
+	deleted, deletedErr := s.GetSealed(ctx, "alice")
+
+	// Assert
+	if missing != nil || missingErr != nil || deleted != nil || deletedErr != nil || deleteErr != nil {
+		t.Fatalf("before any put %q %v, after delete %v: %q %v; want nil", missing, missingErr, deleteErr, deleted, deletedErr)
+	}
+	if putErr != nil || keptErr != nil || string(kept) != "two" {
+		t.Fatalf("puts %v, get %q %v; want the last bytes", putErr, kept, keptErr)
 	}
 }
 
@@ -95,6 +137,7 @@ func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
 	_, acquireErr := s.Acquire(ctx, "s", "proc", 0)
 	_, ownedErr := s.Owned(ctx, "proc")
 	_, childrenErr := s.Children(ctx, "s")
+	_, getSealedErr := s.GetSealed(ctx, "s")
 	errs := map[string]error{
 		"setup":      s.Setup(ctx),
 		"create":     s.Create(ctx, ledger.Session{ID: "s", Root: "s"}, nil),
@@ -108,6 +151,9 @@ func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
 		"children":   childrenErr,
 		"delete":     s.Delete(ctx, "s"),
 		"checkpoint": checkpointErr,
+		"put sealed": s.PutSealed(ctx, "s", nil),
+		"get sealed": getSealedErr,
+		"del sealed": s.DeleteSealed(ctx, "s"),
 	}
 
 	for name, err := range errs {

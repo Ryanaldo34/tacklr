@@ -10,18 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine"
-	"github.com/ryanaldo34/tacklr/internal/pgtest"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	sessionpg "github.com/ryanaldo34/tacklr/session/postgres"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -95,7 +91,7 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 		return err == nil && st.State == session.Complete
 	})
 	delivered := eventually(func() bool {
-		last, err := L.Last(ctx, quick, "delivered")
+		last, err := L.Last(ctx, quick, "deliver")
 		return err == nil && last.Seq > 0
 	})
 	read, readErr := start(t, engine.Config{Agent: agent, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "reader"}).Status(ctx, quick)
@@ -222,8 +218,7 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 // TestEngine_aLogItCannotReadOrReplayStopsItsSession: a session whose log is
 // not one the engine wrote is not run: one whose first entries cannot be
 // read is not recovered, one whose steps the session does not ask for
-// again stops without appending, and a job whose parent's log cannot be
-// read does not count its end as delivered.
+// again stops without appending.
 func TestEngine_aLogItCannotReadOrReplayStopsItsSession(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -254,13 +249,6 @@ func TestEngine_aLogItCannotReadOrReplayStopsItsSession(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	orphan := ledger.Session{ID: "orphan", Root: "bad state", Identity: session.Identity{Parent: "bad state", Task: true}, Owner: ledger.Owner{Addr: "proc"}}
-	if err := L.Create(ctx, orphan, []ledger.Entry{
-		{Kind: "suspend", Value: json.RawMessage(state("orphan"))},
-		{Kind: "end", Value: json.RawMessage(`{"status":{"State":"complete"},"job":{"ID":"orphan"}}`)},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	e, err := engine.New(engine.Config{Agent: tacklr.AgentOptions{MaxWindowSize: 8192}, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
 	if err != nil {
 		t.Fatal(err)
@@ -275,12 +263,8 @@ func TestEngine_aLogItCannotReadOrReplayStopsItsSession(t *testing.T) {
 	for range sub.Events() {
 	}
 	stopErr := e.Shutdown(ctx)
-	delivered, deliveredErr := L.Last(ctx, "orphan", "delivered")
 
 	// Assert
-	if deliveredErr != nil || delivered.Seq != 0 {
-		t.Errorf("the orphan's end delivered at %d %v; want it not delivered", delivered.Seq, deliveredErr)
-	}
 	for _, id := range []string{"bad state", "bad wake", "never made"} {
 		if recoverErr == nil || !strings.Contains(recoverErr.Error(), id) {
 			t.Errorf("recover %v; want it to name %s", recoverErr, id)
@@ -362,14 +346,10 @@ func TestEngine_aStepThatFailsOnTheNetworkRunsAgain(t *testing.T) {
 func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	pool, schema := pgSecrets(t)
-	db, err := sessionpg.New(pool, sessionpg.Options{Schema: schema})
-	if err == nil {
-		err = db.Setup(t.Context())
-	}
-	sealer, sealErr := session.NewAESGCM(bytes.Repeat([]byte{7}, 32))
-	if err != nil || sealErr != nil {
-		t.Fatal(err, sealErr)
+	db, pool, schema := pgLedger(t)
+	sealer, err := session.NewAESGCM(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
 	}
 	inferring, release := make(chan struct{}), make(chan struct{})
 	var requests atomic.Int32
@@ -384,7 +364,7 @@ func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 	L := memory.New()
 	e := start(t, engine.Config{
 		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup}},
-		Ledger: L, Secrets: db.Secrets(sealer), Addr: "proc", RetryBackoff: 5 * time.Millisecond,
+		Ledger: L, Secrets: &session.SealedSecrets{Store: db, Sealer: sealer}, Addr: "proc", RetryBackoff: 5 * time.Millisecond,
 	})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, session.CreateSession{})
@@ -399,7 +379,7 @@ func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-inferring
-	exec(t, pool, "ALTER TABLE "+schema+".session_secrets RENAME TO gone")
+	exec(t, pool, "ALTER TABLE "+schema+".ledger_secrets RENAME TO gone")
 
 	// Act
 	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}, Auth: mount.Credential{Token: "tok"}}}}
@@ -410,9 +390,9 @@ func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 		now, err := L.Session(ctx, id)
 		return err == nil && now.Owner.Token > prompted
 	})
-	exec(t, pool, "ALTER TABLE "+schema+".gone RENAME TO session_secrets")
+	exec(t, pool, "ALTER TABLE "+schema+".gone RENAME TO ledger_secrets")
 	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
-	exec(t, pool, "ALTER TABLE "+schema+".session_secrets RENAME TO gone")
+	exec(t, pool, "ALTER TABLE "+schema+".ledger_secrets RENAME TO gone")
 	closeErr := e.Close(ctx, id)
 	closed := eventually(func() bool {
 		_, err := e.Status(ctx, id)
@@ -554,14 +534,6 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsDeadline(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("shutdown %v; want its deadline", err)
 	}
-}
-
-// pgSecrets is a pool of the shared Postgres and a schema of its own for a
-// secret storage.
-func pgSecrets(t *testing.T) (*pgxpool.Pool, string) {
-	t.Helper()
-	_, pool, _ := pgLedger(t)
-	return pool, pgtest.Schema(t)
 }
 
 // TestEngine_aSessionWhoseCheckpointItCannotRestoreFailsItsTurn: a session

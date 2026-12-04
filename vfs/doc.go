@@ -15,9 +15,11 @@
 //     Hosts construct default backends from this package (Local, S3, Blob,
 //     Drive, Graph, Git). NewGoogleDrive, NewGoogleDocs, NewGoogleSheets and
 //     NewMicrosoftGraph call the Google and Graph REST APIs over net/http.
+//     A Google Doc or Sheet reads as the bytes its codec decodes: the JSON
+//     of the Docs or Sheets API on a writable mount, else the HTML export.
 //     The S3 and Azure Blob SDK adapters are in packages vfs/awss3 and
 //     vfs/azureblob, so this package does not link those SDKs.
-//   - File, FileInfo, DirEntry — I/O types (File is Close+Stat; io.Reader / io.ReaderAt / io.Writer via comma-ok).
+//   - File, FileInfo, DirEntry — I/O types (File is io.ReadCloser + io.ReaderAt + Stat).
 //     FileInfo.Version changes when the content changes (ETag, md5Checksum, cTag, or local size+mtime+inode).
 //     Read handles stream on every backend; remote ReadAt uses range requests with read-ahead.
 //   - Document / Textual / Structured / TextDocument — content IR
@@ -29,8 +31,9 @@
 //     a codec on import; a second codec for a type returns ErrAlreadyRegistered
 //   - DetectMediaType, size-cap constants, sentinel errors (including ErrAuthExpired, ErrAmbiguous, ErrPermission, ErrAlreadyRegistered)
 //
-// Providers own IR translation. MountSession routes; it does not decode or
-// cache documents. Documents are read-only: scripts write files as bytes
+// Codecs own IR translation: Route.OpenDocument reads a file's bytes and
+// decodes them with the codec for its media type, and providers only move
+// bytes. Documents are read-only: scripts write files as bytes
 // through Files, which refuses writes to a document with a codec.
 //
 // This package never imports brain; knowledge is not a mount. Optional

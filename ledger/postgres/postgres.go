@@ -1,6 +1,7 @@
-// Package postgres is a ledger.Store in Postgres. Each method is one
-// statement, so an Append is atomic and one round trip; a second statement
-// runs only to tell apart why a write changed nothing.
+// Package postgres is a ledger.Store in Postgres, and the
+// session.SealedStore of the users' sealed tokens beside it. Each method is
+// one statement, so an Append is atomic and one round trip; a second
+// statement runs only to tell apart why a write changed nothing.
 //
 // The host owns the connection pool and passes it in. Every table is
 // qualified by the schema, so the pool needs no search_path. Run
@@ -66,7 +67,7 @@ func Configure(cfg *pgxpool.Config) {
 
 func (s *Store) sql(query string) string { return strings.ReplaceAll(query, "{s}", s.schema) }
 
-// Setup creates the schema and the ledger tables. Every statement is
+// Setup creates the schema, the ledger tables and the sealed secrets. Every statement is
 // idempotent, and concurrent runs wait for each other on an advisory lock.
 func (s *Store) Setup(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, s.sql(setupScript), pgx.QueryExecModeSimpleProtocol); err != nil {
@@ -122,6 +123,11 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_values (
 	hash bytea NOT NULL,
 	data bytea NOT NULL,
 	PRIMARY KEY (root, hash)
+);
+
+CREATE TABLE IF NOT EXISTS {s}.ledger_secrets (
+	session_id text PRIMARY KEY,
+	sealed     bytea NOT NULL
 );
 `
 
@@ -370,6 +376,30 @@ func (s *Store) Delete(ctx context.Context, root session.ID) error {
 	_, err := s.pool.Exec(ctx, s.sql(`
 		WITH gone AS (DELETE FROM {s}.ledger_sessions WHERE root = $1)
 		DELETE FROM {s}.ledger_values WHERE root = $1`), root)
+	return err
+}
+
+// PutSealed implements session.SealedStore.
+func (s *Store) PutSealed(ctx context.Context, id session.ID, sealed []byte) error {
+	_, err := s.pool.Exec(ctx, s.sql(`
+		INSERT INTO {s}.ledger_secrets (session_id, sealed) VALUES ($1, $2)
+		ON CONFLICT (session_id) DO UPDATE SET sealed = excluded.sealed`), id, sealed)
+	return err
+}
+
+// GetSealed implements session.SealedStore.
+func (s *Store) GetSealed(ctx context.Context, id session.ID) ([]byte, error) {
+	var sealed []byte
+	err := s.pool.QueryRow(ctx, s.sql(`SELECT sealed FROM {s}.ledger_secrets WHERE session_id = $1`), id).Scan(&sealed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return sealed, err
+}
+
+// DeleteSealed implements session.SealedStore.
+func (s *Store) DeleteSealed(ctx context.Context, id session.ID) error {
+	_, err := s.pool.Exec(ctx, s.sql(`DELETE FROM {s}.ledger_secrets WHERE session_id = $1`), id)
 	return err
 }
 

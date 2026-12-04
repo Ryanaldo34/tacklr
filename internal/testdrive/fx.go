@@ -25,12 +25,15 @@ import (
 
 const folderMIME = "application/vnd.google-apps.folder"
 
-// Node is one Drive file or folder in the fixture.
+// Node is one Drive file or folder in the fixture. Export is the reply of
+// files.export, and API the reply of documents.get or spreadsheets.get
+// ("{}" when empty).
 type Node struct {
 	Meta   vfs.DriveMeta
 	Parent string
 	Body   []byte
 	Export []byte
+	API    []byte
 }
 
 // FX is an in-memory Drive tree that speaks Drive v3, Docs, and Sheets HTTP.
@@ -39,12 +42,7 @@ type FX struct {
 	nodes  map[string]*Node
 	faults []*Fault
 	seq    int
-
-	// docs and books are the documents.get and spreadsheets.get replies,
-	// as JSON values.
-	docs  map[string]any
-	books map[string]any
-	mux   *http.ServeMux
+	mux    *http.ServeMux
 }
 
 // Fault is one planned failure of a call to the fixture.
@@ -72,11 +70,7 @@ type Fault struct {
 
 // New returns an empty fixture.
 func New() *FX {
-	d := &FX{
-		nodes: make(map[string]*Node),
-		docs:  make(map[string]any),
-		books: make(map[string]any),
-	}
+	d := &FX{nodes: make(map[string]*Node)}
 	d.mux = d.routes()
 	return d
 }
@@ -99,18 +93,8 @@ func Tree() *FX {
 		ID: "sc-folder", Name: "alias", MimeType: "application/vnd.google-apps.shortcut",
 		TargetID: "sub", TargetMime: folderMIME,
 	}, nil)
-	d.Add("root-a", vfs.DriveMeta{ID: "huge", Name: "huge.bin", MimeType: "application/octet-stream", Size: int64(vfs.MaxReadFileBytes) + 1}, nil)
-	d.nodes["huge"].Body, d.nodes["huge"].Meta.MD5 = hugeBody()
 	return d
 }
-
-// hugeBody is the bytes of huge.bin, one byte over the read cap, and
-// their checksum. Every Tree shares them and no handler changes them in
-// place.
-var hugeBody = sync.OnceValues(func() ([]byte, string) {
-	body := make([]byte, vfs.MaxReadFileBytes+1)
-	return body, checksum("application/octet-stream", body)
-})
 
 // Add inserts a node.
 func (d *FX) Add(parent string, meta vfs.DriveMeta, body []byte) {
@@ -157,7 +141,8 @@ func (d *FX) Fail(f Fault) {
 	d.faults = append(d.faults, &f)
 }
 
-// Open builds Drive, Docs, and Sheets clients against this fixture over httptest.
+// Open builds Drive, Docs, and Sheets clients against this fixture over
+// httptest. holder nil is a holder of a fixed token.
 func Open(t testing.TB, fx *FX, holder *vfs.TokenHolder) vfs.Open {
 	t.Helper()
 	if holder == nil {
@@ -207,8 +192,8 @@ func (d *FX) routes() *http.ServeMux {
 	handle("GET /drive/v3/files/{id}/export", "files.export", file, d.withNode(d.serveExport))
 	handle("PATCH /drive/v3/files/{id}", "files.update", file, d.withNode(d.servePatch))
 	handle("PATCH /upload/drive/v3/files/{id}", "files.update", file, d.withNode(d.servePatch))
-	handle("GET /v1/documents/{id}", "documents.get", file, d.serveDocsGet)
-	handle("GET /v4/spreadsheets/{id}", "spreadsheets.get", file, d.serveSheetsGet)
+	handle("GET /v1/documents/{id}", "documents.get", file, d.withNode(d.serveAPI))
+	handle("GET /v4/spreadsheets/{id}", "spreadsheets.get", file, d.withNode(d.serveAPI))
 	return mux
 }
 
@@ -298,6 +283,14 @@ func (d *FX) serveGet(w http.ResponseWriter, r *http.Request, n *Node) {
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(n.Body))
+}
+
+func (d *FX) serveAPI(w http.ResponseWriter, _ *http.Request, n *Node) {
+	w.Header().Set("Content-Type", "application/json")
+	if len(n.API) == 0 {
+		_, _ = w.Write([]byte("{}"))
+	}
+	_, _ = w.Write(n.API)
 }
 
 func (d *FX) serveExport(w http.ResponseWriter, _ *http.Request, n *Node) {

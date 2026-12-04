@@ -24,7 +24,7 @@ func TestNewBrainTools_saveAndLinkDescribeTheHostSchema(t *testing.T) {
 	}
 
 	tools := map[string]*Tool{}
-	for _, tool := range newBrainTools(eng, nil, "s", []string{"Deal", "Person", "Memory"}, []brain.RelationSpec{
+	for _, tool := range newBrainTools(eng, brain.Scope{}, "s", []string{"Deal", "Person", "Memory"}, []brain.RelationSpec{
 		{Relation: "stakeholder", Description: "a person on the deal", From: []string{"Deal"}, To: []string{"Person"}},
 		{Relation: "mentions"},
 	}) {

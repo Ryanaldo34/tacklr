@@ -99,7 +99,7 @@ func TestARefusedTokenRefreshesAndTheRequestGoesOnceMore(t *testing.T) {
 	type result struct {
 		Sent string `json:"sent"`
 	}
-	refused := &rest.Error{Code: http.StatusUnauthorized, Message: "token refused"}
+	refused := &rest.Error{Code: http.StatusUnauthorized, Message: "token refused", Body: []byte(`{"error": {"message": "token refused"}}`)}
 	cases := map[string]struct {
 		next       string
 		refreshErr error
@@ -153,7 +153,25 @@ func TestAnErrorReplyIsTheMappedError(t *testing.T) {
 	err := client.Call(t.Context(), http.MethodGet, "files", nil, nil, nil)
 
 	require.ErrorIs(t, err, errors.ErrUnsupported)
-	require.Equal(t, &rest.Error{Code: http.StatusTooManyRequests, Message: "slow down"}, got)
+	require.Equal(t, http.StatusTooManyRequests, got.Code)
+	require.Equal(t, "slow down", got.Message)
 	require.Equal(t, "HTTP 429: slow down", got.Error())
 	require.Equal(t, "HTTP 429", (&rest.Error{Code: http.StatusTooManyRequests}).Error())
+}
+
+// TestAClientWithoutATokenSendsItsHeaderAndNeverRefreshes: a client with
+// no Token sends its Header and no bearer token, and a 401 is its reply,
+// whose body MapError gets when it is not the error JSON.
+func TestAClientWithoutATokenSendsItsHeaderAndNeverRefreshes(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, r.Header.Get("X-Api-Key")+" "+r.Header.Get("Authorization"))
+	}))
+	t.Cleanup(srv.Close)
+	client := rest.Client{Base: srv.URL + "/", HTTP: srv.Client(), Header: http.Header{"X-Api-Key": {"key"}}, MapError: func(e *rest.Error) error { return e }}
+
+	err := client.Call(t.Context(), http.MethodPost, "search", nil, map[string]string{}, nil)
+
+	require.Equal(t, &rest.Error{Code: http.StatusUnauthorized, Body: []byte("key ")}, err)
 }

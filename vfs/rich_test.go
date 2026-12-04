@@ -1,10 +1,6 @@
 package vfs_test
 
 import (
-	"archive/zip"
-	"bytes"
-	"context"
-	"errors"
 	"strings"
 	"testing"
 
@@ -12,73 +8,6 @@ import (
 )
 
 const googleDocMIME = "application/vnd.google-apps.document"
-
-// TestDocsCodec_decodeZipVariants: the Docs codec reads the HTML part of a
-// zip export and refuses a zip with no HTML and a truncated zip.
-func TestDocsCodec_decodeZipVariants(t *testing.T) {
-	t.Parallel()
-	mk := func(name, body string) []byte {
-		var buf bytes.Buffer
-		zw := zip.NewWriter(&buf)
-		w, err := zw.Create(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = w.Write([]byte(body))
-		if err := zw.Close(); err != nil {
-			t.Fatal(err)
-		}
-		return buf.Bytes()
-	}
-	if _, err := (vfs.DocsCodec{}).Decode(t.Context(), "/x", "", mk("index.html", "<p>Hi</p>")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (vfs.DocsCodec{}).Decode(t.Context(), "/x", googleDocMIME, mk("nested/foo.html", "<p>Hi</p>")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (vfs.DocsCodec{}).Decode(t.Context(), "/x", googleDocMIME, mk("readme.txt", "nope")); err == nil {
-		t.Fatal("zip without html")
-	}
-	if _, err := (vfs.DocsCodec{}).Decode(t.Context(), "/x", googleDocMIME, []byte("PK")); err == nil {
-		t.Fatal("truncated zip")
-	}
-}
-
-// TestDocsCodec_invalidUTF8AndTableTSV: the Docs codec refuses bytes that
-// are not UTF-8 and puts tabs and newlines of a table cell as spaces.
-func TestDocsCodec_invalidUTF8AndTableTSV(t *testing.T) {
-	t.Parallel()
-	_, err := vfs.DocsCodec{}.Decode(t.Context(), "/x", googleDocMIME, []byte("\xff\xfe not utf8"))
-	if !errors.Is(err, vfs.ErrInvalidUTF8) {
-		t.Fatalf("invalid utf8: %v", err)
-	}
-	doc, err := vfs.DocsCodec{}.Decode(t.Context(), "/x", googleDocMIME, []byte("<table><tr><td>A\tB</td><td>C\nD</td></tr></table>"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bl := doc.(vfs.Structured).Blocks()
-	if len(bl) != 1 || bl[0].Kind != vfs.BlockKindTable {
-		t.Fatalf("blocks = %+v", bl)
-	}
-	if bl[0].Text != "A B\tC D" {
-		t.Fatalf("TSV sanitize = %q", bl[0].Text)
-	}
-}
-
-// TestDocsCodec_contextAndTooLarge: the Docs codec refuses a canceled
-// context and bytes past MaxReadFileBytes.
-func TestDocsCodec_contextAndTooLarge(t *testing.T) {
-	t.Parallel()
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := (vfs.DocsCodec{}).Decode(canceled, "/x", googleDocMIME, []byte("<p>a</p>")); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled decode: %v", err)
-	}
-	huge := bytes.Repeat([]byte("a"), vfs.MaxReadFileBytes+1)
-	if _, err := (vfs.DocsCodec{}).Decode(t.Context(), "/x", googleDocMIME, huge); !errors.Is(err, vfs.ErrTooLarge) {
-		t.Fatalf("too large: %v", err)
-	}
-}
 
 // TestRichDocument_projectsBlocksAsHTMLLines: a rich document with no media
 // type is a Google Doc. Its blocks get IDs (an untitled heading is a

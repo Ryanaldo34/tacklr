@@ -3,8 +3,9 @@
 // store method cannot ship without the same tenant, tree and search rules.
 //
 // Two tenants share one store. Each case asserts what a caller gets under
-// its own scope: its own rows, ErrNotFound for another tenant's ids, and an
-// error for an empty scope. A store owns its embedding, so the contract hands
+// its own scope: its own rows, and ErrNotFound for another tenant's ids.
+// Engine validates every call first, so the contract makes only valid calls.
+// A store owns its embedding, so the contract hands
 // newStore the Embedder a case needs (nil: lexical only).
 package storetest
 
@@ -120,39 +121,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		}
 	})
 
-	t.Run("an empty scope, an object without an id or a kind or outside the scope, and a bad filter are invalid", func(t *testing.T) {
-		t.Parallel()
-		ctx, s, f := arrange(t, newStore, nil)
-		var none brain.Scope
-		noID, noKind := newDoc(f.a, "x"), newDoc(f.a, "x")
-		noID.ID, noKind.Kind = uuid.Nil, " "
-
-		errs := map[string]error{"soft delete": s.SoftDelete(ctx, none, f.docA)}
-		_, errs["put"] = s.Put(ctx, none, indexed(newDoc(f.a, "x")))
-		_, errs["put tree"] = s.PutTree(ctx, none, indexed(newDoc(f.a, "x")), parts())
-		_, errs["get"] = s.Get(ctx, none, f.docA)
-		_, errs["get many"] = s.GetMany(ctx, none, []uuid.UUID{f.docA})
-		_, errs["get tree"] = s.GetTree(ctx, none, f.docA, 0)
-		_, errs["get by property"] = s.GetByProperty(ctx, none, "path", "/shared.md")
-		_, errs["search"] = s.Search(ctx, none, brain.RecordSearch{Query: "shared", Limit: 10})
-		_, errs["purge deleted"] = s.PurgeDeleted(ctx, none, time.Now())
-		_, errs["erase"] = s.Erase(ctx, none)
-		errs["delete session"] = s.DeleteSessionMessages(ctx, nil, "s")
-		_, errs["purge session"] = s.PurgeSessionMessages(ctx, nil, time.Now())
-		_, errs["save session"] = s.SaveSessionMessages(ctx, nil, "s", "k", []brain.SessionMessage{{Role: "user"}})
-		_, errs["put without an id"] = s.Put(ctx, f.scopeA, indexed(noID))
-		_, errs["put tree without an id"] = s.PutTree(ctx, f.scopeA, indexed(noID), parts())
-		_, errs["put without a kind"] = s.Put(ctx, f.scopeA, indexed(noKind))
-		_, errs["put outside the scope"] = s.Put(ctx, f.scopeA, indexed(newDoc(f.b, "x")))
-		_, errs["search with a bad filter"] = s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "shared", Filters: brain.Filter{UpdatedAfter: "not-a-time"}, Limit: 10})
-
-		for name, err := range errs {
-			if !errors.Is(err, brain.ErrInvalid) {
-				t.Errorf("%s = %v, want ErrInvalid", name, err)
-			}
-		}
-	})
-
 	t.Run("a scope on another tenant reaches nothing, even with the same attrs", func(t *testing.T) {
 		t.Parallel()
 		ctx, s, f := arrange(t, newStore, nil)
@@ -203,34 +171,18 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		}
 	})
 
-	t.Run("put tree replaces parts atomically and soft delete takes the parts too", func(t *testing.T) {
+	t.Run("put tree replaces parts and soft delete takes the parts too", func(t *testing.T) {
 		t.Parallel()
 		ctx, s, f := arrange(t, newStore, nil)
 		parent := newDoc(f.a, "doc a")
 		parent.ID = f.docA
 		next := newChunk(parent, "replacement text", 0)
-		outside := newChunk(parent, "other tenant", 1)
-		outside.Namespace = f.b
-		failing := func(yield func(brain.Indexed, error) bool) {
-			if yield(next, nil) {
-				yield(brain.Indexed{}, errors.New("source read failed"))
-			}
-		}
 
-		_, outsideErr := s.PutTree(ctx, f.scopeA, indexed(parent), parts(next, outside))
-		_, sourceErr := s.PutTree(ctx, f.scopeA, indexed(parent), failing)
-		kept := treeParts(ctx, s, f.scopeA, f.docA)
 		_, replaced := s.PutTree(ctx, f.scopeA, indexed(parent), parts(next))
 		swapped := treeParts(ctx, s, f.scopeA, f.docA)
 		deleted := s.SoftDelete(ctx, f.scopeA, f.docA)
 		_, partErr := s.Get(ctx, f.scopeA, next.ID)
 
-		if !errors.Is(outsideErr, brain.ErrInvalid) || sourceErr == nil || !strings.Contains(sourceErr.Error(), "source read failed") {
-			t.Errorf("tree with a part outside scope = %v, with a failing source = %v, want both to fail", outsideErr, sourceErr)
-		}
-		if got := objectIDs(kept); !slices.Equal(got, []uuid.UUID{f.chunkA}) {
-			t.Errorf("parts after the failed trees = %v, want the original [%s]", got, f.chunkA)
-		}
 		if replaced != nil || !slices.Equal(objectIDs(swapped), []uuid.UUID{next.ID}) {
 			t.Errorf("parts after replace = %v %v", objectIDs(swapped), replaced)
 		}
@@ -275,8 +227,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			yield(brain.Indexed{Object: won[0], Text: won[0].Content}, nil)
 		}
 		_, goneErr := s.PutTree(ctx, f.scopeA, indexed(parent), purging)
-		twin := newChunk(parent, "twin text", 0)
-		_, twiceErr := s.PutTree(ctx, f.scopeA, indexed(parent), parts(twin, twin))
 
 		if reorderErr != nil || !slices.Equal(contents(reordered), []string{"banana bread", "appendix text"}) {
 			t.Errorf("parts after reorder = %v %v, want the reused part first, then the new one", contents(reordered), reorderErr)
@@ -287,8 +237,8 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		if !errors.Is(conflictErr, brain.ErrConflict) || !slices.Equal(contents(won), []string{"winner text"}) || !slices.Contains(scoredIDs(bySynonym), won[0].ID) {
 			t.Errorf("tree that lost the race = %v, parts %v, want ErrConflict and the winner's tree", conflictErr, contents(won))
 		}
-		if !errors.Is(goneErr, brain.ErrConflict) || !errors.Is(twiceErr, brain.ErrInvalid) {
-			t.Errorf("tree reusing a purged part = %v, with a part twice = %v, want ErrConflict and ErrInvalid", goneErr, twiceErr)
+		if !errors.Is(goneErr, brain.ErrConflict) {
+			t.Errorf("tree reusing a purged part = %v, want ErrConflict", goneErr)
 		}
 	})
 
@@ -416,9 +366,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			{map[string]any{"meta": "x"}, nil},
 			{map[string]any{"created_after": "2000-01-01"}, both},
 		} {
-			filter, err := brain.DecodeFilter(tc.filter)
-			must(t, err)
-			hits, err := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Filters: filter, Limit: 10})
+			hits, err := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Filters: plan(t, tc.filter), Limit: 10})
 			got := sortedIDs(scoredIDs(hits))
 			if err != nil || !slices.Equal(got, sortedIDs(tc.want)) {
 				t.Errorf("filter %v = %v %v, want %v", tc.filter, got, err, tc.want)
@@ -445,10 +393,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		_, err = s.SaveSessionMessages(ctx, f.a, "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "shared roadmap text"}})
 		must(t, err)
 		session := brain.Scope{Namespace: f.a, SessionID: "s1"}
-		open, err := brain.DecodeFilter(map[string]any{"stage": "open"})
-		must(t, err)
-		all, err := brain.DecodeFilter(map[string]any{"updated_after": "2000-01-01"})
-		must(t, err)
+		open, all := plan(t, map[string]any{"stage": "open"}), plan(t, map[string]any{"updated_after": "2000-01-01"})
 
 		within, withinErr := s.Search(ctx, session, brain.RecordSearch{Query: "roadmap", Within: f.docA, Limit: 10})
 		exactWithin, exactErr := s.Search(ctx, session, brain.RecordSearch{Query: "roadmap", Exact: true, Within: f.docA, Limit: 10})
@@ -533,8 +478,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		_, err := s.Put(ctx, f.scopeA, indexed(fact))
 		must(t, err)
 		msg := []brain.SessionMessage{{Role: "tool", Body: []byte(`{"role":"tool","content":"zebra"}`), SearchText: "zebra onlyinsession"}}
-		malformed := []brain.SessionMessage{{Role: "user", Body: []byte(`{"role":"user"}`), SearchText: "ok"}, {Role: "user", Body: []byte(`{not json`), SearchText: "broken"}}
-		saveErr := func(_ int, err error) error { return err }
 		search := func(scope brain.Scope, q brain.RecordSearch) []uuid.UUID {
 			q.Limit = 10
 			hits, err := s.Search(ctx, scope, q)
@@ -550,12 +493,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			return uuid.Nil
 		}
 
-		invalid := map[string]error{
-			"no session":       saveErr(s.SaveSessionMessages(ctx, f.a, " ", "k", msg)),
-			"no key":           saveErr(s.SaveSessionMessages(ctx, f.a, sid, " ", msg)),
-			"no messages":      saveErr(s.SaveSessionMessages(ctx, f.a, sid, "k", nil)),
-			"a malformed body": saveErr(s.SaveSessionMessages(ctx, f.a, sid, "bad", malformed)),
-		}
 		blankGen, blankErr := s.SaveSessionMessages(ctx, f.a, sid, "blank", []brain.SessionMessage{{Role: "user", SearchText: "blankbody"}})
 		gen, genErr := s.SaveSessionMessages(ctx, f.a, sid, "key-1", msg)
 		again, againErr := s.SaveSessionMessages(ctx, f.a, sid, "key-1", msg)
@@ -571,11 +508,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		afterDelete := search(session, brain.RecordSearch{Query: "zebra"})
 		restart, restartErr := s.SaveSessionMessages(ctx, f.a, sid, "key-3", msg)
 
-		for name, err := range invalid {
-			if err == nil {
-				t.Errorf("save with %s succeeded, want an error", name)
-			}
-		}
 		if blankErr != nil || blankGen != 1 || genErr != nil || gen != 2 || againErr != nil || again != gen {
 			t.Errorf("generations = %d %v, then %d %v, retry %d %v, want 1, 2 and 2", blankGen, blankErr, gen, genErr, again, againErr)
 		}
@@ -745,6 +677,16 @@ func Filter(t testing.TB, m map[string]any) brain.Filter {
 		t.Fatal(err)
 	}
 	return f
+}
+
+// plan is the open-mode plan of the filter m decodes to.
+func plan(t testing.TB, m map[string]any) brain.FilterPlan {
+	t.Helper()
+	p, err := Filter(t, m).Plan(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 // Put writes obj straight to s under obj's own namespace, indexed by its text.

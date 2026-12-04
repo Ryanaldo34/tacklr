@@ -3,7 +3,6 @@ package vfs_test
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -181,9 +180,8 @@ func TestMountSession_unionNameNoMemberHasIsNotFound(t *testing.T) {
 
 // TestUnion_aMemberFailureFailsTheUnion: a member root that is gone or that
 // the user cannot list fails the mount. A first name that a member cannot
-// stat, for example a symlink out of its root, fails the lookup. A member with
-// no document I/O has no documents, and a union that the tree mounts
-// writable still refuses every change.
+// stat, for example a symlink out of its root, fails the lookup, and a
+// union that the tree mounts writable still refuses every change.
 func TestUnion_aMemberFailureFailsTheUnion(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -217,22 +215,17 @@ func TestUnion_aMemberFailureFailsTheUnion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hosted, err := tree(hostOpen(hostFS{"f": hostFile{}}))
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	_, goneErr := tree(prebuilt(goneRoot))
 	_, lockedErr := tree(vfs.Local(locked))
 	_, linkErr := links.Route(ctx, "/workspace/skills/out/x").Stat(ctx)
-	_, hostDocErr := hosted.Route(ctx, "/workspace/skills/f").OpenDocument(ctx)
 	changes := map[string]error{
 		"write":  links.Route(ctx, "/workspace/skills/new.md").WriteFile(ctx, []byte("x")),
 		"remove": links.Route(ctx, "/workspace/skills/out").Remove(ctx),
 		"mkdir":  links.Route(ctx, "/workspace/skills/new").MkdirAll(ctx),
 	}
 
-	if !errors.Is(goneErr, fs.ErrNotExist) {
+	if !errors.Is(goneErr, vfs.ErrNotExist) {
 		t.Fatalf("mount with a gone member root = %v", goneErr)
 	}
 	if !errors.Is(lockedErr, vfs.ErrPermission) {
@@ -240,9 +233,6 @@ func TestUnion_aMemberFailureFailsTheUnion(t *testing.T) {
 	}
 	if !errors.Is(linkErr, vfs.ErrInvalidPath) {
 		t.Fatalf("stat through a symlink out of a member = %v", linkErr)
-	}
-	if !errors.Is(hostDocErr, vfs.ErrNotSupported) {
-		t.Fatalf("document of a member with no document I/O = %v", hostDocErr)
 	}
 	for name, err := range changes {
 		if !errors.Is(err, vfs.ErrReadOnly) {

@@ -38,10 +38,26 @@ func (host Namespace) ForSession(sessionID string) Namespace {
 }
 
 // SaveSessionMessages writes one pre-handoff context window under host.
-// The store indexes each message; an embedding failure does not fail the save.
+// sessionID and generationKey are required, the window must not be empty,
+// and each message Body must be JSON when set (ErrInvalid otherwise). The
+// store indexes each message; an embedding failure does not fail the save.
 func (e *Engine) SaveSessionMessages(ctx context.Context, host Namespace, sessionID, generationKey string, messages []SessionMessage) (int, error) {
 	if err := checkScope(ctx, host); err != nil {
 		return 0, err
+	}
+	sessionID, generationKey = strings.TrimSpace(sessionID), strings.TrimSpace(generationKey)
+	switch {
+	case sessionID == "":
+		return 0, fmt.Errorf("%w: session id is required", ErrInvalid)
+	case generationKey == "":
+		return 0, fmt.Errorf("%w: generation key is required", ErrInvalid)
+	case len(messages) == 0:
+		return 0, fmt.Errorf("%w: window is empty", ErrInvalid)
+	}
+	for i, msg := range messages {
+		if len(msg.Body) > 0 && !json.Valid(msg.Body) {
+			return 0, fmt.Errorf("%w: message %d body is not JSON", ErrInvalid, i)
+		}
 	}
 	gen, err := e.store.SaveSessionMessages(ctx, host, sessionID, generationKey, messages)
 	if err != nil {
@@ -91,7 +107,7 @@ func sessionSearchID(scope Scope, filters Filter) string {
 }
 
 func (f Filter) allowsSessionMessages() bool {
-	if f.Title.set() || f.CreatedAfter != "" || f.CreatedBefore != "" || f.UpdatedAfter != "" || f.UpdatedBefore != "" || len(f.Props) > 0 {
+	if f.Title.set() || !f.unbounded() || len(f.Props) > 0 {
 		return false
 	}
 	if f.Kind.Eq != "" && f.Kind.Eq != KindSessionMessage {
@@ -141,37 +157,9 @@ func sessionProps(row sessionRow) map[string]any {
 	}
 }
 
-func (s *MemoryStore) initSessionLocked() {
-	if s.sessionMsgs == nil {
-		s.sessionMsgs = map[uuid.UUID]sessionRow{}
-	}
-	if s.sessionKeys == nil {
-		s.sessionKeys = map[string]map[string]int{}
-	}
-}
-
 // SaveSessionMessages implements Store. It embeds each message's SearchText
 // in batches; a failed batch is logged and saves without vectors.
 func (s *MemoryStore) SaveSessionMessages(ctx context.Context, host Namespace, sessionID, generationKey string, messages []SessionMessage) (int, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	generationKey = strings.TrimSpace(generationKey)
-	if sessionID == "" {
-		return 0, fmt.Errorf("%w: session id is required", ErrInvalid)
-	}
-	if generationKey == "" {
-		return 0, fmt.Errorf("%w: generation key is required", ErrInvalid)
-	}
-	if len(messages) == 0 {
-		return 0, fmt.Errorf("%w: window is empty", ErrInvalid)
-	}
-	for i, msg := range messages {
-		if len(msg.Body) > 0 && !json.Valid(msg.Body) {
-			return 0, fmt.Errorf("%w: message %d body is not JSON", ErrInvalid, i)
-		}
-	}
-	if err := host.Validate(); err != nil {
-		return 0, err
-	}
 	vecs, err := s.embedMessages(ctx, messages)
 	if err != nil {
 		return 0, err
@@ -182,7 +170,6 @@ func (s *MemoryStore) SaveSessionMessages(ctx context.Context, host Namespace, s
 	model := s.embedding.Model()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.initSessionLocked()
 	if gen, ok := s.sessionKeys[key][generationKey]; ok {
 		return gen, nil
 	}
@@ -269,13 +256,9 @@ func (s *MemoryStore) appendSessionParts(scope Scope, parts []Object) []Object {
 
 // DeleteSessionMessages implements Store.
 func (s *MemoryStore) DeleteSessionMessages(_ context.Context, host Namespace, sessionID string) error {
-	if err := host.Validate(); err != nil {
-		return err
-	}
-	ns := host.ForSession(strings.TrimSpace(sessionID))
+	ns := host.ForSession(sessionID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.initSessionLocked()
 	for id, row := range s.sessionMsgs {
 		if row.namespace.Equal(ns) {
 			delete(s.sessionMsgs, id)
@@ -287,12 +270,8 @@ func (s *MemoryStore) DeleteSessionMessages(_ context.Context, host Namespace, s
 
 // PurgeSessionMessages implements Store.
 func (s *MemoryStore) PurgeSessionMessages(_ context.Context, host Namespace, before time.Time) (int, error) {
-	if err := host.Validate(); err != nil {
-		return 0, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.initSessionLocked()
 	n := 0
 	for id, row := range s.sessionMsgs {
 		if host.Covers(row.namespace) && row.created.Before(before) {
@@ -304,7 +283,7 @@ func (s *MemoryStore) PurgeSessionMessages(_ context.Context, host Namespace, be
 }
 
 func (s *MemoryStore) sessionRows(scope Scope) []sessionRow {
-	if s.sessionMsgs == nil || strings.TrimSpace(scope.SessionID) == "" {
+	if strings.TrimSpace(scope.SessionID) == "" {
 		return nil
 	}
 	ns := scope.Namespace.ForSession(scope.SessionID)
