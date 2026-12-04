@@ -587,7 +587,7 @@ func (o *Object) runOnce() (ok bool) {
 
 // stateOf is init's Turn, from c when the session suspended before.
 func (o *Object) stateOf(init Init, c *orchestrator.Carry) *orchestrator.State {
-	ident := orchestrator.Identity{Specialist: init.Specialist, Worker: init.Worker, Parent: init.Parent, Mounts: init.Mounts, Task: init.Task != ""}
+	ident := session.Identity{Specialist: init.Specialist, Worker: init.Worker, Parent: init.Parent, Mounts: init.Mounts, Task: init.Task != ""}
 	return orchestrator.NewState(init.SessionID, ident, init.MCPServers, init.State, c)
 }
 

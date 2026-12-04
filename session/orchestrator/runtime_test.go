@@ -63,7 +63,7 @@ func newRef(t *testing.T, agent tacklr.AgentOptions, jobs map[string]session.Job
 
 // run runs a session of ident over rt until it ends, sending steps in turn
 // each time it waits.
-func (rt *refRuntime) run(ident orchestrator.Identity, steps ...step) (string, error) {
+func (rt *refRuntime) run(ident session.Identity, steps ...step) (string, error) {
 	rt.t.Helper()
 	return rt.runFrom(orchestrator.NewState(rt.id, ident, nil, nil, nil), steps...)
 }

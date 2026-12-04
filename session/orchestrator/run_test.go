@@ -101,7 +101,7 @@ func TestRun_aToolWhoseAuthExpiredParksAndRunsAgainOnTheResume(t *testing.T) {
 	rt := newRef(t, tacklr.AgentOptions{Model: testkit.ScriptedModel(t, testkit.CallThenAnswer("cloud_read", `{}`)), Tools: []*tacklr.Tool{cloud}}, nil)
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(prompt("read")), answer(`{}`), wakes(wake(session.WakeClose)))
+	_, err := rt.run(session.Identity{}, wakes(prompt("read")), answer(`{}`), wakes(wake(session.WakeClose)))
 
 	// Assert
 	evs := rt.durable()
@@ -132,7 +132,7 @@ func TestRun_aResumeSentWhileTheTurnRunsWaitsForItsPark(t *testing.T) {
 	rt = newRef(t, tacklr.AgentOptions{Model: model, Tools: []*tacklr.Tool{early}}, nil)
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(prompt("go")), wakes(wake(session.WakeClose)))
+	_, err := rt.run(session.Identity{}, wakes(prompt("go")), wakes(wake(session.WakeClose)))
 
 	// Assert
 	if err != nil || rt.state.Result != "chose" || !slices.Contains(types(rt.durable()), session.EventInterrupt) {
@@ -151,7 +151,7 @@ func TestRun_aCancelWhileParkedFailsTheTurn(t *testing.T) {
 	rt := newRef(t, tacklr.AgentOptions{Model: model}, nil)
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(prompt("ask")), wakes(wake(session.WakeCancel), wake(session.WakeClose)))
+	_, err := rt.run(session.Identity{}, wakes(prompt("ask")), wakes(wake(session.WakeCancel), wake(session.WakeClose)))
 
 	// Assert
 	evs := rt.durable()
@@ -179,7 +179,7 @@ func TestRun_aPromptWhileParkedKeepsTheParkAndSteersTheNextRequest(t *testing.T)
 	rt := newRef(t, tacklr.AgentOptions{Model: model}, nil)
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(prompt("ask")),
+	_, err := rt.run(session.Identity{}, wakes(prompt("ask")),
 		wakes(prompt("steer"), resume(map[string][]byte{"ask1": []byte(`{"selectionIdx":0}`)}), wake(session.WakeClose)))
 
 	// Assert
@@ -207,7 +207,7 @@ func TestRun_twoCallsThatAskForPermissionParkOneAtATime(t *testing.T) {
 	rt := newRef(t, tacklr.AgentOptions{Model: model, Tools: []*tacklr.Tool{gate("gate1", &runs), free, gate("gate2", &runs)}}, nil)
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(prompt("go")), answer(allow), answer(allow), wakes(wake(session.WakeClose)))
+	_, err := rt.run(session.Identity{}, wakes(prompt("go")), answer(allow), answer(allow), wakes(wake(session.WakeClose)))
 
 	// Assert
 	var parks []string
@@ -248,7 +248,7 @@ func TestRun_aPromptsStateReachesAToolAcrossAParkAndAToolsOwnChangeStays(t *test
 	first := session.Wake{Kind: session.WakePrompt, Prompt: session.Prompt{Text: "go", State: map[string]any{"k": "host"}}}
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(first), answer(allow), wakes(wake(session.WakeClose)))
+	_, err := rt.run(session.Identity{}, wakes(first), answer(allow), wakes(wake(session.WakeClose)))
 
 	// Assert
 	if got := results(rt.durable()); err != nil || !slices.Equal(got, []string{"gated saw host", "read saw tool"}) {
@@ -277,7 +277,7 @@ func TestRun_anAnswerToNoParkedCallFailsTheTurn(t *testing.T) {
 			rt := newRef(t, tacklr.AgentOptions{Model: model, Tools: []*tacklr.Tool{gate("gate", &runs)}}, nil)
 
 			// Act
-			_, err := rt.run(orchestrator.Identity{}, append(steps, wakes(wake(session.WakeClose)))...)
+			_, err := rt.run(session.Identity{}, append(steps, wakes(wake(session.WakeClose)))...)
 
 			// Assert
 			end := last(rt.durable())
@@ -319,7 +319,7 @@ func TestRun_aCancelStopsARoundsToolsAndTheNextPromptCancelsTheirCalls(t *testin
 	var cancelled session.Event
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(prompt("go")), func(rt *refRuntime) []session.Wake {
+	_, err := rt.run(session.Identity{}, wakes(prompt("go")), func(rt *refRuntime) []session.Wake {
 		cancelled = last(rt.durable())
 		return []session.Wake{prompt("next"), wake(session.WakeClose)}
 	})
@@ -375,7 +375,7 @@ func TestRun_aCancelFailsTheTurnAndStopsTheSessionsJobs(t *testing.T) {
 	var idle int
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{},
+	_, err := rt.run(session.Identity{},
 		wakes(prompt("offline")), end(prompt("block")), end(prompt("wait")), wakes(wake(session.WakeCancel)),
 		end(prompt("background")), wakes(wake(session.WakeCancel)), end(prompt("hello")),
 		func(rt *refRuntime) []session.Wake {
@@ -428,7 +428,7 @@ func TestRun_aJobsEndIsItsCallsResultOrAnInboxMessage(t *testing.T) {
 	export, ci := tacklr.ChildID("sess", "export", "export", false), tacklr.ChildID("sess", "ci", "ci", false)
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{},
+	_, err := rt.run(session.Identity{},
 		wakes(prompt("export")), wakes(jobEnd(export, "exported q3", false)),
 		wakes(prompt("ci")), wakes(prompt("meanwhile")), wakes(jobEnd(ci, "ci broke", true)),
 		wakes(jobEnd("gone", "late", false), wake(session.WakeClose)))
@@ -488,7 +488,7 @@ func TestRun_aParkedTurnLeavesItsBackgroundJobRunning(t *testing.T) {
 			}
 
 			// Act
-			_, err := rt.run(orchestrator.Identity{}, append([]step{wakes(prompt("go")), parked}, tc.then...)...)
+			_, err := rt.run(session.Identity{}, append([]step{wakes(prompt("go")), parked}, tc.then...)...)
 
 			// Assert
 			if err != nil || parkedJobs != 1 || !slices.Equal(rt.cancelled, tc.cancelled) {
@@ -521,7 +521,7 @@ func TestRun_aWorkerSessionRunsItsTaskAsItsJob(t *testing.T) {
 			})
 
 			// Act
-			out, err := rt.run(orchestrator.Identity{Worker: tc.worker, Task: true}, wakes(prompt("main")))
+			out, err := rt.run(session.Identity{Worker: tc.worker, Task: true}, wakes(prompt("main")))
 
 			// Assert
 			st := rt.state.Status()
@@ -560,7 +560,7 @@ func TestRun_aRequestOverTheWindowCollapsesItAndAsksAgainOnce(t *testing.T) {
 	rt := newRef(t, tacklr.AgentOptions{Model: model}, nil)
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(prompt("a")), wakes(prompt("b")), wakes(prompt("too long")), wakes(wake(session.WakeClose)))
+	_, err := rt.run(session.Identity{}, wakes(prompt("a")), wakes(prompt("b")), wakes(prompt("too long")), wakes(wake(session.WakeClose)))
 
 	// Assert
 	if err != nil || last(rt.durable()).Type != session.EventComplete || rt.state.Result != "re: too long" {
@@ -595,7 +595,7 @@ func TestRun_aModelThatFailsFailsTheTurnWithItsKind(t *testing.T) {
 	}
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(prompt("refuse")), end(prompt("long")), end(prompt("too long")), end(wake(session.WakeClose)))
+	_, err := rt.run(session.Identity{}, wakes(prompt("refuse")), end(prompt("long")), end(prompt("too long")), end(wake(session.WakeClose)))
 
 	// Assert
 	want := []session.FailKind{session.FailRefused, session.FailMaxTokens, session.FailContextLength}
@@ -632,7 +632,7 @@ func TestRun_aTurnFailsOnAPromptOrAReplyItCannotCommit(t *testing.T) {
 			rt = newRef(t, tacklr.AgentOptions{Model: model, MaxWindowSize: tc.window, Tools: []*tacklr.Tool{hold}}, nil)
 
 			// Act
-			_, err := rt.run(orchestrator.Identity{}, wakes(prompt("go")), wakes(wake(session.WakeClose)))
+			_, err := rt.run(session.Identity{}, wakes(prompt("go")), wakes(wake(session.WakeClose)))
 
 			// Assert
 			if end := last(rt.durable()); err != nil || end.Type != session.EventError || !strings.Contains(end.Fail, tc.want) || rt.state.Status().State != session.Failed {
@@ -685,11 +685,11 @@ func TestRun_aSuspendedSessionGoesOnFromItsCarry(t *testing.T) {
 				return testkit.Text("re: " + strings.Join(users, ", "))
 			})
 			rt := newRef(t, tacklr.AgentOptions{Model: model, Tools: []*tacklr.Tool{start}}, map[string]session.JobHandler{"ci": nil})
-			_, suspended := rt.run(orchestrator.Identity{}, tc.before...)
+			_, suspended := rt.run(session.Identity{}, tc.before...)
 			carry := rt.state.Carry()
 
 			// Act
-			_, err := rt.runFrom(orchestrator.NewState(rt.id, orchestrator.Identity{}, nil, nil, &carry), tc.after...)
+			_, err := rt.runFrom(orchestrator.NewState(rt.id, session.Identity{}, nil, nil, &carry), tc.after...)
 
 			// Assert
 			if !errors.Is(suspended, orchestrator.ErrSuspended) || err != nil || rt.state.Result != tc.result || !rt.state.Closed {
@@ -726,7 +726,7 @@ func TestRun_aToolStopsAJobByItsIDAndAJobThatCannotStartFailsTheTurn(t *testing.
 	var stopped session.Event
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{}, wakes(prompt("start")), func(rt *refRuntime) []session.Wake {
+	_, err := rt.run(session.Identity{}, wakes(prompt("start")), func(rt *refRuntime) []session.Wake {
 		stopped = last(rt.durable())
 		rt.startErr = errors.New("platform down")
 		return []session.Wake{prompt("start")}
@@ -767,7 +767,7 @@ func TestRun_aPromptsMCPServersAreItsTurnsAndOnesSentWhileParkedTheNextTurns(t *
 	choose := resume(map[string][]byte{"ask1": []byte(`{"selectionIdx":0}`)})
 
 	// Act
-	_, err := rt.run(orchestrator.Identity{},
+	_, err := rt.run(session.Identity{},
 		wakes(withMCP("ask", "first")), wakes(withMCP("steer", "second")), wakes(choose), wakes(prompt("next")), wakes(wake(session.WakeClose)))
 
 	// Assert
@@ -801,7 +801,7 @@ func TestState_reportsItsStatusAndTheOutcomeOfItsLastTurn(t *testing.T) {
 		outcome string
 	}{
 		"a parked specialist": {
-			orchestrator.State{SessionID: "s", Identity: orchestrator.Identity{Specialist: "r", Parent: "p"}, Yielded: true},
+			orchestrator.State{SessionID: "s", Identity: session.Identity{Specialist: "r", Parent: "p"}, Yielded: true},
 			session.Status{ID: "s", Parent: "p", Specialist: "r", Kind: session.KindSpecialist, State: session.Running, Waiting: true},
 			telemetry.OutcomeYield,
 		},

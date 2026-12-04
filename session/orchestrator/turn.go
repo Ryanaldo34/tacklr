@@ -88,7 +88,7 @@ type Runtime interface {
 // resume, and ends when it parks, finishes, or fails.
 type State struct {
 	SessionID session.ID
-	Identity
+	session.Identity
 
 	MCP     []session.MCPServer
 	Inbox   []*message.Message

@@ -22,7 +22,6 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	adapter "github.com/ryanaldo34/tacklr/session/internal"
-	"github.com/ryanaldo34/tacklr/session/orchestrator"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -217,10 +216,10 @@ func TestActivities_aChildUsesItsParentsSecretsAndAStepFailsOnWhatItCannotRead(t
 	}
 	acts := newActs(tacklr.AgentOptions{Model: testkit.HTTPModel(t, nil), MaxWindowSize: 8192}, session.NewMemoryEventLog(), true)
 	acts.Secrets = secrets
-	child := stepSession{SessionID: "child", Identity: orchestrator.Identity{Parent: "parent", Mounts: adapter.ApplyAuth(nil, parentAuth)}}
+	child := stepSession{SessionID: "child", Identity: session.Identity{Parent: "parent", Mounts: adapter.ApplyAuth(nil, parentAuth)}}
 	locked := stepSession{SessionID: "locked"}
-	lockedChild := stepSession{SessionID: "locked-child", Identity: orchestrator.Identity{Parent: "locked"}}
-	unknown := stepSession{SessionID: "unknown", Identity: orchestrator.Identity{Specialist: "nobody"}}
+	lockedChild := stepSession{SessionID: "locked-child", Identity: session.Identity{Parent: "locked"}}
+	unknown := stepSession{SessionID: "unknown", Identity: session.Identity{Specialist: "nobody"}}
 	dropTable(t, pool, schema, "session_event_heads")
 	log := db.EventLog()
 	t.Cleanup(log.Close)

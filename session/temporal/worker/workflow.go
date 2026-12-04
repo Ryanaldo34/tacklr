@@ -45,7 +45,7 @@ func runSession(ctx workflow.Context, in protocol.Input, agent string) (string, 
 
 	wakeCh := workflow.GetSignalChannel(ctx, protocol.SignalWake)
 
-	ident := orchestrator.Identity{Specialist: in.Specialist, Worker: in.Worker, Parent: in.Parent, Mounts: in.Mounts, Task: in.Task != ""}
+	ident := session.Identity{Specialist: in.Specialist, Worker: in.Worker, Parent: in.Parent, Mounts: in.Mounts, Task: in.Task != ""}
 	var prev *orchestrator.Carry
 	if len(in.Carry) > 0 {
 		prev = &carry.Carry

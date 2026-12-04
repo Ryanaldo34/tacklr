@@ -54,7 +54,7 @@ func (t *State) Carry() Carry {
 // servers and host state it was created with, and, when an earlier Run
 // suspended, that Run's carry. Its mounts hold no credentials; each turn
 // applies its own.
-func NewState(id session.ID, ident Identity, mcp []session.MCPServer, state map[string]any, c *Carry) *State {
+func NewState(id session.ID, ident session.Identity, mcp []session.MCPServer, state map[string]any, c *Carry) *State {
 	ident.Mounts = adapter.ApplyAuth(ident.Mounts, session.AuthContext{})
 	t := &State{SessionID: id, Identity: ident, MCP: mcp, State: maps.Clone(state)}
 	if c != nil {

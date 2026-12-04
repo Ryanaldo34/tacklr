@@ -24,7 +24,6 @@ import (
 	"github.com/ryanaldo34/tacklr/sandbox"
 	"github.com/ryanaldo34/tacklr/session"
 	adapter "github.com/ryanaldo34/tacklr/session/internal"
-	"github.com/ryanaldo34/tacklr/session/orchestrator"
 	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -80,7 +79,7 @@ type activities struct {
 // workflow holds it for the session; the generic steps do not carry it.
 type stepSession struct {
 	SessionID  session.ID
-	Identity   orchestrator.Identity
+	Identity   session.Identity
 	MCPServers []session.MCPServer
 	// Agent names the session's agent in the step's spans, and Trace is
 	// the turn's span the step's spans are children of.

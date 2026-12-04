@@ -32,6 +32,20 @@ type AuthContext struct {
 	Drop []string `json:"drop,omitempty"`
 }
 
+// Identity is who a session is and what it mounts. The session's runtime
+// holds it and builds each turn's harness from it. Its mounts hold no
+// credentials: each turn applies its own.
+type Identity struct {
+	Specialist string
+	// Worker, when set, means this session is a named JobHandler child.
+	Worker string
+	Parent ID
+	Mounts []MountRecipe
+	// Task says the session runs its first prompt, its task, then ends: a
+	// child a tool started. Its runtime puts the task first in its mailbox.
+	Task bool `json:",omitempty"`
+}
+
 // MountRecipe is secret-free VFS context remembered across turns.
 // It records where a mount came from (provider, alias, backend ids). File
 // contents are never stored; providers lazy-load on open/read.
