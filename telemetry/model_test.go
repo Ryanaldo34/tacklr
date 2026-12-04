@@ -358,7 +358,7 @@ func TestTurn_isASpanOfItsParentsTraceThatLinksWhatResumedIt(t *testing.T) {
 	carrier, link := telemetry.Inject(parent), telemetry.Inject(resumer)
 	end.End()
 	endResumer.End()
-	turn := telemetry.Turn{Agent: "researcher", Session: "child", Parent: "s1", Kind: "resume", Runtime: telemetry.RuntimeDurableObject}
+	turn := telemetry.Turn{Agent: "researcher", Session: "child", Parent: "s1", Kind: "resume"}
 
 	ctx, ok := telemetry.StartTurn(carrier.Context(context.Background()), turn, link, nil)
 	telemetry.TurnStarted(ctx, 0, 1)
@@ -389,7 +389,6 @@ func TestTurn_isASpanOfItsParentsTraceThatLinksWhatResumedIt(t *testing.T) {
 		attribute.String(telemetry.AttrGenAIOperationName, telemetry.OperationInvokeAgent),
 		attribute.String(telemetry.AttrGenAIConversationID, "child"),
 		attribute.String(telemetry.AttrParentSession, "s1"),
-		attribute.String(telemetry.AttrRuntime, telemetry.RuntimeDurableObject),
 	}) {
 		t.Fatalf("turn attributes = %v", resumed.Attributes())
 	}

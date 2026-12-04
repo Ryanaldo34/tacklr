@@ -53,18 +53,11 @@ const (
 // Tacklr's own attribute keys (static identifiers and closed enums).
 const (
 	AttrTurnKind      = "tacklr.turn.kind" // prompt | resume | continue
-	AttrRuntime       = "tacklr.runtime"   // temporal | durableobject
 	AttrParentSession = "tacklr.session.parent"
 	AttrToolNS        = "tacklr.tool.namespace"
 	AttrModelPhase    = "tacklr.model.phase" // turn | handoff | compress
 	AttrOutcome       = "tacklr.outcome"
 	AttrErrorCode     = "tacklr.error.code" // the provider's error code
-)
-
-// Runtime values for AttrRuntime (closed enum).
-const (
-	RuntimeTemporal      = "temporal"
-	RuntimeDurableObject = "durableobject"
 )
 
 // Model phase values for AttrModelPhase (closed enum).

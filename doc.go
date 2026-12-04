@@ -4,9 +4,10 @@
 // window and plan, the checkpoint encoding, and the VFS, brain and MCP
 // wiring. Other packages:
 //   - message holds the conversation data (Message, ContentPart, ToolCall).
-//   - session is the client contract (Client, Store, Event); session/orchestrator
-//     decides each step of a session over an orchestrator.Runtime; session/temporal is the
-//     Temporal client and session/temporal/worker its worker.
+//   - session is the client contract (Client, Event); engine runs sessions
+//     and decides each of their steps.
+//   - ledger is the durable record of sessions; ledger/memory and
+//     ledger/postgres are its stores.
 //   - brain owns knowledge retrieval; brain/postgres and brain/helixgraph
 //     are the store and graph adapters.
 //   - vfs owns virtual filesystem mounts and the backend constructors;

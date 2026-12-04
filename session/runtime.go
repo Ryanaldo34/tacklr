@@ -4,9 +4,8 @@ import (
 	"context"
 )
 
-// Client is the host session API: a runtime (Temporal, Durable Objects)
-// implements it and runs one session per id. The open-round and HITL rules
-// live in package session/orchestrator.
+// Client is the host session API: the runtime implements it and runs one
+// session per id.
 //
 // Prompt and Resume deliver work to the session. They do not return a harness.
 // Subscribe yields Event values (message, tool, yield, error, complete).
@@ -19,8 +18,8 @@ type Client interface {
 	// Status is running, complete, failed, or unknown. A child waiting on HITL
 	// stays running until that interrupt is resolved.
 	Status(ctx context.Context, id ID) (Status, error)
-	// Head is the current EventLog offset. Protocol pumps pass it to Subscribe
-	// to tail from now (skip events from prior turns).
+	// Head is the Seq of the session's latest event. Pass it to Subscribe to
+	// tail from now, skipping earlier events.
 	Head(ctx context.Context, sessionID ID) (Seq, error)
 	Subscribe(ctx context.Context, sessionID ID, after Seq) (Subscription, error)
 
@@ -37,7 +36,7 @@ type Client interface {
 	Jobs(ctx context.Context, parent ID) ([]Status, error)
 }
 
-// Subscription is one consumer of a session EventLog.
+// Subscription is one consumer of a session's events.
 type Subscription interface {
 	Events() <-chan Event
 	// Err is why Events closed: nil when the subscriber closed it, else the

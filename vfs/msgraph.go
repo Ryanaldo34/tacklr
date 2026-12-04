@@ -43,18 +43,11 @@ type GraphItem struct {
 
 // Graph opens OneDrive / SharePoint. api is a NewMicrosoftGraph result or
 // another GraphAPI.
-func Graph(api GraphAPI, holder *TokenHolder, account string) Open {
+func Graph(api GraphAPI, account string) Open {
 	if api == nil {
 		panic("vfs: Graph requires a GraphAPI client")
 	}
 	return func(ctx context.Context, _ string, b mount.Binding) (Provider, error) {
-		h := holder
-		if h == nil && strings.TrimSpace(b.Auth.Token) != "" {
-			h = NewTokenHolder(b.Auth)
-		}
-		if h == nil || h.Current().Token == "" {
-			return nil, fmt.Errorf("vfs: msgraph access token required")
-		}
 		acct, err := graphAccount(account, b.Params[mount.ParamAccount])
 		if err != nil {
 			return nil, err
@@ -69,7 +62,7 @@ func Graph(api GraphAPI, holder *TokenHolder, account string) Open {
 		if err != nil {
 			return nil, err
 		}
-		return &graphProvider{api: api, driveID: driveID, rootID: itemID, holder: h}, nil
+		return &graphProvider{api: api, driveID: driveID, rootID: itemID}, nil
 	}
 }
 
@@ -77,7 +70,6 @@ type graphProvider struct {
 	api     GraphAPI
 	driveID string
 	rootID  string
-	holder  *TokenHolder
 }
 
 func graphAccount(factory, param string) (string, error) {
@@ -97,58 +89,9 @@ func graphAccount(factory, param string) (string, error) {
 
 func (*graphProvider) userOwned() {}
 
-func (p *graphProvider) call(ctx context.Context, fn func() error) error {
-	if err := p.holder.EnsureValid(ctx); err != nil {
-		return err
-	}
-	staleToken := p.holder.Current().Token
-	if err := fn(); err == nil || !errors.Is(err, ErrAuthExpired) {
-		return err
-	}
-	if err := p.holder.RefreshIfCurrent(ctx, staleToken); err != nil {
-		return err
-	}
-	return fn()
-}
-
-func (p *graphProvider) getItem(ctx context.Context, id string) (GraphItem, error) {
-	var item GraphItem
-	err := p.call(ctx, func() error {
-		var err error
-		item, err = p.api.GetItem(ctx, p.driveID, id)
-		return err
-	})
-	return item, err
-}
-
-func (p *graphProvider) listChildren(ctx context.Context, id string) ([]GraphItem, error) {
-	var kids []GraphItem
-	err := p.call(ctx, func() error {
-		var err error
-		kids, err = p.api.ListChildren(ctx, p.driveID, id)
-		return err
-	})
-	return kids, err
-}
-
-// getByPath is the item at rel, a non-empty path under id.
-func (p *graphProvider) getByPath(ctx context.Context, id, rel string) (GraphItem, error) {
-	var item GraphItem
-	err := p.call(ctx, func() error {
-		var err error
-		item, err = p.api.GetByPath(ctx, p.driveID, id, rel)
-		return err
-	})
-	return item, err
-}
-
-func (p *graphProvider) lookupChild(ctx context.Context, parentID, name string) (GraphItem, error) {
-	return p.getByPath(ctx, parentID, name)
-}
-
 func (p *graphProvider) resolve(ctx context.Context, rel string) (GraphItem, error) {
 	if rel == "" {
-		root, err := p.getItem(ctx, p.rootID)
+		root, err := p.api.GetItem(ctx, p.driveID, p.rootID)
 		if err != nil {
 			return GraphItem{}, err
 		}
@@ -156,7 +99,7 @@ func (p *graphProvider) resolve(ctx context.Context, rel string) (GraphItem, err
 		root.IsDir = true
 		return root, nil
 	}
-	return p.getByPath(ctx, p.rootID, rel)
+	return p.api.GetByPath(ctx, p.driveID, p.rootID, rel)
 }
 
 func graphFileInfo(item GraphItem) FileInfo {
@@ -215,7 +158,7 @@ func (p *graphProvider) OpenFile(ctx context.Context, name string, _ int, _ fs.F
 		return nil, ErrNoCodec
 	}
 	return newRemoteFile(ctx, graphFileInfo(item), func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
-		return p.getContent(ctx, item, off, n)
+		return p.api.GetContent(ctx, p.driveID, item.ID, off, n)
 	}), nil
 }
 
@@ -226,7 +169,7 @@ func (p *graphProvider) readBytes(ctx context.Context, item GraphItem) ([]byte, 
 	if !item.hasContent() {
 		return nil, ErrNoCodec
 	}
-	body, err := p.getContent(ctx, item, 0, -1)
+	body, err := p.api.GetContent(ctx, p.driveID, item.ID, 0, -1)
 	if err != nil {
 		return nil, err
 	}
@@ -240,16 +183,6 @@ func (item GraphItem) hasContent() bool {
 	return item.Mime != "" || item.IsDir
 }
 
-func (p *graphProvider) getContent(ctx context.Context, item GraphItem, off, n int64) (io.ReadCloser, error) {
-	var body io.ReadCloser
-	err := p.call(ctx, func() error {
-		var err error
-		body, err = p.api.GetContent(ctx, p.driveID, item.ID, off, n)
-		return err
-	})
-	return body, err
-}
-
 func (p *graphProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
 	item, err := p.resolve(ctx, name)
 	if err != nil {
@@ -258,7 +191,7 @@ func (p *graphProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, e
 	if !item.IsDir {
 		return nil, ErrNotDir
 	}
-	kids, err := p.listChildren(ctx, item.ID)
+	kids, err := p.api.ListChildren(ctx, p.driveID, item.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +211,7 @@ func (p *graphProvider) Remove(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	return p.call(ctx, func() error { return p.api.Delete(ctx, p.driveID, item.ID) })
+	return p.api.Delete(ctx, p.driveID, item.ID)
 }
 
 func (p *graphProvider) MkdirAll(ctx context.Context, name string, _ fs.FileMode) error {
@@ -288,14 +221,14 @@ func (p *graphProvider) MkdirAll(ctx context.Context, name string, _ fs.FileMode
 
 // ensureDir makes every directory of rel, a non-empty path under the root.
 func (p *graphProvider) ensureDir(ctx context.Context, rel string) (GraphItem, error) {
-	root, err := p.getItem(ctx, p.rootID)
+	root, err := p.api.GetItem(ctx, p.driveID, p.rootID)
 	if err != nil {
 		return GraphItem{}, err
 	}
 	parentID := root.ID
 	var cur GraphItem
 	for _, part := range strings.Split(rel, "/") {
-		child, err := p.lookupChild(ctx, parentID, part)
+		child, err := p.api.GetByPath(ctx, p.driveID, parentID, part)
 		if err == nil {
 			if !child.IsDir {
 				return GraphItem{}, fmt.Errorf("%w: %q", ErrNotDir, part)
@@ -307,17 +240,10 @@ func (p *graphProvider) ensureDir(ctx context.Context, rel string) (GraphItem, e
 		if !errors.Is(err, ErrNotExist) {
 			return GraphItem{}, err
 		}
-		var created GraphItem
-		err = p.call(ctx, func() error {
-			var e error
-			created, e = p.api.CreateFolder(ctx, p.driveID, parentID, part)
-			return e
-		})
-		if err != nil {
+		if cur, err = p.api.CreateFolder(ctx, p.driveID, parentID, part); err != nil {
 			return GraphItem{}, err
 		}
-		cur = created
-		parentID = created.ID
+		parentID = cur.ID
 	}
 	return cur, nil
 }
@@ -328,7 +254,7 @@ func (p *graphProvider) parentAndLeaf(ctx context.Context, rel string) (parentID
 	dir, leaf := path.Split(rel)
 	dir = strings.TrimSuffix(dir, "/")
 	if dir == "" {
-		root, err := p.getItem(ctx, p.rootID)
+		root, err := p.api.GetItem(ctx, p.driveID, p.rootID)
 		if err != nil {
 			return "", "", err
 		}
@@ -363,10 +289,8 @@ func (p *graphProvider) OpenDocument(ctx context.Context, name string, reg *Cont
 func (p *graphProvider) PutFile(ctx context.Context, name string, body []byte) error {
 	item, err := p.resolve(ctx, name)
 	if err == nil {
-		return p.call(ctx, func() error {
-			_, e := p.api.PutContent(ctx, p.driveID, item.ID, item.Name, item.ParentID, bytes.NewReader(body), int64(len(body)))
-			return e
-		})
+		_, err = p.api.PutContent(ctx, p.driveID, item.ID, item.Name, item.ParentID, bytes.NewReader(body), int64(len(body)))
+		return err
 	}
 	if !errors.Is(err, ErrNotExist) {
 		return err
@@ -375,8 +299,6 @@ func (p *graphProvider) PutFile(ctx context.Context, name string, body []byte) e
 	if err != nil {
 		return err
 	}
-	return p.call(ctx, func() error {
-		_, e := p.api.PutContent(ctx, p.driveID, "", leaf, parentID, bytes.NewReader(body), int64(len(body)))
-		return e
-	})
+	_, err = p.api.PutContent(ctx, p.driveID, "", leaf, parentID, bytes.NewReader(body), int64(len(body)))
+	return err
 }

@@ -19,16 +19,17 @@ import (
 // Run runs the contract. open returns an empty Store for one test.
 func Run(t *testing.T, open func(t *testing.T) ledger.Store) {
 	tests := map[string]func(*testing.T, ledger.Store){
-		"a created session has an empty log and no owner":             aCreatedSessionHasAnEmptyLogAndNoOwner,
-		"appends number entries from the tail":                        appendsNumberEntriesFromTheTail,
-		"an append at a stale tail conflicts and writes nothing":      anAppendAtAStaleTailConflictsAndWritesNothing,
-		"a newer owner fences the older one":                          aNewerOwnerFencesTheOlderOne,
-		"concurrent appends at one tail have one winner":              concurrentAppendsAtOneTailHaveOneWinner,
-		"last is the newest entry of a kind":                          lastIsTheNewestEntryOfAKind,
-		"a checkpoint is the newest value of each row as of an entry": aCheckpointIsTheNewestValueOfEachRowAsOfAnEntry,
-		"owned lists the sessions of an address":                      ownedListsTheSessionsOfAnAddress,
-		"delete removes the whole tree":                               deleteRemovesTheWholeTree,
-		"an unknown session is not found":                             anUnknownSessionIsNotFound,
+		"a created session holds its owner and its first entries":                aCreatedSessionHoldsItsOwnerAndItsFirstEntries,
+		"children are the sessions under a parent":                               childrenAreTheSessionsUnderAParent,
+		"appends number entries from the tail, and a read takes the kinds asked": appendsNumberEntriesFromTheTail,
+		"an append at a stale tail conflicts and writes nothing":                 anAppendAtAStaleTailConflictsAndWritesNothing,
+		"a newer owner fences the older one":                                     aNewerOwnerFencesTheOlderOne,
+		"concurrent appends at one tail have one winner":                         concurrentAppendsAtOneTailHaveOneWinner,
+		"last is the newest entry of a kind, and from reads on from it":          lastIsTheNewestEntryOfAKind,
+		"a checkpoint is the newest value of each row as of an entry":            aCheckpointIsTheNewestValueOfEachRowAsOfAnEntry,
+		"owned lists the sessions of an address":                                 ownedListsTheSessionsOfAnAddress,
+		"delete removes the whole tree":                                          deleteRemovesTheWholeTree,
+		"an unknown session is not found":                                        anUnknownSessionIsNotFound,
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -41,17 +42,14 @@ func Run(t *testing.T, open func(t *testing.T) ledger.Store) {
 // created is a Created time every backend keeps exactly.
 var created = time.Date(2026, 12, 4, 9, 30, 0, 123456000, time.UTC)
 
+// create makes session id under root, owned by proc-a, with an empty log,
+// and returns its token.
 func create(t *testing.T, s ledger.Store, id, root session.ID) ledger.Token {
 	t.Helper()
-	ctx := t.Context()
-	if err := s.Create(ctx, ledger.Session{ID: id, Root: root, Created: created}); err != nil {
+	if err := s.Create(t.Context(), ledger.Session{ID: id, Root: root, Created: created, Owner: ledger.Owner{Addr: "proc-a"}}, nil); err != nil {
 		t.Fatalf("create %s: %v", id, err)
 	}
-	tok, err := s.Acquire(ctx, id, "proc-a", 0)
-	if err != nil {
-		t.Fatalf("acquire %s: %v", id, err)
-	}
-	return tok
+	return 1
 }
 
 func entry(kind ledger.Kind, value string) ledger.Entry {
@@ -80,19 +78,21 @@ func rows(entries []session.CheckpointEntry) []string {
 	return out
 }
 
-func aCreatedSessionHasAnEmptyLogAndNoOwner(t *testing.T, s ledger.Store) {
+func aCreatedSessionHoldsItsOwnerAndItsFirstEntries(t *testing.T, s ledger.Store) {
 	ctx := t.Context()
-	want := ledger.Session{ID: "child", Root: "root", Agent: ledger.HashOf([]byte("agent")), Created: created, Identity: session.Identity{
+	want := ledger.Session{ID: "child", Root: "root", Agent: ledger.HashOf([]byte("agent")), Created: created, Owner: ledger.Owner{Addr: "proc-a"}, Identity: session.Identity{
 		Specialist: "researcher", Worker: "indexer", Parent: "root", Task: true,
 		Mounts: []session.MountRecipe{{Provider: "github", Alias: "repo", Params: map[string]string{"repo": "tacklr"}, SourceIDs: []string{"src-1"}, Writable: true}},
 	}}
 
-	err := s.Create(ctx, want)
-	again := s.Create(ctx, want)
+	err := s.Create(ctx, want, []ledger.Entry{entry("suspend", `1`), commit(put("state", "k", "v"))})
+	again := s.Create(ctx, want, []ledger.Entry{entry("wake", `2`)})
 	got, getErr := s.Session(ctx, "child")
+	log, readErr := s.Read(ctx, "child", 1, 9)
+	rowsAt, checkpointErr := s.Checkpoint(ctx, "child", 2)
 
-	if err != nil || getErr != nil {
-		t.Fatalf("create %v, session %v", err, getErr)
+	if err != nil || getErr != nil || readErr != nil || checkpointErr != nil {
+		t.Fatalf("create %v, session %v, read %v, checkpoint %v", err, getErr, readErr, checkpointErr)
 	}
 	if !errors.Is(again, session.ErrExists) {
 		t.Fatalf("second create %v; want ErrExists", again)
@@ -100,8 +100,33 @@ func aCreatedSessionHasAnEmptyLogAndNoOwner(t *testing.T, s ledger.Store) {
 	if got.ID != want.ID || got.Root != want.Root || got.Agent != want.Agent || !got.Created.Equal(created) || !reflect.DeepEqual(got.Identity, want.Identity) {
 		t.Fatalf("session %+v; want %+v", got, want)
 	}
-	if got.Tail != 0 || got.Owner != (ledger.Owner{}) {
-		t.Fatalf("tail %d, owner %+v; want an empty log and no owner", got.Tail, got.Owner)
+	if got.Tail != 2 || got.Owner != (ledger.Owner{Addr: "proc-a", Token: 1}) || len(log) != 2 || log[0].Kind != "suspend" {
+		t.Fatalf("tail %d, owner %+v, log %+v; want its two entries, owned by proc-a with token 1", got.Tail, got.Owner, log)
+	}
+	if !slices.Equal(rows(rowsAt), []string{"state/k=v"}) {
+		t.Fatalf("checkpoint %q; want the first commit's row", rows(rowsAt))
+	}
+}
+
+func childrenAreTheSessionsUnderAParent(t *testing.T, s ledger.Store) {
+	ctx := t.Context()
+	create(t, s, "root", "root")
+	for _, c := range []ledger.Session{
+		{ID: "root/b", Identity: session.Identity{Parent: "root"}},
+		{ID: "root/a", Identity: session.Identity{Parent: "root"}},
+		{ID: "root/a/x", Identity: session.Identity{Parent: "root/a"}},
+	} {
+		c.Root, c.Created = "root", created
+		if err := s.Create(ctx, c, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	children, err := s.Children(ctx, "root")
+	none, noneErr := s.Children(ctx, "nope")
+
+	if err != nil || noneErr != nil || !slices.Equal(children, []session.ID{"root/a", "root/b"}) || len(none) != 0 {
+		t.Fatalf("children %v (%v), of an unknown session %v (%v); want root/a and root/b, then none", children, err, none, noneErr)
 	}
 }
 
@@ -116,6 +141,7 @@ func appendsNumberEntriesFromTheTail(t *testing.T, s ledger.Store) {
 	all, readErr := s.Read(ctx, "s", 0, 99)
 	one, _ := s.Read(ctx, "s", 2, 2)
 	past, _ := s.Read(ctx, "s", 4, 9)
+	kinds, _ := s.Read(ctx, "s", 1, 99, "wake", ledger.KindCommit)
 	sess, _ := s.Session(ctx, "s")
 
 	if first != nil || second != nil || readErr != nil {
@@ -129,6 +155,9 @@ func appendsNumberEntriesFromTheTail(t *testing.T, s ledger.Store) {
 	}
 	if len(all) != 3 || len(one) != 1 || one[0].Seq != 2 || len(past) != 0 || sess.Tail != 3 {
 		t.Fatalf("read %d entries, entry 2 %v, %d past the tail, tail %d; want 3, seq 2, none, 3", len(all), one, len(past), sess.Tail)
+	}
+	if len(kinds) != 2 || kinds[0].Seq != 1 || kinds[1].Seq != 3 {
+		t.Fatalf("read of two kinds %+v; want entries 1 and 3", kinds)
 	}
 }
 
@@ -209,12 +238,17 @@ func lastIsTheNewestEntryOfAKind(t *testing.T, s ledger.Store) {
 
 	last, err := s.Last(ctx, "s", "suspend")
 	none, noneErr := s.Last(ctx, "s", "commit")
+	from, fromErr := s.From(ctx, "s", "suspend")
+	all, allErr := s.From(ctx, "s", "commit")
 
-	if err != nil || noneErr != nil {
-		t.Fatalf("last %v, %v", err, noneErr)
+	if err != nil || noneErr != nil || fromErr != nil || allErr != nil {
+		t.Fatalf("last %v, %v; from %v, %v", err, noneErr, fromErr, allErr)
 	}
 	if last.Seq != 3 || !jsonEqual(last.Value, json.RawMessage(`3`)) || none.Seq != 0 {
 		t.Fatalf("last suspend %+v, last commit %+v; want entry 3 and none", last, none)
+	}
+	if len(from) != 2 || from[0].Seq != 3 || !jsonEqual(from[1].Value, json.RawMessage(`4`)) || len(all) != 4 {
+		t.Fatalf("from the last suspend %+v, from a kind it has none of %d entries; want entries 3 and 4, then all 4", from, len(all))
 	}
 }
 
@@ -306,10 +340,11 @@ func anUnknownSessionIsNotFound(t *testing.T, s ledger.Store) {
 	appendErr := s.Append(ctx, "nope", 0, 0, []ledger.Entry{entry("wake", `{}`)})
 	_, readErr := s.Read(ctx, "nope", 1, 9)
 	_, lastErr := s.Last(ctx, "nope", "wake")
+	_, fromErr := s.From(ctx, "nope", "wake")
 	_, acquireErr := s.Acquire(ctx, "nope", "proc-a", 0)
 	_, checkpointErr := s.Checkpoint(ctx, "nope", 9)
 
-	for name, err := range map[string]error{"session": getErr, "append": appendErr, "read": readErr, "last": lastErr, "acquire": acquireErr, "checkpoint": checkpointErr} {
+	for name, err := range map[string]error{"session": getErr, "append": appendErr, "read": readErr, "last": lastErr, "from": fromErr, "acquire": acquireErr, "checkpoint": checkpointErr} {
 		if !errors.Is(err, session.ErrNotFound) {
 			t.Errorf("%s of an unknown session %v; want ErrNotFound", name, err)
 		}

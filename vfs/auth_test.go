@@ -1,6 +1,7 @@
 package vfs_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sync"
@@ -58,16 +59,20 @@ func TestTokenHolder_proactiveRefreshCoalescesConcurrentCallers(t *testing.T) {
 	errs := make(chan error, readers+1)
 	for range readers {
 		wg.Go(func() {
-			errs <- holder.EnsureValid(t.Context())
+			_, err := holder.Token(t.Context())
+			errs <- err
 		})
 	}
 	<-started
 	waited := make(chan error, 1)
-	go func() { waited <- holder.RefreshIfCurrent(waiter, "expiring") }()
+	go func() { waited <- holder.Refresh(waiter, "expiring") }()
 	<-waiter.waiting
 	cancel()
 	waitErr := <-waited
-	wg.Go(func() { errs <- holder.EnsureValid(sharer) })
+	wg.Go(func() {
+		_, err := holder.Token(sharer)
+		errs <- err
+	})
 	<-sharer.waiting
 	close(release)
 	wg.Wait()
@@ -90,70 +95,88 @@ func TestTokenHolder_proactiveRefreshCoalescesConcurrentCallers(t *testing.T) {
 	}
 }
 
-// RefreshOnce installs the token the refresh returns and fails when there
-// is no refresh, the refresh fails or returns no token, or the context ends.
-// A refresh for a token that is no longer current keeps the current one.
-// A nil holder has no token.
-func TestTokenHolder_refreshOnce(t *testing.T) {
+// TestTokenHolder_aTokenNearExpiryRefreshesBeforeItIsSent: a token with
+// no expiry, or far from it, is sent as is, and one about to expire is
+// refreshed first. No token, or one about to expire that cannot refresh,
+// is expired.
+func TestTokenHolder_aTokenNearExpiryRefreshesBeforeItIsSent(t *testing.T) {
 	t.Parallel()
-	h := vfs.NewTokenHolder(mount.Credential{Token: "old"})
-	if err := h.RefreshOnce(t.Context()); !errors.Is(err, vfs.ErrAuthExpired) {
-		t.Fatalf("no refresh func: %v", err)
+	soon := time.Now().Add(10 * time.Second)
+	fresh := func(context.Context) (mount.Credential, error) {
+		return mount.Credential{Token: "fresh", ExpiresAt: time.Now().Add(time.Hour)}, nil
 	}
-	n := 0
-	h.SetRefresh(func(ctx context.Context) (mount.Credential, error) {
-		n++
-		return mount.Credential{Token: "new"}, nil
-	})
-	if err := h.RefreshOnce(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if h.Current().Token != "new" || n != 1 {
-		t.Fatalf("token=%q n=%d", h.Current().Token, n)
-	}
-	if err := h.RefreshIfCurrent(t.Context(), "old"); err != nil || h.Current().Token != "new" {
-		t.Fatalf("refresh of a replaced token: token=%q err=%v", h.Current().Token, err)
-	}
+	for name, c := range map[string]struct {
+		cred    mount.Credential
+		refresh vfs.TokenRefreshFunc
+		want    string
+		wantErr error
+	}{
+		"a token with no expiry is sent as is":    {cred: mount.Credential{Token: "t"}, refresh: fresh, want: "t"},
+		"a token far from expiry is sent as is":   {cred: mount.Credential{Token: "t", ExpiresAt: time.Now().Add(time.Hour)}, refresh: fresh, want: "t"},
+		"a token about to expire refreshes first": {cred: mount.Credential{Token: "t", ExpiresAt: soon}, refresh: fresh, want: "fresh"},
+		"a token about to expire with no refresh": {cred: mount.Credential{Token: "t", ExpiresAt: soon}, wantErr: vfs.ErrAuthExpired},
+		"no token is expired":                     {refresh: fresh, wantErr: vfs.ErrAuthExpired},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			holder := vfs.NewTokenHolder(c.cred)
+			holder.SetRefresh(c.refresh)
 
-	h.SetRefresh(func(context.Context) (mount.Credential, error) {
-		return mount.Credential{}, vfs.ErrAuthExpired
-	})
-	if err := h.RefreshOnce(t.Context()); !errors.Is(err, vfs.ErrAuthExpired) {
-		t.Fatalf("refresh expired: %v", err)
+			got, err := holder.Token(t.Context())
+
+			if got != c.want || !errors.Is(err, c.wantErr) {
+				t.Fatalf("token = %q %v, want %q %v", got, err, c.want, c.wantErr)
+			}
+		})
 	}
-	h.SetRefresh(func(context.Context) (mount.Credential, error) {
-		return mount.Credential{}, errors.New("client down")
-	})
-	if err := h.RefreshOnce(t.Context()); !errors.Is(err, vfs.ErrAuthExpired) {
-		t.Fatalf("wrap client error: %v", err)
-	}
+}
+
+// TestTokenHolder_aRefreshInstallsAValidTokenOrIsExpired: a refresh of
+// the current token installs the token the refresh func returns, and a
+// refresh of a token another caller already replaced keeps the current
+// one. No refresh func, a refresh that fails or returns no token is
+// expired and keeps the old token, and an ended context is its error.
+func TestTokenHolder_aRefreshInstallsAValidTokenOrIsExpired(t *testing.T) {
+	t.Parallel()
+	errDown := errors.New("client down")
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := h.RefreshOnce(canceled); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled refresh: %v", err)
-	}
-	if err := h.EnsureValid(canceled); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled EnsureValid: %v", err)
-	}
-	h.SetRefresh(func(context.Context) (mount.Credential, error) {
-		return mount.Credential{Token: "   "}, nil
-	})
-	if err := h.RefreshOnce(t.Context()); !errors.Is(err, vfs.ErrAuthExpired) {
-		t.Fatalf("empty token: %v", err)
-	}
+	for name, c := range map[string]struct {
+		ctx     context.Context
+		stale   string
+		refresh vfs.TokenRefreshFunc
+		want    string
+		wantErr []error
+	}{
+		"the current token is replaced": {stale: "old", refresh: returns(mount.Credential{Token: "new"}, nil), want: "new"},
+		"a replaced token is kept":      {stale: "older", refresh: returns(mount.Credential{Token: "new"}, nil), want: "old"},
+		"no refresh func is expired":    {stale: "old", want: "old", wantErr: []error{vfs.ErrAuthExpired}},
+		"a failed refresh is expired":   {stale: "old", refresh: returns(mount.Credential{}, errDown), want: "old", wantErr: []error{vfs.ErrAuthExpired, errDown}},
+		"no new token is expired":       {stale: "old", refresh: returns(mount.Credential{Token: "  "}, nil), want: "old", wantErr: []error{vfs.ErrAuthExpired}},
+		"an ended context ends it":      {ctx: canceled, stale: "old", refresh: returns(mount.Credential{Token: "new"}, nil), want: "old", wantErr: []error{context.Canceled}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			holder := vfs.NewTokenHolder(mount.Credential{Token: "old"})
+			holder.SetRefresh(c.refresh)
+			ctx := cmp.Or(c.ctx, t.Context())
 
-	var nilH *vfs.TokenHolder
-	nilH.Set(mount.Credential{Token: "x"})
-	nilH.SetRefresh(nil)
-	if nilH.Current().Token != "" {
-		t.Fatal("nil holder Current")
+			err := holder.Refresh(ctx, c.stale)
+
+			for _, want := range c.wantErr {
+				if !errors.Is(err, want) {
+					t.Fatalf("refresh = %v, want %v", err, want)
+				}
+			}
+			if (err == nil) != (c.wantErr == nil) || holder.Current().Token != c.want {
+				t.Fatalf("refresh = %v with token %q, want %q", err, holder.Current().Token, c.want)
+			}
+		})
 	}
-	if err := nilH.RefreshOnce(t.Context()); !errors.Is(err, vfs.ErrAuthExpired) {
-		t.Fatalf("nil holder refresh: %v", err)
-	}
-	if err := nilH.EnsureValid(t.Context()); !errors.Is(err, vfs.ErrAuthExpired) {
-		t.Fatalf("nil holder EnsureValid: %v", err)
-	}
+}
+
+func returns(cred mount.Credential, err error) vfs.TokenRefreshFunc {
+	return func(context.Context) (mount.Credential, error) { return cred, err }
 }
 
 // TestRequest_holderRefreshesThroughTheRequestsRefresh: a request's holder
@@ -169,8 +192,8 @@ func TestRequest_holderRefreshesThroughTheRequestsRefresh(t *testing.T) {
 	}}.Holder(binding)
 	fixed := vfs.Request{}.Holder(binding)
 
-	refreshErr := refreshing.RefreshOnce(t.Context())
-	fixedErr := fixed.RefreshOnce(t.Context())
+	refreshErr := refreshing.Refresh(t.Context(), "stale")
+	fixedErr := fixed.Refresh(t.Context(), "stale")
 
 	if refreshErr != nil || refreshing.Current().Token != "fresh" || asked.Provider != mount.ProviderGoogleDrive {
 		t.Fatalf("refresh = %v, token %q, asked for %+v; want fresh for the binding", refreshErr, refreshing.Current().Token, asked)

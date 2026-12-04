@@ -1,6 +1,12 @@
 package vfs
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/ryanaldo34/tacklr/internal/rest"
+)
 
 // Sentinel errors for mount-table and path I/O outcomes.
 // Prefer bare sentinels or a single plain "vfs: …" message — never wrap sentinels in sentinels.
@@ -29,3 +35,22 @@ var (
 	ErrInvalidUTF8 = errors.New("vfs: invalid utf-8")
 	ErrTooLarge    = errors.New("vfs: file too large")
 )
+
+// replyErr is the vfs error of an API's error reply: 401 is ErrAuthExpired,
+// 403 ErrPermission with the API's message, 404 ErrNotExist. Any other
+// reply is e itself.
+func replyErr(e *rest.Error) error {
+	switch e.Code {
+	case http.StatusUnauthorized:
+		return ErrAuthExpired
+	case http.StatusNotFound:
+		return ErrNotExist
+	case http.StatusForbidden:
+		if e.Message == "" {
+			return ErrPermission
+		}
+		return fmt.Errorf("%w: %s", ErrPermission, e.Message)
+	default:
+		return e
+	}
+}

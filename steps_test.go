@@ -131,7 +131,7 @@ func TestInfer_eachRequestPairsEveryCallWithItsResult(t *testing.T) {
 	for i := range r.Calls {
 		r.Calls[i], _ = h.RunCall(t.Context(), r.Calls[i], out)
 	}
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}, out); err != nil {
+	if _, err := h.Commit(t.Context(), tacklr.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}, out); err != nil {
 		t.Fatal(err)
 	}
 
@@ -178,13 +178,16 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	}}}
 	in := tacklr.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}
 
-	failures := []error{
-		h.Commit(ended, in, out),
-		h.Commit(t.Context(), tacklr.CommitIn{Round: &noBody}, out),
-		h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{image}}, out),
+	var failures []error
+	for _, c := range []struct {
+		ctx context.Context
+		in  tacklr.CommitIn
+	}{{ended, in}, {t.Context(), tacklr.CommitIn{Round: &noBody}}, {t.Context(), tacklr.CommitIn{Users: []*message.Message{image}}}} {
+		_, err := h.Commit(c.ctx, c.in, out)
+		failures = append(failures, err)
 	}
 	unchanged := contents(checkpoint(t, h).window)
-	err := h.Commit(t.Context(), in, out)
+	_, err := h.Commit(t.Context(), in, out)
 
 	if parked != 0 || complete || !errors.Is(failures[0], context.Canceled) || !errors.Is(failures[1], session.ErrNotFound) || failures[2] == nil || !strings.Contains(failures[2].Error(), "image/png") {
 		t.Fatalf("parked call %d, failed commits = %v; want the gate parked, then the cancel, the missing body and the unsupported content", parked, failures)
@@ -204,7 +207,7 @@ func TestCommit_failsARoundTooLargeWithNoResultToCut(t *testing.T) {
 	h := newHarness(t, "too-large", tacklr.AgentOptions{Model: model, MaxWindowSize: 500})
 	prompt(t, h, "go")
 
-	err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)
+	_, err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)
 
 	if window := contents(checkpoint(t, h).window); err == nil || !strings.Contains(err.Error(), "the round needs") || !slices.Equal(window, []string{"go"}) {
 		t.Fatalf("commit = %v with window %q, want it refused and the window kept", err, window)

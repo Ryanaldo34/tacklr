@@ -165,7 +165,7 @@ func Open(t testing.TB, fx *FX, holder *vfs.TokenHolder) vfs.Open {
 	}
 	srv := testhttp.New(t, fx)
 	base, hc := srv.URL+"/", srv.Client()
-	return vfs.DriveWith(vfs.NewGoogleDrive(holder, base, hc), vfs.NewGoogleDocs(holder, base, hc), vfs.NewGoogleSheets(holder, base, hc), holder)
+	return vfs.DriveWith(vfs.NewGoogleDrive(holder, base, hc), vfs.NewGoogleDocs(holder, base, hc), vfs.NewGoogleSheets(holder, base, hc))
 }
 
 // ServeHTTP answers the Drive v3, Docs v1 and Sheets v4 calls of the vfs

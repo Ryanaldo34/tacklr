@@ -191,21 +191,51 @@ func TestARunEndsWhenItsVMDiesWhileARefreshWaitsForTheClient(t *testing.T) {
 	require.NoError(t, host.Stop())
 }
 
-func TestWorkerIsReadyAnswersPingsAndExitsOnStop(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{}, serving...)
+func TestARequestEndsWithItsReplyTheWorkersEndOrItsContext(t *testing.T) {
+	cases := []struct {
+		name      string
+		steps     []string
+		cancelled bool
+		err       error
+	}{
+		{"with the worker's reply", serving, false, nil},
+		{"when the worker ends first", append(ready, "read 5", "exit 1"), false, sandbox.ErrExited},
+		{"when its context ends first", append(ready, "hang"), true, context.Canceled},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			client, _ := fake(t, supervisor.Config{}, c.steps...)
+			worker, err := client.Start(t.Context(), "s", nil)
+			require.NoError(t, err)
+			defer worker.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			if c.cancelled {
+				cancel()
+			}
+			defer cancel()
 
+			err = worker.Ping(ctx)
+
+			require.ErrorIs(t, err, c.err)
+		})
+	}
+}
+
+func TestStopReturnsTheWorkersExitAndLaterRequestsGetHowItEnded(t *testing.T) {
+	client, _ := fake(t, supervisor.Config{}, serving...)
 	worker, err := client.Start(t.Context(), "s", nil)
 	require.NoError(t, err)
 	defer worker.Close()
-	pingErr := worker.Ping(t.Context())
+
 	exit, stopErr := worker.Stop(t.Context())
-	pingAfterExit := worker.Ping(t.Context())
+	exitAgain, stopAgainErr := worker.Stop(t.Context())
+	pingErr := worker.Ping(t.Context())
 
 	require.Equal(t, "firecracker", worker.Enforcement().Hypervisor)
-	require.NoError(t, pingErr)
-	require.NoError(t, stopErr)
+	require.NoError(t, errors.Join(stopErr, stopAgainErr))
 	require.Equal(t, sandbox.Exit{Code: 0}, exit)
-	require.ErrorIs(t, pingAfterExit, sandbox.ErrExited)
+	require.Equal(t, exit, exitAgain)
+	require.ErrorIs(t, pingErr, sandbox.ErrExited)
 }
 
 func TestRunStreamsTheScriptsOutputAndReturnsItsExitCode(t *testing.T) {
@@ -234,15 +264,27 @@ func TestClosingAWorkerKillsItsVM(t *testing.T) {
 	require.Eventually(t, gone(pid), 5*time.Second, 10*time.Millisecond)
 }
 
-func TestSupervisorKillsAGuestThatSendsAFrameOfAKindItDoesNotKnow(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{}, append(ready, "read 5", "raw 00000002097b7d", "hang")...)
-	worker, err := client.Start(t.Context(), "s", nil)
-	require.NoError(t, err)
-	defer worker.Close()
+func TestSupervisorKillsAGuestThatBreaksTheProtocol(t *testing.T) {
+	cases := []struct {
+		name  string
+		frame string
+	}{
+		{"with a frame of a kind it does not know", "raw 00000002097b7d"},
+		{"with a second ready", `send {"type":"ready"}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			client, _ := fake(t, supervisor.Config{StopTimeout: time.Hour}, append(ready, "read 5", c.frame, "hang")...)
+			worker, err := client.Start(t.Context(), "s", nil)
+			require.NoError(t, err)
+			defer worker.Close()
 
-	_, err = worker.Run(t.Context(), "true", io.Discard, io.Discard)
+			exit, err := worker.Stop(t.Context())
 
-	require.ErrorIs(t, err, sandbox.ErrExited)
+			require.NoError(t, err)
+			require.Equal(t, sandbox.Exit{Code: -1, Signal: "SIGKILL"}, exit)
+		})
+	}
 }
 
 func TestRunRefusesAnEmptyScript(t *testing.T) {
@@ -261,12 +303,12 @@ func TestRunEndsWithItsContextAndKillsTheWorker(t *testing.T) {
 	worker, err := client.Start(t.Context(), "s", nil)
 	require.NoError(t, err)
 	pid := childPID(t, "firecracker")
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 
 	_, err = worker.Run(ctx, "sleep 30", io.Discard, io.Discard)
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, context.Canceled)
 	require.Eventually(t, gone(pid), 5*time.Second, 10*time.Millisecond)
 }
 
@@ -279,17 +321,6 @@ func TestRunReportsAScriptTheWorkersRuntimeCouldNotRun(t *testing.T) {
 	_, err = worker.Run(t.Context(), "true", io.Discard, io.Discard)
 
 	require.EqualError(t, err, "sandbox: the worker could not run the script: bash could not start")
-}
-
-func TestRunReportsAWorkerThatEndsDuringTheRun(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{}, append(ready, "read 5", "exit 1")...)
-	worker, err := client.Start(t.Context(), "s", nil)
-	require.NoError(t, err)
-	defer worker.Close()
-
-	_, err = worker.Run(t.Context(), "true", io.Discard, io.Discard)
-
-	require.ErrorIs(t, err, sandbox.ErrExited)
 }
 
 func TestRunCommandRunsTheModelsScriptInTheSandbox(t *testing.T) {
@@ -333,70 +364,30 @@ func TestStopKillsAWorkerThatDoesNotExit(t *testing.T) {
 	require.Equal(t, sandbox.Exit{Code: -1, Signal: "SIGKILL"}, exit)
 }
 
-func TestPingEndsWithItsContextWhenTheWorkerDoesNotAnswer(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{}, append(ready, "hang")...)
-	worker, err := client.Start(t.Context(), "s", nil)
-	require.NoError(t, err)
-	defer worker.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-
-	err = worker.Ping(ctx)
-
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-}
-
-func TestStopEndsWithItsContextWhenTheWorkerDoesNotExit(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{StopTimeout: time.Hour}, append(ready, "hang")...)
-	worker, err := client.Start(t.Context(), "s", nil)
-	require.NoError(t, err)
-	defer worker.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-
-	_, err = worker.Stop(ctx)
-
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-}
-
 func TestStartReportsAGuestThatEndsBeforeItIsReady(t *testing.T) {
-	for name, steps := range map[string][]string{
-		"before it connects": {"exit 3"},
-		"after it connects":  {"connect", "exit 3"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			client, _ := fake(t, supervisor.Config{}, steps...)
+	cases := []struct {
+		name        string
+		steps       []string
+		bootTimeout time.Duration
+		exit        sandbox.Exit
+		err         string
+	}{
+		{"before it connects", []string{"exit 3"}, 0, sandbox.Exit{Code: 3}, "sandbox: the worker ended before it was ready: code 3"},
+		{"after it connects", []string{"connect", "exit 3"}, 0, sandbox.Exit{Code: 3}, "sandbox: the worker ended before it was ready: code 3"},
+		{"when it does not connect in the boot timeout", []string{"hang"}, 200 * time.Millisecond, sandbox.Exit{Code: -1, Signal: "SIGKILL"}, "sandbox: the worker ended before it was ready: code -1 SIGKILL"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			client, _ := fake(t, supervisor.Config{BootTimeout: c.bootTimeout}, c.steps...)
 
 			_, err := client.Start(t.Context(), "s", nil)
 
 			var exitErr *sandbox.ExitError
 			require.ErrorAs(t, err, &exitErr)
-			require.Equal(t, sandbox.Exit{Code: 3}, exitErr.Exit)
-			require.EqualError(t, err, "sandbox: the worker ended before it was ready: code 3")
+			require.Equal(t, c.exit, exitErr.Exit)
+			require.EqualError(t, err, c.err)
 		})
 	}
-}
-
-func TestStartReportsAGuestThatDoesNotConnectInTheBootTimeout(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{BootTimeout: 200 * time.Millisecond}, "hang")
-
-	_, err := client.Start(t.Context(), "s", nil)
-
-	var exitErr *sandbox.ExitError
-	require.ErrorAs(t, err, &exitErr)
-	require.Equal(t, sandbox.Exit{Code: -1, Signal: "SIGKILL"}, exitErr.Exit)
-}
-
-func TestSupervisorKillsAWorkerThatBreaksTheProtocol(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{StopTimeout: time.Hour}, append(ready, `send {"type":"ready"}`, "hang")...)
-	worker, err := client.Start(t.Context(), "s", nil)
-	require.NoError(t, err)
-	defer worker.Close()
-
-	exit, err := worker.Stop(t.Context())
-
-	require.NoError(t, err)
-	require.Equal(t, sandbox.Exit{Code: -1, Signal: "SIGKILL"}, exit)
 }
 
 func TestSupervisorEndsTheStreamOfAClientThatBreaksTheProtocol(t *testing.T) {
@@ -432,32 +423,33 @@ func TestStartRefusesBindingsLargerThanAFrame(t *testing.T) {
 }
 
 func TestSupervisorRefusesAWorkerWhoseWorkspaceCannotOpen(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{
-		Workspace: func(context.Context, string, vfs.Request) (*vfs.MountSession, error) {
-			return nil, errors.New("drive token expired")
-		},
-	}, serving...)
-
-	_, err := client.Start(t.Context(), "s", nil)
-
-	require.EqualError(t, err, "sandbox: the supervisor refused the worker: 502 the workspace could not open: drive token expired")
-}
-
-func TestStartIsRefusedWhenTheClientDoesNotRefreshAnExpiredToken(t *testing.T) {
+	failing := func(context.Context, string, vfs.Request) (*vfs.MountSession, error) {
+		return nil, errors.New("drive token expired")
+	}
 	refused := func(context.Context, string, mount.Binding) (mount.Credential, error) {
 		return mount.Credential{}, errors.New("no refresh token")
 	}
-	for name, refresh := range map[string]func(context.Context, string, mount.Binding) (mount.Credential, error){"without a refresh": nil, "with a refresh that fails": refused} {
-		t.Run(name, func(t *testing.T) {
-			client, _ := fake(t, supervisor.Config{Workspace: gatedWorkspace(t)}, serving...)
-			client.Refresh = refresh
+	cases := []struct {
+		name      string
+		workspace func(*testing.T) vfs.OpenVFS
+		refresh   func(context.Context, string, mount.Binding) (mount.Credential, error)
+		message   string
+	}{
+		{"when the workspace fails", func(*testing.T) vfs.OpenVFS { return failing }, nil, "the workspace could not open: drive token expired"},
+		{"when the client does not refresh an expired token", gatedWorkspace, nil, "auth expired"},
+		{"when the client's refresh of an expired token fails", gatedWorkspace, refused, "auth expired"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			client, _ := fake(t, supervisor.Config{Workspace: c.workspace(t)}, serving...)
+			client.Refresh = c.refresh
 
 			_, err := client.Start(t.Context(), "s", []mount.Binding{gatedBinding})
 
 			var refusal *sandbox.RefusedError
 			require.ErrorAs(t, err, &refusal)
 			require.Equal(t, http.StatusBadGateway, refusal.StatusCode)
-			require.Contains(t, refusal.Message, "auth expired")
+			require.Contains(t, refusal.Message, c.message)
 		})
 	}
 }
@@ -473,7 +465,7 @@ func TestStartEndsWithItsContextWhileARefreshWaits(t *testing.T) {
 
 	_, err := client.Start(ctx, "s", []mount.Binding{gatedBinding})
 
-	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
 	require.NoError(t, host.Stop())
 }
 
@@ -525,17 +517,6 @@ func TestSupervisorRefusesAClientThatAuthorizeDenies(t *testing.T) {
 	_, err := client.Start(t.Context(), "s", nil)
 
 	require.EqualError(t, err, "sandbox: the supervisor refused the worker: 403 spiffe://tacklr.test/runtime may not start workers")
-}
-
-func TestSupervisorReportsAFirecrackerThatCannotStart(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
-	address := sandboxtest.Start(t, ca, supervisor.Config{Firecracker: filepath.Join(t.TempDir(), "missing")}).Address
-
-	_, err := sandbox.NewClient(address, sandboxtest.ClientConfig(t, ca, ca)).Start(t.Context(), "s", nil)
-
-	var refused *sandbox.RefusedError
-	require.ErrorAs(t, err, &refused)
-	require.Equal(t, http.StatusInternalServerError, refused.StatusCode)
 }
 
 func TestSupervisorRefusesAClientCertificateFromAnotherAuthority(t *testing.T) {

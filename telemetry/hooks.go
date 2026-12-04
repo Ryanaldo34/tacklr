@@ -11,7 +11,7 @@ func Step(ctx context.Context, turn Carrier, agent, sessionID string) context.Co
 	return ContextWithAgent(ContextWithSessionID(turn.Context(ctx), sessionID), agent)
 }
 
-// RecordCheckpointAttempt records one harness snapshot persist (ok or error).
+// RecordCheckpointAttempt records one commit of a session's checkpoint (ok or error).
 func RecordCheckpointAttempt(ctx context.Context, err error) {
 	outcome := OutcomeOK
 	if err != nil {

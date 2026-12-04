@@ -33,7 +33,7 @@ type googleSheets struct {
 // (required). base is the API root ("" for Google's); httpClient nil is
 // http.DefaultClient.
 func NewGoogleSheets(holder *TokenHolder, base string, httpClient *http.Client) SheetsAPI {
-	return googleSheets{c: apiClient(holder, base, "https://sheets.googleapis.com/", httpClient)}
+	return googleSheets{c: apiClient(holder, base, "https://sheets.googleapis.com/", httpClient, replyErr)}
 }
 
 func (g googleSheets) Get(ctx context.Context, spreadsheetID string) (SheetsSnapshot, error) {
@@ -43,7 +43,7 @@ func (g googleSheets) Get(ctx context.Context, spreadsheetID string) (SheetsSnap
 		"fields":          {"sheets.properties,sheets.data,namedRanges"},
 	}
 	if err := g.c.Call(ctx, http.MethodGet, "v4/spreadsheets/"+url.PathEscape(spreadsheetID), q, nil, &meta); err != nil {
-		return SheetsSnapshot{}, mapDocsError(err)
+		return SheetsSnapshot{}, err
 	}
 	var snap SheetsSnapshot
 	for i, sh := range meta.Sheets {

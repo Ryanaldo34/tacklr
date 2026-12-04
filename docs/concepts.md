@@ -34,7 +34,7 @@ The tool calls of one reply run in parallel. The round commits when the last cal
 
 ## Steps and the harness
 
-The runtime runs a session as three kinds of step:
+The engine runs a session as three kinds of step:
 
 | Step | Does |
 |---|---|
@@ -42,9 +42,9 @@ The runtime runs a session as three kinds of step:
 | `Tool` | Runs one tool call. |
 | `Commit` | Saves a complete round to the context window and the session's checkpoint. |
 
-The **harness** (`tacklr.Harness`) does the work of each step. You do not create it: the runtime builds it from your `AgentOptions` and keeps one for each session on the worker that runs it.
+The **harness** (`tacklr.Harness`) does the work of each step. You do not create it: the engine builds it from your `AgentOptions` and keeps one for each session while it runs.
 
-`orchestrator.Run` decides which step comes next. It is the same code on every runtime, so an agent behaves the same on Temporal and on Durable Objects.
+The engine decides which step comes next, from the session's phase (idle, running, parked on a question, or closed) and the wake it takes. It logs each step's result in the session's log, so a session that runs again replays the steps it has and runs only the rest. What a session owes once it ends (its end to its parent, the cleanup of its close) is retried until it is logged.
 
 ## Context window
 
@@ -69,18 +69,18 @@ The main agent can wait for a child's result, or continue and get the result lat
 
 `Subscribe` sends two kinds of event:
 
-- **Durable events** are stored in the session's event log: complete messages and reasoning, tool calls, tool results, plan updates, questions (`EventInterrupt`), and turn ends.
+- **Durable events** are stored in the session's log: complete messages and reasoning, tool calls, tool results, plan updates, questions (`EventInterrupt`), and turn ends.
 - **Live events** are not stored: pieces of a message as the model writes it (`Event.Delta` is true), and tool progress. They go straight to the clients that listen at that moment.
 
 A turn's error is an `EventError` whose `Error` you check with `errors.Is`: `session.ErrModelRefused`, `session.ErrMaxTokens`, `session.ErrContextLength`, or `context.Canceled`.
 
-## Backend, worker, and runtime
+## Backend, engine, and ledger
 
 | Part | Runs | State |
 |---|---|---|
 | **Backend** | Your API. It calls `session.Client`. | None |
-| **Runtime** | Temporal, or Durable Objects. It keeps each session durable. | The session's history |
-| **Worker** | The process that runs the steps (on Temporal). | A cache of the harnesses it holds |
-| **Stores** | Postgres, or in-memory stores for tests. | Checkpoints, sealed credentials, events, knowledge |
+| **Engine** | The sessions, a goroutine for each that has work, in your backend's process. | The harnesses of the sessions it runs |
+| **Ledger** | Postgres, or memory for tests. | Each session's log and checkpoint |
+| **Stores** | Postgres, or in-memory stores for tests. | Sealed credentials, knowledge |
 
-Your backend never imports the agent code, and a worker links only the adapters you import.
+A program links only the adapters it imports.

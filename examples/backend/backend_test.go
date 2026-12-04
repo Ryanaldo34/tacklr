@@ -12,23 +12,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/examples/backend"
+	"github.com/ryanaldo34/tacklr/internal/pgtest"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
+	"github.com/ryanaldo34/tacklr/ledger/postgres"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/session/durableobject"
-	"github.com/ryanaldo34/tacklr/session/durableobject/dotest"
 )
 
 const token = "t0ken"
 
-// api serves the backend over in-memory session objects whose agent
+// api serves the backend over an engine on a Postgres ledger, whose agent
 // answers "hello" with a greeting, and "deploy" by calling deploy, which
-// asks for permission.
-func api(t *testing.T) (*httptest.Server, *dotest.Platform) {
+// asks for permission. down makes the ledger lose its log.
+func api(t *testing.T) (server *httptest.Server, down func()) {
 	t.Helper()
 	model := testkit.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
 		last := msgs[len(msgs)-1]
@@ -45,16 +47,27 @@ func api(t *testing.T) (*httptest.Server, *dotest.Platform) {
 	deploy := tacklr.NewTool(tacklr.ToolConfig{Name: "deploy", Description: "Deploys the change.",
 		OnCall:  []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall},
 		Handler: func(context.Context) (string, error) { return "deployed", nil }})
-	sealer, err := session.NewAESGCM(make([]byte, 32))
+	pool, err := pgxpool.New(t.Context(), pgtest.Conn(t))
 	require.NoError(t, err)
-	platform := dotest.NewWire(durableobject.Config{
-		Agent:        tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{deploy}},
-		Sealer:       sealer,
-		RetryBackoff: time.Millisecond,
+	t.Cleanup(pool.Close)
+	schema := pgtest.Schema(t)
+	ledger, err := postgres.New(pool, postgres.Options{Schema: schema})
+	require.NoError(t, err)
+	require.NoError(t, ledger.Setup(t.Context()))
+	e, err := engine.New(engine.Config{
+		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{deploy}},
+		Ledger: ledger, Secrets: session.NewMemorySecretStorage(), Addr: "backend-test",
 	})
-	server := httptest.NewServer(backend.New(durableobject.NewClient(platform), token))
-	t.Cleanup(server.Close)
-	return server, platform
+	require.NoError(t, err)
+	server = httptest.NewServer(backend.New(e, token))
+	t.Cleanup(func() {
+		server.Close()
+		require.NoError(t, e.Shutdown(context.Background()))
+	})
+	return server, func() {
+		_, err := pool.Exec(context.Background(), "ALTER TABLE "+schema+".ledger_entries RENAME TO gone")
+		require.NoError(t, err)
+	}
 }
 
 // call sends a request with the token and returns its status and body.
@@ -167,9 +180,9 @@ func TestACancelEndsATurnThatWaitsForPermission(t *testing.T) {
 }
 
 func TestTheBackendRefusesWhatItCannotServe(t *testing.T) {
-	server, platform := api(t)
+	server, down := api(t)
 	id := create(t, server)
-	platform.FailWrites(session.ID(id), func([]durableobject.Op) bool { return true })
+	down()
 	cases := []struct {
 		name, method, path, body string
 		status                   int

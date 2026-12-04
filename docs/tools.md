@@ -125,7 +125,7 @@ The harness adds tools for the features you turn on:
 | Always | `create_plan`, `edit_plan`, `list_plan`, `complete_todo`, `ask_user_choice` |
 | `AgentOptions.Specialists` | `spawn_specialist`, `list_children`, `cancel_child` |
 | `AgentOptions.Brain` | `search`, `open`, `related`; `save` with `BrainWriteKinds`; `link` when the store has a graph |
-| `worker.Config.Sandbox` | `run_command` |
+| `sandbox.RunCommand(client)` among `AgentOptions.Tools` | `run_command` |
 | `AgentOptions.Skills` | `read_skill` |
 
 ## Web tools

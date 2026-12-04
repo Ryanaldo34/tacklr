@@ -43,21 +43,8 @@ func NewTokenHolder(c mount.Credential) *TokenHolder {
 	return &TokenHolder{cred: c}
 }
 
-// Set replaces the current credential.
-func (h *TokenHolder) Set(c mount.Credential) {
-	if h == nil {
-		return
-	}
-	h.mu.Lock()
-	h.cred = c
-	h.mu.Unlock()
-}
-
 // Current returns a copy of the credential. Token is present; callers must not log it.
 func (h *TokenHolder) Current() mount.Credential {
-	if h == nil {
-		return mount.Credential{}
-	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.cred
@@ -65,57 +52,40 @@ func (h *TokenHolder) Current() mount.Credential {
 
 // SetRefresh installs the optional client token callback used after a 401.
 func (h *TokenHolder) SetRefresh(fn TokenRefreshFunc) {
-	if h == nil {
-		return
-	}
 	h.mu.Lock()
 	h.refresh = fn
 	h.mu.Unlock()
 }
 
-// RefreshOnce calls the refresh func once and stores the new token.
-// Returns ErrAuthExpired when no refresh func is set or the client fails.
-func (h *TokenHolder) RefreshOnce(ctx context.Context) error {
-	return h.refreshCurrent(ctx, "")
-}
-
-// EnsureValid proactively refreshes a token that is expired or near expiry.
-// A zero ExpiresAt selects reactive refresh after a provider 401.
-func (h *TokenHolder) EnsureValid(ctx context.Context) error {
-	if h == nil {
-		return ErrAuthExpired
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	h.mu.Lock()
-	cred := h.cred
-	h.mu.Unlock()
+// Token is the token to send, refreshed first when it expires within
+// DefaultTokenRefreshSkew. A zero ExpiresAt never refreshes here, only after
+// a 401 (Refresh). No token, or a failed refresh, is ErrAuthExpired; an
+// ended ctx is its error.
+func (h *TokenHolder) Token(ctx context.Context) (string, error) {
+	cred := h.Current()
 	if strings.TrimSpace(cred.Token) == "" {
-		return ErrAuthExpired
+		return "", ErrAuthExpired
 	}
 	if cred.ExpiresAt.IsZero() || time.Until(cred.ExpiresAt) > DefaultTokenRefreshSkew {
-		return nil
+		return cred.Token, nil
 	}
-	return h.refreshCurrent(ctx, cred.Token)
+	if err := h.Refresh(ctx, cred.Token); err != nil {
+		return "", err
+	}
+	return h.Current().Token, nil
 }
 
-// RefreshIfCurrent refreshes only when staleToken is still installed. Parallel
-// callers that observed the same rejected token wait for one shared refresh.
-func (h *TokenHolder) RefreshIfCurrent(ctx context.Context, staleToken string) error {
-	return h.refreshCurrent(ctx, staleToken)
-}
-
-func (h *TokenHolder) refreshCurrent(ctx context.Context, staleToken string) error {
-	if h == nil {
-		return ErrAuthExpired
-	}
+// Refresh gets a new token from the refresh func when stale is still the
+// current token; otherwise another caller already replaced it. Callers
+// that refresh the same token at once share one refresh. No refresh func,
+// a failed refresh, or a new token that is empty or expired is
+// ErrAuthExpired; an ended ctx is its error.
+func (h *TokenHolder) Refresh(ctx context.Context, stale string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
 	h.mu.Lock()
-	if staleToken != "" && h.cred.Token != staleToken {
+	if h.cred.Token != stale {
 		h.mu.Unlock()
 		return nil
 	}
@@ -163,14 +133,17 @@ func (h *TokenHolder) refreshCurrent(ctx context.Context, staleToken string) err
 }
 
 // apiClient is a REST API client (Google, Graph) at base (def when base is
-// empty) that sends holder's current token.
-func apiClient(holder *TokenHolder, base, def string, httpClient *http.Client) rest.Client {
+// empty) that authenticates with holder and returns the vfs error mapErr
+// gives an error reply.
+func apiClient(holder *TokenHolder, base, def string, httpClient *http.Client, mapErr func(*rest.Error) error) rest.Client {
 	if holder == nil {
 		panic("vfs: an API client requires a TokenHolder")
 	}
 	return rest.Client{
-		Base:  cmp.Or(base, def),
-		HTTP:  cmp.Or(httpClient, http.DefaultClient),
-		Token: func() string { return holder.Current().Token },
+		Base:     cmp.Or(base, def),
+		HTTP:     cmp.Or(httpClient, http.DefaultClient),
+		Token:    holder.Token,
+		Refresh:  holder.Refresh,
+		MapError: mapErr,
 	}
 }

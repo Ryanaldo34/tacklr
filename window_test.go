@@ -82,7 +82,7 @@ func TestCommit_collapsesAWindowOverPressureIntoASavedSummary(t *testing.T) {
 	t.Parallel()
 	h := overPressure(t, windowTokens, vectors{}, []tacklr.LLMResponseChunk{text("summary")})
 
-	err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}, newStream(t).out)
+	_, err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}, newStream(t).out)
 
 	window := checkpoint(t, h).window
 	if err != nil || len(window) != 4 || !tacklr.IsPlanDocument(window[1]) || !strings.Contains(window[2].Content, "Use the search tool") || window[3].Content != strings.Repeat("f", 100) {
@@ -135,7 +135,7 @@ func TestCommit_aFailureDuringWindowUpkeepFailsTheCommitAndKeepsTheWindow(t *tes
 				in = tacklr.CommitIn{Collapse: true}
 			}
 
-			err := h.Commit(ctx, in, newStream(t).out)
+			_, err := h.Commit(ctx, in, newStream(t).out)
 
 			if window := contents(checkpoint(t, h).window); err == nil || !strings.Contains(err.Error(), tc.fail) || !slices.Equal(window, before) {
 				t.Fatalf("commit = %v with window %d messages, want %q and the window kept", err, len(window), tc.fail)
@@ -173,7 +173,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 		{Type: message.ContentTypeInputText},
 		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png;base64,AAAA"}},
 	}}
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{parts}}, newStream(t).out); err != nil {
+	if _, err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{parts}}, newStream(t).out); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runRound(t, h, call("call-session-1", "lookup", `{"q":"x"}`)); err != nil {
@@ -263,7 +263,7 @@ func TestHandoff_failsAndKeepsTheWindowWhenItsContextEnds(t *testing.T) {
 			}
 			r.Calls[0] = ran
 
-			err = h.Commit(tc.ctx, tacklr.CommitIn{Round: r}, out)
+			_, err = h.Commit(tc.ctx, tacklr.CommitIn{Round: r}, out)
 
 			if window := contents(checkpoint(t, h).window); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), tc.want) || !slices.Equal(window[2:], []string{"kept-detail", "", r.Calls[0].Body.Text()}) {
 				t.Fatalf("handoff = %v with window %q, want %v and the window with the round", err, window, tc.want)
@@ -296,7 +296,7 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Round: &tacklr.Round{Reply: reading}}, out); err != nil {
+	if _, err := h.Commit(t.Context(), tacklr.CommitIn{Round: &tacklr.Round{Reply: reading}}, out); err != nil {
 		t.Fatal(err)
 	}
 
@@ -309,7 +309,7 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	if r.Calls[0], err = h.RunCall(t.Context(), tacklr.NewCall(big1.Calls[0], 0), out); err != nil {
 		t.Fatal(err)
 	}
-	err = h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	_, err = h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
 
 	// Assert
 	got := checkpoint(t, h).window
@@ -347,14 +347,14 @@ func TestCommit_aCollapseAfterARefusedRequestSummarizesTheWindow(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := h.Commit(t.Context(), tacklr.CommitIn{Round: &tacklr.Round{Reply: done}}, out); err != nil {
+				if _, err := h.Commit(t.Context(), tacklr.CommitIn{Round: &tacklr.Round{Reply: done}}, out); err != nil {
 					t.Fatal(err)
 				}
 				prompt(t, h, "next")
 			}
 
 			// Act
-			err := h.Commit(t.Context(), tacklr.CommitIn{Collapse: true}, out)
+			_, err := h.Commit(t.Context(), tacklr.CommitIn{Collapse: true}, out)
 
 			// Assert
 			if got := contents(checkpoint(t, h).window); !errors.Is(err, tc.fail) || !slices.Equal(got, tc.want) {

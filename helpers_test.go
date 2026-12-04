@@ -152,7 +152,7 @@ func (s *stream) events() []session.Event {
 // prompt commits a user message.
 func prompt(t *testing.T, h *tacklr.Harness, content string) {
 	t.Helper()
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(content)}}, newStream(t).out); err != nil {
+	if _, err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(content)}}, newStream(t).out); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -176,7 +176,8 @@ func runRound(t *testing.T, h *tacklr.Harness, tcs ...message.ToolCall) (*tacklr
 		}
 		r.Calls[i] = c
 	}
-	return r, h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	_, err := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	return r, err
 }
 
 // result is the result text of one run of tc on h. Nothing commits.

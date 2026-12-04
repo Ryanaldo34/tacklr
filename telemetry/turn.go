@@ -18,8 +18,7 @@ type Turn struct {
 	// Parent is the parent session of a child session.
 	Parent string
 	// Kind is prompt, resume or continue (a turn a runtime restarted).
-	Kind    string
-	Runtime string
+	Kind string
 }
 
 // TurnSpan is a turn's running invoke_agent span. End it once.
@@ -42,7 +41,6 @@ func StartTurn(ctx context.Context, t Turn, links ...Carrier) (context.Context, 
 		attribute.String(AttrGenAIAgentName, t.Agent),
 		attribute.String(AttrGenAIConversationID, t.Session),
 		attribute.String(AttrTurnKind, t.Kind),
-		attribute.String(AttrRuntime, t.Runtime),
 	}
 	if t.Parent != "" {
 		attrs = append(attrs, attribute.String(AttrParentSession, t.Parent))

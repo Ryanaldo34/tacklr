@@ -93,26 +93,6 @@ func driveRevision(m DriveMeta) string {
 	return ""
 }
 
-func (p *driveProvider) docsGet(ctx context.Context, id string) (DocsSnapshot, error) {
-	var snap DocsSnapshot
-	err := p.call(ctx, func() error {
-		var err error
-		snap, err = p.docs.Get(ctx, id)
-		return err
-	})
-	return snap, err
-}
-
-func (p *driveProvider) sheetsGet(ctx context.Context, id string) (SheetsSnapshot, error) {
-	var snap SheetsSnapshot
-	err := p.call(ctx, func() error {
-		var err error
-		snap, err = p.sheets.Get(ctx, id)
-		return err
-	})
-	return snap, err
-}
-
 // parentAndLeaf makes the missing folders above rel, a clean path that is
 // not the root, and returns the ID of its parent and its last name.
 func (p *driveProvider) parentAndLeaf(ctx context.Context, rel string) (parentID, leaf string, err error) {
@@ -142,13 +122,7 @@ func (p *driveProvider) ensureDir(ctx context.Context, rel string) (DriveMeta, e
 		if !isNotExist(err) {
 			return DriveMeta{}, err
 		}
-		parentID := cur.ID
-		err = p.call(ctx, func() error {
-			var e error
-			cur, e = p.api.Mkdir(ctx, parentID, part)
-			return e
-		})
-		if err != nil {
+		if cur, err = p.api.Mkdir(ctx, cur.ID, part); err != nil {
 			return DriveMeta{}, err
 		}
 	}
@@ -171,7 +145,7 @@ func (p *driveProvider) openGoogleDoc(ctx context.Context, name string, meta Dri
 		}
 		return DocsCodec{}.Decode(ctx, name, mimeGoogleDocument, html)
 	}
-	snap, err := p.getCache.load(key, func() (DocsSnapshot, error) { return p.docsGet(ctx, meta.ID) })
+	snap, err := p.getCache.load(key, func() (DocsSnapshot, error) { return p.docs.Get(ctx, meta.ID) })
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +164,7 @@ func (p *driveProvider) openGoogleSheet(ctx context.Context, name string, meta D
 		}
 		return SheetsCodec{}.Decode(ctx, name, mimeGoogleSpreadsheet, raw)
 	}
-	snap, err := p.sheetCache.load(key, func() (SheetsSnapshot, error) { return p.sheetsGet(ctx, meta.ID) })
+	snap, err := p.sheetCache.load(key, func() (SheetsSnapshot, error) { return p.sheets.Get(ctx, meta.ID) })
 	if err != nil {
 		return nil, err
 	}
@@ -213,13 +187,7 @@ func (p *driveProvider) exportHTML(ctx context.Context, fileID string) ([]byte, 
 }
 
 func (p *driveProvider) exportBytes(ctx context.Context, fileID string) ([]byte, error) {
-	var body io.ReadCloser
-	var size int64
-	err := p.call(ctx, func() error {
-		var e error
-		body, size, e = p.api.Export(ctx, fileID, mimeExportHTMLZip)
-		return e
-	})
+	body, size, err := p.api.Export(ctx, fileID, mimeExportHTMLZip)
 	if err != nil {
 		return nil, err
 	}
@@ -247,11 +215,7 @@ func (p *driveProvider) PutFile(ctx context.Context, rel string, body []byte) er
 		return ErrNotSupported
 	}
 	media := mediaTypeOf(meta.MimeType, meta.Name, nil)
-	err = p.call(ctx, func() error {
-		_, e := p.api.PutMedia(ctx, meta.ID, media, bytes.NewReader(body), int64(len(body)))
-		return e
-	})
-	if err != nil {
+	if _, err := p.api.PutMedia(ctx, meta.ID, media, bytes.NewReader(body), int64(len(body))); err != nil {
 		return err
 	}
 	p.invalidate(meta.ID)
@@ -266,10 +230,8 @@ func (p *driveProvider) createFile(ctx context.Context, rel string, body []byte)
 		return err
 	}
 	media := DetectMediaType(leaf, nil)
-	return p.call(ctx, func() error {
-		_, e := p.api.Create(ctx, parentID, leaf, media, media, bytes.NewReader(body), int64(len(body)))
-		return e
-	})
+	_, err = p.api.Create(ctx, parentID, leaf, media, media, bytes.NewReader(body), int64(len(body)))
+	return err
 }
 
 func readCapped(r io.Reader, limit int, hint int64) ([]byte, error) {

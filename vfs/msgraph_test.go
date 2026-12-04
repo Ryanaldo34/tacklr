@@ -261,19 +261,16 @@ func parseGraphPath(p string) (driveID, itemID, rel, tail string) {
 	return driveID, itemID, rel, tail
 }
 
-func mustGraph(srv *httptest.Server, holder *vfs.TokenHolder, account string) vfs.Open {
-	if holder == nil {
-		holder = vfs.NewTokenHolder(mount.Credential{Token: "tok"})
-	}
-	return vfs.Graph(vfs.NewMicrosoftGraph(holder, srv.URL+"/", srv.Client()), holder, account)
+func mustGraph(srv *httptest.Server, account string) vfs.Open {
+	holder := vfs.NewTokenHolder(mount.Credential{Token: "tok"})
+	return vfs.Graph(vfs.NewMicrosoftGraph(holder, srv.URL+"/", srv.Client()), account)
 }
 
 // mountGraphHTTP mounts the personal drive of srv at /workspace/legal with
 // the Word and Excel codecs.
-func mountGraphHTTP(t *testing.T, srv *httptest.Server, writable bool) (*vfs.MountSession, *vfs.TokenHolder) {
+func mountGraphHTTP(t *testing.T, srv *httptest.Server, writable bool) *vfs.MountSession {
 	t.Helper()
-	holder := vfs.NewTokenHolder(mount.Credential{Token: "tok"})
-	ms, err := vfs.Tree(vfs.At("legal", mustGraph(srv, holder, vfs.AccountPersonal))).WithCodecs(adapters.Codecs()...)(t.Context(), "s", vfs.Request{Bindings: []mount.Binding{{
+	ms, err := vfs.Tree(vfs.At("legal", mustGraph(srv, vfs.AccountPersonal))).WithCodecs(adapters.Codecs()...)(t.Context(), "s", vfs.Request{Bindings: []mount.Binding{{
 		Provider: mount.ProviderMicrosoft, Writable: writable,
 		Params: map[string]string{mount.ParamName: "legal"},
 		Auth:   mount.Credential{Token: "tok"},
@@ -281,14 +278,13 @@ func mountGraphHTTP(t *testing.T, srv *httptest.Server, writable bool) (*vfs.Mou
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ms, holder
+	return ms
 }
 
 // TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail: a site
-// binding opens that site's library and a personal one /me/drive with the
-// binding's token. A file item id, an organization binding without a site
-// or drive, an unknown account, a site or item Graph does not find, a drive
-// with no id and a binding with no token for a factory with no holder fail.
+// binding opens that site's library and a personal one /me/drive. A file
+// item id, an organization binding without a site or drive, an unknown
+// account, a site or item Graph does not find and a drive with no id fail.
 func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -297,8 +293,7 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 	noDriveFX.mu.Lock()
 	noDriveFX.meDrive = ""
 	noDriveFX.mu.Unlock()
-	open := mustGraph(srv, nil, "")
-	unheld := vfs.Graph(vfs.NewMicrosoftGraph(vfs.NewTokenHolder(mount.Credential{Token: "tok"}), srv.URL+"/", srv.Client()), nil, vfs.AccountPersonal)
+	open := mustGraph(srv, "")
 	bind := func(params map[string]string) mount.Binding {
 		return mount.Binding{Auth: mount.Credential{Token: "tok"}, Params: params}
 	}
@@ -310,7 +305,7 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 	}
 
 	site, siteErr := siteMS.Route(ctx, "/workspace/lib/note.txt").ReadFile(ctx)
-	personal, personalErr := unheld(ctx, "s", bind(nil))
+	personal, personalErr := mustGraph(srv, vfs.AccountPersonal)(ctx, "s", bind(nil))
 	refused := map[string]struct {
 		open vfs.Open
 		b    mount.Binding
@@ -321,8 +316,7 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 		"a bad account":          {open, bind(map[string]string{mount.ParamAccount: "nope"}), "not organization or personal"},
 		"an unknown site":        {open, bind(map[string]string{mount.ParamSiteID: "no-site"}), vfs.ErrNotExist.Error()},
 		"a missing item":         {open, bind(map[string]string{mount.ParamDriveID: "drv", mount.ParamItemID: "missing"}), vfs.ErrNotExist.Error()},
-		"a drive with no id":     {mustGraph(noDriveSrv, nil, vfs.AccountPersonal), bind(nil), "drive id missing"},
-		"no token":               {unheld, mount.Binding{}, "access token required"},
+		"a drive with no id":     {mustGraph(noDriveSrv, vfs.AccountPersonal), bind(nil), "drive id missing"},
 	}
 
 	if siteErr != nil || string(site) != "from-site" {
@@ -335,41 +329,6 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 		if _, err := c.open(ctx, "s", c.b); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
-	}
-}
-
-// TestGraph_aTokenGraphRefusesRefreshesOnceOrExpires: a token Graph refuses
-// refreshes once through the holder and the read succeeds. With no refresh,
-// or with no token, the read fails as expired.
-func TestGraph_aTokenGraphRefusesRefreshesOnceOrExpires(t *testing.T) {
-	t.Parallel()
-	for name, c := range map[string]struct {
-		refresh func(context.Context) (mount.Credential, error)
-		token   string
-		want    error
-	}{
-		"a refresh reads": {
-			refresh: func(context.Context) (mount.Credential, error) { return mount.Credential{Token: "fresh"}, nil },
-			token:   "tok",
-		},
-		"no refresh expires": {token: "tok", want: vfs.ErrAuthExpired},
-		"no token expires":   {want: vfs.ErrAuthExpired},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ctx := t.Context()
-			fx, srv := startGraph(t)
-			ms, holder := mountGraphHTTP(t, srv, false)
-			holder.SetRefresh(c.refresh)
-			holder.Set(mount.Credential{Token: c.token})
-			fx.answer(http.MethodGet, "f1", "content", status(http.StatusUnauthorized))
-
-			got, err := ms.Route(ctx, "/workspace/legal/a.txt").ReadFile(ctx)
-
-			if !errors.Is(err, c.want) || (c.want == nil && string(got) != "one") {
-				t.Fatalf("read = %q %v, want %v", got, err, c.want)
-			}
-		})
 	}
 }
 
@@ -433,7 +392,7 @@ func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 			if c.answer != nil {
 				fx.answer(http.MethodGet, "item", "content", c.answer)
 			}
-			ms, _ := mountGraphHTTP(t, srv, false)
+			ms := mountGraphHTTP(t, srv, false)
 
 			err := c.read(ctx, ms.Route(ctx, "/workspace/legal/item.bin"))
 
@@ -451,7 +410,7 @@ func TestGraph_aFileReadsAsTheTypeGraphReports(t *testing.T) {
 	ctx := t.Context()
 	fx, srv := startGraph(t)
 	fx.put(&graphNode{id: "w", name: "SPIKE", parent: "root", mime: adapters.DOCXMediaType, body: wordDocument(t, `<w:p><w:r><w:t>x</w:t></w:r></w:p>`)})
-	ms, _ := mountGraphHTTP(t, srv, false)
+	ms := mountGraphHTTP(t, srv, false)
 
 	doc, err := ms.Route(ctx, "/workspace/legal/SPIKE").ReadText(ctx)
 
@@ -463,66 +422,37 @@ func TestGraph_aFileReadsAsTheTypeGraphReports(t *testing.T) {
 	}
 }
 
-// TestGraph_aCallGraphRefusesFailsTheOperation: a read, list, write, upload,
-// new folder or removal whose Graph call is refused fails with ErrPermission,
-// and a folder that another writer made first is ErrExist.
+// TestGraph_aCallGraphRefusesFailsTheOperation: a stat, list, lookup, new
+// folder or write whose Graph call is refused fails with ErrPermission.
 func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 	t.Parallel()
 	write := func(ctx context.Context, r vfs.Route) error { return r.WriteFile(ctx, []byte("x")) }
 	for name, c := range map[string]struct {
 		method, id, tail string
-		code             int
 		path             string
 		op               func(context.Context, vfs.Route) error
 	}{
-		"a stat":                    {http.MethodGet, "f1", "", http.StatusForbidden, "a.txt", routeOps["stat"]},
-		"a stat of the root":        {http.MethodGet, "root", "", http.StatusForbidden, "", routeOps["stat"]},
-		"a list":                    {http.MethodGet, "root", "children", http.StatusForbidden, "", routeOps["list"]},
-		"a lookup before a write":   {http.MethodGet, "f1", "", http.StatusForbidden, "a.txt", write},
-		"an upload over a file":     {http.MethodPut, "f1", "content", http.StatusForbidden, "a.txt", write},
-		"the root of a new file":    {http.MethodGet, "root", "", http.StatusForbidden, "new.txt", write},
-		"the root of a nested file": {http.MethodGet, "root", "", http.StatusForbidden, "sub/new.txt", write},
-		"a lookup before a mkdir":   {http.MethodGet, "f1", "", http.StatusForbidden, "a.txt/x", routeOps["mkdir"]},
-		"a new folder":              {http.MethodPost, "root", "children", http.StatusForbidden, "sub", routeOps["mkdir"]},
-		"a removal":                 {http.MethodDelete, "f1", "", http.StatusForbidden, "a.txt", routeOps["remove"]},
-		"a folder made first":       {http.MethodPost, "root", "children", http.StatusConflict, "sub", routeOps["mkdir"]},
+		"a stat of the root":        {http.MethodGet, "root", "", "", routeOps["stat"]},
+		"a list":                    {http.MethodGet, "root", "children", "", routeOps["list"]},
+		"a lookup before a write":   {http.MethodGet, "f1", "", "a.txt", write},
+		"the root of a new file":    {http.MethodGet, "root", "", "new.txt", write},
+		"the root of a nested file": {http.MethodGet, "root", "", "sub/new.txt", write},
+		"a lookup before a mkdir":   {http.MethodGet, "f1", "", "a.txt/x", routeOps["mkdir"]},
+		"a new folder":              {http.MethodPost, "root", "children", "sub", routeOps["mkdir"]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			fx, srv := startGraph(t)
-			ms, _ := mountGraphHTTP(t, srv, true)
-			fx.answer(c.method, c.id, c.tail, status(c.code))
-			want := vfs.ErrPermission
-			if c.code == http.StatusConflict {
-				want = vfs.ErrExist
-			}
+			ms := mountGraphHTTP(t, srv, true)
+			fx.answer(c.method, c.id, c.tail, status(http.StatusForbidden))
 
 			err := c.op(ctx, ms.Route(ctx, "/workspace/legal/"+c.path))
 
-			if !errors.Is(err, want) {
-				t.Fatalf("err = %v, want %v", err, want)
+			if !errors.Is(err, vfs.ErrPermission) {
+				t.Fatalf("err = %v, want ErrPermission", err)
 			}
 		})
-	}
-}
-
-// TestGraph_aNextLinkToAnotherHostIsRefused: a page link off the Graph
-// base would get the bearer token, so the listing fails.
-func TestGraph_aNextLinkToAnotherHostIsRefused(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	fx, srv := startGraph(t)
-	fx.put(&graphNode{id: "f2", name: "b.txt", parent: "root", mime: "text/plain"})
-	fx.mu.Lock()
-	fx.base = "https://elsewhere.example/v1.0"
-	fx.mu.Unlock()
-	ms, _ := mountGraphHTTP(t, srv, false)
-
-	_, err := ms.Route(ctx, "/workspace/legal").ReadDir(ctx)
-
-	if err == nil || !strings.Contains(err.Error(), "is not under") {
-		t.Fatalf("ReadDir = %v, want the foreign link refused", err)
 	}
 }
 

@@ -1,9 +1,7 @@
 // Package backend is the examples' backend: a small HTTP API over a
 // session.Client, behind one bearer token. It is how a program drives
 // Tacklr sessions: yours has its own routes, users and clients, over the
-// same session.Client. The Temporal example serves it with net/http
-// (examples/temporal/cmd/backend), and the Cloudflare example serves it
-// from its Worker (examples/cloudflare).
+// same session.Client.
 //
 //	POST /sessions                  creates a session: {"id"}
 //	POST /sessions/{id}/prompt      sends {"text"}: 202

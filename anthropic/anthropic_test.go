@@ -435,7 +435,7 @@ func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 	}
 	out, stopEvents := tacklr.PipeEvents(func(session.Event) {})
 	defer stopEvents()
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{{Role: message.RoleUser, Content: "greet"}}}, out); err != nil {
+	if _, err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{{Role: message.RoleUser, Content: "greet"}}}, out); err != nil {
 		t.Fatal(err)
 	}
 	reply, err := h.Infer(t.Context(), out)
@@ -446,7 +446,7 @@ func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 	if round.Calls[0], err = h.RunCall(t.Context(), tacklr.NewCall(reply.Calls[0], 0), out); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Round: round}, out); err != nil {
+	if _, err := h.Commit(t.Context(), tacklr.CommitIn{Round: round}, out); err != nil {
 		t.Fatal(err)
 	}
 

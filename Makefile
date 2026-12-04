@@ -1,35 +1,14 @@
 # Requires Go 1.27 (go.mod).
-.PHONY: test vet lint fmt cover coverage check wasm vet-wasm cloudflare-e2e deadcode sandbox-image
-
-# The harness core builds for WebAssembly (GOOS=js GOARCH=wasm) so a host can
-# run it outside a Linux worker, for example in a Cloudflare Durable Object.
-WASM_CORE = . ./message ./session ./session/orchestrator ./brain ./skills ./vfs/mount ./telemetry ./telemetry/otlpjson ./openai ./anthropic ./web ./session/durableobject
+.PHONY: test vet lint fmt cover coverage check deadcode sandbox-image
 
 # The whole suite. It needs Linux, Docker and /dev/kvm: Testcontainers starts
-# Postgres (pgvector), Helix and Temporal, and the sandbox tests boot
+# Postgres (pgvector) and Helix, and the sandbox tests boot
 # Firecracker microVMs. -covermode=atomic is required with -race.
 test:
 	go test -race -count=1 -covermode=atomic ./...
 
 vet:
 	go vet ./...
-
-# The Cloudflare bridge and its example are the only packages with a build
-# tag (js && wasm), so the Linux targets skip them.
-WASM_TAGGED = ./session/durableobject/cloudflare ./examples/cloudflare
-
-wasm:
-	GOOS=js GOARCH=wasm go build $(WASM_CORE) $(WASM_TAGGED)
-
-vet-wasm:
-	GOOS=js GOARCH=wasm go vet $(WASM_TAGGED)
-	GOOS=js GOARCH=wasm golangci-lint run $(WASM_TAGGED)
-
-# The example Worker in workerd (wrangler dev) against a scripted model,
-# then the size gate on its program. Needs Bun and Node.
-cloudflare-e2e:
-	cd examples/cloudflare/worker && bun install --frozen-lockfile && bun test e2e
-	./scripts/wasm-size.sh examples/cloudflare/worker/build/tacklr.wasm
 
 # Format all packages (gofmt + goimports if available).
 fmt:
@@ -44,14 +23,10 @@ sandbox-image:
 	./scripts/sandbox-image.sh
 
 # Functions nothing reaches: not the tests, not a main. Any finding fails.
-# The Linux packages use the tests as roots; the js/wasm bridge uses the
-# example Worker's main.
-# The tool is built for this machine first: GOOS=js on `go run` would build
-# the tool itself for js.
 DEADCODE = $(CURDIR)/.bin/deadcode
 deadcode:
 	@GOBIN=$(CURDIR)/.bin go install golang.org/x/tools/cmd/deadcode@v0.52.0
-	@out=$$($(DEADCODE) -test ./...; GOOS=js GOARCH=wasm $(DEADCODE) -filter 'session/durableobject/cloudflare|examples/cloudflare' ./examples/cloudflare); \
+	@out=$$($(DEADCODE) -test ./...); \
 	if [ -n "$$out" ]; then echo "$$out"; echo "unreachable code: delete it or cover it"; exit 1; fi
 
 # Static analysis via golangci-lint (config: .golangci.yml).
@@ -69,7 +44,7 @@ cover:
 coverage: cover
 
 # Full local gate: format check + lint + vet + race tests + coverage thresholds.
-check: vet wasm vet-wasm lint deadcode cover
+check: vet lint deadcode cover
 	@unformatted=$$(gofmt -l .); \
 	if [ -n "$$unformatted" ]; then \
 		echo "gofmt needed on:"; echo "$$unformatted"; exit 1; \

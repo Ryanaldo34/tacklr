@@ -36,7 +36,7 @@ func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *test
 		t.Fatal(err)
 	}
 
-	err = h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out.out)
+	_, err = h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out.out)
 
 	state := checkpoint(t, h)
 	var statuses []tacklr.TodoStatus

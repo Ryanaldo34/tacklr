@@ -33,26 +33,13 @@ override:
   - path: ^openai$
     threshold: 99
   # Uncovered: the host failing to make a VM's directory, sockets or
-  # configuration file in startProcess, and a supervisor that sends neither
-  # ready nor exit first, which our supervisor never does.
+  # configuration file in startProcess.
   - path: ^sandbox$
-    threshold: 98
+    threshold: 99
   - path: ^sandbox/supervisor$
-    threshold: 98
-  - path: ^session/durableobject$
-    threshold: 96
-  - path: ^session/durableobject/dotest$
-    threshold: 94
-  - path: ^session/internal$
-    threshold: 98
-  - path: ^session/orchestrator$
     threshold: 98
   - path: ^session/postgres$
     threshold: 99
-  - path: ^session/temporal$
-    threshold: 93
-  - path: ^session/temporal/worker$
-    threshold: 97
   - path: ^vfs$
     threshold: 99
   - path: ^vfsindex$
@@ -68,11 +55,10 @@ diff:
 
 exclude:
   # Repo-relative paths (matched as regexes against file paths).
-  # cmd/*: mains / local harnesses. testkit/livesess: test doubles.
+  # cmd/*: mains / local harnesses. testkit: test doubles.
   paths:
     - cmd/
     - internal/testkit
-    - internal/livesess
     - internal/testdrive
     - internal/testhttp
     # Store isolation contract, run from each store's tests.
@@ -80,15 +66,10 @@ exclude:
     - session/storetest
     # Ledger store contract, run from each ledger store's tests.
     - ledger/ledgertest
-    # Session runtime contract, run from each runtime's tests.
-    - session/sessiontest
     - vfs/internal/vfstest
     - brain/graphtest
     # In-process git host (HTTP + SSH) for vfs.Git tests.
     - internal/testgit
-    # Docker bootstrap for live Temporal tests. Failure branches are the
-    # container runtime, not a product outcome.
-    - internal/temporaldocker
     - internal/helixtest
     - internal/pgtest
     - internal/faultproxy

@@ -218,7 +218,7 @@ func TestJobTools_aBlockingSpecialistsResultIsKeptAsAnEpisode(t *testing.T) {
 	}
 
 	// Act
-	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
+	_, commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
 
 	// Assert
 	page, err := eng.Search(t.Context(), brain.Scope{Namespace: ns}, brain.SearchRequest{Query: token, Kind: tacklr.KindEpisode})

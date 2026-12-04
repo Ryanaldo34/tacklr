@@ -47,7 +47,10 @@ type Harness struct {
 	// Nil: it is not kept.
 	mcpCleanup func()
 	// window is the context window; the harness is its host.
-	window     *window
+	window *window
+	// committed is the digest of the checkpoint as of the last Commit or
+	// RestoreCheckpoint.
+	committed  digest
 	toolRunner *toolRunner
 	// modelSeq counts model requests, for model span sequence numbers.
 	modelSeq int

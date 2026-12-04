@@ -48,7 +48,7 @@ func TestCheckpoint_restoresEveryRowItSaved(t *testing.T) {
 	parked, _ := h.RunCall(t.Context(), r.Calls[0], out)
 	r.Calls[0], _ = h.RunCall(t.Context(), answered(parked, `{"optionId":"allow-always"}`), out)
 	r.Calls[1], _ = h.RunCall(t.Context(), r.Calls[1], out)
-	if err := h.Commit(t.Context(), tacklr.CommitIn{State: map[string]any{"tier": "pro"}, Round: r}, out); err != nil {
+	if _, err := h.Commit(t.Context(), tacklr.CommitIn{State: map[string]any{"tier": "pro"}, Round: r}, out); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := h.Checkpoint()
@@ -76,20 +76,17 @@ func TestCheckpoint_restoresEveryRowItSaved(t *testing.T) {
 	}
 }
 
-// TestCheckpoint_failsOnAStateValueItCannotKeep: a user state value JSON
-// cannot hold fails the checkpoint, naming its key, instead of losing it.
-func TestCheckpoint_failsOnAStateValueItCannotKeep(t *testing.T) {
+// TestCommit_failsOnAStateValueItCannotKeep: a user state value JSON
+// cannot hold fails the commit, naming its key, instead of losing it.
+func TestCommit_failsOnAStateValueItCannotKeep(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
 	h := newHarness(t, "bad", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
-	if err := h.Commit(t.Context(), tacklr.CommitIn{State: map[string]any{"bad": make(chan int)}}, newStream(t).out); err != nil {
-		t.Fatal(err)
-	}
 
-	_, err := h.Checkpoint()
+	_, err := h.Commit(t.Context(), tacklr.CommitIn{State: map[string]any{"bad": make(chan int)}}, newStream(t).out)
 
 	if err == nil || !strings.Contains(err.Error(), `checkpoint state bad`) {
-		t.Fatalf("checkpoint = %v, want an encoding error naming the key", err)
+		t.Fatalf("commit = %v, want an encoding error naming the key", err)
 	}
 }
 
@@ -150,33 +147,47 @@ func TestValidateMessages_refusesAMessageAModelCannotRead(t *testing.T) {
 	}
 }
 
-// TestCheckpoint_aCommitChangesOnlyTheRowsItTouched: a checkpoint is rows,
-// so a commit that appends to the window and sets one state key changes
-// only those rows; the rest stay as they were saved.
-func TestCheckpoint_aCommitChangesOnlyTheRowsItTouched(t *testing.T) {
+// TestCommit_returnsOnlyTheRowsItChanged: a checkpoint is rows, so a
+// round's commit returns its new messages and the state keys its call set
+// and deleted, and none of the rows that stayed. A harness restored from a
+// checkpoint returns only what changed since.
+func TestCommit_returnsOnlyTheRowsItChanged(t *testing.T) {
 	t.Parallel()
+	h, r := noted(t)
+	rows, err := h.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
 	model, _ := scripted(t)
-	h := newHarness(t, "touched", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
-	commit := func(in tacklr.CommitIn) []session.CheckpointEntry {
+	restored := newHarness(t, "restored", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
+	if err := restored.RestoreCheckpoint(rows); err != nil {
+		t.Fatal(err)
+	}
+	commit := func(h *tacklr.Harness, in tacklr.CommitIn) []string {
 		t.Helper()
-		if err := h.Commit(t.Context(), in, newStream(t).out); err != nil {
-			t.Fatal(err)
-		}
-		rows, err := h.Checkpoint()
+		changes, err := h.Commit(t.Context(), in, newStream(t).out)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return rows
+		var got []string
+		for _, c := range changes {
+			op := "put "
+			if c.Delete {
+				op = "delete "
+			}
+			got = append(got, op+c.Kind+"/"+c.Key)
+		}
+		return got
 	}
-	first := commit(tacklr.CommitIn{Users: []*message.Message{userMsg("one")}, State: map[string]any{"tier": "free"}})
 
-	changes, _ := session.Diff(session.DigestOf(first), commit(tacklr.CommitIn{Users: []*message.Message{userMsg("two")}, State: map[string]any{"tier": "pro"}}))
+	round := commit(h, tacklr.CommitIn{Round: r})
+	again := commit(restored, tacklr.CommitIn{State: map[string]any{"kept": false}})
 
-	var changed []string
-	for _, c := range changes {
-		changed = append(changed, c.Kind+"/"+c.Key)
+	if !slices.Contains(round, "put state/new") || !slices.Contains(round, "delete state/old") ||
+		slices.Contains(round, "put message/00000000") || slices.Contains(round, "put state/kept") {
+		t.Fatalf("round's changes %v; want its writes and its messages, not the rows that stayed", round)
 	}
-	if want := []string{"message/00000001", "state/tier"}; !slices.Equal(changed, want) {
-		t.Fatalf("changed rows %v; want the new message and the changed key only", changed)
+	if want := []string{"put state/kept"}; !slices.Equal(again, want) {
+		t.Fatalf("after a restore %v; want %v", again, want)
 	}
 }

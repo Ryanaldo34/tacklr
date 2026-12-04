@@ -13,9 +13,16 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
+// pool is a pool of the shared Postgres, each statement traced as a host's
+// pool is (Configure).
 func pool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	p, err := pgxpool.New(t.Context(), pgtest.Conn(t))
+	cfg, err := pgxpool.ParseConfig(pgtest.Conn(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postgres.Configure(cfg)
+	p, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +53,7 @@ func TestStore(t *testing.T) {
 func TestSetup_runsAgainOnEachDeploy(t *testing.T) {
 	t.Parallel()
 	s := setUp(t, pool(t))
-	if err := s.Create(t.Context(), ledger.Session{ID: "s", Root: "s"}); err != nil {
+	if err := s.Create(t.Context(), ledger.Session{ID: "s", Root: "s"}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -83,18 +90,22 @@ func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
 	_, sessionErr := s.Session(ctx, "s")
 	_, readErr := s.Read(ctx, "s", 1, 9)
 	_, lastErr := s.Last(ctx, "s", "wake")
+	_, fromErr := s.From(ctx, "s", "wake")
 	_, checkpointErr := s.Checkpoint(ctx, "s", 1)
 	_, acquireErr := s.Acquire(ctx, "s", "proc", 0)
 	_, ownedErr := s.Owned(ctx, "proc")
+	_, childrenErr := s.Children(ctx, "s")
 	errs := map[string]error{
 		"setup":      s.Setup(ctx),
-		"create":     s.Create(ctx, ledger.Session{ID: "s", Root: "s"}),
+		"create":     s.Create(ctx, ledger.Session{ID: "s", Root: "s"}, nil),
 		"session":    sessionErr,
 		"append":     s.Append(ctx, "s", 0, 0, nil),
 		"read":       readErr,
 		"last":       lastErr,
+		"from":       fromErr,
 		"acquire":    acquireErr,
 		"owned":      ownedErr,
+		"children":   childrenErr,
 		"delete":     s.Delete(ctx, "s"),
 		"checkpoint": checkpointErr,
 	}

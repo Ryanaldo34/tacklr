@@ -47,7 +47,7 @@ A second refusal, or a window with nothing to collapse, fails the turn with `ses
 
 ## Checkpoints
 
-The window is saved in the session's checkpoint: one row for each message, and one row for the last count. A save writes only the rows that changed, so adding a round writes only its messages. A restored session, such as a Durable Object after eviction, sizes its next request from the saved count.
+The window is saved in the session's checkpoint: one row for each message, and one row for the last count. A save writes only the rows that changed, so adding a round writes only its messages. A restored session, such as one an engine takes back from its log, sizes its next request from the saved count.
 
 The system prompt and the tools stay the same for the life of a session's harness, so the provider's prompt cache and the saved count stay valid. A harness is built again only when the session's MCP servers or credentials change.
 

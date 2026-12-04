@@ -21,8 +21,8 @@ type Request struct {
 }
 
 // Holder returns a TokenHolder with b's token that refreshes through
-// Refresh, or that cannot refresh when Refresh is nil. Pass it to the
-// source of b (Drive, Graph).
+// Refresh, or that cannot refresh when Refresh is nil. Pass it to the API
+// clients of b's source (NewGoogleDrive, NewMicrosoftGraph).
 func (r Request) Holder(b mount.Binding) *TokenHolder {
 	h := NewTokenHolder(b.Auth)
 	if r.Refresh != nil {

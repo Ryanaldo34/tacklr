@@ -3,7 +3,6 @@ package vfs
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -60,29 +59,23 @@ type DriveAPI interface {
 }
 
 // Drive opens a Google Drive folder. api is required (NewGoogleDrive).
-// holder is the token holder api authenticates with, so a near-expiry or
-// rejected token refreshes there; nil uses the binding's token without
-// refresh. folderId and writable come from this turn's Binding.
-func Drive(api DriveAPI, holder *TokenHolder) Open {
-	return DriveWith(api, nil, nil, holder)
+// folderId and writable come from this turn's Binding.
+func Drive(api DriveAPI) Open {
+	return DriveWith(api, nil, nil)
 }
 
 // DriveWith is Drive plus Docs/Sheets clients for native Google files.
-func DriveWith(api DriveAPI, docs DocsAPI, sheets SheetsAPI, holder *TokenHolder) Open {
+func DriveWith(api DriveAPI, docs DocsAPI, sheets SheetsAPI) Open {
 	if api == nil {
 		panic("vfs: Drive requires a DriveAPI client")
 	}
 	return func(_ context.Context, _ string, b mount.Binding) (Provider, error) {
-		h := holder
-		if h == nil && strings.TrimSpace(b.Auth.Token) != "" {
-			h = NewTokenHolder(b.Auth)
-		}
 		folderID := strings.TrimSpace(b.Params[mount.ParamFolderID])
 		if folderID == "" {
 			folderID = driveMyDriveRoot
 		}
 		return &driveProvider{
-			api: api, docs: docs, sheets: sheets, rootID: folderID, holder: h, writable: b.Writable,
+			api: api, docs: docs, sheets: sheets, rootID: folderID, writable: b.Writable,
 			zipCache: newFIFO[[]byte](32), getCache: newFIFO[DocsSnapshot](32),
 			sheetCache: newFIFO[SheetsSnapshot](32),
 		}, nil
@@ -94,7 +87,6 @@ type driveProvider struct {
 	docs       DocsAPI
 	sheets     SheetsAPI
 	rootID     string
-	holder     *TokenHolder
 	writable   bool
 	zipCache   *fifo[[]byte]
 	getCache   *fifo[DocsSnapshot]
@@ -108,71 +100,11 @@ func (p *driveProvider) codecs() []Codec {
 
 func (*driveProvider) userOwned() {}
 
-func (p *driveProvider) call(ctx context.Context, fn func() error) error {
-	staleToken := ""
-	if p.holder != nil {
-		if err := p.holder.EnsureValid(ctx); err != nil {
-			return err
-		}
-		staleToken = p.holder.Current().Token
-	}
-	if err := fn(); err == nil || !errors.Is(err, ErrAuthExpired) {
-		return err
-	}
-	if p.holder == nil {
-		return ErrAuthExpired
-	}
-	if err := p.holder.RefreshIfCurrent(ctx, staleToken); err != nil {
-		return err
-	}
-	return fn()
-}
-
-func (p *driveProvider) getMeta(ctx context.Context, id string) (DriveMeta, error) {
-	var meta DriveMeta
-	err := p.call(ctx, func() error {
-		var err error
-		meta, err = p.api.GetMeta(ctx, id)
-		return err
-	})
-	return meta, err
-}
-
-func (p *driveProvider) getMedia(ctx context.Context, id string, off, n int64) (io.ReadCloser, error) {
-	var body io.ReadCloser
-	err := p.call(ctx, func() error {
-		var err error
-		body, err = p.api.GetMedia(ctx, id, off, n)
-		return err
-	})
-	return body, err
-}
-
-func (p *driveProvider) list(ctx context.Context, folderID string) ([]DriveMeta, error) {
-	var kids []DriveMeta
-	err := p.call(ctx, func() error {
-		var err error
-		kids, err = p.api.List(ctx, folderID)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return kids, nil
-}
-
 func (p *driveProvider) childrenNamed(ctx context.Context, parentID, name string) ([]DriveMeta, error) {
-	finder, ok := p.api.(DriveFinder)
-	if !ok {
-		return p.list(ctx, parentID)
+	if finder, ok := p.api.(DriveFinder); ok {
+		return finder.Find(ctx, parentID, name)
 	}
-	var kids []DriveMeta
-	err := p.call(ctx, func() error {
-		var e error
-		kids, e = finder.Find(ctx, parentID, name)
-		return e
-	})
-	return kids, err
+	return p.api.List(ctx, parentID)
 }
 
 func (m DriveMeta) dir() bool {
@@ -218,7 +150,7 @@ func (p *driveProvider) follow(ctx context.Context, meta DriveMeta, depth int) (
 			return DriveMeta{}, ErrNotExist
 		}
 		depth--
-		next, err := p.getMeta(ctx, meta.TargetID)
+		next, err := p.api.GetMeta(ctx, meta.TargetID)
 		if err != nil {
 			return DriveMeta{}, err
 		}
@@ -231,7 +163,7 @@ func (p *driveProvider) follow(ctx context.Context, meta DriveMeta, depth int) (
 // root is the mount's folder, through a shortcut when the folder ID names
 // one.
 func (p *driveProvider) root(ctx context.Context) (DriveMeta, error) {
-	meta, err := p.getMeta(ctx, p.rootID)
+	meta, err := p.api.GetMeta(ctx, p.rootID)
 	if err != nil {
 		return DriveMeta{}, err
 	}
@@ -342,7 +274,7 @@ func (p *driveProvider) OpenFile(ctx context.Context, name string, _ int, _ fs.F
 		return nil, ErrNotSupported
 	}
 	return newRemoteFile(ctx, driveFileInfo(meta), func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
-		return p.getMedia(ctx, meta.ID, off, n)
+		return p.api.GetMedia(ctx, meta.ID, off, n)
 	}), nil
 }
 
@@ -355,7 +287,7 @@ func (p *driveProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, e
 	if !meta.dir() {
 		return nil, ErrNotDir
 	}
-	kids, err := p.list(ctx, meta.ID)
+	kids, err := p.api.List(ctx, meta.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -377,8 +309,7 @@ func (p *driveProvider) Remove(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	err = p.call(ctx, func() error { return p.api.Trash(ctx, meta.ID) })
-	if err != nil {
+	if err := p.api.Trash(ctx, meta.ID); err != nil {
 		return err
 	}
 	p.invalidate(meta.ID)
@@ -412,7 +343,7 @@ func (p *driveProvider) OpenDocument(ctx context.Context, name string, reg *Cont
 	if meta.Size > int64(MaxReadFileBytes) {
 		return nil, errFileExceeds(MaxReadFileBytes)
 	}
-	body, err := p.getMedia(ctx, meta.ID, 0, -1)
+	body, err := p.api.GetMedia(ctx, meta.ID, 0, -1)
 	if err != nil {
 		return nil, err
 	}
@@ -441,7 +372,7 @@ type googleDrive struct {
 // http.DefaultClient. Call it from OpenVFS when a drive bind arrives, then
 // pass the result to Drive.
 func NewGoogleDrive(holder *TokenHolder, base string, httpClient *http.Client) DriveAPI {
-	return googleDrive{c: apiClient(holder, base, "https://www.googleapis.com/", httpClient)}
+	return googleDrive{c: apiClient(holder, base, "https://www.googleapis.com/", httpClient, driveReplyErr)}
 }
 
 // driveQuery is q plus supportsAllDrives, which every Drive call sends.
@@ -454,7 +385,7 @@ func driveQuery(q url.Values) url.Values {
 func (g googleDrive) GetMeta(ctx context.Context, fileID string) (DriveMeta, error) {
 	var f drive.File
 	err := g.c.Call(ctx, http.MethodGet, "drive/v3/files/"+url.PathEscape(fileID), driveQuery(url.Values{"fields": {driveMetaFields}}), nil, &f)
-	return fileToMeta(&f), mapDriveError(err)
+	return fileToMeta(&f), err
 }
 
 // GetMedia implements DriveAPI.
@@ -465,7 +396,7 @@ func (g googleDrive) GetMedia(ctx context.Context, fileID string, off, n int64) 
 	}
 	res, err := g.c.Media(ctx, "drive/v3/files/"+url.PathEscape(fileID), driveQuery(url.Values{"alt": {"media"}}), h) //nolint:bodyclose // httprange.Body returns the body or closes it
 	if err != nil {
-		return nil, mapDriveError(err)
+		return nil, err
 	}
 	return httprange.Body(res, off, n)
 }
@@ -474,7 +405,7 @@ func (g googleDrive) GetMedia(ctx context.Context, fileID string, off, n int64) 
 func (g googleDrive) Export(ctx context.Context, fileID, mimeType string) (io.ReadCloser, int64, error) {
 	res, err := g.c.Media(ctx, "drive/v3/files/"+url.PathEscape(fileID)+"/export", url.Values{"mimeType": {mimeType}}, nil) //nolint:bodyclose // the caller closes the body
 	if err != nil {
-		return nil, 0, mapDriveError(err)
+		return nil, 0, err
 	}
 	return res.Body, res.ContentLength, nil
 }
@@ -483,7 +414,7 @@ func (g googleDrive) Export(ctx context.Context, fileID, mimeType string) (io.Re
 func (g googleDrive) PutMedia(ctx context.Context, fileID, mediaMIME string, r io.Reader, _ int64) (DriveMeta, error) {
 	var f drive.File
 	err := google.Upload(ctx, g.c, http.MethodPatch, "upload/drive/v3/files/"+url.PathEscape(fileID), driveQuery(url.Values{"fields": {driveMetaFields}}), drive.File{}, mediaMIME, r, &f)
-	return fileToMeta(&f), mapDriveError(err)
+	return fileToMeta(&f), err
 }
 
 // Create implements DriveAPI. r == nil or mediaMIME == "" is metadata-only.
@@ -497,13 +428,12 @@ func (g googleDrive) Create(ctx context.Context, parentID, name, metadataMIME, m
 	} else {
 		err = g.c.Call(ctx, http.MethodPost, "drive/v3/files", q, meta, &f)
 	}
-	return fileToMeta(&f), mapDriveError(err)
+	return fileToMeta(&f), err
 }
 
 // Trash implements DriveAPI (files.update trashed:true, not files.delete).
 func (g googleDrive) Trash(ctx context.Context, fileID string) error {
-	err := g.c.Call(ctx, http.MethodPatch, "drive/v3/files/"+url.PathEscape(fileID), driveQuery(url.Values{}), drive.File{Trashed: true}, nil)
-	return mapDriveError(err)
+	return g.c.Call(ctx, http.MethodPatch, "drive/v3/files/"+url.PathEscape(fileID), driveQuery(url.Values{}), drive.File{Trashed: true}, nil)
 }
 
 // Mkdir implements DriveAPI.
@@ -536,7 +466,7 @@ func (g googleDrive) listQuery(ctx context.Context, q string, pageSize int) ([]D
 	for {
 		var page drive.FileList
 		if err := g.c.Call(ctx, http.MethodGet, "drive/v3/files", query, nil, &page); err != nil {
-			return nil, mapDriveError(err)
+			return nil, err
 		}
 		for _, f := range page.Files {
 			out = append(out, fileToMeta(f))
@@ -573,26 +503,13 @@ func escapeDriveQ(id string) string {
 	return strings.ReplaceAll(id, `'`, `\'`)
 }
 
-// mapDriveError maps a Drive reply error to the vfs errors.
-func mapDriveError(err error) error {
-	gerr, ok := errors.AsType[*rest.Error](err)
-	if !ok {
-		return err
-	}
-	msg := strings.ToLower(gerr.Message)
-	exportTooLarge := strings.Contains(msg, "exportsizelimitexceeded") || strings.Contains(msg, "export size")
-	switch {
-	case gerr.Code == http.StatusNotFound:
-		return ErrNotExist
-	case gerr.Code == http.StatusUnauthorized:
-		return ErrAuthExpired
-	case (gerr.Code == http.StatusBadRequest || gerr.Code == http.StatusForbidden) && exportTooLarge:
+// driveReplyErr is replyErr, and ErrTooLarge for an export over Drive's
+// export size limit (a 400 or 403).
+func driveReplyErr(e *rest.Error) error {
+	msg := strings.ToLower(e.Message)
+	if (e.Code == http.StatusBadRequest || e.Code == http.StatusForbidden) &&
+		(strings.Contains(msg, "exportsizelimitexceeded") || strings.Contains(msg, "export size")) {
 		return ErrTooLarge
-	case gerr.Code == http.StatusForbidden && gerr.Message == "":
-		return ErrPermission
-	case gerr.Code == http.StatusForbidden:
-		return fmt.Errorf("%w: %s", ErrPermission, gerr.Message)
-	default:
-		return fmt.Errorf("vfs: drive %w", gerr)
 	}
+	return replyErr(e)
 }

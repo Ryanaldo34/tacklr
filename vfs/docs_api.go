@@ -2,8 +2,6 @@ package vfs
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -114,36 +112,16 @@ type googleDocs struct {
 // (required). base is the API root ("" for Google's); httpClient nil is
 // http.DefaultClient.
 func NewGoogleDocs(holder *TokenHolder, base string, httpClient *http.Client) DocsAPI {
-	return googleDocs{c: apiClient(holder, base, "https://docs.googleapis.com/", httpClient)}
+	return googleDocs{c: apiClient(holder, base, "https://docs.googleapis.com/", httpClient, replyErr)}
 }
 
 // Get implements DocsAPI. Always sets includeTabsContent=true.
 func (g googleDocs) Get(ctx context.Context, documentID string) (DocsSnapshot, error) {
 	var d docs.Document
 	if err := g.c.Call(ctx, http.MethodGet, "v1/documents/"+url.PathEscape(documentID), url.Values{"includeTabsContent": {"true"}}, nil, &d); err != nil {
-		return DocsSnapshot{}, mapDocsError(err)
+		return DocsSnapshot{}, err
 	}
 	return snapshotFromDocument(&d), nil
-}
-
-func mapDocsError(err error) error {
-	gerr, ok := errors.AsType[*rest.Error](err)
-	if !ok {
-		return err
-	}
-	switch gerr.Code {
-	case 401:
-		return ErrAuthExpired
-	case 404:
-		return ErrNotExist
-	case 403:
-		if gerr.Message == "" {
-			return ErrPermission
-		}
-		return fmt.Errorf("%w: %s", ErrPermission, gerr.Message)
-	default:
-		return fmt.Errorf("vfs: docs %w", gerr)
-	}
 }
 
 type tabBody struct {

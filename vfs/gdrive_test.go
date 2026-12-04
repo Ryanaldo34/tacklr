@@ -1,16 +1,13 @@
 package vfs_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 
@@ -68,8 +65,8 @@ func blockHasText(doc vfs.Textual, want string) bool {
 func TestProviders_panicWithoutTheirAPIClient(t *testing.T) {
 	t.Parallel()
 	for name, build := range map[string]func(){
-		"drive": func() { _ = vfs.Drive(nil, nil) },
-		"graph": func() { _ = vfs.Graph(nil, nil, "") },
+		"drive": func() { _ = vfs.Drive(nil) },
+		"graph": func() { _ = vfs.Graph(nil, "") },
 		"docs":  func() { _ = vfs.NewGoogleDocs(nil, "", nil) },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -135,80 +132,20 @@ func TestDrive_anAmbiguousNameIsRefused(t *testing.T) {
 	}
 }
 
-// TestDrive_aTokenDriveRefusesRefreshesOrExpires: a token about to expire
-// refreshes before the call, a token Drive refuses refreshes once, and a
-// refused token with no refresh, or no token at all, is expired.
-func TestDrive_aTokenDriveRefusesRefreshesOrExpires(t *testing.T) {
-	t.Parallel()
-	fresh := func(context.Context) (mount.Credential, error) {
-		return mount.Credential{Token: "fresh", ExpiresAt: time.Now().Add(time.Hour)}, nil
-	}
-	for name, c := range map[string]struct {
-		token   mount.Credential
-		refused bool
-		refresh func(context.Context) (mount.Credential, error)
-		want    error
-	}{
-		"a token about to expire refreshes first": {token: mount.Credential{Token: "t", ExpiresAt: time.Now().Add(10 * time.Second)}, refresh: fresh},
-		"a refused token refreshes once":          {token: mount.Credential{Token: "t"}, refused: true, refresh: fresh},
-		"a refused token with no refresh expires": {token: mount.Credential{Token: "t"}, refused: true, want: vfs.ErrAuthExpired},
-		"no token expires":                        {want: vfs.ErrAuthExpired},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ctx := t.Context()
-			fx := testdrive.Tree()
-			holder := vfs.NewTokenHolder(mount.Credential{Token: "t"})
-			ms := mountDriveWith(t, testdrive.Open(t, fx, holder), mount.Binding{Params: map[string]string{mount.ParamFolderID: "root-a"}})
-			holder.Set(c.token)
-			holder.SetRefresh(c.refresh)
-			if c.refused {
-				fx.Fail(testdrive.Fault{Call: "files.get", ID: "root-a", Status: http.StatusUnauthorized})
-			}
-
-			got, err := ms.Route(ctx, "/workspace/contracts/nda.pdf").ReadFile(ctx)
-
-			if !errors.Is(err, c.want) {
-				t.Fatalf("read = %q %v, want %v", got, err, c.want)
-			}
-			if c.want == nil && (string(got) != "%PDF" || holder.Current().Token != "fresh") {
-				t.Fatalf("read = %q with token %q, want %%PDF with the fresh token", got, holder.Current().Token)
-			}
-		})
-	}
-}
-
 // TestDrive_aDriveAPIWithNoFindResolvesByListing: a host DriveAPI that
 // embeds the Google client has no Find, so a path resolves by listing
-// whole folders. With no holder, the provider takes the binding's token.
+// whole folders.
 func TestDrive_aDriveAPIWithNoFindResolvesByListing(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	srv := testhttp.New(t, testdrive.Tree())
 	noFind := struct{ vfs.DriveAPI }{vfs.NewGoogleDrive(vfs.NewTokenHolder(mount.Credential{Token: "t"}), srv.URL+"/", srv.Client())}
-	ms := mountDriveWith(t, vfs.Drive(noFind, nil), mount.Binding{
-		Auth: mount.Credential{Token: "t"}, Params: map[string]string{mount.ParamFolderID: "root-a"},
-	})
+	ms := mountDriveWith(t, vfs.Drive(noFind), mount.Binding{Params: map[string]string{mount.ParamFolderID: "root-a"}})
 
 	got, err := ms.Route(ctx, "/workspace/contracts/acme/note.md").ReadFile(ctx)
 
 	if err != nil || string(got) != "# hi\n\n" {
 		t.Fatalf("read = %q %v", got, err)
-	}
-}
-
-// TestDrive_withNoHolderARefusedTokenIsExpired: a provider with no token
-// holder and a binding with no token cannot refresh the token Drive
-// refuses, so it does not mount.
-func TestDrive_withNoHolderARefusedTokenIsExpired(t *testing.T) {
-	t.Parallel()
-	srv := testhttp.New(t, testdrive.Tree())
-	api := vfs.NewGoogleDrive(vfs.NewTokenHolder(mount.Credential{}), srv.URL+"/", srv.Client())
-
-	_, err := mountDriveErr(t, vfs.Drive(api, nil), mount.Binding{Params: map[string]string{mount.ParamFolderID: "root-a"}})
-
-	if !errors.Is(err, vfs.ErrAuthExpired) {
-		t.Fatalf("mount = %v, want ErrAuthExpired", err)
 	}
 }
 

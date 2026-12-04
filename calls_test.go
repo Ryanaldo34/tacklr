@@ -60,7 +60,7 @@ func noted(t *testing.T) (*tacklr.Harness, *tacklr.Round) {
 	model, _ := scripted(t)
 	h := newHarness(t, "writes", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{note}})
 	out := newStream(t).out
-	if err := h.Commit(t.Context(), tacklr.CommitIn{State: map[string]any{"old": true, "kept": true}, Users: []*message.Message{userMsg("go")}}, out); err != nil {
+	if _, err := h.Commit(t.Context(), tacklr.CommitIn{State: map[string]any{"old": true, "kept": true}, Users: []*message.Message{userMsg("go")}}, out); err != nil {
 		t.Fatal(err)
 	}
 	r := tacklr.NewRound(reply(call("n1", "note", "{}")))
@@ -94,7 +94,7 @@ func TestRunCall_aToolStepChangesNoStateUntilItsRoundCommits(t *testing.T) {
 	h, r := noted(t)
 	before := checkpoint(t, h).state
 
-	err := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
+	_, err := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
 
 	if want := map[string]any{"old": true, "kept": true}; !maps.Equal(before, want) {
 		t.Fatalf("state before the commit = %v, want %v", before, want)
@@ -123,7 +123,7 @@ func TestRunCall_anAllowAlwaysAnswerLandsAtCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	_, err = h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
 
 	if again := result(t, h, call("g2", "gate", "{}")); err != nil || again != "gate-ok" {
 		t.Fatalf("gate after the commit = %q %v, want it to run without a prompt", again, err)
@@ -211,7 +211,7 @@ func TestRunCall_callsOfOneReplyRunAtOnceOnOneHarness(t *testing.T) {
 		runs.Go(func() { r.Calls[i], errs[i] = h.RunCall(t.Context(), r.Calls[i], out) })
 	}
 	runs.Wait()
-	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	_, commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
 
 	if err := errors.Join(errs[0], errs[1], commitErr); err != nil {
 		t.Fatal(err)
@@ -416,7 +416,7 @@ func TestOnCall_permissionParksUntilTheUserAnswers(t *testing.T) {
 	both := run(h, answered(second, `{"selectionIdx":1}`))
 	r := tacklr.NewRound(reply(call("g1", "gate", "{}")))
 	r.Calls[0] = run(h, answered(run(h, r.Calls[0]), `{"optionId":"reject-always"}`))
-	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	_, commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
 	rows, _ := h.Checkpoint()
 	opts.AllowTools = []string{"mutate", "gate"}
 	grants := newHarness(t, "permission", opts)

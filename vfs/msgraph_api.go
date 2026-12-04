@@ -3,7 +3,6 @@ package vfs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -27,7 +26,7 @@ type microsoftGraph struct {
 // endpoint; set it for a national cloud or a proxy); httpClient nil is
 // http.DefaultClient. Pass the result to Graph.
 func NewMicrosoftGraph(holder *TokenHolder, base string, httpClient *http.Client) GraphAPI {
-	return microsoftGraph{c: apiClient(holder, base, "https://graph.microsoft.com/v1.0/", httpClient)}
+	return microsoftGraph{c: apiClient(holder, base, "https://graph.microsoft.com/v1.0/", httpClient, graphReplyErr)}
 }
 
 // graphDriveItem is the driveItem JSON GraphItem is read from.
@@ -77,7 +76,7 @@ func (g microsoftGraph) ResolveRoot(ctx context.Context, driveID, itemID, siteID
 			ID string `json:"id"`
 		}
 		if err := g.c.Call(ctx, http.MethodGet, drivePath, url.Values{"$select": {"id"}}, nil, &drive); err != nil {
-			return "", "", mapGraphError(err)
+			return "", "", err
 		}
 		if drive.ID == "" {
 			return "", "", errors.New("vfs: msgraph drive id missing")
@@ -103,7 +102,7 @@ func (g microsoftGraph) GetItem(ctx context.Context, driveID, itemID string) (Gr
 func (g microsoftGraph) GetByPath(ctx context.Context, driveID, itemID, rel string) (GraphItem, error) {
 	var d graphDriveItem
 	err := g.c.Call(ctx, http.MethodGet, graphItemPath(driveID, itemID, rel), url.Values{"$select": {graphItemFields}}, nil, &d)
-	return d.graphItem(), mapGraphError(err)
+	return d.graphItem(), err
 }
 
 // ListChildren implements GraphAPI. It follows @odata.nextLink to the last
@@ -117,7 +116,7 @@ func (g microsoftGraph) ListChildren(ctx context.Context, driveID, itemID string
 			NextLink string           `json:"@odata.nextLink"`
 		}
 		if err := g.c.Call(ctx, http.MethodGet, next, q, nil, &page); err != nil {
-			return nil, mapGraphError(err)
+			return nil, err
 		}
 		for _, d := range page.Value {
 			out = append(out, d.graphItem())
@@ -138,7 +137,7 @@ func (g microsoftGraph) GetContent(ctx context.Context, driveID, itemID string, 
 	}
 	res, err := g.c.Media(ctx, graphItemPath(driveID, itemID, "")+"/content", nil, h) //nolint:bodyclose // httprange.Body returns the body or closes it
 	if err != nil {
-		return nil, mapGraphError(err)
+		return nil, err
 	}
 	return httprange.Body(res, off, n)
 }
@@ -153,7 +152,7 @@ func (g microsoftGraph) PutContent(ctx context.Context, driveID, itemID, name, p
 	}
 	var d graphDriveItem
 	err := g.c.Stream(ctx, http.MethodPut, target, nil, "application/octet-stream", r, &d)
-	return d.graphItem(), mapGraphError(err)
+	return d.graphItem(), err
 }
 
 // CreateFolder implements GraphAPI. An existing name fails with ErrExist.
@@ -165,12 +164,12 @@ func (g microsoftGraph) CreateFolder(ctx context.Context, driveID, parentID, nam
 	}{Name: name, Conflict: "fail"}
 	var d graphDriveItem
 	err := g.c.Call(ctx, http.MethodPost, graphItemPath(driveID, parentID, "")+"/children", nil, folder, &d)
-	return d.graphItem(), mapGraphError(err)
+	return d.graphItem(), err
 }
 
 // Delete implements GraphAPI (the item goes to the recycle bin).
 func (g microsoftGraph) Delete(ctx context.Context, driveID, itemID string) error {
-	return mapGraphError(g.c.Call(ctx, http.MethodDelete, graphItemPath(driveID, itemID, ""), nil, nil, nil))
+	return g.c.Call(ctx, http.MethodDelete, graphItemPath(driveID, itemID, ""), nil, nil, nil)
 }
 
 // graphItemPath is the driveItem path for itemID ("" is the drive root),
@@ -190,22 +189,11 @@ func graphItemPath(driveID, itemID, rel string) string {
 	return p + ":/" + strings.Join(parts, "/")
 }
 
-// mapGraphError maps a Graph reply error to the vfs errors.
-func mapGraphError(err error) error {
-	rerr, ok := errors.AsType[*rest.Error](err)
-	if !ok {
-		return err
-	}
-	switch rerr.Code {
-	case http.StatusUnauthorized:
-		return ErrAuthExpired
-	case http.StatusNotFound:
-		return ErrNotExist
-	case http.StatusForbidden:
-		return ErrPermission
-	case http.StatusConflict:
+// graphReplyErr is replyErr, and ErrExist for a 409 (a name that is
+// taken).
+func graphReplyErr(e *rest.Error) error {
+	if e.Code == http.StatusConflict {
 		return ErrExist
-	default:
-		return fmt.Errorf("vfs: msgraph %w", rerr)
 	}
+	return replyErr(e)
 }

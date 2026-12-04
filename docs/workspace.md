@@ -21,7 +21,7 @@ sup, err := supervisor.New(supervisor.Config{
 })
 ```
 
-Then give the session runtime a client of the supervisor (`worker.Config.Sandbox` on Temporal). Each `run_command` sends the session ID and the turn's bindings, and the supervisor opens the tree with them. The Temporal example builds its supervisor this way (`examples/temporal/cmd/supervisor`).
+Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. Each `run_command` sends the session ID and the turn's bindings, and the supervisor opens the tree with them. The runtime example builds its supervisor this way (`examples/runtime/cmd/supervisor`).
 
 A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its files out of the knowledge store.
 
@@ -71,7 +71,7 @@ func open(ctx context.Context, id string, req vfs.Request) (*vfs.MountSession, e
 }
 ```
 
-The token goes to `session.SecretStorage`, sealed. It is never in the checkpoint or in Temporal history. It reaches the supervisor only for the length of a `run_command`, and never the VM. See [Sessions in production](session.md#credentials).
+The token goes to `session.SecretStorage`, sealed. It is never in the session's log or its checkpoint. It reaches the supervisor only for the length of a `run_command`, and never the VM. See [Sessions in production](session.md#credentials).
 
 When a token is near expiry, or Drive or Microsoft 365 refuses it, the supervisor asks the session runtime for a new one on the `run_command` stream. Set `sandbox.Client.Refresh` to answer: it gets the session ID and the binding (without its token) and returns a new `mount.Credential`, for example from your identity provider. Without `Refresh`, a source with an expired token fails, and a workspace that cannot open refuses the worker.
 

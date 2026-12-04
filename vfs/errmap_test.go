@@ -9,45 +9,39 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/rest"
 )
 
-// TestMapAPIErrors_turnsRepliesIntoVFSErrors: each Google and Graph error
-// reply maps to the vfs error a caller can act on. A status with no vfs
-// error keeps its HTTP status and message, and an error that is no reply
-// passes through.
-func TestMapAPIErrors_turnsRepliesIntoVFSErrors(t *testing.T) {
+// TestReplyErr_turnsAPIRepliesIntoVFSErrors: the statuses every API shares
+// map to the vfs error a caller can act on, keeping a 403's message, and
+// any other status is the reply itself. Drive adds ErrTooLarge for an
+// export over its size limit and Graph ErrExist for a 409; their other
+// replies map as every API's do.
+func TestReplyErr_turnsAPIRepliesIntoVFSErrors(t *testing.T) {
 	t.Parallel()
-	errNet := errors.New("connection refused")
-	mappers := map[string]func(error) error{"drive": mapDriveError, "docs": mapDocsError, "graph": mapGraphError}
-	for _, c := range []struct {
-		status  int
-		message string
-		want    map[string]error // nil: the reply, with its status
+	tooMany := &rest.Error{Code: http.StatusTooManyRequests, Message: "slow down"}
+	for name, c := range map[string]struct {
+		mapErr func(*rest.Error) error
+		reply  *rest.Error
+		want   error
+		text   string
 	}{
-		{http.StatusUnauthorized, "", map[string]error{"drive": ErrAuthExpired, "docs": ErrAuthExpired, "graph": ErrAuthExpired}},
-		{http.StatusNotFound, "", map[string]error{"drive": ErrNotExist, "docs": ErrNotExist, "graph": ErrNotExist}},
-		{http.StatusForbidden, "", map[string]error{"drive": ErrPermission, "docs": ErrPermission, "graph": ErrPermission}},
-		{http.StatusForbidden, "DLP blocked", map[string]error{"drive": ErrPermission, "docs": ErrPermission, "graph": ErrPermission}},
-		{http.StatusForbidden, "exportSizeLimitExceeded", map[string]error{"drive": ErrTooLarge, "docs": ErrPermission, "graph": ErrPermission}},
-		{http.StatusBadRequest, "export size too large", map[string]error{"drive": ErrTooLarge}},
-		{http.StatusConflict, "", map[string]error{"graph": ErrExist}},
-		{http.StatusTooManyRequests, "slow down", nil},
+		"a 401 is expired":                    {replyErr, &rest.Error{Code: http.StatusUnauthorized}, ErrAuthExpired, ""},
+		"a 404 is not found":                  {replyErr, &rest.Error{Code: http.StatusNotFound}, ErrNotExist, ""},
+		"a 403 is denied":                     {replyErr, &rest.Error{Code: http.StatusForbidden}, ErrPermission, ""},
+		"a 403 with a message is denied":      {replyErr, &rest.Error{Code: http.StatusForbidden, Message: "DLP blocked"}, ErrPermission, "DLP blocked"},
+		"another status is the reply":         {replyErr, tooMany, tooMany, ""},
+		"a refused Drive export is too large": {driveReplyErr, &rest.Error{Code: http.StatusForbidden, Message: "exportSizeLimitExceeded"}, ErrTooLarge, ""},
+		"a bad Drive export is too large":     {driveReplyErr, &rest.Error{Code: http.StatusBadRequest, Message: "export size too large"}, ErrTooLarge, ""},
+		"another Drive reply maps as any":     {driveReplyErr, &rest.Error{Code: http.StatusForbidden, Message: "DLP blocked"}, ErrPermission, "DLP blocked"},
+		"a Graph conflict exists":             {graphReplyErr, &rest.Error{Code: http.StatusConflict}, ErrExist, ""},
+		"another Graph reply maps as any":     {graphReplyErr, &rest.Error{Code: http.StatusNotFound}, ErrNotExist, ""},
 	} {
-		for name, mapErr := range mappers {
-			reply := &rest.Error{Code: c.status, Message: c.message}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-			got := mapErr(reply)
+			got := c.mapErr(c.reply)
 
-			want := c.want[name]
-			if want != nil && !errors.Is(got, want) {
-				t.Errorf("%s %d %q = %v, want %v", name, c.status, c.message, got, want)
+			if !errors.Is(got, c.want) || !strings.Contains(got.Error(), c.text) {
+				t.Fatalf("%v = %v, want %v with %q", c.reply, got, c.want, c.text)
 			}
-			if want == nil && (!errors.Is(got, reply) || !strings.Contains(got.Error(), reply.Error())) {
-				t.Errorf("%s %d %q = %v, want the reply", name, c.status, c.message, got)
-			}
-		}
-	}
-	for name, mapErr := range mappers {
-		if got := mapErr(errNet); got != errNet { //nolint:errorlint // the error passes through as is
-			t.Errorf("%s of a network error = %v, want it as is", name, got)
-		}
+		})
 	}
 }

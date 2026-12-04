@@ -2,6 +2,7 @@ package tacklr
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -46,9 +47,9 @@ func position(n int) string { return fmt.Sprintf("%08d", n) }
 
 // Checkpoint is the session's committed state as rows: the window of
 // complete rounds, the plan, user state, permission decisions and search
-// rests. A round in progress is not in it. A runtime stores the rows
-// (session.Store) and diffs them against the last ones it saved, so a
-// commit writes only what changed; only the harness reads their values.
+// rests. A round in progress is not in it. Commit returns the rows it
+// changed, so a runtime stores only those; only the harness reads their
+// values.
 func (a *Harness) Checkpoint() ([]session.CheckpointEntry, error) {
 	rows := []session.CheckpointEntry{{Kind: rowVersion, Value: []byte(strconv.Itoa(checkpointVersion))}}
 	add := func(kind, key string, v any) error {
@@ -153,7 +154,44 @@ func (a *Harness) RestoreCheckpoint(rows []session.CheckpointEntry) error {
 	a.session.Search.SetRests(rests)
 	sm := a.session
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	sm.userState = userState
+	sm.mu.Unlock()
+	a.committed = digestOf(rows)
 	return nil
+}
+
+// digest is a hash of each row's value: what the harness keeps of the
+// checkpoint it last committed or restored, so a commit can tell which rows
+// changed without holding their bytes.
+type digest map[session.CheckpointRow][sha256.Size]byte
+
+func digestOf(rows []session.CheckpointEntry) digest {
+	d := make(digest, len(rows))
+	for _, r := range rows {
+		d[session.CheckpointRow{Kind: r.Kind, Key: r.Key}] = sha256.Sum256(r.Value)
+	}
+	return d
+}
+
+// diff is the changes that take a checkpoint whose digest is prev to next:
+// a put of each row that is new or changed, in next's order, then a delete
+// of each row next does not have, in row order. It returns next's digest.
+func diff(prev digest, next []session.CheckpointEntry) ([]session.CheckpointChange, digest) {
+	d := digestOf(next)
+	var changes []session.CheckpointChange
+	for _, e := range next {
+		row := session.CheckpointRow{Kind: e.Kind, Key: e.Key}
+		if had, ok := prev[row]; !ok || had != d[row] {
+			changes = append(changes, session.CheckpointChange{CheckpointEntry: e})
+		}
+	}
+	gone := slices.SortedFunc(maps.Keys(prev), func(a, b session.CheckpointRow) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key))
+	})
+	for _, row := range gone {
+		if _, kept := d[row]; !kept {
+			changes = append(changes, session.CheckpointChange{CheckpointEntry: session.CheckpointEntry{Kind: row.Kind, Key: row.Key}, Delete: true})
+		}
+	}
+	return changes, d
 }

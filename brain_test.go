@@ -172,7 +172,7 @@ func TestRunCall_aSearchCursorCarriesToTheNextStepThroughCommit(t *testing.T) {
 
 	r.Calls[0], err = h.RunCall(t.Context(), r.Calls[0], out)
 	before := result(t, h, call("s2", "search", `{"more":true}`))
-	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	_, commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
 	more := result(t, h, call("s3", "search", `{"more":true}`))
 
 	if err != nil || commitErr != nil || !strings.Contains(more, "cursor") || strings.Contains(more, "no more results") {

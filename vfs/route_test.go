@@ -99,7 +99,7 @@ func (zeros) Read(p []byte) (int, error) {
 
 // TestRoute_readFileFromAHostHandle: ReadFile reads a host handle of unknown
 // size to its end, refuses a handle that cannot read and a stream over the
-// cap, and returns the error of a stream that fails.
+// cap, and returns the error of a stream that fails, sized or not.
 func TestRoute_readFileFromAHostHandle(t *testing.T) {
 	t.Parallel()
 	errStream := errors.New("stream broke")
@@ -117,6 +117,10 @@ func TestRoute_readFileFromAHostHandle(t *testing.T) {
 		"a handle with no Stat and no Read is not readable": {file: hostFile{err: vfs.ErrNotSupported}, wantErr: notReadable},
 		"a stream that fails returns its error": {
 			file:    hostReader{unsized, iotest.ErrReader(errStream)},
+			wantErr: func(err error) bool { return errors.Is(err, errStream) },
+		},
+		"a sized stream that fails returns its error": {
+			file:    hostReader{hostFile{info: vfs.FileInfo{Size: 4}}, iotest.ErrReader(errStream)},
 			wantErr: func(err error) bool { return errors.Is(err, errStream) },
 		},
 		"a stream over the cap is too large": {

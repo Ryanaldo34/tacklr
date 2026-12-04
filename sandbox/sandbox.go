@@ -119,10 +119,12 @@ func NewClient(address string, config *tls.Config) *Client {
 // their credentials), and the worker sees it at /workspace. While it does,
 // Start answers its token requests with Refresh. ctx limits only the wait.
 // The worker lives until Close, or until it ends.
+//
+// Start returns a *RefusedError if the supervisor refuses the worker, an
+// *ExitError if the worker ends before it is ready, and ctx.Err() if ctx
+// ends first.
 func (c *Client) Start(ctx context.Context, session string, bindings []mount.Binding) (*Worker, error) {
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	stopWaiting := context.AfterFunc(ctx, cancel)
-	defer stopWaiting()
 	var open bytes.Buffer
 	if err := wire.Write(&open, wire.Message{Type: wire.TypeOpen, Session: session, Bindings: bindings}); err != nil {
 		cancel()
@@ -138,7 +140,9 @@ func (c *Client) Start(ctx context.Context, session string, bindings []mount.Bin
 			io.Closer
 		}{io.MultiReader(&open, requests), requests},
 	}).WithContext(streamCtx)
+	stopWaiting := context.AfterFunc(ctx, cancel)
 	response, err := c.http.Do(request)
+	stopWaiting()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("sandbox: start a worker: %w", err)
@@ -149,44 +153,26 @@ func (c *Client) Start(ctx context.Context, session string, bindings []mount.Bin
 		cancel()
 		return nil, &RefusedError{StatusCode: response.StatusCode, Message: strings.TrimSpace(string(message))}
 	}
+	ready := make(chan wire.Message, 1)
 	w := &Worker{
 		session: session,
 		refresh: c.Refresh,
 		cancel:  cancel,
 		send:    send,
-		pongs:   map[uint64]chan struct{}{},
+		replies: map[uint64]chan wire.Message{0: ready},
 		done:    make(chan struct{}),
 	}
-	for {
-		frame, err := wire.Read(response.Body)
-		m := frame.Message
-		switch {
-		case err == nil && m.Type == wire.TypeToken && m.Binding != nil:
-			w.answerToken(streamCtx, m.ID, *m.Binding)
-			continue
-		case err == nil && m.Type == wire.TypeReady && m.Enforcement != nil:
-			w.enforcement = *m.Enforcement
-			go w.read(streamCtx, response.Body)
-			return w, nil
-		case err == nil:
-			err = startError(m)
+	go w.read(streamCtx, response.Body)
+	m, err := w.await(ctx, ready)
+	if err != nil {
+		w.Close()
+		if w.exit != nil {
+			return nil, &ExitError{Exit: *w.exit}
 		}
-		_ = response.Body.Close()
-		cancel()
 		return nil, err
 	}
-}
-
-// startError is the error of a message before ready that is not a token
-// request.
-func startError(m wire.Message) error {
-	switch {
-	case m.Type == wire.TypeExit && m.Exit != nil:
-		return &ExitError{Exit: *m.Exit}
-	case m.Type == wire.TypeRefused && m.Code != nil:
-		return &RefusedError{StatusCode: *m.Code, Message: m.Error}
-	}
-	return fmt.Errorf("sandbox: the supervisor sent %q before ready", m.Type)
+	w.enforcement = *m.Enforcement
+	return w, nil
 }
 
 // Worker is one running worker.
@@ -199,17 +185,20 @@ type Worker struct {
 	// running lets one run go at a time.
 	running sync.Mutex
 
-	// mu guards send, nextID, pongs and run.
-	mu     sync.Mutex
-	send   *io.PipeWriter
-	nextID uint64
-	pongs  map[uint64]chan struct{}
-	run    *run
+	// mu guards send, nextID, replies, stdout, stderr and err. replies
+	// holds the channel of each request that waits for its reply: ready
+	// is the reply to the open, request 0. It is nil once the stream has
+	// ended.
+	mu             sync.Mutex
+	send           *io.PipeWriter
+	nextID         uint64
+	replies        map[uint64]chan wire.Message
+	stdout, stderr io.Writer
+	err            error
 
-	// done closes when the stream has ended. exit and err are set before.
+	// done closes when the stream has ended. exit is set before.
 	done chan struct{}
 	exit *Exit
-	err  error
 }
 
 // Enforcement is how the supervisor isolates the worker.
@@ -217,45 +206,24 @@ func (w *Worker) Enforcement() Enforcement {
 	return w.enforcement
 }
 
-// Ping asks the worker to answer and waits for the answer. It returns
-// ErrExited if the worker ends first.
+// Ping asks the worker to answer and waits for the answer. It returns an
+// error that is ErrExited if the worker ends first, and ctx.Err() if ctx
+// ends first.
 func (w *Worker) Ping(ctx context.Context) error {
-	w.mu.Lock()
-	w.nextID++
-	id := w.nextID
-	pong := make(chan struct{})
-	w.pongs[id] = pong
-	_ = wire.Write(w.send, wire.Message{Type: wire.TypePing, ID: id})
-	w.mu.Unlock()
-	select {
-	case <-pong:
-		return nil
-	case <-w.done:
-		return ErrExited
-	case <-ctx.Done():
-		w.mu.Lock()
-		delete(w.pongs, id)
-		w.mu.Unlock()
-		return ctx.Err()
-	}
+	_, err := w.request(ctx, wire.Message{Type: wire.TypePing})
+	return err
 }
 
 // Stop asks the worker to exit and returns its exit. A worker that does not
 // exit in the supervisor's stop timeout is killed (SIGKILL). If the worker
-// has already ended, Stop returns how it ended.
+// has already ended, Stop returns how it ended: its exit, or the error of
+// a stream that ended first. It returns ctx.Err() if ctx ends first.
 func (w *Worker) Stop(ctx context.Context) (Exit, error) {
-	w.mu.Lock()
-	_ = wire.Write(w.send, wire.Message{Type: wire.TypeStop})
-	w.mu.Unlock()
-	select {
-	case <-w.done:
-		if w.exit == nil {
-			return Exit{}, w.err
-		}
+	_, err := w.request(ctx, wire.Message{Type: wire.TypeStop})
+	if errors.Is(err, ErrExited) && w.exit != nil {
 		return *w.exit, nil
-	case <-ctx.Done():
-		return Exit{}, ctx.Err()
 	}
+	return Exit{}, err
 }
 
 // Run runs script with bash in the worker's /workspace and returns its exit
@@ -263,8 +231,9 @@ func (w *Worker) Stop(ctx context.Context) (Exit, error) {
 // Runs on one worker go one at a time.
 //
 // Run returns a *RunError if the worker's runtime could not run the script,
-// and ErrExited if the worker ends first. A run cannot be stopped part way:
-// if ctx ends first, Run closes the worker and returns ctx.Err().
+// and an error that is ErrExited if the worker ends first. A run cannot be
+// stopped part way: if ctx ends first, Run closes the worker and returns
+// ctx.Err().
 func (w *Worker) Run(ctx context.Context, script string, stdout, stderr io.Writer) (int, error) {
 	if script == "" {
 		return -1, errEmptyScript
@@ -272,30 +241,56 @@ func (w *Worker) Run(ctx context.Context, script string, stdout, stderr io.Write
 	w.running.Lock()
 	defer w.running.Unlock()
 	w.mu.Lock()
-	w.nextID++
-	current := &run{id: w.nextID, stdout: stdout, stderr: stderr, done: make(chan wire.Message, 1)}
-	w.run = current
-	_ = wire.Write(w.send, wire.Message{Type: wire.TypeRun, ID: current.id, Script: script})
+	w.stdout, w.stderr = stdout, stderr
 	w.mu.Unlock()
-	select {
-	case done := <-current.done:
-		if done.Error != "" {
-			return -1, &RunError{Message: done.Error}
-		}
-		return *done.Code, nil
-	case <-w.done:
-		return -1, ErrExited
-	case <-ctx.Done():
+	done, err := w.request(ctx, wire.Message{Type: wire.TypeRun, Script: script})
+	if err != nil {
 		w.Close()
-		return -1, ctx.Err()
+		return -1, err
 	}
+	if done.Error != "" {
+		return -1, &RunError{Message: done.Error}
+	}
+	return *done.Code, nil
 }
 
-// run is the run in progress on a worker.
-type run struct {
-	id             uint64
-	stdout, stderr io.Writer
-	done           chan wire.Message
+// request sends m with a new ID and waits for the reply with that ID (see
+// await). A request to a worker that has ended gets how it ended.
+func (w *Worker) request(ctx context.Context, m wire.Message) (wire.Message, error) {
+	reply := make(chan wire.Message, 1)
+	w.mu.Lock()
+	if w.replies == nil {
+		err := w.err
+		w.mu.Unlock()
+		return wire.Message{}, err
+	}
+	w.nextID++
+	m.ID = w.nextID
+	w.replies[m.ID] = reply
+	_ = wire.Write(w.send, m)
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		delete(w.replies, m.ID)
+		w.mu.Unlock()
+	}()
+	return w.await(ctx, reply)
+}
+
+// await waits for reply. It returns how the worker ended if the stream
+// ends first (ErrExited, or a *RefusedError before ready), and ctx.Err()
+// if ctx ends first. A reply that comes before the stream ends is
+// returned.
+func (w *Worker) await(ctx context.Context, reply <-chan wire.Message) (wire.Message, error) {
+	select {
+	case m, ok := <-reply:
+		if !ok {
+			return wire.Message{}, w.err
+		}
+		return m, nil
+	case <-ctx.Done():
+		return wire.Message{}, ctx.Err()
+	}
 }
 
 // Close ends the stream, so the supervisor kills the worker, and waits for
@@ -316,36 +311,34 @@ func (w *Worker) read(ctx context.Context, body io.ReadCloser) {
 	for {
 		frame, err := wire.Read(body)
 		if err != nil {
-			w.end(fmt.Errorf("sandbox: the stream ended before the worker's exit: %w", err))
+			w.end(fmt.Errorf("%w: the stream ended before the worker's exit: %w", ErrExited, err))
 			return
 		}
 		w.mu.Lock()
-		current := w.run
+		stdout, stderr := w.stdout, w.stderr
 		w.mu.Unlock()
 		m := frame.Message
 		switch {
 		case frame.Kind == wire.KindStdout:
-			_, _ = current.stdout.Write(frame.Data)
+			_, _ = stdout.Write(frame.Data)
 		case frame.Kind == wire.KindStderr:
-			_, _ = current.stderr.Write(frame.Data)
-		case m.Type == wire.TypeDone:
+			_, _ = stderr.Write(frame.Data)
+		case m.Type == wire.TypeReady || m.Type == wire.TypePong || m.Type == wire.TypeDone:
 			w.mu.Lock()
-			w.run = nil
+			reply := w.replies[m.ID]
+			delete(w.replies, m.ID)
 			w.mu.Unlock()
-			current.done <- m
-		case m.Type == wire.TypePong:
-			w.mu.Lock()
-			pong := w.pongs[m.ID]
-			delete(w.pongs, m.ID)
-			w.mu.Unlock()
-			if pong != nil {
-				close(pong)
+			if reply != nil {
+				reply <- m
 			}
 		case m.Type == wire.TypeToken && m.Binding != nil:
 			go w.answerToken(ctx, m.ID, *m.Binding)
 		case m.Type == wire.TypeExit:
 			w.exit = m.Exit
 			w.end(ErrExited)
+			return
+		case m.Type == wire.TypeRefused:
+			w.end(&RefusedError{StatusCode: *m.Code, Message: m.Error})
 			return
 		}
 	}
@@ -367,8 +360,15 @@ func (w *Worker) answerToken(ctx context.Context, id uint64, binding mount.Bindi
 	w.mu.Unlock()
 }
 
-// end records err and makes every later send fail.
+// end records err as how the worker ended, ends each request that waits
+// for a reply, and makes every later send fail.
 func (w *Worker) end(err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.err = err
+	for _, reply := range w.replies {
+		close(reply)
+	}
+	w.replies = nil
 	_ = w.send.CloseWithError(ErrExited)
 }

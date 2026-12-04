@@ -8,10 +8,10 @@ import (
 	"time"
 )
 
-// Credential is a session-scoped access token. Never store this on MountSpec
-// or in a checkpoint / session.Store. Work-item payloads (Prompt/Resume) may
-// carry it; backends must not persist it with recipes. Workflow history
-// must not contain Token; the runtime keeps it in SecretStorage.
+// Credential is a session-scoped access token. Never store this on MountSpec,
+// in a checkpoint or in the ledger. Work-item payloads (Prompt/Resume) may
+// carry it; backends must not persist it with recipes. The runtime keeps it
+// in SecretStorage.
 type Credential struct {
 	Token     string    `json:"token,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt,omitempty"`

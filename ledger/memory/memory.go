@@ -41,15 +41,17 @@ func New() *Store {
 	return &Store{sessions: map[session.ID]*record{}, values: map[session.ID]map[ledger.Hash][]byte{}}
 }
 
-func (s *Store) Create(_ context.Context, sess ledger.Session) error {
+func (s *Store) Create(_ context.Context, sess ledger.Session, entries []ledger.Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.sessions[sess.ID]; ok {
 		return session.ErrExists
 	}
 	sess.Mounts = cloneMounts(sess.Mounts)
-	sess.Tail, sess.Owner = 0, ledger.Owner{}
-	s.sessions[sess.ID] = &record{session: sess}
+	sess.Tail, sess.Owner.Token = 0, 1
+	r := &record{session: sess}
+	s.sessions[sess.ID] = r
+	s.add(r, entries)
 	return nil
 }
 
@@ -77,6 +79,13 @@ func (s *Store) Append(_ context.Context, id session.ID, tok ledger.Token, tail 
 	case tail != r.session.Tail:
 		return ledger.ErrConflict
 	}
+	s.add(r, entries)
+	return nil
+}
+
+// add appends entries to r's log, and their rows to its checkpoint. Call
+// it with s.mu held.
+func (s *Store) add(r *record, entries []ledger.Entry) {
 	values := s.values[r.session.Root]
 	if values == nil {
 		values = map[ledger.Hash][]byte{}
@@ -97,10 +106,9 @@ func (s *Store) Append(_ context.Context, id session.ID, tok ledger.Token, tail 
 		e.Seq, e.Value, e.Changes = r.session.Tail, bytes.Clone(e.Value), nil
 		r.entries = append(r.entries, e)
 	}
-	return nil
 }
 
-func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq) ([]ledger.Entry, error) {
+func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq, kinds ...ledger.Kind) ([]ledger.Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
@@ -111,9 +119,12 @@ func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq) ([]
 	if from > to {
 		return nil, nil
 	}
-	out := slices.Clone(r.entries[from-1 : to])
-	for i := range out {
-		out[i].Value = bytes.Clone(out[i].Value)
+	var out []ledger.Entry
+	for _, e := range r.entries[from-1 : to] {
+		if len(kinds) == 0 || slices.Contains(kinds, e.Kind) {
+			e.Value = bytes.Clone(e.Value)
+			out = append(out, e)
+		}
 	}
 	return out, nil
 }
@@ -132,6 +143,27 @@ func (s *Store) Last(_ context.Context, id session.ID, kind ledger.Kind) (ledger
 		}
 	}
 	return ledger.Entry{}, nil
+}
+
+func (s *Store) From(_ context.Context, id session.ID, kind ledger.Kind) ([]ledger.Entry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.sessions[id]
+	if !ok {
+		return nil, session.ErrNotFound
+	}
+	from := 0
+	for i, e := range slices.Backward(r.entries) {
+		if e.Kind == kind {
+			from = i
+			break
+		}
+	}
+	out := slices.Clone(r.entries[from:])
+	for i := range out {
+		out[i].Value = bytes.Clone(out[i].Value)
+	}
+	return out, nil
 }
 
 func (s *Store) Checkpoint(_ context.Context, id session.ID, at session.Seq) ([]session.CheckpointEntry, error) {
@@ -181,6 +213,19 @@ func (s *Store) Owned(_ context.Context, addr string) ([]session.ID, error) {
 	for id, r := range s.sessions {
 		if r.session.Owner.Addr == addr {
 			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+func (s *Store) Children(_ context.Context, id session.ID) ([]session.ID, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []session.ID
+	for child, r := range s.sessions {
+		if r.session.Parent == id {
+			ids = append(ids, child)
 		}
 	}
 	slices.Sort(ids)

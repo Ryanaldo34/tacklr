@@ -21,9 +21,24 @@ import (
 // Commit is the Commit step: it applies in to the committed state (host
 // state, then a round: each call's state writes in call order, then the
 // round's messages; then each user message as a round of its own). A call
-// of the round without its result is cancelled. The runtime saves the
-// session after it; it is the only step whose state is saved.
-func (a *Harness) Commit(ctx context.Context, in CommitIn, out chan session.Event) error {
+// of the round without its result is cancelled. It returns the checkpoint
+// rows it changed since the last Commit or RestoreCheckpoint, which the
+// runtime stores; it is the only step whose state is stored. A Commit that
+// fails may leave the harness ahead of what was stored: build it again.
+func (a *Harness) Commit(ctx context.Context, in CommitIn, out chan session.Event) ([]session.CheckpointChange, error) {
+	if err := a.commit(ctx, in, out); err != nil {
+		return nil, err
+	}
+	rows, err := a.Checkpoint()
+	if err != nil {
+		return nil, err
+	}
+	var changes []session.CheckpointChange
+	changes, a.committed = diff(a.committed, rows)
+	return changes, nil
+}
+
+func (a *Harness) commit(ctx context.Context, in CommitIn, out chan session.Event) error {
 	a.session.setState(in.State)
 	if in.Round != nil {
 		if err := a.commitReplyRound(ctx, in.Round, out); err != nil {

@@ -63,7 +63,7 @@ func TestGraph_contract(t *testing.T) {
 	t.Parallel()
 	vfstest.Run(t, func(t *testing.T) vfstest.Backend {
 		_, srv := startGraph(t)
-		ms, _ := mountGraphHTTP(t, srv, true)
+		ms := mountGraphHTTP(t, srv, true)
 		return vfstest.Backend{Session: ms, Root: "/workspace/legal"}
 	})
 }

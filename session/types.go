@@ -1,7 +1,6 @@
 package session
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -15,7 +14,8 @@ import (
 // SessionID is the durable agent session identifier.
 type ID string
 
-// Seq is a monotonically increasing EventLog offset for one session.
+// Seq is the position of an entry in a session's log: entries are
+// numbered from 1 with no gaps.
 type Seq uint64
 
 // AuthContext is credentials and mount intent for one work item (Prompt, Resume,
@@ -142,12 +142,6 @@ type Status struct {
 	Waiting bool
 }
 
-// EventLog topics.
-const (
-	TopicEvents = "events"
-	TopicRetry  = "retry"
-)
-
 var (
 	// ErrNotFound is a session that is unknown, closed, or already torn down.
 	ErrNotFound = errors.New("session not found")
@@ -156,64 +150,7 @@ var (
 	// ErrInvalid is a request a Client rejects before it reaches a session:
 	// state JSON cannot hold, or a specialist and a worker together.
 	ErrInvalid = errors.New("invalid session request")
-	// ErrStaleCheckpoint is Store.Save when expected Revision does not
-	// match the row (another writer already saved). Reload and retry.
-	ErrStaleCheckpoint = errors.New("stale checkpoint")
 )
-
-// EventLog is the session progress stream. Topics are TopicEvents and
-// TopicRetry (a repeated attempt). It holds durable events only, never a
-// Delta, and only the session's current turn: the runtime trims the turns
-// before it when a new turn starts.
-type EventLog interface {
-	Append(ctx context.Context, sessionID ID, topic string, ev Event) error
-	// Subscribe sends the events after after, then each new one. When
-	// after is before the oldest event kept, it starts at that event.
-	Subscribe(ctx context.Context, sessionID ID, after Seq) (<-chan Event, error)
-	Head(ctx context.Context, sessionID ID) (Seq, error)
-	// Trim deletes the events up to and including through. The numbers of
-	// the events that stay, and of later ones, do not change.
-	Trim(ctx context.Context, sessionID ID, through Seq) error
-	CloseSession(ctx context.Context, sessionID ID) error
-}
-
-// Revision is the Store compare-and-swap token for one session row.
-// The zero value means no row exists yet; the next Save creates it.
-type Revision string
-
-// Store keeps each session's checkpoint: what the harness needs to
-// think again after a park or a worker recycle, as rows (CheckpointEntry),
-// so a commit writes only the rows it changed. Tokens, file bytes, MCP env
-// and headers, the session's identity, and child handles are not in it.
-//
-// Save's expected Revision must match the last Load (zero if no row).
-// Mismatch means another writer already saved — reload and retry.
-type Store interface {
-	// Save applies changes to the checkpoint, all of them or none, when it
-	// is at expected, and returns its new revision.
-	Save(ctx context.Context, sessionID ID, changes []CheckpointChange, expected Revision) (Revision, error)
-	// Load is the checkpoint's rows, in no set order, and its revision.
-	Load(ctx context.Context, sessionID ID) ([]CheckpointEntry, Revision, error)
-	// Revision is the snapshot's current revision, "" when none exists. A
-	// worker reads it to learn whether the committed state it holds is
-	// current, without loading the snapshot.
-	Revision(ctx context.Context, sessionID ID) (Revision, error)
-	// PutCall keeps the body of one tool call (tacklr.CallBody) under its
-	// session and call key, so the durable runtime's history holds only
-	// that the call ran. A Put of a key replaces it: a step that runs again
-	// leaves one. Bodies stay until ClearCalls or Delete, so a Subscribe in
-	// the turn can read every result.
-	PutCall(ctx context.Context, sessionID ID, callKey string, body []byte) error
-	// Calls returns the bodies kept under callKeys; a key with none is
-	// absent from the map.
-	Calls(ctx context.Context, sessionID ID, callKeys []string) (map[string][]byte, error)
-	// ClearCalls removes the session's call bodies. The runtime calls it
-	// when a new turn starts: the turns before it committed their rounds,
-	// so no step reads their calls again.
-	ClearCalls(ctx context.Context, sessionID ID) error
-	// Delete removes the session's snapshot and its call bodies.
-	Delete(ctx context.Context, sessionID ID) error
-}
 
 // WithoutSecrets returns a copy with Credential Token and ExpiresAt cleared.
 // Binding metadata (provider, alias, params, writable) is kept. The input is

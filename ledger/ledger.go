@@ -51,8 +51,8 @@ type Entry struct {
 	At    time.Time
 }
 
-// Session is a session's record. Create stores ID, Root, Identity, Agent
-// and Created; Tail and Owner are the Store's.
+// Session is a session's record. Create stores ID, Root, Identity, Agent,
+// Created and Owner.Addr; Tail and Owner.Token are the Store's.
 type Session struct {
 	ID session.ID
 	// Root is the session at the top of its tree: itself for a session a
@@ -85,9 +85,10 @@ var (
 
 // Store keeps the ledger. Its methods are safe for concurrent use.
 type Store interface {
-	// Create stores a new session with an empty log and no owner. It fails
-	// with session.ErrExists when the ID is taken.
-	Create(ctx context.Context, s Session) error
+	// Create stores a new session owned by s.Owner.Addr with token 1, and
+	// entries as its log from Seq 1, all of it or none. It fails with
+	// session.ErrExists when the ID is taken.
+	Create(ctx context.Context, s Session, entries []Entry) error
 	// Session is id's record. It fails with session.ErrNotFound.
 	Session(ctx context.Context, id session.ID) (Session, error)
 	// Append adds entries after tail, numbering them from tail+1, with the
@@ -96,12 +97,17 @@ type Store interface {
 	// It fails with session.ErrNotFound, with ErrFenced when tok is not the
 	// session's token, and with ErrConflict when tail is not the log's tail.
 	Append(ctx context.Context, id session.ID, tok Token, tail session.Seq, entries []Entry) error
-	// Read is id's entries from from through to, in order; a to past the
-	// tail reads to the tail. It fails with session.ErrNotFound.
-	Read(ctx context.Context, id session.ID, from, to session.Seq) ([]Entry, error)
+	// Read is id's entries from from through to, in order, of kinds only
+	// (all kinds when kinds is empty); a to past the tail reads to the tail.
+	// It fails with session.ErrNotFound.
+	Read(ctx context.Context, id session.ID, from, to session.Seq, kinds ...Kind) ([]Entry, error)
 	// Last is id's last entry of kind; a zero Entry when it has none. It
 	// fails with session.ErrNotFound.
 	Last(ctx context.Context, id session.ID, kind Kind) (Entry, error)
+	// From is id's entries from its last entry of kind through its tail, in
+	// order; all of them when it has none of kind. It fails with
+	// session.ErrNotFound.
+	From(ctx context.Context, id session.ID, kind Kind) ([]Entry, error)
 	// Checkpoint is id's checkpoint as of entry at: the newest value of each
 	// row the entries through at put and did not delete, in kind and key
 	// order. It fails with session.ErrNotFound.
@@ -112,6 +118,9 @@ type Store interface {
 	Acquire(ctx context.Context, id session.ID, addr string, expect Token) (Token, error)
 	// Owned is the IDs of the sessions addr owns, in ID order.
 	Owned(ctx context.Context, addr string) ([]session.ID, error)
+	// Children is the IDs of the sessions whose parent is id, in ID order;
+	// none for a session that has none or does not exist.
+	Children(ctx context.Context, id session.ID) ([]session.ID, error)
 	// Delete removes every session of root's tree, their logs and their
 	// checkpoints. Deleting a tree that is gone is not an error.
 	Delete(ctx context.Context, root session.ID) error

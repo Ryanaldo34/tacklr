@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ryanaldo34/tacklr/internal/pgtrace"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -55,6 +56,14 @@ func New(pool *pgxpool.Pool, opts Options) (*Store, error) {
 	return &Store{pool: pool, schema: pgx.Identifier{name}.Sanitize()}, nil
 }
 
+// Configure sets the tracer of a host's pool config, before
+// pgxpool.NewWithConfig: a span for each statement under its caller's
+// context, so a turn's trace shows its log's appends and reads. A pool that
+// brain/postgres.Configure set up has it already.
+func Configure(cfg *pgxpool.Config) {
+	cfg.ConnConfig.Tracer = pgtrace.Tracer()
+}
+
 func (s *Store) sql(query string) string { return strings.ReplaceAll(query, "{s}", s.schema) }
 
 // Setup creates the schema and the ledger tables. Every statement is
@@ -86,6 +95,7 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_sessions (
 );
 CREATE INDEX IF NOT EXISTS ledger_sessions_root ON {s}.ledger_sessions (root);
 CREATE INDEX IF NOT EXISTS ledger_sessions_owner ON {s}.ledger_sessions (owner) WHERE owner <> '';
+CREATE INDEX IF NOT EXISTS ledger_sessions_parent ON {s}.ledger_sessions (parent) WHERE parent <> '';
 
 CREATE TABLE IF NOT EXISTS {s}.ledger_entries (
 	session_id text NOT NULL REFERENCES {s}.ledger_sessions (id) ON DELETE CASCADE,
@@ -115,15 +125,20 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_values (
 );
 `
 
-func (s *Store) Create(ctx context.Context, sess ledger.Session) error {
-	_, err := s.pool.Exec(ctx, s.sql(`
-		INSERT INTO {s}.ledger_sessions (id, root, parent, specialist, worker, task, mounts, agent, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`),
-		sess.ID, sess.Root, sess.Parent, sess.Specialist, sess.Worker, sess.Task, sess.Mounts, sess.Agent[:], sess.Created)
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" {
-		return session.ErrExists
-	}
-	return err
+func (s *Store) Create(ctx context.Context, sess ledger.Session, entries []ledger.Entry) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, s.sql(`
+			INSERT INTO {s}.ledger_sessions (id, root, parent, specialist, worker, task, mounts, agent, created_at, owner, token)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)`),
+			sess.ID, sess.Root, sess.Parent, sess.Specialist, sess.Worker, sess.Task, sess.Mounts, sess.Agent[:], sess.Created, sess.Owner.Addr)
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" {
+			return session.ErrExists
+		}
+		if err == nil {
+			err = s.append(ctx, tx, sess.ID, 1, 0, entries)
+		}
+		return err
+	})
 }
 
 func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, error) {
@@ -146,6 +161,16 @@ func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, err
 }
 
 func (s *Store) Append(ctx context.Context, id session.ID, tok ledger.Token, tail session.Seq, entries []ledger.Entry) error {
+	return s.append(ctx, s.pool, id, tok, tail, entries)
+}
+
+// querier is the pool, or a transaction on it.
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// append is Append on q.
+func (s *Store) append(ctx context.Context, q querier, id session.ID, tok ledger.Token, tail session.Seq, entries []ledger.Entry) error {
 	kinds := make([]string, len(entries))
 	values := make([][]byte, len(entries))
 	agents := make([][]byte, len(entries))
@@ -167,7 +192,7 @@ func (s *Store) Append(ctx context.Context, id session.ID, tok ledger.Token, tai
 	}
 	var moved bool
 	var token *uint64
-	err := s.pool.QueryRow(ctx, s.sql(`
+	err := q.QueryRow(ctx, s.sql(`
 		WITH moved AS (
 			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($4::text[])
 			WHERE id = $1 AND token = $2 AND tail = $3
@@ -203,20 +228,32 @@ func (s *Store) Append(ctx context.Context, id session.ID, tok ledger.Token, tai
 	return ledger.ErrConflict
 }
 
-func (s *Store) Read(ctx context.Context, id session.ID, from, to session.Seq) ([]ledger.Entry, error) {
+func (s *Store) Read(ctx context.Context, id session.ID, from, to session.Seq, kinds ...ledger.Kind) ([]ledger.Entry, error) {
+	var only []string
+	for _, k := range kinds {
+		only = append(only, string(k))
+	}
 	rows, err := s.pool.Query(ctx, s.sql(`
 		SELECT e.seq, e.kind, e.value, e.agent, e.at
 		FROM {s}.ledger_sessions s
 		LEFT JOIN {s}.ledger_entries e ON e.session_id = s.id AND e.seq BETWEEN $2 AND $3
+			AND ($4::text[] IS NULL OR e.kind = ANY($4))
 		WHERE s.id = $1 ORDER BY e.seq`),
-		id, bigint(uint64(from)), bigint(uint64(to)))
+		id, bigint(uint64(from)), bigint(uint64(to)), only)
 	if err != nil {
 		return nil, err
 	}
+	return s.entries(rows)
+}
+
+// entries reads the rows of a query that LEFT JOINs a session to its
+// entries: no row is an unknown session, and a row without an entry is one
+// with none.
+func (s *Store) entries(rows pgx.Rows) ([]ledger.Entry, error) {
 	var entries []ledger.Entry
 	found := false
 	var e nullableEntry
-	_, err = pgx.ForEachRow(rows, e.targets(), func() error {
+	_, err := pgx.ForEachRow(rows, e.targets(), func() error {
 		found = true
 		if e.seq != nil {
 			entries = append(entries, e.entry())
@@ -245,6 +282,19 @@ func (s *Store) Last(ctx context.Context, id session.ID, kind ledger.Kind) (ledg
 		return ledger.Entry{}, err
 	}
 	return e.entry(), nil
+}
+
+func (s *Store) From(ctx context.Context, id session.ID, kind ledger.Kind) ([]ledger.Entry, error) {
+	rows, err := s.pool.Query(ctx, s.sql(`
+		SELECT e.seq, e.kind, e.value, e.agent, e.at
+		FROM {s}.ledger_sessions s
+		LEFT JOIN {s}.ledger_entries e ON e.session_id = s.id AND e.seq >= coalesce(
+			(SELECT max(seq) FROM {s}.ledger_entries WHERE session_id = s.id AND kind = $2), 1)
+		WHERE s.id = $1 ORDER BY e.seq`), id, kind)
+	if err != nil {
+		return nil, err
+	}
+	return s.entries(rows)
 }
 
 func (s *Store) Checkpoint(ctx context.Context, id session.ID, at session.Seq) ([]session.CheckpointEntry, error) {
@@ -302,6 +352,14 @@ func (s *Store) Acquire(ctx context.Context, id session.ID, addr string, expect 
 
 func (s *Store) Owned(ctx context.Context, addr string) ([]session.ID, error) {
 	rows, err := s.pool.Query(ctx, s.sql(`SELECT id FROM {s}.ledger_sessions WHERE owner = $1 ORDER BY id`), addr)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[session.ID])
+}
+
+func (s *Store) Children(ctx context.Context, id session.ID) ([]session.ID, error) {
+	rows, err := s.pool.Query(ctx, s.sql(`SELECT id FROM {s}.ledger_sessions WHERE parent = $1 ORDER BY id`), id)
 	if err != nil {
 		return nil, err
 	}
