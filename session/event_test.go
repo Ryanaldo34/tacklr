@@ -41,8 +41,8 @@ func TestEvent_aFailureDecodesWithItsKind(t *testing.T) {
 	garbled := json.Unmarshal([]byte(`{"Type":7}`), new(session.Event))
 
 	// Assert
-	if !errors.Is(cancelled.Error, context.Canceled) || !errors.Is(refused.Error, session.ErrModelRefused) || refused.Error.Error() != refused.Fail {
-		t.Fatalf("cancelled = %v, refused = %v; want each kind's sentinel and its text", cancelled.Error, refused.Error)
+	if !errors.Is(cancelled.Error, context.Canceled) || !errors.Is(refused.Error, session.ErrModelRefused) || errors.Is(refused.Error, context.Canceled) || refused.Error.Error() != refused.Fail {
+		t.Fatalf("cancelled = %v, refused = %v; want each its own kind's sentinel and its text", cancelled.Error, refused.Error)
 	}
 	if !errors.Is(long.Error, session.ErrMaxTokens) || long.FailKind != session.FailMaxTokens || over.FailKind != session.FailContextLength || !errors.Is(over.Error, session.ErrMaxTokens) {
 		t.Fatalf("failures decode as %+v and %+v, want their kinds", long, over)
@@ -58,5 +58,20 @@ func TestEvent_aFailureDecodesWithItsKind(t *testing.T) {
 	}
 	if garbled == nil {
 		t.Fatal("an event that is not JSON decoded, want an error")
+	}
+}
+
+// TestEvent_onlyDeltasAndToolUpdatesAreLive: a delta and a tool's progress
+// update go only to the subscribers that listen; a message is stored.
+func TestEvent_onlyDeltasAndToolUpdatesAreLive(t *testing.T) {
+	t.Parallel()
+	// Act
+	delta := session.Event{Type: session.EventMessage, Delta: true}.Live()
+	update := session.Event{Type: session.EventToolUpdate}.Live()
+	message := session.Event{Type: session.EventMessage}.Live()
+
+	// Assert
+	if !delta || !update || message {
+		t.Fatalf("live: delta %v, update %v, message %v; want true, true, false", delta, update, message)
 	}
 }

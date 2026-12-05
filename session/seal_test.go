@@ -48,10 +48,10 @@ func bag(token string) session.Secrets {
 }
 
 // TestSealedSecrets_keepTheLastBagWithBindingsUntilDeleted: a session's
-// bag comes back as the last put with bindings left it: a drop-only put
-// changes nothing, and a session that has none, or was deleted, has an
-// empty bag. The store holds the bag sealed. A put without a session id is
-// refused.
+// bag comes back as the last puts left it: the last bindings and the last
+// MCP servers; a drop-only put changes nothing, and a session that has
+// none, or was deleted, has an empty bag. The store holds the bag sealed.
+// A put without a session id is refused.
 func TestSealedSecrets_keepTheLastBagWithBindingsUntilDeleted(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -61,7 +61,8 @@ func TestSealedSecrets_keepTheLastBagWithBindingsUntilDeleted(t *testing.T) {
 	// Act
 	noID := s.Put(ctx, "", bag("x"))
 	unknown, unknownErr := s.Get(ctx, "alice")
-	putErr := errors.Join(s.Put(ctx, "alice", bag("tok-1")), s.Put(ctx, "alice", bag("tok-2")),
+	mcp := []session.MCPServer{{Name: "kb", Headers: []session.MCPHeader{{Name: "Authorization", Value: "Bearer mcp-tok"}}}}
+	putErr := errors.Join(s.Put(ctx, "alice", bag("tok-1")), s.Put(ctx, "alice", session.Secrets{MCP: mcp}), s.Put(ctx, "alice", bag("tok-2")),
 		s.Put(ctx, "alice", session.Secrets{Auth: session.AuthContext{Drop: []string{"docs"}}}))
 	stored, _ := s.Store.GetSealed(ctx, "alice")
 	kept, keptErr := s.Get(ctx, "alice")
@@ -72,10 +73,10 @@ func TestSealedSecrets_keepTheLastBagWithBindingsUntilDeleted(t *testing.T) {
 	if noID == nil || len(unknown.Auth.Bindings) != 0 || unknownErr != nil {
 		t.Fatalf("put without id %v, unknown session %+v %v; want an error, then an empty bag", noID, unknown, unknownErr)
 	}
-	if putErr != nil || keptErr != nil || kept.Auth.Bindings[0].Auth.Token != "tok-2" || kept.Auth.Bindings[0].Params[mount.ParamName] != "docs" {
-		t.Fatalf("puts %v, get %+v %v; want the replacing bag", putErr, kept, keptErr)
+	if putErr != nil || keptErr != nil || kept.Auth.Bindings[0].Auth.Token != "tok-2" || kept.Auth.Bindings[0].Params[mount.ParamName] != "docs" || kept.MCP[0].Headers[0].Value != "Bearer mcp-tok" {
+		t.Fatalf("puts %v, get %+v %v; want the last bindings and MCP servers", putErr, kept, keptErr)
 	}
-	if bytes.Contains(stored, []byte("tok-2")) {
+	if bytes.Contains(stored, []byte("tok-2")) || bytes.Contains(stored, []byte("mcp-tok")) {
 		t.Fatalf("the store holds %q; want the bag sealed", stored)
 	}
 	if deleteErr != nil || len(deleted.Auth.Bindings) != 0 || deletedErr != nil {
@@ -98,7 +99,7 @@ func (refusingSealer) Open(context.Context, []byte, []byte) ([]byte, error) {
 // TestSealedSecrets_refuseWhatTheSealerCannotSealOrOpenForTheSession: a
 // bag the key service does not seal is not stored; a session's sealed bag
 // copied to another session does not open there, nor do sealed bytes that
-// are not a bag.
+// are not a bag, which a put does not overwrite.
 func TestSealedSecrets_refuseWhatTheSealerCannotSealOrOpenForTheSession(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -119,12 +120,13 @@ func TestSealedSecrets_refuseWhatTheSealerCannotSealOrOpenForTheSession(t *testi
 	carol, carolErr := s.Get(ctx, "carol")
 	_, swapped := s.Get(ctx, "mallory")
 	_, decodeErr := s.Get(ctx, "bob")
+	overBad := s.Put(ctx, "bob", bag("tok"))
 
 	// Assert
 	if sealErr == nil || len(carol.Auth.Bindings) != 0 || carolErr != nil {
 		t.Fatalf("put %v, then get %+v %v; want the seal's error and nothing stored", sealErr, carol, carolErr)
 	}
-	if swapped == nil || decodeErr == nil {
-		t.Fatalf("another session's bag %v, sealed bytes that are not a bag %v; want both refused", swapped, decodeErr)
+	if swapped == nil || decodeErr == nil || overBad == nil {
+		t.Fatalf("another session's bag %v, sealed bytes that are not a bag %v, a put over them %v; want each refused", swapped, decodeErr, overBad)
 	}
 }

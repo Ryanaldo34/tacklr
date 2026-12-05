@@ -85,15 +85,15 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	lookup := tacklr.NewTool(tacklr.ToolConfig{
 		Name: "lookup", Handler: func(context.Context) (string, error) { return "42", nil },
 	})
-	call := func(ch chan<- tacklr.LLMResponseChunk, tc message.ToolCall) {
-		ch <- tacklr.LLMResponseChunk{Type: session.EventFunctionCall, IsComplete: true, ToolCalls: []message.ToolCall{tc}}
+	call := func(ch chan<- testkit.Chunk, tc message.ToolCall) {
+		ch <- testkit.Chunk{Type: session.EventFunctionCall, IsComplete: true, ToolCalls: []message.ToolCall{tc}}
 	}
-	say := func(ch chan<- tacklr.LLMResponseChunk, text string) {
-		ch <- tacklr.LLMResponseChunk{Type: session.EventMessage, Content: text, IsComplete: true}
+	say := func(ch chan<- testkit.Chunk, text string) {
+		ch <- testkit.Chunk{Type: session.EventMessage, Content: text, IsComplete: true}
 	}
 	// The agent deploys (it asks first), searches the knowledge base over
 	// MCP, and has the researcher look the answer up.
-	model := testkit.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
+	model := testkit.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
 		last := msgs[len(msgs)-1]
 		switch {
 		case last.Role == message.RoleUser && strings.Contains(last.Content, "look it up"):

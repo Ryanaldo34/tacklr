@@ -68,7 +68,8 @@ func (s *sess) logged() {
 
 // Subscribe is the session's events after after, then each new one as the
 // session emits it: the events it logs, and the model's deltas between
-// them, which are never logged.
+// them, which are never logged. Only the session's owner streams it: it
+// fails with session.ErrNotFound, and with an *OwnerError.
 func (e *Engine) Subscribe(ctx context.Context, id session.ID, after session.Seq) (*Subscription, error) {
 	s, err := e.open(ctx, id, true)
 	if err != nil {

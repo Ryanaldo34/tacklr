@@ -23,7 +23,7 @@ import (
 // the provider got it (the system prompt is its first message), tools the
 // names of the tools it offers, and ch the chunks of the answer, sent as
 // SSE. A Fail chunk before any other is the provider's HTTP error answer.
-type Respond func(ctx context.Context, msgs []*message.Message, tools []string, ch chan<- tacklr.LLMResponseChunk)
+type Respond func(ctx context.Context, msgs []*message.Message, tools []string, ch chan<- Chunk)
 
 // HTTPModel is the real OpenAI-compatible client pointed at a local
 // provider that answers with respond and counts a request's content length
@@ -89,7 +89,7 @@ func newHTTPModel(tb testing.TB, model string, respond Respond, count func(msgs 
 		defer cancelReq()
 		stop := context.AfterFunc(r.Context(), cancelReq)
 		defer stop()
-		ch := make(chan tacklr.LLMResponseChunk, 8)
+		ch := make(chan Chunk, 8)
 		go func() {
 			defer close(ch)
 			if respond != nil {
@@ -153,7 +153,7 @@ func (e *events) send(event map[string]any) {
 	_, _ = io.WriteString(e.w, "data: "+string(data)+"\n\n")
 }
 
-func (e *events) write(c tacklr.LLMResponseChunk) {
+func (e *events) write(c Chunk) {
 	e.begin()
 	switch c.Type {
 	case session.EventFunctionCall:

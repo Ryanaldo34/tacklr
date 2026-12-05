@@ -4,12 +4,12 @@
 // does what steps.txt, next to its own path, says, one step a line:
 //
 //	connect   connect to the supervisor's control port, as a guest's init
-//	cat PATH TEXT  read PATH of /workspace over 9P2000.L, and fail unless it is TEXT
+//	cat PATH TEXT  read PATH of /workspace over 9P2000.L, on the one 9P connection of the VM, and fail unless it is TEXT
 //	send JSON write a control frame
 //	raw HEX   write raw bytes
-//	read N    read N bytes
+//	expect JSON  read one frame, and fail unless it is the control message JSON
 //	close     close the control connection
-//	serve     serve the supervisor with the worker (package worker): bash in /tmp
+//	serve     serve the supervisor with the worker (package worker): bash in the VM's directory
 //	hang      wait until the supervisor kills it
 //	exit N    exit with code N
 //
@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -66,6 +67,7 @@ func run() (int, error) {
 		return 1, err
 	}
 	var conn net.Conn
+	var workspace p9.File
 	for line := range strings.Lines(string(steps)) {
 		verb, arg, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
 		switch verb {
@@ -75,7 +77,12 @@ func run() (int, error) {
 			}
 		case "cat":
 			path, want, _ := strings.Cut(arg, " ")
-			got, err := cat(fmt.Sprintf("%s_%d", vsock, wire.WorkspacePort), path)
+			if workspace == nil {
+				if workspace, err = attach(fmt.Sprintf("%s_%d", vsock, wire.WorkspacePort)); err != nil {
+					return 1, err
+				}
+			}
+			got, err := cat(workspace, path)
 			if err != nil {
 				return 1, err
 			}
@@ -98,20 +105,24 @@ func run() (int, error) {
 			if _, err := conn.Write(b); err != nil {
 				return 1, err
 			}
-		case "read":
-			n, err := strconv.Atoi(arg)
+		case "expect":
+			var want wire.Message
+			if err := json.Unmarshal([]byte(arg), &want); err != nil {
+				return 1, err
+			}
+			got, err := wire.Read(conn)
 			if err != nil {
 				return 1, err
 			}
-			if _, err := io.ReadFull(conn, make([]byte, n)); err != nil {
-				return 1, err
+			if !reflect.DeepEqual(got.Message, want) {
+				return 1, fmt.Errorf("read %+v, want %+v", got.Message, want)
 			}
 		case "close":
 			if err := conn.Close(); err != nil {
 				return 1, err
 			}
 		case "serve":
-			if err := worker.Serve(conn, worker.Runner{Bash: "/bin/bash", Dir: os.TempDir(), Env: []string{"PATH=/usr/bin:/bin"}}); err != nil {
+			if err := worker.Serve(conn, worker.Runner{Bash: "/bin/bash", Dir: filepath.Dir(vsock), Env: []string{"PATH=/usr/bin:/bin"}}); err != nil {
 				return 1, err
 			}
 		case "hang":
@@ -126,26 +137,27 @@ func run() (int, error) {
 	return 0, nil
 }
 
-// cat reads path of the 9P2000.L server at socket, as the guest's mount of
-// /workspace does.
-func cat(socket, path string) (string, error) {
+// attach connects to the 9P2000.L server at socket, as the guest's mount
+// of /workspace does, and returns its root.
+func attach(socket string) (p9.File, error) {
 	conn, err := net.Dial("unix", socket)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	client, err := p9.NewClient(conn)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	defer client.Close()
-	root, err := client.Attach("")
-	if err != nil {
-		return "", err
-	}
+	return client.Attach("")
+}
+
+// cat reads path of root.
+func cat(root p9.File, path string) (string, error) {
 	_, file, err := root.Walk(strings.Split(path, "/"))
 	if err != nil {
 		return "", err
 	}
+	defer file.Close()
 	if _, _, err := file.Open(p9.ReadOnly); err != nil {
 		return "", err
 	}

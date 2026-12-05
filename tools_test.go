@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
@@ -48,7 +49,6 @@ func TestNewTool_runsAHandlerOfEachShape(t *testing.T) {
 			<-short.Done()
 			return "", short.Err()
 		}}),
-		tacklr.NewTool(tacklr.ToolConfig{Name: "ignores", Timeout: 5 * time.Millisecond, Handler: func(context.Context) (string, error) { time.Sleep(50 * time.Millisecond); return "late", nil }}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "waits", Timeout: time.Minute, Handler: func(context.Context) (string, error) { <-release; return "", nil }}),
 	}
 	model, _ := scripted(t)
@@ -70,7 +70,6 @@ func TestNewTool_runsAHandlerOfEachShape(t *testing.T) {
 		{t.Context(), "channel", "", "marshal result"},
 		{t.Context(), "fails", `{"name":"x","age":1}`, "fails: boom"},
 		{t.Context(), "inner", "", "inner timed out"},
-		{t.Context(), "ignores", "", "ignores timed out"},
 		{ended, "waits", "", "context canceled"},
 	}
 	for _, tc := range cases {
@@ -78,6 +77,43 @@ func TestNewTool_runsAHandlerOfEachShape(t *testing.T) {
 		if err != nil || !c.Done() || !strings.Contains(c.Text(), tc.want) {
 			t.Errorf("%s(%s) = %q %v, want %q", tc.name, tc.args, c.Text(), err, tc.want)
 		}
+	}
+}
+
+// TestRunCall_aToolPastItsTimeoutEndsWithTheTimeout: a handler that
+// ignores its deadline is abandoned at the tool's timeout, and the call
+// ends with the timeout alone: what the handler writes and sends once it
+// goes on after the call ended is not the call's.
+func TestRunCall_aToolPastItsTimeoutEndsWithTheTimeout(t *testing.T) {
+	t.Parallel()
+	release, finished := make(chan struct{}), make(chan struct{})
+	slow := tacklr.NewTool(tacklr.ToolConfig{Name: "slow", Timeout: time.Millisecond, Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
+		defer close(finished)
+		<-ctx.Done()
+		<-release
+		_ = cc.StateSet("late", true)
+		cc.EmitUpdate("late")
+		return "late", nil
+	}})
+	model, _ := scripted(t)
+	h := newHarness(t, "slow", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{slow}})
+	prompt(t, h, "go")
+	s := newStream(t)
+	r := round(call("s1", "slow", "{}"))
+
+	out, err := h.RunCall(t.Context(), r.Calls[0].In, s.out)
+	close(release)
+	<-finished
+	r.Calls[0].Out = out
+	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
+
+	var types []session.EventType
+	for _, ev := range s.events() {
+		types = append(types, ev.Type)
+	}
+	if err != nil || commitErr != nil || !strings.Contains(out.Text(), "slow timed out") || len(values(t, h)) != 0 ||
+		!slices.Equal(types, []session.EventType{session.EventToolResult}) {
+		t.Fatalf("call = %q %v, commit %v, state %v, events %v; want the timeout alone", out.Text(), err, commitErr, values(t, h), types)
 	}
 }
 
@@ -262,7 +298,7 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 		}
 		return out, err
 	}
-	model, _ := scripted(t, []tacklr.LLMResponseChunk{text("the handoff")})
+	model, _ := scripted(t, []testkit.Chunk{text("the handoff")})
 	h := newHarness(t, "outcomes", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tools, ToolInterceptors: []tacklr.ToolInterceptor{capBig}})
 	prompt(t, h, "goal")
 	updates := newStream(t)

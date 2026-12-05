@@ -32,12 +32,10 @@ const (
 type requestKind string
 
 const (
-	// reqTake takes wakes from the mailbox: between turns the oldest one;
-	// while a turn runs every one it applies to (see takes). With Block, a
-	// run that finds none suspends.
+	// reqTake takes wakes from the mailbox, in Seq order: between turns
+	// the oldest one; while a turn runs every one up to its first cancel
+	// (see more). With Block, a run that finds none suspends.
 	reqTake requestKind = "take"
-	// reqBegin starts a turn's span: its context is the result.
-	reqBegin requestKind = "begin"
 	// reqCommit commits a round or prompts into the window.
 	reqCommit requestKind = "commit"
 	// reqInfer asks the model for a reply.
@@ -46,46 +44,49 @@ const (
 	reqTools requestKind = "tools"
 	// reqRun runs a Run specialist's session on its task.
 	reqRun requestKind = "run"
-	// reqEnd ends the session: it takes no more turns.
-	reqEnd requestKind = "end"
-	// reqDeliver tells the ended session's parent how it ended: Delivery.
-	reqDeliver requestKind = "deliver"
-	// reqClean cleans up after the ended session's close: its
-	// credentials, its children, and the messages it saved.
-	reqClean requestKind = "clean"
 )
 
 // request is the step a session asks for, whose result is its next input.
 type request struct {
-	Kind     requestKind
-	Block    bool
-	Commit   tacklr.CommitIn
-	Calls    []tacklr.Call
-	Task     string
-	Delivery tacklr.JobEnd
+	Kind   requestKind     `json:"kind"`
+	Block  bool            `json:"block,omitempty"`
+	Commit tacklr.CommitIn `json:"commit,omitzero"`
+	Calls  []tacklr.Call   `json:"calls,omitempty"`
+	Task   string          `json:"task,omitempty"`
 }
 
-// effect is a step a session asks for that has no result: an event to
-// emit, a job to start or cancel, or the end of the turn's span with its
-// outcome.
+// effect is what a step asks of other sessions and stores: start a job,
+// cancel one, tell the parent how the session ended, clean up after its
+// close (its credentials, its children, the messages it saved), or a
+// write to the agent's brain. The runner carries a step's effects out
+// once its entry is logged, and again after a crash until the next entry:
+// each is idempotent.
 type effect struct {
+	Start   *tacklr.JobStart `json:"start,omitempty"`
+	Cancel  session.ID       `json:"cancel,omitempty"`
+	Deliver *tacklr.JobEnd   `json:"deliver,omitempty"`
+	Clean   bool             `json:"clean,omitempty"`
+	Keep    *tacklr.Keep     `json:"keep,omitempty"`
+}
+
+// output is what a step does in this process only, in order: an event it
+// emits, or the start or end of its turn's span with its outcome.
+type output struct {
 	Emit    *session.Event
-	Start   *tacklr.JobStart
-	Cancel  session.ID
+	Begin   *starting
 	EndTurn string
 	Err     error
 }
 
-// input is the result of the step a session asked for: Run, instead, says
-// a run of the session starts.
+// input is the result of the step a session asked for: the wakes a take
+// took, through the Seq of the last, or a step's result and error.
 type input struct {
-	Run   bool
-	Wakes []Wake
-	Span  telemetry.Carrier
-	Round *tacklr.Round
-	Calls []tacklr.Call
-	Out   string
-	Err   error
+	Wakes   []Wake
+	Through session.Seq
+	Round   *tacklr.Round
+	Calls   []tacklr.Call
+	Out     string
+	Err     error
 }
 
 // commitFor is what a commit the session waits on was for.
@@ -97,23 +98,29 @@ const (
 	commitInbox commitFor = "inbox"
 )
 
-// starting is a turn whose span the session waits on: a prompt's (a
-// job's task is its prompt), a resume's, or the running turn a run goes
-// on with (kind continue). Link is the request that resumed it.
+// starting is a turn that starts: a prompt's (a job's task is its
+// prompt), a resume's, or the running turn a run goes on with
+// (turnContinue). Link is the request that resumed it, or the span of the
+// run that stopped.
 type starting struct {
 	Kind   string
-	User   *message.Message    `json:",omitempty"`
-	Resume map[string][]byte   `json:",omitempty"`
-	Auth   session.AuthContext `json:",omitempty"`
-	State  map[string]any      `json:",omitempty"`
-	Link   telemetry.Carrier   `json:",omitempty"`
+	User   *message.Message
+	Resume map[string][]byte
+	Auth   session.AuthContext
+	State  map[string]any
+	Link   telemetry.Carrier
 }
 
+// turnContinue is the kind of the span of a running turn that a new run
+// goes on with.
+const turnContinue = "continue"
+
 // sessionState is a session as data: its phase, the open round, the inbox,
-// its jobs, how its last turn ended, and the step it waits on. advance
-// takes each step's result and gives the next step; it does no I/O, so a
-// session's whole course is a fold of its steps' results over it. It
-// encodes as JSON in suspend entries, and a run starts from the last one.
+// its jobs, how its last turn ended, the step it waits on and the effects
+// of the last. advance takes each step's result and gives the next step;
+// it does no I/O. Every step's entry in the log holds the state after it
+// (the engine row), so a run starts from the state at the log's tail, and
+// a fork from the state at any entry.
 type sessionState struct {
 	SessionID session.ID
 	Identity
@@ -144,30 +151,33 @@ type sessionState struct {
 	// job the turn starts runs in it.
 	Span telemetry.Carrier
 
-	// Await is the step whose result the session waits on.
-	Await requestKind `json:",omitempty"`
+	// Next is the step the session waits on.
+	Next request
 	// For is what the commit it waits on is for.
 	For commitFor `json:",omitempty"`
-	// Starting is the turn whose span it waits on.
-	Starting *starting `json:",omitempty"`
 	// Resume is the answers the running turn has yet to give its calls.
 	Resume map[string][]byte `json:",omitempty"`
-	// Ended says the session ended; Delivered, that its parent has its
-	// end; Cleaned, that its close's cleanup ran.
-	Ended     bool `json:",omitempty"`
-	Delivered bool `json:",omitempty"`
-	Cleaned   bool `json:",omitempty"`
+	// Held are the resumes and the close the session took while its turn
+	// ran: it applies them, in order, once the turn ends or parks.
+	Held []Wake `json:",omitempty"`
+	// TakenThrough is the Seq of the last wake the session took: its
+	// mailbox is the wakes after it.
+	TakenThrough session.Seq `json:",omitempty"`
+	// Ended says the session ended: it takes no wake but a close.
+	Ended bool `json:",omitempty"`
+	// Pending are the effects of the last step, for the runner.
+	Pending []effect `json:",omitempty"`
 
 	// runs says the session's specialist is a Run func: a turn runs it on
 	// its prompt. The run sets it from the agent's specialists.
-	runs    bool
-	effects []effect
+	runs bool
+	outs []output
 }
 
 // newState is the state of a new session: its identity, and the MCP
-// servers and host state it was created with.
+// servers and host state it was created with. It waits for a wake.
 func newState(id session.ID, ident Identity, mcp []session.MCPServer, hostState map[string]any) *sessionState {
-	return &sessionState{SessionID: id, Identity: ident, MCP: mcp, HostState: maps.Clone(hostState)}
+	return &sessionState{SessionID: id, Identity: ident, MCP: mcp, HostState: maps.Clone(hostState), Next: request{Kind: reqTake, Block: true}}
 }
 
 // jobRef is one job the session started, by a deterministic id. Call is
@@ -223,26 +233,17 @@ func (t *sessionState) jobEnd() tacklr.JobEnd {
 	return end
 }
 
-// advance takes the result of the step the session waits on and gives the
-// steps it asks for next: the effects to carry out in order, then the step
-// whose result is its next input.
-func (t *sessionState) advance(in input) ([]effect, request) {
-	t.effects = nil
-	req := t.step(in)
-	return t.effects, req
+// advance takes the result of the step the session waits on, asks for
+// the next (Next), and gives what the runner does in this process, in
+// order. The effects it asks for are added to Pending.
+func (t *sessionState) advance(in input) []output {
+	t.outs = nil
+	t.Next = t.step(in)
+	return t.outs
 }
 
 func (t *sessionState) step(in input) request {
-	switch {
-	case in.Run && t.Phase == phaseRunning:
-		return t.begin(starting{Kind: "continue"})
-	case in.Run:
-		return t.between()
-	}
-	switch t.Await {
-	case reqBegin:
-		t.Span = in.Span
-		return t.started()
+	switch t.Next.Kind {
 	case reqCommit:
 		return t.committed(in.Err)
 	case reqInfer:
@@ -256,21 +257,25 @@ func (t *sessionState) step(in input) request {
 			return t.failed(err)
 		}
 		return t.loop()
-	case reqEnd, reqDeliver, reqClean:
-		return t.between()
 	case reqRun:
 		if errors.Is(in.Err, context.Canceled) {
 			return t.failed(in.Err)
 		}
 		return t.ran(in.Out, in.Err)
 	}
+	t.TakenThrough = max(t.TakenThrough, in.Through)
 	if t.Phase != phaseRunning {
 		return t.apply(in.Wakes[0])
 	}
 	cancelled := false
 	for _, w := range in.Wakes {
-		cancelled = cancelled || w.Kind == WakeCancel
-		t.apply(w)
+		switch w.Kind {
+		case WakeResume, WakeClose:
+			t.Held = append(t.Held, w)
+		default:
+			cancelled = cancelled || w.Kind == WakeCancel
+			t.apply(w)
+		}
 	}
 	switch {
 	case cancelled:
@@ -281,38 +286,33 @@ func (t *sessionState) step(in input) request {
 	return t.check()
 }
 
-// takes reports whether the session takes w from its mailbox now, and
-// whether it takes more after it: between turns it takes the oldest wake;
-// a running turn takes every wake up to its first cancel, and leaves a
-// resume and a close there until it ends.
-func (t *sessionState) takes(w Wake) (take, more bool) {
-	switch {
-	case t.Phase != phaseRunning:
-		return true, false
-	case w.Kind == WakeResume, w.Kind == WakeClose:
-		return false, true
-	}
-	return true, w.Kind != WakeCancel
+// more reports whether the session takes another wake after w: a running
+// turn takes every wake up to its first cancel, and holds a resume and a
+// close until it ends or parks; between turns the session takes one at a
+// time.
+func (t *sessionState) more(w Wake) bool {
+	return t.Phase == phaseRunning && w.Kind != WakeCancel
 }
 
-// between is the session between its turns: it ends once it is closed,
-// or once its task's turn ended and is not parked, stopping its jobs; an
-// ended task session tells its parent how it ended, and a session cleans
-// up after its close. Else it waits for a wake.
+// between is the session between its turns: it applies the wakes it
+// held while its turn ran; it ends once it is closed, or once its task's
+// turn ended and is not parked, stopping its jobs, and an ended task
+// session tells its parent how it ended. Else it waits for a wake.
 func (t *sessionState) between() request {
-	switch {
-	case !t.Ended && (t.Phase == phaseClosed || t.Task && t.Terminal != "" && t.Phase != phaseParked):
+	if len(t.Held) > 0 {
+		w := t.Held[0]
+		t.Held = t.Held[1:]
+		return t.apply(w)
+	}
+	if !t.Ended && (t.Phase == phaseClosed || t.Task && t.Terminal != "" && t.Phase != phaseParked) {
 		t.cancelJobs()
 		t.Ended = true
-		return t.ask(request{Kind: reqEnd})
-	case t.Ended && t.Task && !t.Delivered:
-		t.Delivered = true
-		return t.ask(request{Kind: reqDeliver, Delivery: t.jobEnd()})
-	case t.Ended && t.Phase == phaseClosed && !t.Cleaned:
-		t.Cleaned = true
-		return t.ask(request{Kind: reqClean})
+		if t.Task {
+			end := t.jobEnd()
+			t.Pending = append(t.Pending, effect{Deliver: &end})
+		}
 	}
-	return t.ask(request{Kind: reqTake, Block: true})
+	return request{Kind: reqTake, Block: true}
 }
 
 // apply is what a wake does, by the session's phase: the one place that
@@ -323,11 +323,12 @@ func (t *sessionState) between() request {
 //   - A cancel stops the session's jobs; it fails a parked turn, and the
 //     running turn once the wakes taken with it are applied.
 //   - A prompt steers a running or parked turn; otherwise it starts a turn.
-//   - A resume runs the turn with its answers; a close closes the session.
-//     Neither is taken while a turn runs.
-//   - An ended session takes only a close.
+//   - A resume runs the turn with its answers; a close closes the session
+//     and cleans up after it. A running turn holds both until it ends or
+//     parks.
+//   - An ended session takes only a close, and a closed one nothing.
 func (t *sessionState) apply(w Wake) request {
-	if t.Ended && w.Kind != WakeClose {
+	if t.Phase == phaseClosed || t.Ended && w.Kind != WakeClose {
 		return t.between()
 	}
 	switch w.Kind {
@@ -360,6 +361,8 @@ func (t *sessionState) apply(w Wake) request {
 		return t.begin(starting{Kind: WakeResume, Resume: w.Resume.Responses, Auth: w.Resume.Auth, State: w.Resume.State, Link: w.Trace})
 	case WakeClose:
 		t.Phase = phaseClosed
+		t.cancelJobs()
+		t.Pending = append(t.Pending, effect{Clean: true})
 	}
 	if t.Phase == phaseRunning {
 		return request{}
@@ -367,27 +370,17 @@ func (t *sessionState) apply(w Wake) request {
 	return t.between()
 }
 
-// begin asks for the span of the turn s.
+// begin starts the turn s: its span begins, and it commits what it
+// brings and runs the turn's loop, or a Run specialist runs on its
+// prompt.
 func (t *sessionState) begin(s starting) request {
-	t.Starting = &s
-	return t.ask(request{Kind: reqBegin})
-}
-
-// started runs the turn whose span began: a run goes on with its running
-// turn where it waited, a Run specialist runs on the prompt, and a prompt
-// or resume commits what it brings and runs the turn's loop.
-func (t *sessionState) started() request {
-	s := *t.Starting
-	t.Starting = nil
-	if s.Kind == "continue" {
-		return t.loop()
-	}
+	t.outs = append(t.outs, output{Begin: &s})
 	t.queueState(s.State)
 	t.Mounts = s.Auth.Apply(t.Mounts)
 	t.Terminal, t.Err, t.Result, t.Finished = "", nil, "", false
 	t.Phase, t.Resume = phaseRunning, s.Resume
 	if t.runs && s.User != nil {
-		return t.ask(request{Kind: reqRun, Task: s.User.Content})
+		return request{Kind: reqRun, Task: s.User.Content}
 	}
 	var first tacklr.CommitIn
 	if s.User != nil {
@@ -422,7 +415,7 @@ func (t *sessionState) loop() request {
 		if len(t.Resume) > 0 {
 			return t.fail(unknownAnswer(t.Resume, ""))
 		}
-		return t.ask(request{Kind: reqTake, Block: t.Finished && len(t.Jobs) > 0})
+		return request{Kind: reqTake, Block: t.Finished && len(t.Jobs) > 0}
 	}
 	if rd.Complete() {
 		return t.commit(tacklr.CommitIn{Round: rd}, commitRound)
@@ -434,7 +427,7 @@ func (t *sessionState) loop() request {
 	}
 	if len(runs) == 0 && slices.ContainsFunc(rd.Calls, func(c tacklr.Call) bool { return c.Out.Waits() }) {
 		if runs = t.jobRuns(rd); len(runs) == 0 {
-			return t.ask(request{Kind: reqTake, Block: true})
+			return request{Kind: reqTake, Block: true}
 		}
 	}
 	if len(runs) == 0 {
@@ -446,7 +439,7 @@ func (t *sessionState) loop() request {
 	for i := range runs {
 		runs[i].In.Running = t.jobs()
 	}
-	return t.ask(request{Kind: reqTools, Calls: runs})
+	return request{Kind: reqTools, Calls: runs}
 }
 
 // check is how the turn goes on once no round is open: it commits the
@@ -465,13 +458,13 @@ func (t *sessionState) check() request {
 	case t.Finished:
 		return t.loop()
 	}
-	return t.ask(request{Kind: reqInfer})
+	return request{Kind: reqInfer}
 }
 
 // commit asks to commit in, with the host values not committed yet.
 func (t *sessionState) commit(in tacklr.CommitIn, why commitFor) request {
 	in.State, t.For = t.HostState, why
-	return t.ask(request{Kind: reqCommit, Commit: in})
+	return request{Kind: reqCommit, Commit: in}
 }
 
 // committed goes on after a commit, or fails the turn with its error.
@@ -498,7 +491,7 @@ func (t *sessionState) committed(err error) request {
 // cancel among them fails it.
 func (t *sessionState) failed(err error) request {
 	if errors.Is(err, context.Canceled) {
-		return t.ask(request{Kind: reqTake})
+		return request{Kind: reqTake}
 	}
 	return t.fail(err)
 }
@@ -526,18 +519,12 @@ func (t *sessionState) endTurn() request {
 	if t.Terminal != "" {
 		t.Phase = phaseIdle
 	}
-	t.effects = append(t.effects, effect{EndTurn: t.outcome(), Err: t.Err})
+	t.outs = append(t.outs, output{EndTurn: t.outcome(), Err: t.Err})
 	return t.between()
 }
 
-// ask records the step the session waits on.
-func (t *sessionState) ask(r request) request {
-	t.Await = r.Kind
-	return r
-}
-
 func (t *sessionState) emit(ev session.Event) {
-	t.effects = append(t.effects, effect{Emit: &ev})
+	t.outs = append(t.outs, output{Emit: &ev})
 }
 
 // runs is the calls of rd to run next, in call order. While a call is
@@ -597,10 +584,8 @@ func (t *sessionState) jobRuns(rd *tacklr.Round) []tacklr.Call {
 }
 
 // record puts each call that ran back on the open round, and starts and
-// cancels the jobs each one asks for. A turn parks on one call: a call
-// that parks after the first, in call order, counts for nothing and runs
-// again after the resume. Every call is kept before a call's error fails
-// the turn.
+// cancels the jobs each one asks for. Every call is kept before a call's
+// error fails the turn.
 func (t *sessionState) record(calls []tacklr.Call) error {
 	rd := t.Round
 	var errs []error
@@ -610,14 +595,10 @@ func (t *sessionState) record(calls []tacklr.Call) error {
 			continue
 		}
 		i := slices.IndexFunc(rd.Calls, func(rc tacklr.Call) bool { return rc.In.Tool.ID == c.In.Tool.ID })
-		if c.Out.Parked() && rd.Parked() >= 0 && rd.Parked() != i {
-			rd.Calls[i] = tacklr.Call{In: c.In}
-			continue
-		}
 		rd.Calls[i] = c
 		for _, id := range c.Out.Cancels {
 			if k := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return j.ID == session.ID(id) }); k >= 0 {
-				t.effects = append(t.effects, effect{Cancel: t.Jobs[k].ID})
+				t.Pending = append(t.Pending, effect{Cancel: t.Jobs[k].ID})
 				t.Jobs = slices.Delete(t.Jobs, k, k+1)
 			}
 		}
@@ -627,7 +608,7 @@ func (t *sessionState) record(calls []tacklr.Call) error {
 				call = c.In.Tool.ID
 			}
 			t.Jobs = append(t.Jobs, jobRef{ID: session.ID(s.ID), Name: s.Name, Call: call})
-			t.effects = append(t.effects, effect{Start: &s})
+			t.Pending = append(t.Pending, effect{Start: &s})
 		}
 	}
 	return errors.Join(errs...)
@@ -656,7 +637,7 @@ func (t *sessionState) jobEnded(end tacklr.JobEnd) {
 func (t *sessionState) cancelJobs() {
 	for _, j := range t.Jobs {
 		if j.End == nil {
-			t.effects = append(t.effects, effect{Cancel: j.ID})
+			t.Pending = append(t.Pending, effect{Cancel: j.ID})
 		}
 	}
 	t.Jobs = nil

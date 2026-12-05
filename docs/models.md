@@ -88,7 +88,7 @@ Implement `tacklr.Model`:
 
 ```go
 type Model interface {
-	Invoke(ctx context.Context, req tacklr.ModelRequest) chan tacklr.LLMResponseChunk
+	Invoke(ctx context.Context, req tacklr.ModelRequest, emit func(tacklr.Delta)) (tacklr.Reply, error)
 	CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, error)
 	MaxContextWindow() (int, error)
 	ModelTelemetryIdentity() telemetry.ModelIdentity
@@ -98,17 +98,13 @@ type Model interface {
 
 `ModelRequest` holds the messages, the tools, the system prompt, and a cache key (the session id). The model holds no state for a request, so it must be safe to share.
 
-`Invoke` sends one streaming request and returns a channel of chunks. It closes the channel when the response ends:
+`Invoke` sends one streaming request and returns once the response ends:
 
-| Chunk | Send |
-|---|---|
-| Text or reasoning, as it streams | `Type` `EventMessage` or `EventReasoning`, `MessageId`, and the new `Content` |
-| A complete text or reasoning item | The same type and `MessageId` with `IsComplete`. Put the provider's replay data for a reasoning item in `EncryptedContent`; you get it back on the message in later requests. |
-| A tool call | `EventFunctionCall` with `IsComplete` and the call in `ToolCalls` |
-| The end | `EventComplete` with the token usage in `Usage`. `Usage.Input` is everything the request sent, cached tokens included. |
-| A failure | `EventError` with `Error` and `IsComplete`, as the last chunk. A request the client cannot send is one too: `Invoke` returns only the channel. The stream closes when the context ends. |
+- Call `emit` with each piece of text or reasoning as it streams: a `Delta` with `Type` `EventMessage` or `EventReasoning`, the item's `MessageID`, and the new `Content`.
+- Return a `Reply` with each complete item as a message: text as a `RoleAssistant` message, reasoning as a `RoleReasoning` message, and each tool call as a `RoleAssistant` message with the call in `ToolCalls`. Put the provider's replay data for a reasoning item in `EncryptedContent`; you get it back on the message in later requests. Put the token usage in `Usage`; `Usage.Input` is everything the request sent, cached tokens included.
+- Return any failure as the error, a request the client cannot send included, and the context's error once it ends.
 
-Send items in the order the model wrote them. The harness keeps that order in the window.
+Put the messages in the order the model wrote them. The harness keeps that order in the window.
 
 The other methods:
 

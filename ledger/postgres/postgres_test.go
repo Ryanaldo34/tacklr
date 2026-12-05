@@ -69,7 +69,7 @@ func TestSetup_deploysThatStartTogetherAllSetUpAndALaterOneKeepsTheData(t *testi
 	for range cap(errs) {
 		concurrent = append(concurrent, <-errs)
 	}
-	createErr := s.Create(t.Context(), ledger.Session{ID: "s", Root: "s"}, nil)
+	createErr := s.Create(t.Context(), ledger.Session{ID: "s", Root: "s", Owner: "proc"}, nil)
 	again := s.Setup(t.Context())
 	_, getErr := s.Session(t.Context(), "s")
 
@@ -131,10 +131,8 @@ func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
 
 	_, sessionErr := s.Session(ctx, "s")
 	_, readErr := s.Read(ctx, "s", 1, 9)
-	_, lastErr := s.Last(ctx, "s", "wake")
-	_, fromErr := s.From(ctx, "s", "wake")
 	_, stateErr := s.State(ctx, "s", 1)
-	_, acquireErr := s.Acquire(ctx, "s", "proc", 0)
+	_, appendErr := s.Append(ctx, "s", "proc", nil)
 	_, ownedErr := s.Owned(ctx, "proc")
 	_, childrenErr := s.Children(ctx, "s")
 	_, getSealedErr := s.GetSealed(ctx, "s")
@@ -142,11 +140,8 @@ func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
 		"setup":      s.Setup(ctx),
 		"create":     s.Create(ctx, ledger.Session{ID: "s", Root: "s"}, nil),
 		"session":    sessionErr,
-		"append":     s.Append(ctx, "s", 0, 0, nil),
+		"append":     appendErr,
 		"read":       readErr,
-		"last":       lastErr,
-		"from":       fromErr,
-		"acquire":    acquireErr,
 		"owned":      ownedErr,
 		"children":   childrenErr,
 		"delete":     s.Delete(ctx, "s"),
@@ -157,7 +152,7 @@ func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
 	}
 
 	for name, err := range errs {
-		if err == nil || errors.Is(err, session.ErrNotFound) || errors.Is(err, ledger.ErrConflict) || errors.Is(err, ledger.ErrFenced) {
+		if err == nil || errors.Is(err, session.ErrNotFound) || errors.Is(err, ledger.ErrFenced) {
 			t.Errorf("%s on a closed pool %v; want the database's error", name, err)
 		}
 	}

@@ -59,18 +59,6 @@ func run(t *testing.T, conn net.Conn, id uint64, script string) {
 	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeRun, ID: id, Script: script}))
 }
 
-func TestServeIsReadyAnswersPingsAndStops(t *testing.T) {
-	conn, served := serve(t, runner(t))
-
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypePing, ID: 7}))
-	pong, pongErr := wire.Read(conn)
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
-
-	require.NoError(t, pongErr)
-	require.Equal(t, wire.Message{Type: wire.TypePong, ID: 7}, pong.Message)
-	require.NoError(t, <-served)
-}
-
 func TestRunStreamsTheOutputAndReturnsTheExitCode(t *testing.T) {
 	conn, served := serve(t, runner(t))
 
@@ -88,18 +76,14 @@ func TestRunStreamsTheOutputAndReturnsTheExitCode(t *testing.T) {
 	require.NoError(t, <-served)
 }
 
-func TestRunEndsWhenBashExitsAndPingsAreAnsweredWhileItGoesOn(t *testing.T) {
+func TestRunEndsWhenBashExits(t *testing.T) {
 	conn, served := serve(t, runner(t))
 	started := time.Now()
 
-	run(t, conn, 1, "(sleep 30; echo late) & sleep 0.5; echo on")
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypePing, ID: 9}))
-	pong, err := wire.Read(conn)
-	require.NoError(t, err)
+	run(t, conn, 1, "(sleep 30; echo late) & echo on")
 	stdout, _, done := readRun(t, conn)
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
+	require.NoError(t, conn.Close())
 
-	require.Equal(t, wire.TypePong, pong.Message.Type)
 	require.Equal(t, "on\n", stdout)
 	require.Equal(t, 0, *done.Code)
 	require.Less(t, time.Since(started), 10*time.Second)
@@ -113,7 +97,7 @@ func TestRunGoesAsTheRunnersUser(t *testing.T) {
 
 	run(t, conn, 1, "id -u")
 	stdout, _, done := readRun(t, conn)
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
+	require.NoError(t, conn.Close())
 
 	require.Equal(t, strconv.Itoa(os.Getuid())+"\n", stdout)
 	require.Equal(t, 0, *done.Code)
@@ -127,7 +111,7 @@ func TestRunReportsABashThatCannotStart(t *testing.T) {
 
 	run(t, conn, 1, "true")
 	_, _, done := readRun(t, conn)
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
+	require.NoError(t, conn.Close())
 
 	require.Equal(t, -1, *done.Code)
 	require.Contains(t, done.Error, "no such file")

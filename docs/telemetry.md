@@ -45,8 +45,8 @@ There are no other spans besides Postgres's. A step has no span of its own: its 
 
 | Hop | What carries the trace |
 |-----|------------------------|
-| Your backend → session | `engine.Wake.Trace`: the engine writes the context of each call into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it as `examples/backend` does |
-| Turn → its steps | The engine keeps the turn's trace in the session's state, across a park and a crash. It starts the turn's span once and logs its context, so a replay reuses it and starts no span. Each step runs in it |
+| Your backend → session | `engine.Wake.Trace`: the engine writes the context of each call into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it |
+| Turn → its steps | The engine keeps the turn's trace in the session's state, across a park and a crash. Each step runs in the turn's span; a run that goes on with a turn after a crash starts a `continue` span linked to the span it lost |
 | Turn → specialist or job | The child's first wake, its task, carries the turn's context, and starts the child's turn in it |
 | Step → model provider, MCP server | `telemetry.Transport` writes the `traceparent` header on each request (both model clients and MCP over HTTP use it), so a gateway or an MCP server continues the trace. It starts no span: `chat` and `execute_tool` are the client spans |
 | Step → Postgres | A CLIENT span for each statement, batch and copy under the step's trace (the OpenTelemetry database conventions), on a pool configured with `ledger/postgres.Configure` or `brain/postgres.Configure` |
@@ -70,8 +70,6 @@ pool, _ := pgxpool.NewWithConfig(ctx, cfg)
 ```
 
 - `export.Init` installs the SDK's tracer, meter and logger providers, the W3C propagator (trace context and baggage), and the OTLP exporters when an endpoint is set (gRPC by default, or HTTP). With no endpoint the tracer still makes spans, so the trace's context reaches the next process, and nothing is exported. The default target is one OTLP endpoint (Grafana Alloy or the OpenTelemetry Collector, then Tempo, Loki, Mimir and Grafana). `export.PrometheusMeterProvider` serves metrics for a scrape instead.
-- A turn's span starts once, in a logged step, so the standard SDK provider is replay-safe.
-- `examples/runtime` sets up its programs this way.
 
 ## Logs
 
@@ -102,7 +100,7 @@ Tacklr's own diagnostics are `slog` records with their context (`slog.WarnContex
 | `tacklr.context.handoff.total`, `tacklr.context.compress.total` | counter | `gen_ai.agent.name`, `outcome` |
 | `tacklr.commit.total` | counter | `outcome` |
 
-The engine counts a turn once: the turn's metrics are recorded with its span, which a replay does not start again.
+The engine records a turn's metrics with its span: a turn a run goes on with after a crash counts again, as kind `continue`.
 
 ## For contributors
 

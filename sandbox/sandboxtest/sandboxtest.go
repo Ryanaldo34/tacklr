@@ -31,9 +31,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ryanaldo34/tacklr/sandbox"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
-	"github.com/ryanaldo34/tacklr/vfs"
 )
 
 // image is the guest image: Firecracker, the kernel and the root file
@@ -88,14 +86,6 @@ func BuildImage(t *testing.T) Image {
 	})
 	require.NoError(t, image.err)
 	return image.paths
-}
-
-// Client starts a supervisor that boots real VMs over workspace (nil: an
-// empty tree) and returns a client of it.
-func Client(t *testing.T, workspace vfs.OpenVFS) *sandbox.Client {
-	t.Helper()
-	ca := NewAuthority(t)
-	return sandbox.NewClient(Start(t, ca, supervisor.Config{Workspace: workspace}).Address, ClientConfig(t, ca, ca))
 }
 
 // Host is a running supervisor.

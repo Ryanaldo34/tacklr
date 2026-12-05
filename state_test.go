@@ -10,6 +10,7 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/message"
@@ -41,7 +42,7 @@ func TestLoadState_theRowsEachStepChangedLoadAsTheSessionsState(t *testing.T) {
 		return "noted", cc.StateSet("k", "after")
 	}})
 	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", OnCall: []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall}, Handler: func(context.Context) (string, error) { return "ok", nil }})
-	model, _ := counted(t, windowTokens, []tacklr.LLMResponseChunk{calls(call("g1", "gate", "{}"), call("s1", "search", `{"query":"fact"}`), call("n1", "note", "{}"))})
+	model, _ := counted(t, windowTokens, []testkit.Chunk{calls(call("g1", "gate", "{}"), call("s1", "search", `{"query":"fact"}`), call("n1", "note", "{}"))})
 	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 100000, Brain: eng, SearchNamespace: ns, Tools: []*tacklr.Tool{gate, note}}
 	L := memory.New()
 	if err := L.Create(ctx, ledger.Session{ID: "s", Root: "s"}, nil); err != nil {
@@ -53,10 +54,10 @@ func TestLoadState_theRowsEachStepChangedLoadAsTheSessionsState(t *testing.T) {
 		t.Helper()
 		var rows []ledger.RowChange
 		rows, h.st = h.st.Changes()
-		if err := L.Append(ctx, "s", 1, tail, []ledger.Entry{{Kind: "commit", Changes: rows}}); err != nil {
+		var err error
+		if tail, err = L.Append(ctx, "s", "", []ledger.Entry{{Kind: "commit", Changes: rows}}); err != nil {
 			t.Fatal(err)
 		}
-		tail++
 		var messages []string
 		for _, r := range rows {
 			if r.Kind == "message" {

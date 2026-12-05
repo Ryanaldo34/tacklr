@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,17 +24,23 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// TestNew_refusesAConfigWithoutItsStoresOrItsAddress: an engine needs a
-// ledger, a secret storage and its own address.
-func TestNew_refusesAConfigWithoutItsStoresOrItsAddress(t *testing.T) {
+// TestNew_refusesAConfigWithoutItsStoresItsAddressOrAnAgentItCanRun: an
+// engine needs a ledger, a secret storage, its own address, and an agent
+// that passes its checks at boot.
+func TestNew_refusesAConfigWithoutItsStoresItsAddressOrAnAgentItCanRun(t *testing.T) {
 	t.Parallel()
-	full := engine.Config{Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"}
+	agent := tacklr.AgentOptions{Model: testkit.ScriptedModel(t, nil), MaxWindowSize: 8192}
+	full := engine.Config{Agent: agent, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"}
+	badTools := agent
+	badTools.AllowTools = []string{"nope"}
 	for name, cfg := range map[string]engine.Config{
-		"no ledger":  {Secrets: full.Secrets, Addr: full.Addr},
-		"no secrets": {Ledger: full.Ledger, Addr: full.Addr},
-		"no address": {Ledger: full.Ledger, Secrets: full.Secrets},
+		"no ledger":       {Agent: agent, Secrets: full.Secrets, Addr: full.Addr},
+		"no secrets":      {Agent: agent, Ledger: full.Ledger, Addr: full.Addr},
+		"no address":      {Agent: agent, Ledger: full.Ledger, Secrets: full.Secrets},
+		"no model":        {Ledger: full.Ledger, Secrets: full.Secrets, Addr: full.Addr},
+		"an unknown tool": {Agent: badTools, Ledger: full.Ledger, Secrets: full.Secrets, Addr: full.Addr},
 	} {
-		if _, err := engine.New(cfg); err == nil {
+		if _, err := engine.New(t.Context(), cfg); err == nil {
 			t.Errorf("an engine with %s was made", name)
 		}
 	}
@@ -50,7 +57,7 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 		job, err := cc.Schedule(ctx, tacklr.JobRequest{Name: "build", Task: "b"})
 		return job.ID, err
 	}})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) tacklr.LLMResponseChunk {
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
 		switch testkit.LastMessage(msgs).Content {
 		case "quick":
 			return testkit.Text("quick-done")
@@ -91,8 +98,8 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 		return err == nil && st.State == engine.Complete
 	})
 	delivered := eventually(func() bool {
-		last, err := L.Last(ctx, quick, "deliver")
-		return err == nil && last.Seq > 0
+		jobs, err := e.Jobs(ctx, id)
+		return err == nil && !slices.ContainsFunc(jobs, func(j tacklr.Job) bool { return j.ID == string(quick) })
 	})
 	read, readErr := start(t, engine.Config{Agent: agent, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "reader"}).Status(ctx, quick)
 	promptEnded := e.Prompt(ctx, quick, engine.Prompt{Text: "more"})
@@ -129,9 +136,9 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 
 // TestEngine_deleteErasesAClosedTree: a closed session is not found, by its
 // engine and by another one that reads its log, nor among its parent's
-// jobs; a close that cannot forget the session's messages still closes it.
-// Deleting its tree erases it and the sessions created under it. An
-// unknown session, or parent, is not found.
+// jobs; a close that cannot forget the session's messages at first forgets
+// them once it can. Deleting its tree erases it and the sessions created
+// under it. An unknown session, or parent, is not found.
 func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -139,13 +146,19 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var forgets sync.Map
-	unscoped := func(_ context.Context, id string) (brain.Scope, error) {
-		forgets.Store(id, true)
-		return brain.Scope{}, errors.New("no scope")
+	ns := brain.Namespace{{Name: "org", Value: "acme"}}
+	var mu sync.Mutex
+	forgets := map[string]int{}
+	flaky := func(_ context.Context, id string) (brain.Scope, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if forgets[id]++; forgets[id] == 1 {
+			return brain.Scope{}, errors.New("no scope yet")
+		}
+		return brain.Scope{Namespace: ns}, nil
 	}
 	cfg := engine.Config{
-		Agent:  tacklr.AgentOptions{Model: testkit.ScriptedModel(t, func([]*message.Message) tacklr.LLMResponseChunk { return testkit.Text("hi") }), MaxWindowSize: 8192, Brain: knowledge, SessionScope: unscoped},
+		Agent:  tacklr.AgentOptions{Model: testkit.ScriptedModel(t, func([]*message.Message) testkit.Chunk { return testkit.Text("hi") }), MaxWindowSize: 8192, Brain: knowledge, SearchNamespace: ns, SessionScope: flaky},
 		Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc-a",
 	}
 	e := start(t, cfg)
@@ -181,8 +194,9 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	}
 	closed := eventually(func() bool {
 		_, err := e.Status(ctx, root)
-		_, forgot := forgets.Load(string(root))
-		return errors.Is(err, session.ErrNotFound) && forgot
+		mu.Lock()
+		defer mu.Unlock()
+		return errors.Is(err, session.ErrNotFound) && forgets[string(root)] == 2
 	})
 	cfg.Addr = "proc-b"
 	other := start(t, cfg)
@@ -216,68 +230,57 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	}
 }
 
-// TestEngine_aLogItCannotReadOrReplayStopsItsSession: a session whose log is
-// not one the engine wrote is not run: one whose first entries cannot be
-// read is not recovered, one whose steps the session does not ask for
-// again stops without appending.
-func TestEngine_aLogItCannotReadOrReplayStopsItsSession(t *testing.T) {
+// TestEngine_aLogItCannotReadIsNotRun: a session whose log is not one the
+// engine wrote is not run: Recover names each one whose state, State rows
+// or mailbox it cannot read, or that has no state; a prompt to one fails;
+// and a subscription to one whose events it cannot read ends with the
+// error.
+func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	L := memory.New()
 	ctx := t.Context()
-	state := func(id session.ID) string {
-		raw, err := json.Marshal(map[string]any{"state": map[string]any{"SessionID": id}})
-		if err != nil {
-			t.Fatal(err)
+	state := json.RawMessage(`{"Next":{"kind":"take","block":true}}`)
+	step := func(rows ...ledger.Row) ledger.Entry {
+		changes := []ledger.RowChange{{Row: ledger.Row{Kind: "engine", Value: state}}}
+		for _, r := range rows {
+			changes = append(changes, ledger.RowChange{Row: r})
 		}
-		return string(raw)
+		return ledger.Entry{Kind: "step", Value: json.RawMessage(`{}`), Changes: changes}
 	}
-	prompt := `{"Kind":"prompt","Prompt":{"Text":"hi"}}`
-	logs := map[session.ID][]string{
-		"diverged":   {"suspend", state("diverged"), "wake", prompt, "infer", `{}`},
-		"bad step":   {"suspend", state("bad step"), "wake", prompt, "next", `{"value":"x"}`},
-		"bad state":  {"suspend", `{"state":1}`},
-		"bad wake":   {"suspend", state("bad wake"), "wake", `1`},
-		"bad event":  {"suspend", state("bad event"), "event", `1`},
+	logs := map[session.ID][]ledger.Entry{
+		"bad state":  {{Kind: "step", Value: json.RawMessage(`{}`), Changes: []ledger.RowChange{{Row: ledger.Row{Kind: "engine", Value: json.RawMessage(`1`)}}}}},
+		"bad call":   {step(ledger.Row{Kind: "call", Key: "0", Value: json.RawMessage(`1`)})},
+		"bad row":    {step(ledger.Row{Kind: "unknown", Key: "k", Value: json.RawMessage(`1`)})},
+		"bad wake":   {step(), {Kind: "wake", Value: json.RawMessage(`1`)}},
+		"bad event":  {step(), {Kind: "event", Value: json.RawMessage(`1`)}},
 		"never made": {},
 	}
-	for id, log := range logs {
-		var entries []ledger.Entry
-		for i := 0; i < len(log); i += 2 {
-			entries = append(entries, ledger.Entry{Kind: ledger.Kind(log[i]), Value: json.RawMessage(log[i+1])})
-		}
-		if err := L.Create(ctx, ledger.Session{ID: id, Root: id, Owner: ledger.Owner{Addr: "proc"}}, entries); err != nil {
+	for id, entries := range logs {
+		if err := L.Create(ctx, ledger.Session{ID: id, Root: id, Owner: "proc"}, entries); err != nil {
 			t.Fatal(err)
 		}
 	}
-	e, err := engine.New(engine.Config{Agent: tacklr.AgentOptions{MaxWindowSize: 8192}, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: testkit.ScriptedModel(t, nil), MaxWindowSize: 8192}, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
 
 	// Act
 	recoverErr := e.Recover(ctx)
+	promptErr := e.Prompt(ctx, "bad row", engine.Prompt{Text: "go"})
 	sub, subErr := e.Subscribe(ctx, "bad event", 0)
 	if subErr != nil {
 		t.Fatal(subErr)
 	}
 	for range sub.Events() {
 	}
-	stopErr := e.Shutdown(ctx)
 
 	// Assert
-	for _, id := range []string{"bad state", "bad wake", "never made"} {
+	for _, id := range []string{"bad state", "bad call", "bad row", "bad wake", "never made"} {
 		if recoverErr == nil || !strings.Contains(recoverErr.Error(), id) {
 			t.Errorf("recover %v; want it to name %s", recoverErr, id)
 		}
 	}
-	if sub.Err() == nil {
-		t.Errorf("a subscription to an event it cannot read ended with no error")
-	}
-	for _, id := range []session.ID{"diverged", "bad step"} {
-		if sess, err := L.Session(ctx, id); stopErr != nil || err != nil || sess.Tail != 3 {
-			t.Errorf("%s: stop %v, tail %d %v; want the session stopped with its log as it was", id, stopErr, sess.Tail, err)
-		}
+	if promptErr == nil || sub.Err() == nil {
+		t.Errorf("prompt %v, subscription %v; want both failed", promptErr, sub.Err())
 	}
 }
 
@@ -288,7 +291,7 @@ func TestEngine_aStepThatFailsOnTheNetworkRunsAgain(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	var blips, downs atomic.Int32
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) tacklr.LLMResponseChunk {
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
 		switch testkit.LastMessage(msgs).Content {
 		case "blip":
 			if blips.Add(1) == 1 {
@@ -299,10 +302,9 @@ func TestEngine_aStepThatFailsOnTheNetworkRunsAgain(t *testing.T) {
 		downs.Add(1)
 		return testkit.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)
 	})
-	cfg := engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc", RetryBackoff: time.Millisecond}
+	cfg := engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"}
 	quick := start(t, cfg)
-	cfg.RetryBackoff = time.Hour
-	slow := start(t, cfg)
+	slow := startWithBackoff(t, cfg, time.Hour)
 	ctx := t.Context()
 	turn := func(e *engine.Engine, text string, then func(id session.ID)) session.Event {
 		t.Helper()
@@ -340,10 +342,11 @@ func TestEngine_aStepThatFailsOnTheNetworkRunsAgain(t *testing.T) {
 }
 
 // TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain: while the
-// secret storage is down, a prompt or an answer is refused, and the step
+// secret storage is down, a prompt, an answer or a create with MCP
+// credentials is refused, and the step
 // that reads the session's credentials stops the run; once it is back, the
-// run goes on from its log and the turn ends. A close goes on when the
-// session's credentials cannot be deleted.
+// run goes on from its log and the turn ends. A close is delivered while
+// the session's credentials cannot be deleted.
 func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -354,7 +357,7 @@ func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 	}
 	inferring, release := make(chan struct{}), make(chan struct{})
 	var requests atomic.Int32
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) tacklr.LLMResponseChunk {
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
 		if requests.Add(1) == 1 {
 			close(inferring)
 			<-release
@@ -362,10 +365,9 @@ func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 		return testkit.CallThenAnswer("lookup", `{}`)(msgs)
 	})
 	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(context.Context) (string, error) { return "42", nil }})
-	L := memory.New()
 	e := start(t, engine.Config{
 		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup}},
-		Ledger: L, Secrets: &session.SealedSecrets{Store: db, Sealer: sealer}, Addr: "proc", RetryBackoff: 5 * time.Millisecond,
+		Ledger: memory.New(), Secrets: &session.SealedSecrets{Store: db, Sealer: sealer}, Addr: "proc",
 	})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
@@ -380,49 +382,64 @@ func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-inferring
-	exec(t, pool, "ALTER TABLE "+schema+".ledger_secrets RENAME TO gone")
-
-	// Act
+	table := schema + ".ledger_secrets"
+	exec(t, pool, "ALTER TABLE "+table+" RENAME TO gone")
 	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}, Auth: mount.Credential{Token: "tok"}}}}
 	prompt := e.Prompt(ctx, id, engine.Prompt{Text: "steer", Auth: auth})
 	answer := e.Resume(ctx, id, engine.Resume{Auth: auth})
+	_, create := e.CreateSession(ctx, engine.CreateSession{MCPServers: []session.MCPServer{{Type: session.MCPHTTP, Name: "kb", URL: "http://kb", Headers: []session.MCPHeader{{Name: "Authorization", Value: "Bearer kb"}}}}})
+	exec(t, pool, "ALTER TABLE "+schema+".gone RENAME TO ledger_secrets")
+	tx, err := pool.Begin(ctx)
+	if err == nil {
+		_, err = tx.Exec(ctx, "LOCK TABLE "+table+" IN ACCESS EXCLUSIVE MODE")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
 	close(release)
-	stopped := eventually(func() bool {
-		now, err := L.Session(ctx, id)
-		return err == nil && now.Owner.Token > prompted
+	reading := eventually(func() bool {
+		var n int
+		err := pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1", `%"`+schema+`".ledger_secrets%`).Scan(&n)
+		return err == nil && n > 0
 	})
+	_, err = tx.Exec(ctx, "ALTER TABLE "+table+" RENAME TO gone")
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped, _ := e.Status(ctx, id)
 	exec(t, pool, "ALTER TABLE "+schema+".gone RENAME TO ledger_secrets")
 	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
-	exec(t, pool, "ALTER TABLE "+schema+".ledger_secrets RENAME TO gone")
+	exec(t, pool, "ALTER TABLE "+table+" RENAME TO gone")
 	closeErr := e.Close(ctx, id)
-	closed := eventually(func() bool {
-		_, err := e.Status(ctx, id)
-		return errors.Is(err, session.ErrNotFound)
-	})
+	_, closed := e.Status(ctx, id)
 
 	// Assert
-	if closeErr != nil || !closed {
-		t.Fatalf("close %v, closed %v; want the session closed though its credentials could not be deleted", closeErr, closed)
-	}
-	if prompt == nil || answer == nil || !stopped {
-		t.Fatalf("prompt %v, answer %v, the run stopped and read its log again %v; want both refused and the run stopped while the storage is down", prompt, answer, stopped)
+	if prompt == nil || answer == nil || create == nil || !reading || stopped.State != engine.Running {
+		t.Fatalf("prompt %v, answer %v, create %v, a step read the credentials %v, then %+v; want all three refused and the turn running", prompt, answer, create, reading, stopped)
 	}
 	if end.Type != session.EventComplete {
 		t.Fatalf("end %+v; want the turn ended", end)
 	}
+	if closeErr != nil || !errors.Is(closed, session.ErrNotFound) {
+		t.Fatalf("close %v, then %v; want the session closed though its credentials could not be deleted", closeErr, closed)
+	}
 }
 
-// TestEngine_reportsALedgerItCannotUse: an engine whose log entries are
-// gone cannot list a session's jobs or follow its log; a session closes
+// TestEngine_reportsALedgerItCannotUse: an engine whose log entries or
+// State rows are gone cannot read a session's status or follow its log; a session closes
 // though the ledger refuses its child's close; an engine whose address the
-// ledger refuses as an owner cannot create a session, or take one over to
-// prompt it; one whose sessions are gone cannot list jobs; and one whose
-// ledger is gone cannot recover, create or delete.
+// ledger refuses as an owner cannot create a session; and one whose ledger
+// is gone cannot recover, create or delete.
 func TestEngine_reportsALedgerItCannotUse(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	L, pool, schema := pgLedger(t)
-	cfg := engine.Config{Agent: tacklr.AgentOptions{MaxWindowSize: 8192}, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"}
+	cfg := engine.Config{Agent: tacklr.AgentOptions{Model: testkit.ScriptedModel(t, nil), MaxWindowSize: 8192}, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"}
 	ctx := t.Context()
 	first := start(t, cfg)
 	id, err := first.CreateSession(ctx, engine.CreateSession{})
@@ -437,11 +454,14 @@ func TestEngine_reportsALedgerItCannotUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !eventually(func() bool {
-		last, err := L.Last(ctx, id, "suspend")
-		return err == nil && last.Seq > 1
+		head, err := first.Head(ctx, id)
+		return err == nil && head == 3
 	}) {
 		t.Fatal("the session did not suspend")
 	}
+	exec(t, pool, "ALTER TABLE "+schema+".ledger_rows RENAME TO gone")
+	_, stateUnread := first.Status(ctx, child)
+	exec(t, pool, "ALTER TABLE "+schema+".gone RENAME TO ledger_rows")
 	exec(t, pool, "ALTER TABLE "+schema+".ledger_entries RENAME TO gone")
 	_, childUnread := first.Status(ctx, child)
 	sub, err := first.Subscribe(ctx, id, 0)
@@ -464,7 +484,6 @@ func TestEngine_reportsALedgerItCannotUse(t *testing.T) {
 
 	// Act
 	_, createRefused := refused.CreateSession(ctx, engine.CreateSession{})
-	takeRefused := refused.Prompt(ctx, id, engine.Prompt{Text: "hi"})
 	spare, err := first.CreateSession(ctx, engine.CreateSession{})
 	if err == nil {
 		err = first.Cancel(ctx, spare)
@@ -473,8 +492,8 @@ func TestEngine_reportsALedgerItCannotUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !eventually(func() bool {
-		last, err := L.Last(ctx, spare, "suspend")
-		return err == nil && last.Seq > 1
+		head, err := first.Head(ctx, spare)
+		return err == nil && head == 3
 	}) {
 		t.Fatal("the spare session did not suspend")
 	}
@@ -482,9 +501,9 @@ func TestEngine_reportsALedgerItCannotUse(t *testing.T) {
 	cfg.Addr = "proc"
 	gone := start(t, cfg)
 	errs := map[string]error{
-		"the status of an unreadable child": childUnread, "follow an unreadable log": sub.Err(),
-		"create as a refused owner": createRefused, "take as a refused owner": takeRefused,
-		"recover": gone.Recover(ctx), "delete": gone.Delete(ctx, id),
+		"the status of a child whose state is unreadable": stateUnread, "the status of an unreadable child": childUnread, "follow an unreadable log": sub.Err(),
+		"create as a refused owner": createRefused,
+		"recover":                   gone.Recover(ctx), "delete": gone.Delete(ctx, id),
 	}
 	_, errs["create"] = gone.CreateSession(ctx, engine.CreateSession{})
 
@@ -533,39 +552,5 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsDeadline(t *testing.T) {
 	// Assert
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("shutdown %v; want its deadline", err)
-	}
-}
-
-// TestEngine_aSessionWhoseStateItCannotLoadFailsItsTurn: a session whose
-// State has a row no harness knows fails its turn.
-func TestEngine_aSessionWhoseStateItCannotLoadFailsItsTurn(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	L := memory.New()
-	ctx := t.Context()
-	rows := []ledger.RowChange{{Row: ledger.Row{Kind: "unknown", Key: "k", Value: []byte(`1`)}}}
-	err := L.Create(ctx, ledger.Session{ID: "s", Root: "s", Owner: ledger.Owner{Addr: "proc"}}, []ledger.Entry{
-		{Kind: "commit", Value: json.RawMessage(`{}`), Changes: rows},
-		{Kind: "suspend", Value: json.RawMessage(`{"state":{"SessionID":"s"}}`)},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := start(t, engine.Config{
-		Agent:  tacklr.AgentOptions{Model: testkit.ScriptedModel(t, func([]*message.Message) tacklr.LLMResponseChunk { return testkit.Text("hi") }), MaxWindowSize: 8192},
-		Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc",
-	})
-	sub, err := e.Subscribe(ctx, "s", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Act
-	err = e.Prompt(ctx, "s", engine.Prompt{Text: "go"})
-	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
-
-	// Assert
-	if err != nil || end.Type != session.EventError || !strings.Contains(end.Fail, "unknown") {
-		t.Fatalf("prompt %v, end %+v; want the turn failed on the row", err, end)
 	}
 }

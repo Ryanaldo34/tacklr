@@ -2,7 +2,12 @@ package tacklr
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"slices"
 
 	"github.com/ryanaldo34/tacklr/message"
@@ -28,10 +33,9 @@ var (
 )
 
 var (
-	ErrModelAfterTools = errors.New("model request failed after tools completed")
-	ErrApiKeyNotSet    = errors.New("api key not set")
-	ErrModelNotSet     = errors.New("model not set")
-	ErrUnknownModel    = errors.New("unknown model")
+	ErrApiKeyNotSet = errors.New("api key not set")
+	ErrModelNotSet  = errors.New("model not set")
+	ErrUnknownModel = errors.New("unknown model")
 	// ErrCannotCount is a CountTokens error: the provider has no way to
 	// count a request's tokens. The harness then sizes requests from the
 	// input tokens the provider reports for each response.
@@ -85,15 +89,29 @@ func (req ModelRequest) encodedSize() int {
 	return len(req.SystemPrompt) + toolsSize(req.Tools) + messagesSize(req.Messages)
 }
 
+// fingerprint is a hash of what req sends before its messages: its system
+// prompt and its tools' names, descriptions and argument schemas.
+func (req ModelRequest) fingerprint() string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, req.SystemPrompt)
+	for _, t := range req.Tools {
+		params, _ := json.Marshal(t.parameters)
+		_, _ = fmt.Fprintf(h, "\x00%s\x00%s\x00%s", t.QualifiedName(), t.description, params)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // Model is the model provider interface used by the harness.
 // Model and endpoint settings (the fluent With* builders) live on concrete
 // providers such as *openai.Model; everything per request
 // is in ModelRequest.
 type Model interface {
-	// Invoke streams the reply to req. Every failure, a request the client
-	// cannot send included, is the stream's last chunk, with Error set. The
-	// stream closes when ctx ends.
-	Invoke(ctx context.Context, req ModelRequest) chan LLMResponseChunk
+	// Invoke sends req and returns the model's reply once it ended,
+	// giving emit each piece of its text as it streams. Its error is any
+	// failure, a request the client cannot send included; errors.Is finds
+	// the stop-reason sentinels (session.ErrModelRefused, ErrMaxTokens,
+	// ErrContextLength) in it, and ctx's error once ctx ended.
+	Invoke(ctx context.Context, req ModelRequest, emit func(Delta)) (Reply, error)
 	// CountTokens counts what Invoke would send for req, with the provider.
 	// A provider that cannot count returns an error that wraps
 	// ErrCannotCount. Invoke reports a request the provider refused as over

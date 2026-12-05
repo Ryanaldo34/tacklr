@@ -3,13 +3,12 @@ package tacklr_test
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -98,7 +97,7 @@ func TestEditPlan_addsAndDeletesTodos(t *testing.T) {
 // document hands off the window with the new document.
 func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t, []tacklr.LLMResponseChunk{text("the handoff")})
+	model, _ := scripted(t, []testkit.Chunk{text("the handoff")})
 	h := planned(t, "revise", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"})
 
 	revised, err := runRound(t, h, call("e3", "edit_plan", `{"plan":"new full plan"}`))
@@ -108,30 +107,17 @@ func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 	}
 }
 
-// TestPlanTools_changesOfCallsThatRanAtOnceAllLand: each call of a round
-// completes a todo from the same committed plan (as Tool steps that ran at
-// once do); the round's Commit replays each change in call order, so every
-// completion lands, and a change that no longer applies is skipped.
-func TestPlanTools_changesOfCallsThatRanAtOnceAllLand(t *testing.T) {
+// TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect: a plan
+// tool's call in a reply with other calls comes back as a correction
+// without running; the other calls of the reply run.
+func TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t)
-	const n = 4
-	todos := make([]tacklr.Todo, n)
-	tcs := make([]message.ToolCall, n, n+1)
-	for i := range n {
-		todos[i] = tacklr.Todo{Title: fmt.Sprintf("t%d", i)}
-		tcs[i] = call(fmt.Sprintf("c%d", i), "complete_todo", fmt.Sprintf(`{"title":"t%d"}`, i))
-	}
-	// A second completion of t0 succeeds on the plan it runs against; at
-	// commit t0 is already completed, so that change is skipped.
-	tcs = append(tcs, call("again", "complete_todo", `{"title":"t0"}`))
-	h := planned(t, "plan-at-once", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, todos...)
+	model, _ := scripted(t, []testkit.Chunk{calls(call("c1", "complete_todo", `{"title":"a"}`), call("l1", "list_plan", "{}"))})
+	h := planned(t, "plan-alone", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"})
 
-	_, err := runRound(t, h, tcs...)
+	r, err := h.Infer(t.Context(), newStream(t).out)
 
-	for _, td := range h.st.Todos {
-		if err != nil || td.Status != tacklr.TodoStatusCompleted {
-			t.Errorf("todo %s is %s (commit %v), want every completion to land", td.Title, td.Status, err)
-		}
+	if err != nil || !r.Calls[0].Out.Done() || !strings.Contains(r.Calls[0].Out.Text(), "complete_todo cannot run in parallel with other calls") || r.Calls[1].Out.Done() {
+		t.Fatalf("round = %+v %v; want complete_todo corrected and list_plan left to run", r.Calls, err)
 	}
 }

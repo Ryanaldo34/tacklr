@@ -14,7 +14,7 @@ Tacklr is a Linux-based, cloud-native operating and security system for AI agent
 
 ## Features
 
-- **Durable sessions.** The engine runs each session from its log in a ledger (Postgres, or memory for tests). Each model request and tool call is a log entry, so a step that ended never runs again, even across restarts, and a session's log replays it exactly.
+- **Durable sessions.** The engine runs each session from its log in a ledger (Postgres, or memory for tests). Each model request and tool call is a log entry, with the session's state after it, so a step that ended never runs again, even across restarts, and a session goes on from the state its log holds.
 - **Claude and OpenAI.** Use `anthropic` for Claude (the Claude API or Microsoft Foundry), `openai` for any endpoint that serves the OpenAI Responses API, or implement `tacklr.Model` yourself.
 - **Focused context.** The agent plans its work as a to-do list. Finishing a to-do replaces the history with a short hand-off, and a full window collapses into a summary.
 - **People in the loop.** A tool can pause the session to ask a question or a permission, and continue when the answer comes back.
@@ -75,7 +75,7 @@ func main() {
 
 	// A memory ledger keeps the logs in this process; ledger/postgres keeps
 	// them across restarts.
-	sessions, err := engine.New(engine.Config{
+	sessions, err := engine.New(ctx, engine.Config{
 		Agent:   agent,
 		Ledger:  memory.New(),
 		Secrets: session.NewMemorySecretStorage(),
@@ -135,7 +135,7 @@ flowchart LR
     core --> models["Model APIs<br/>Claude, OpenAI"]
     core <--> stores["Knowledge<br/>Postgres, Helix"]
     core --> otel["Observability<br/>OpenTelemetry"]
-    core <-- "run_command over mTLS:<br/>bindings, output, token refresh" --> supervisor
+    core <-- "run_command over mTLS:<br/>scripts, bindings, output" --> supervisor
     subgraph sandboxhost["Sandbox host"]
         supervisor["Supervisor<br/>delegated tokens,<br/>the session's tree"]
         subgraph vm["Firecracker microVM: no network, no credentials"]
@@ -156,7 +156,7 @@ flowchart LR
 - **Your backend** drives sessions through `engine.Engine` and keeps no session state. The **engine** (package `engine`) runs each active session in a goroutine and logs every step in the **ledger** (package `ledger`), so every model request and tool call runs once, even across crashes: a session that stops goes on from its log.
 - Each session moves through explicit phases (idle, running, parked on a question, closed). The engine decides each step from the phase and the wake it takes, and logs it. A job's end and a close's cleanup are steps too: they run again until they are logged.
 - The **agent core** calls the model, runs tools, and saves sessions and knowledge. Each turn is one trace, from your backend's request through the runtime, the model, the tools and the Postgres statements of each step.
-- `run_command` goes to a **supervisor** on a separate sandbox host. The supervisor opens the session's tree with the turn's bindings, boots a **microVM**, and refreshes a binding's token through the session runtime when it nears expiry.
+- `run_command` goes to a **supervisor** on a separate sandbox host. The supervisor boots one warm **microVM** per session and opens the session's tree with each call's bindings, so a new token from the next prompt reaches the next run.
 - The **worker** is the VM's init. It mounts `/workspace` over 9P from the supervisor and runs the script with native tools. The VM holds no credential and has no network: only the script's output leaves it.
 
 See [Concepts](docs/concepts.md) for sessions, turns, rounds, and the context window.
@@ -176,11 +176,6 @@ See [Concepts](docs/concepts.md) for sessions, turns, rounds, and the context wi
 | [Telemetry](docs/telemetry.md) | Traces, logs, and metrics for every turn |
 
 API reference: [pkg.go.dev/github.com/ryanaldo34/tacklr](https://pkg.go.dev/github.com/ryanaldo34/tacklr).
-
-## Examples
-
-- [examples/runtime](examples/runtime): a production layout: one program that runs the engine and serves its API, on Postgres, with a sandbox supervisor and an end-to-end test.
-- [examples/backend](examples/backend): the small HTTP and server-sent-events API the example serves over `engine.Engine`.
 
 ## Contributing
 

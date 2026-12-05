@@ -12,21 +12,21 @@
 // serves from the tree itself, and sends ready on another. Then the
 // supervisor relays control frames between the stream and the guest: only
 // a run's output and its done reach the client, and no credential reaches
-// the VM. When a binding's token is near expiry or its source refuses it,
-// the supervisor asks the client for a new credential on the stream
-// (vfs.Request.Refresh).
+// the VM. Each run carries the bindings of its call: when they differ from
+// the tree's, the supervisor opens the tree again with them, and the run
+// and every later 9P request see the new tree.
 //
 // The guest is not trusted. The supervisor reads at most wire.MaxBody per
-// frame from it, accepts only ready (once, first), pong, and the output
-// and done of a run the client started, and sends on only the fields of
-// those messages. If the guest sends anything else, the supervisor kills
-// the VM. A 9P request reaches only the session's tree, through vfs.Files.
+// frame from it, accepts only ready (once, first), and the output and done
+// of a run the client started, and sends on only the fields of those
+// messages. If the guest sends anything else, the supervisor kills the VM.
+// A 9P request reaches only the session's tree, through vfs.Files.
 //
 // A worker lives as long as its stream. When the stream ends, the
-// supervisor kills the VM. A guest that closes its control connection, or
-// gets a stop request, has the stop timeout to power off before the
-// supervisor kills the VM. When the VM ends, the supervisor sends
-// Firecracker's exit on the stream and ends the stream.
+// supervisor kills the VM. A guest that closes its control connection has
+// the stop timeout to power off before the supervisor kills the VM. When
+// the VM ends, the supervisor sends Firecracker's exit on the stream and
+// ends the stream.
 package supervisor
 
 import (
@@ -35,17 +35,18 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"time"
 
+	"github.com/hugelgupf/p9/p9"
+
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/vfs"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 const (
@@ -86,17 +87,18 @@ type Config struct {
 	// If it is nil, every client that ClientCAs verifies may start workers.
 	Authorize func(client *x509.Certificate) error
 	// Workspace opens a session's tree for its workers: the host's tree, as
-	// its session runtime builds it, with the bindings the client sends.
-	// The supervisor serves the guest's /workspace from it; the guest
-	// never holds a credential. The request's Refresh asks the client for a
-	// new credential of a binding while the stream is open: build each
-	// binding's TokenHolder with Request.Holder. Nil is an empty tree.
+	// its session runtime builds it, with the bindings the client sends at
+	// open and with each run. The supervisor serves the guest's /workspace
+	// from it; the guest never holds a credential. A host that refreshes a
+	// token itself builds the binding's holder with that refresh
+	// (vfs.NewTokenHolder). Nil is an empty tree.
 	Workspace vfs.OpenVFS
 	// BootTimeout is the time a VM has to boot and connect. After it, the
 	// supervisor kills the VM. Zero is 10 seconds.
 	BootTimeout time.Duration
-	// StopTimeout is the time a worker has to exit after a stop request.
-	// After it, the supervisor kills the VM. Zero is 5 seconds.
+	// StopTimeout is the time a guest that closed its control connection
+	// has to power off. After it, the supervisor kills the VM. Zero is 5
+	// seconds.
 	StopTimeout time.Duration
 }
 
@@ -106,9 +108,6 @@ type Supervisor struct {
 	machine machine
 	tls     *tls.Config
 }
-
-// enforcement is how a supervisor isolates each worker.
-var enforcement = wire.Enforcement{Hypervisor: "firecracker"}
 
 // New checks config and returns a Supervisor.
 func New(config Config) (*Supervisor, error) {
@@ -199,24 +198,7 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	refuse := func(status int, message string) {
 		send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeRefused, Code: &status, Error: message}})
 	}
-	var tokens wire.Calls
-	refresh := func(ctx context.Context, b mount.Binding) (mount.Credential, error) {
-		b.Auth = mount.Credential{}
-		m, err := tokens.Call(ctx, func(id uint64) {
-			send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeToken, ID: id, Binding: &b}})
-		})
-		switch {
-		case err != nil:
-			return mount.Credential{}, err
-		case m.Credential == nil:
-			return mount.Credential{}, fmt.Errorf("supervisor: the client did not refresh the token of %s: %s", b.Provider, m.Error)
-		}
-		return *m.Credential, nil
-	}
-	done := make(chan struct{})
-	defer close(done)
-	client := receive(r.Body, done, tokens.Reply)
-	ms, err := s.config.Workspace(r.Context(), open.Message.Session, vfs.Request{Bindings: open.Message.Bindings, Refresh: refresh})
+	ms, err := s.config.Workspace(r.Context(), open.Message.Session, vfs.Request{Bindings: open.Message.Bindings})
 	if err != nil {
 		refuse(http.StatusBadGateway, "the workspace could not open: "+err.Error())
 		return
@@ -227,11 +209,12 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer p.close()
+	ws := newWorkspace(r.Context(), vfs.NewFiles(ms))
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
 		if conn, err := p.accept(p.workspace, s.config.BootTimeout); err == nil {
-			serveWorkspace(r.Context(), vfs.NewFiles(ms), conn)
+			_ = p9.NewServer(ws).Handle(conn, conn)
 		}
 	}()
 	defer func() {
@@ -244,41 +227,48 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeExit, Exit: p.exit()}})
 		return
 	}
-	s.relay(r.Context(), client, send, p)
+	s.relay(r, send, p, ws, open.Message)
 }
 
-// relay moves frames between the client's stream and the guest until one
-// of them ends.
-func (s *Supervisor) relay(ctx context.Context, client <-chan received, send func(wire.Frame), p *process) {
+// relay moves frames between the client's stream r and the guest until
+// one of them ends. Before it sends a run on whose bindings differ from
+// the tree's, it opens the tree again with them and serves ws from it; if
+// the tree cannot open, the run is done with that error.
+func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, ws *workspace, open wire.Message) {
 	done := make(chan struct{})
 	defer close(done)
-	worker := receive(p.conn, done, nil)
+	client := receive(r.Body, done)
+	worker := receive(p.conn, done)
+	bindings := open.Bindings
 	var stopTimeout <-chan time.Time
-	startStopTimeout := func() {
-		if stopTimeout == nil {
-			stopTimeout = time.After(s.config.StopTimeout)
-		}
-	}
 	var stream protocol
 	for {
 		select {
-		case r := <-client:
-			forward, valid := stream.fromClient(r.frame)
-			if r.err != nil || !valid {
+		case c := <-client:
+			forward, valid := stream.fromClient(c.frame)
+			if c.err != nil || !valid {
 				return
 			}
-			if forward.Message.Type == wire.TypeStop {
-				startStopTimeout()
+			if m := c.frame.Message; !reflect.DeepEqual(m.Bindings, bindings) {
+				ms, err := s.config.Workspace(r.Context(), open.Session, vfs.Request{Bindings: m.Bindings})
+				if err != nil {
+					stream.runs--
+					code := -1
+					send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeDone, ID: m.ID, Code: &code, Error: "the workspace could not open: " + err.Error()}})
+					continue
+				}
+				bindings = m.Bindings
+				ws.serve(vfs.NewFiles(ms))
 			}
 			_ = writeFrame(p.conn, forward)
-		case r := <-worker:
-			if errors.Is(r.err, io.EOF) {
+		case g := <-worker:
+			if errors.Is(g.err, io.EOF) {
 				worker = nil
-				startStopTimeout()
+				stopTimeout = time.After(s.config.StopTimeout)
 				continue
 			}
-			forward, valid := stream.fromWorker(r.frame)
-			if r.err != nil || !valid {
+			forward, valid := stream.fromWorker(g.frame)
+			if g.err != nil || !valid {
 				p.kill()
 				worker = nil
 				continue
@@ -289,16 +279,16 @@ func (s *Supervisor) relay(ctx context.Context, client <-chan received, send fun
 		case <-p.exited:
 			send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeExit, Exit: p.exit()}})
 			return
-		case <-ctx.Done():
+		case <-r.Context().Done():
 			return
 		}
 	}
 }
 
 // protocol is what each side of one worker's stream may send now. The
-// guest sends ready once and first, then pongs, and the output and done of
-// the runs the client started. Each frame it lets through carries only the
-// fields of its type.
+// client sends runs. The guest sends ready once and first, then the output
+// and done of the runs the client started. Each frame it lets through
+// carries only the fields of its type.
 type protocol struct {
 	ready bool
 	runs  int
@@ -308,21 +298,15 @@ type protocol struct {
 // client, and false if the client may not send f.
 func (p *protocol) fromClient(f wire.Frame) (wire.Frame, bool) {
 	m := f.Message
-	switch {
-	case m.Type == wire.TypePing && m.ID != 0:
-		return control(wire.Message{Type: wire.TypePing, ID: m.ID})
-	case m.Type == wire.TypeStop:
-		return control(wire.Message{Type: wire.TypeStop})
-	case m.Type == wire.TypeRun && m.ID != 0:
-		p.runs++
-		return control(wire.Message{Type: wire.TypeRun, ID: m.ID, Script: m.Script})
+	if m.Type != wire.TypeRun || m.ID == 0 {
+		return wire.Frame{}, false
 	}
-	return wire.Frame{}, false
+	p.runs++
+	return control(wire.Message{Type: wire.TypeRun, ID: m.ID, Script: m.Script})
 }
 
 // fromWorker returns the frame to send to the client for a frame from the
-// guest, and false if the guest may not send f now. Ready goes on with the
-// supervisor's enforcement.
+// guest, and false if the guest may not send f now.
 func (p *protocol) fromWorker(f wire.Frame) (wire.Frame, bool) {
 	m := f.Message
 	switch {
@@ -330,9 +314,7 @@ func (p *protocol) fromWorker(f wire.Frame) (wire.Frame, bool) {
 		return f, true
 	case m.Type == wire.TypeReady && !p.ready:
 		p.ready = true
-		return control(wire.Message{Type: wire.TypeReady, Enforcement: &enforcement})
-	case m.Type == wire.TypePong && p.ready && m.ID != 0:
-		return control(wire.Message{Type: wire.TypePong, ID: m.ID})
+		return control(wire.Message{Type: wire.TypeReady})
 	case m.Type == wire.TypeDone && p.ready && p.runs > 0 && m.ID != 0 && m.Code != nil:
 		p.runs--
 		return control(wire.Message{Type: wire.TypeDone, ID: m.ID, Code: m.Code, Error: m.Error})
@@ -360,18 +342,13 @@ type received struct {
 	err   error
 }
 
-// receive reads messages from r and sends each result on the channel, but
-// hands each token message to token when it is set. It stops after the
-// first error, or when done closes.
-func receive(r io.Reader, done <-chan struct{}, token func(wire.Message)) <-chan received {
+// receive reads frames from r and sends each result on the channel. It
+// stops after the first error, or when done closes.
+func receive(r io.Reader, done <-chan struct{}) <-chan received {
 	results := make(chan received)
 	go func() {
 		for {
 			f, err := wire.Read(r)
-			if token != nil && err == nil && f.Kind == wire.KindControl && f.Message.Type == wire.TypeToken {
-				token(f.Message)
-				continue
-			}
 			select {
 			case results <- received{frame: f, err: err}:
 			case <-done:

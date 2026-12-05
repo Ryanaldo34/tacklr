@@ -132,12 +132,9 @@ func (s *Model) CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, 
 }
 
 // Invoke streams one response to req.
-func (s *Model) Invoke(ctx context.Context, req tacklr.ModelRequest) chan tacklr.LLMResponseChunk {
-	chunks := provider.NewChunks(ctx)
+func (s *Model) Invoke(ctx context.Context, req tacklr.ModelRequest, emit func(tacklr.Delta)) (tacklr.Reply, error) {
 	if err := provider.Ready(s.apiKey, s.model); err != nil {
-		chunks.Fail(err)
-		close(chunks.C)
-		return chunks.C
+		return tacklr.Reply{}, err
 	}
 	cache := s.promptCache(req.CacheKey)
 	input, tools := requestInput(req, cache)
@@ -161,13 +158,13 @@ func (s *Model) Invoke(ctx context.Context, req tacklr.ModelRequest) chan tacklr
 	if s.reasoning != "" || s.reasoningSummary != "" {
 		body.Reasoning = &reasoningDetail{Effort: s.reasoning, Summary: s.reasoningSummary}
 	}
-	r := &reader{chunks: chunks}
+	r := &reader{emit: emit}
 	post := s.post("/responses", body)
 	if cache.grokHeader && cache.key != "" {
 		post.Header.Set("x-grok-conv-id", cache.key)
 	}
-	provider.Stream(ctx, chunks, post, r.handle)
-	return chunks.C
+	err := provider.Stream(ctx, post, r.handle)
+	return r.reply, err
 }
 
 // post is body sent to path of the provider, authorized with the API key.
@@ -225,12 +222,14 @@ type event struct {
 	Reason            string            `json:"reason"`
 }
 
-// reader turns a Responses API event stream into response chunks. Text
-// in output_text is always a message chunk: DeepSeek on Foundry streams
-// its thinking there, in <think> tags, which clients already handle.
+// reader turns a Responses API event stream into a reply, emitting its
+// text deltas. Text in output_text is always message text: DeepSeek on
+// Foundry streams its thinking there, in <think> tags, which clients
+// already handle.
 type reader struct {
-	chunks provider.Chunks
-	item   string
+	emit  func(tacklr.Delta)
+	reply tacklr.Reply
+	item  string
 }
 
 // handle applies one event. It is true when the stream ended, and its
@@ -260,18 +259,16 @@ func (r *reader) handle(ev event) (bool, error) {
 		case "incomplete", "failed", "cancelled":
 			return true, terminalError(ev)
 		}
-		var usage tacklr.LLMResponseChunk
 		if u := ev.Response.Usage; u != nil {
-			usage.Usage = telemetry.TokenUsage{Input: u.InputTokens, Output: u.OutputTokens, Reasoning: u.ReasoningTokens}
+			usage := &r.reply.Usage
+			*usage = telemetry.TokenUsage{Input: u.InputTokens, Output: u.OutputTokens, Reasoning: u.ReasoningTokens}
 			if d := u.OutputTokensDetails; d != nil && d.ReasoningTokens > 0 {
-				usage.Usage.Reasoning = d.ReasoningTokens
+				usage.Reasoning = d.ReasoningTokens
 			}
 			if d := u.InputTokensDetails; d != nil {
-				usage.Usage.Cached, usage.Usage.CacheWrite = d.CachedTokens, d.CacheWriteTokens
+				usage.Cached, usage.CacheWrite = d.CachedTokens, d.CacheWriteTokens
 			}
 		}
-		usage.Type, usage.IsComplete = session.EventComplete, true
-		r.chunks.Send(usage)
 		return true, nil
 	}
 	return false, nil
@@ -279,7 +276,7 @@ func (r *reader) handle(ev event) (bool, error) {
 
 func (r *reader) delta(t session.EventType, id, text string) {
 	if text != "" {
-		r.chunks.Send(tacklr.LLMResponseChunk{Type: t, MessageId: id, Content: text})
+		r.emit(tacklr.Delta{Type: t, MessageID: id, Content: text})
 	}
 }
 
@@ -304,8 +301,8 @@ func terminalError(ev event) error {
 	return classifyAPIStatus(failed, "")
 }
 
-// complete sends a finished output item. A message that only refuses is
-// the stream's error.
+// complete adds a finished output item to the reply. A message that only
+// refuses is the stream's error.
 func (r *reader) complete(raw json.RawMessage) error {
 	var typeHolder struct {
 		Type string `json:"type"`
@@ -333,7 +330,7 @@ func (r *reader) complete(raw json.RawMessage) error {
 				text.WriteString(c.Text)
 			}
 		}
-		r.chunks.Send(tacklr.LLMResponseChunk{Type: session.EventMessage, MessageId: msg.ID, Content: text.String(), IsComplete: true})
+		r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleAssistant, MessageID: msg.ID, Content: text.String()})
 	case "function_call":
 		r.functionCall(raw)
 	case "reasoning":
@@ -388,19 +385,18 @@ func (r *reader) functionCall(raw json.RawMessage) {
 	if err := json.Unmarshal(raw, &fc); err != nil {
 		return
 	}
+	if fc.Status != "completed" {
+		return
+	}
 	namespace, name := message.SplitQualified(fc.Name)
-	r.chunks.Send(tacklr.LLMResponseChunk{
-		Type: session.EventFunctionCall,
-		ToolCalls: []message.ToolCall{{
-			ID:        fc.CallID,
-			Type:      "function_call",
-			Name:      name,
-			Namespace: namespace,
-			Arguments: fc.Arguments,
-			Status:    fc.Status,
-		}},
-		IsComplete: fc.Status == "completed",
-	})
+	r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{
+		ID:        fc.CallID,
+		Type:      "function_call",
+		Name:      name,
+		Namespace: namespace,
+		Arguments: fc.Arguments,
+		Status:    fc.Status,
+	}}})
 }
 
 func (r *reader) reasoning(raw json.RawMessage) {
@@ -439,12 +435,11 @@ func (r *reader) reasoning(raw json.RawMessage) {
 			}
 		}
 	}
-	r.chunks.Send(tacklr.LLMResponseChunk{
-		Type:             session.EventReasoning,
-		MessageId:        reasoning.ID,
+	r.reply.Messages = append(r.reply.Messages, &message.Message{
+		Role:             message.RoleReasoning,
+		MessageID:        reasoning.ID,
 		Content:          text.String(),
 		EncryptedContent: reasoning.EncryptedContent,
-		IsComplete:       true,
 	})
 }
 

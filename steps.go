@@ -59,12 +59,12 @@ func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit
 			continue
 		}
 		st = st.apply(c.Out.Writes)
-		if len(c.Out.Writes.Plan) > 0 {
+		if c.Out.Writes.Plan != nil {
 			emit(session.Event{Type: session.EventPlanUpdate, Data: encode(st.Todos)})
 		}
 		if end := c.In.JobEnd; end != nil && !end.Failed {
 			if spec := a.specialists[end.Name]; spec != nil && spec.Model != nil {
-				a.keepSpecialistResult(ctx, end.Output)
+				a.keepSpecialistResult(&st, end.Output)
 			}
 		}
 		msgs = append(msgs, c.Out.Result)
@@ -91,57 +91,69 @@ func (a *Harness) Infer(ctx context.Context, st State, emit func(session.Event))
 }
 
 func (a *Harness) infer(ctx context.Context, window []*message.Message, emit func(session.Event)) (*Round, error) {
-	r := &Round{}
-	usage, err := a.call(ctx, phaseTurn, window, func(chunk LLMResponseChunk) {
-		a.streamChunk(chunk, emit)
-		if !chunk.IsComplete {
-			return
-		}
-		for _, tc := range chunk.ToolCalls {
-			r.Calls = append(r.Calls, Call{In: CallIn{Tool: tc}})
-		}
-		switch {
-		case isText(chunk.Type):
-			r.Messages = append(r.Messages, messageFromComplete(chunk))
-		case len(chunk.ToolCalls) > 0:
-			r.Messages = append(r.Messages, &message.Message{Role: message.RoleAssistant, ToolCalls: slices.Clone(chunk.ToolCalls)})
-		}
+	req := a.request(window)
+	reply, err := a.call(ctx, phaseTurn, window, func(d Delta) {
+		emit(session.Event{Type: d.Type, MessageID: d.MessageID, Content: d.Content, Delta: true})
 	})
 	if err != nil {
 		return nil, err
 	}
-	for _, m := range r.Messages {
-		if len(r.Calls) == 0 && m.Role == message.RoleAssistant && m.Content != "" {
-			r.Result = m.Content
+	r := &Round{Messages: reply.Messages, InputTokens: reply.Usage.Input, Fingerprint: req.fingerprint()}
+	var text string
+	for _, m := range reply.Messages {
+		emit(a.messageEvent(m))
+		for _, tc := range m.ToolCalls {
+			r.Calls = append(r.Calls, Call{In: CallIn{Tool: tc}})
+		}
+		if m.Role == message.RoleAssistant && m.Content != "" {
+			text = m.Content
 		}
 	}
-	r.InputTokens = usage.Input
+	if len(r.Calls) == 0 {
+		r.Result = text
+	}
+	if len(r.Calls) < 2 {
+		return r, nil
+	}
+	for i, c := range r.Calls {
+		if tool := a.findTool(c.In.Tool.Name, c.In.Tool.Namespace); tool != nil && tool.alone {
+			msg := Correctionf(ErrInvalid, "%s cannot run in parallel with other calls. Call it alone, in a reply of its own", tool.QualifiedName()).Error()
+			r.Calls[i].Out.Result = a.emitToolResult(emit, c.In.Tool, msg, "error")
+		}
+	}
 	return r, nil
 }
 
-// RunCall is the Tool step: one run of a call on in. The call's tool runs
-// through the interceptor chain, its parks taking in's answers in order,
-// and the outcome is how the run ended: the call's result, its park, or the
-// job it waits on; with what it writes, starts and stops. It changes no
-// State: Commit applies the writes once the call is done. It fails only for
-// an answer a park refuses.
-func (a *Harness) RunCall(ctx context.Context, in CallIn, emit func(session.Event)) (CallOut, error) {
-	cc := &CallContext{in: in, emit: emit, sessionID: a.turn.ID, specialists: a.specialists, maxJobs: a.turn.MaxJobs}
-	tc := in.Tool
+// RunCall is the Tool step: one run of c. A call whose job ended
+// (c.In.JobEnd) is done with the job's output, keeping the writes of the
+// run that waited on it. Any other call's tool runs on c.In through the
+// interceptor chain, its parks taking c.In's answers in order, and the
+// outcome is how the run ended: the call's result, its park, or the job it
+// waits on; with what it writes, starts and stops. It changes no State:
+// Commit applies the writes once the call is done. It fails only for an
+// answer a park refuses. Once it returns, the run's CallContext changes
+// nothing: a tool goroutine that outlived the run writes and emits
+// nothing.
+func (a *Harness) RunCall(ctx context.Context, c Call, emit func(session.Event)) (CallOut, error) {
+	tc := c.In.Tool
+	if end := c.In.JobEnd; end != nil {
+		status := "success"
+		if end.Failed {
+			status = "error"
+		}
+		return CallOut{Result: a.emitToolResult(emit, tc, end.Output, status), Writes: c.Out.Writes}, nil
+	}
+	cc := &CallContext{in: c.In, emit: emit, sessionID: a.turn.ID, specialists: a.specialists, maxJobs: a.turn.MaxJobs, resources: a.resources}
 	toolType := telemetry.ToolTypeFunction
 	if tc.Namespace != "" {
 		toolType = telemetry.ToolTypeExtension
 	}
 	toolCtx, toolSpan := telemetry.StartToolSpan(ctx, telemetry.Tool{Name: tc.Name, Namespace: tc.Namespace, CallID: tc.ID, Type: toolType})
-	finish := func(content, status string, effect ToolResultEffect) (CallOut, error) {
-		cc.out.Result, cc.out.Effect = a.emitToolResult(emit, tc, content, status), effect
-		return cc.out, nil
-	}
 	tool := a.findTool(tc.Name, tc.Namespace)
 	if tool == nil {
 		toolErr := Correctionf(ErrNotFound, "%s: not found. That is not a registered tool. Use a name from the available tools", tc.Name)
 		toolSpan.Finish("error", toolErr)
-		return finish(toolErr.Error(), "error", EffectNone)
+		return CallOut{Result: a.emitToolResult(emit, tc, toolErr.Error(), "error")}, nil
 	}
 	outcome, err := a.toolRunner.Run(toolCtx, ToolInvocation{Tool: tool, ArgsJSON: tc.Arguments, CallContext: cc})
 	if _, isParked := errors.AsType[Interrupt](err); err != nil && !isParked && errors.Is(err, ErrAuthExpired) {
@@ -149,9 +161,10 @@ func (a *Harness) RunCall(ctx context.Context, in CallIn, emit func(session.Even
 			err = perr
 		}
 	}
-	if cc.answerErr != nil {
-		toolSpan.Finish("error", cc.answerErr)
-		return CallOut{}, cc.answerErr
+	out, answerErr := cc.seal()
+	if answerErr != nil {
+		toolSpan.Finish("error", answerErr)
+		return CallOut{}, answerErr
 	}
 	parked, isParked := errors.AsType[Interrupt](err)
 	switch {
@@ -168,25 +181,20 @@ func (a *Harness) RunCall(ctx context.Context, in CallIn, emit func(session.Even
 			attribute.String("kind", parked.TypeName()),
 		))
 		toolSpan.Finish("interrupt", nil)
-		cc.out.Park = &Park{InterruptID: tc.ID, Data: data}
-		return cc.out, nil
+		out.Park = &Park{InterruptID: tc.ID, Data: data}
+		return out, nil
 	case err != nil:
 		toolSpan.Finish("error", err)
 		if !errors.Is(err, ErrCorrection) && !errors.Is(err, context.Canceled) {
 			slog.ErrorContext(ctx, "tool failed", "area", telemetry.AreaHarness, "tool", tc.Name, "error", err)
 		}
-		return finish(err.Error(), "error", EffectNone)
-	case cc.ended != nil:
-		status := "success"
-		if cc.ended.Failed {
-			status = "error"
-		}
-		toolSpan.Finish(status, nil)
-		return finish(cc.ended.Output, status, EffectNone)
-	case cc.out.Await != "":
+		out.Result = a.emitToolResult(emit, tc, err.Error(), "error")
+		return out, nil
+	case out.Await != "":
 		toolSpan.Finish("success", nil)
-		return cc.out, nil
+		return out, nil
 	}
 	toolSpan.Finish("success", nil)
-	return finish(outcome.Output, "success", outcome.Effect)
+	out.Result, out.Effect = a.emitToolResult(emit, tc, outcome.Output, "success"), outcome.Effect
+	return out, nil
 }

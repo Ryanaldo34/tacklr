@@ -2,16 +2,17 @@ package tacklr
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"maps"
 	"slices"
+
+	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // permissionDecision is a tool's remembered allow-always or deny-always.
@@ -28,8 +29,8 @@ const (
 // document), the user's permission answers and each search tool's ranked
 // rest. It is a value: a change returns a new State and changes none, so a
 // step reads one without a lock. The engine holds one per session: Commit
-// and Infer return the next, RunCall reads it, and Changes gives what the
-// ledger stores of it.
+// and Infer return the next, RunCall reads it, Changes gives what the
+// ledger stores of it, and Keeps the brain writes its steps asked for.
 type State struct {
 	Window   []*message.Message
 	Values   map[string]json.RawMessage
@@ -43,8 +44,44 @@ type State struct {
 	permissions map[string]permissionDecision
 	rests       map[string]brain.Rest
 	// changes are the rows changed since LoadState or the last Changes, in
-	// the order they changed.
+	// the order they changed; keeps, the brain writes asked for since
+	// LoadState or the last Keeps.
 	changes []ledger.RowChange
+	keeps   []Keep
+}
+
+// Keep is a write to the agent's brain that a step asks for and the engine
+// makes once the step is logged: the messages that left the window (a
+// collapse or a handoff), kept as the session's messages for search, or a
+// model specialist's result, kept as an Episode. It is data, so a step
+// that runs again asks for it again instead of writing twice.
+type Keep struct {
+	// Scope is the session's brain scope.
+	Scope   brain.Scope `json:"scope"`
+	Session string      `json:"session"`
+	// Messages are the messages that left the window, in order.
+	Messages []brain.SessionMessage `json:"messages,omitempty"`
+	// Episode is the specialist's result.
+	Episode string `json:"episode,omitempty"`
+	// Key names the write, so making it again writes the same window or
+	// Episode: the engine sets it from the entry that logged the step.
+	Key string `json:"key"`
+}
+
+// Save makes the write in b. It fails with b's error.
+func (k Keep) Save(ctx context.Context, b *brain.Engine) error {
+	if k.Messages != nil {
+		return b.SaveSessionMessages(ctx, k.Scope.Namespace, k.Session, k.Key, k.Messages)
+	}
+	_, err := b.Save(ctx, k.Scope, brain.Object{
+		ID:         uuid.NewSHA1(uuid.NameSpaceURL, []byte("tacklr.episode:"+k.Key)),
+		Kind:       KindEpisode,
+		Title:      "specialist",
+		Content:    k.Episode,
+		Namespace:  k.Scope.Namespace,
+		Properties: map[string]any{"session_id": k.Session},
+	})
+	return err
 }
 
 // The kinds of a State's rows.
@@ -125,6 +162,19 @@ func (s State) Changes() ([]ledger.RowChange, State) {
 	}), s
 }
 
+// Keeps are the brain writes the steps on s asked for since LoadState or
+// the last Keeps, in order, and s without them.
+func (s State) Keeps() ([]Keep, State) {
+	keeps := s.keeps
+	s.keeps = nil
+	return keeps, s
+}
+
+// keep notes the brain write k.
+func (s *State) keep(k Keep) {
+	s.keeps = append(slices.Clip(s.keeps), k)
+}
+
 // put notes a put of the row kind and key with value.
 func (s *State) put(kind, key string, value []byte) {
 	s.changes = append(slices.Clip(s.changes), ledger.RowChange{Row: ledger.Row{Kind: kind, Key: key, Value: value}})
@@ -165,9 +215,7 @@ func (s State) withWindow(msgs []*message.Message, count requestCount) State {
 	return s
 }
 
-// apply is s with w's writes, in order. A plan change that no longer
-// applies (another call of the round changed the plan first) is skipped.
-// Commit applies each call's writes to the session's State, and a call
+// apply is s with w's writes, in order. Commit applies each call's writes to the session's State, and a call
 // sees the session's with its own writes on top: one rule for both.
 func (s State) apply(w callWrites) State {
 	s.Values, s.permissions, s.rests = cloneMap(s.Values), cloneMap(s.permissions), cloneMap(s.rests)
@@ -188,18 +236,10 @@ func (s State) apply(w callWrites) State {
 		s.rests[rw.Key] = rw.Rest
 		s.put(rowRest, rw.Key, encode(rw.Rest))
 	}
-	if len(w.Plan) == 0 {
+	if w.Plan == nil {
 		return s
 	}
-	todos, doc := s.Todos, s.Document
-	for _, op := range w.Plan {
-		next, nextDoc, _, err := op.change()(slices.Clone(todos), doc)
-		if err != nil {
-			slog.Warn("plan change skipped", "area", telemetry.AreaHarness, "error", err)
-			continue
-		}
-		todos, doc = next, nextDoc
-	}
+	todos, doc := w.Plan.Todos, w.Plan.Document
 	for i, td := range todos {
 		s.put(rowTodo, position(i), encode(td))
 	}

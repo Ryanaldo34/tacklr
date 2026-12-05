@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -13,7 +12,6 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/openai"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -31,7 +29,7 @@ func lookup() *tacklr.Tool {
 // its messages and its calls.
 func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t, []tacklr.LLMResponseChunk{
+	model, _ := scripted(t, []testkit.Chunk{
 		{Type: session.EventReasoning, Content: "think", IsComplete: true},
 		{Type: session.EventMessage, Content: "hel"},
 		{Type: session.EventMessage, Content: "lo", IsComplete: true},
@@ -71,7 +69,7 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 // has its text as its result.
 func TestInfer_theRequestAfterARoundCarriesItsResults(t *testing.T) {
 	t.Parallel()
-	model, provider := scripted(t, []tacklr.LLMResponseChunk{calls(call("c1", "lookup", `{"q":"x"}`))}, []tacklr.LLMResponseChunk{text("all done")})
+	model, provider := scripted(t, []testkit.Chunk{calls(call("c1", "lookup", `{"q":"x"}`))}, []testkit.Chunk{text("all done")})
 	h := newHarness(t, "after-round", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
 	prompt(t, h, "go")
 	out := newStream(t).out
@@ -91,37 +89,14 @@ func TestInfer_theRequestAfterARoundCarriesItsResults(t *testing.T) {
 	}
 }
 
-// TestInfer_aRequestAfterToolsTheModelCannotSendFailsWithErrModelAfterTools:
-// a request after a tool round that the model cannot send, as any that
-// fails, fails with ErrModelAfterTools.
-func TestInfer_aRequestAfterToolsTheModelCannotSendFailsWithErrModelAfterTools(t *testing.T) {
-	t.Parallel()
-	model, _ := scripted(t)
-	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}}
-	h := newHarness(t, "keyless", opts)
-	prompt(t, h, "go")
-	if _, err := runRound(t, h, call("c1", "lookup", `{"q":"x"}`)); err != nil {
-		t.Fatal(err)
-	}
-	opts.Model = openai.New(http.DefaultClient).WithModel("gpt-4o")
-	keyless := newHarness(t, "keyless", opts)
-	keyless.st = h.st
-
-	_, err := keyless.Infer(t.Context(), newStream(t).out)
-
-	if !errors.Is(err, tacklr.ErrModelAfterTools) || !errors.Is(err, tacklr.ErrApiKeyNotSet) {
-		t.Fatalf("infer = %v, want ErrModelAfterTools for the missing key", err)
-	}
-}
-
 // TestInfer_aCancelWhileTheModelStreamsFailsTheStep: a step whose
 // context ends while the reply streams fails with the cancel.
 func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	ctx, cancel := context.WithCancel(t.Context())
-	model := testkit.HTTPModel(t, func(req context.Context, _ []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
-		ch <- tacklr.LLMResponseChunk{Type: session.EventMessage, Content: "partial"}
+	model := testkit.HTTPModel(t, func(req context.Context, _ []*message.Message, _ []string, ch chan<- testkit.Chunk) {
+		ch <- testkit.Chunk{Type: session.EventMessage, Content: "partial"}
 		cancel()
 		<-req.Done()
 	})

@@ -58,13 +58,14 @@ func errno(err error) error {
 // tree, through vfs.Files, so the guest reaches only the tree. Every file
 // is the agent user's. The fids that write one file share one open file:
 // a truncate and the writes of each fid change the same bytes, and the
-// last close writes them back.
+// last close writes them back. When the p9 server's Handle returns, it has
+// closed every fid the guest left open, which writes each file back.
 type workspace struct {
-	ctx   context.Context
-	files vfs.Files
+	ctx context.Context
 
-	// mu guards paths and writers.
+	// mu guards files, paths and writers.
 	mu      sync.Mutex
+	files   vfs.Files
 	paths   map[string]uint64
 	writers map[string]*writer
 }
@@ -78,6 +79,21 @@ type writer struct {
 // newWorkspace serves files. ctx is the context of each vfs call.
 func newWorkspace(ctx context.Context, files vfs.Files) *workspace {
 	return &workspace{ctx: ctx, files: files, paths: map[string]uint64{}, writers: map[string]*writer{}}
+}
+
+// serve serves files from now on. A file open already stays on the tree it
+// opened on.
+func (w *workspace) serve(files vfs.Files) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.files = files
+}
+
+// tree is the tree that w serves now.
+func (w *workspace) tree() vfs.Files {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.files
 }
 
 // Attach returns the root of /workspace.
@@ -103,7 +119,7 @@ func (w *workspace) qid(p string, dir bool) p9.QID {
 // stat is the vfs stat of the guest path p, with the size of its writer
 // when one is open.
 func (w *workspace) stat(p string) (vfs.FileInfo, error) {
-	st, err := w.files.Stat(w.ctx, path.Join(workspaceRoot, p))
+	st, err := w.tree().Stat(w.ctx, path.Join(workspaceRoot, p))
 	if err != nil {
 		return vfs.FileInfo{}, err
 	}
@@ -233,9 +249,9 @@ func (n *node) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	qid := n.w.qid(n.path, st.IsDir)
 	switch {
 	case st.IsDir:
-		n.entries, err = n.w.files.ReadDir(n.w.ctx, path.Join(workspaceRoot, n.path))
+		n.entries, err = n.w.tree().ReadDir(n.w.ctx, path.Join(workspaceRoot, n.path))
 	case mode.Mode() == p9.ReadOnly:
-		n.read, err = n.w.files.Open(n.w.ctx, path.Join(workspaceRoot, n.path), vfs.OpenMode{})
+		n.read, err = n.w.tree().Open(n.w.ctx, path.Join(workspaceRoot, n.path), vfs.OpenMode{})
 	default:
 		n.write, err = n.w.openWriter(n.path, false)
 	}
@@ -288,7 +304,7 @@ func (n *node) Create(name string, _ p9.OpenFlags, _ p9.FileMode, _ p9.UID, _ p9
 
 func (n *node) Mkdir(name string, _ p9.FileMode, _ p9.UID, _ p9.GID) (p9.QID, error) {
 	p := n.child(name)
-	if err := n.w.files.Mkdir(n.w.ctx, path.Join(workspaceRoot, p)); err != nil {
+	if err := n.w.tree().Mkdir(n.w.ctx, path.Join(workspaceRoot, p)); err != nil {
 		return p9.QID{}, errno(err)
 	}
 	return n.w.qid(p, true), nil
@@ -298,11 +314,11 @@ func (n *node) Mkdir(name string, _ p9.FileMode, _ p9.UID, _ p9.GID) (p9.QID, er
 // workspace: the p9 package passes only the server's own files.
 func (n *node) RenameAt(oldName string, newDir p9.File, newName string) error {
 	to, _ := newDir.(*node)
-	return errno(n.w.files.Rename(n.w.ctx, path.Join(workspaceRoot, n.child(oldName)), path.Join(workspaceRoot, to.child(newName))))
+	return errno(n.w.tree().Rename(n.w.ctx, path.Join(workspaceRoot, n.child(oldName)), path.Join(workspaceRoot, to.child(newName))))
 }
 
 func (n *node) UnlinkAt(name string, _ uint32) error {
-	return errno(n.w.files.Remove(n.w.ctx, path.Join(workspaceRoot, n.child(name))))
+	return errno(n.w.tree().Remove(n.w.ctx, path.Join(workspaceRoot, n.child(name))))
 }
 
 func (n *node) Readdir(offset uint64, count uint32) (p9.Dirents, error) {
@@ -325,10 +341,4 @@ func (n *node) Close() error {
 		return errno(n.w.release(n.path, n.write))
 	}
 	return nil
-}
-
-// serveWorkspace serves files over 9P on conn until conn ends, then closes
-// every file the guest left open, which writes it back.
-func serveWorkspace(ctx context.Context, files vfs.Files, conn io.ReadWriteCloser) {
-	_ = p9.NewServer(newWorkspace(ctx, files)).Handle(conn, conn)
 }

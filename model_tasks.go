@@ -1,7 +1,6 @@
 package tacklr
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -14,35 +13,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
-
-// isDelta reports whether chunk is a piece of a message or reasoning
-// text: not complete, with content.
-func isDelta(chunk LLMResponseChunk) bool {
-	return !chunk.IsComplete && chunk.Content != "" && isText(chunk.Type)
-}
-
-func isText(t session.EventType) bool {
-	return t == session.EventMessage || t == session.EventReasoning
-}
-
-// messageFromComplete builds a context-window Message for a completed
-// message or reasoning chunk (not function calls).
-func messageFromComplete(chunk LLMResponseChunk) *message.Message {
-	role := message.RoleAssistant
-	if chunk.Type == session.EventReasoning {
-		role = message.RoleReasoning
-	}
-	return &message.Message{
-		Role:             role,
-		Content:          chunk.Content,
-		ToolCalls:        append([]message.ToolCall(nil), chunk.ToolCalls...),
-		MessageID:        chunk.MessageId,
-		EncryptedContent: chunk.EncryptedContent,
-	}
-}
 
 // The phases of a model request (tacklr.model.phase): a turn's reply, a
 // handoff, or the summary of a collapse.
@@ -56,15 +28,13 @@ const (
 // a handoff and of a plan's install.
 const eventAttrOpenTodos = "todos.open"
 
-// call is one model request on msgs for phase, in its chat span: each
-// chunk goes to fn until the stream ends, fails, or ctx ends, which is its
-// error, and the usage the provider reported is its own. Only a turn's
-// request may call tools: the others keep them on the wire, so the request
-// prefix matches a turn's. A turn's request that fails after the round's
-// tools fails with ErrModelAfterTools.
-func (a *Harness) call(ctx context.Context, phase string, msgs []*message.Message, fn func(LLMResponseChunk)) (telemetry.TokenUsage, error) {
+// call is one model request on msgs for phase, in its chat span: emit
+// gets each delta of the reply as it streams (nil: none), and the reply,
+// with the usage the provider reported, is its own. Only a turn's request
+// may call tools: the others keep them on the wire, so the request prefix
+// matches a turn's.
+func (a *Harness) call(ctx context.Context, phase string, msgs []*message.Message, emit func(Delta)) (Reply, error) {
 	seq := a.modelSeq.Add(1)
-	afterTools := phase == phaseTurn && len(msgs) > 0 && msgs[len(msgs)-1].Role == message.RoleTool
 	pairs := 0
 	for _, m := range msgs {
 		if m.Role == message.RoleAssistant && len(m.ToolCalls) > 0 {
@@ -76,33 +46,27 @@ func (a *Harness) call(ctx context.Context, phase string, msgs []*message.Messag
 		attribute.Int64("seq", seq),
 		attribute.Int("context.messages", len(msgs)),
 		attribute.Int("context.tool_pairs", pairs),
-		attribute.Bool("after_tools", afterTools),
+		attribute.Bool("after_tools", phase == phaseTurn && len(msgs) > 0 && msgs[len(msgs)-1].Role == message.RoleTool),
 	)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	if emit == nil {
+		emit = func(Delta) {}
+	}
 	req := a.request(msgs)
 	req.ToolChoiceNone = phase != phaseTurn
-	events := a.opts.Model.Invoke(ctx, req)
-	var usage telemetry.TokenUsage
-	var err error
-	for chunk := range events {
-		if chunk.Usage != (telemetry.TokenUsage{}) {
-			usage = chunk.Usage
+	reply, err := a.opts.Model.Invoke(ctx, req, emit)
+	span.End(err, reply.Usage)
+	return reply, err
+}
+
+// replyText is the text of reply's assistant messages, in order.
+func replyText(reply Reply) string {
+	var b strings.Builder
+	for _, m := range reply.Messages {
+		if m.Role == message.RoleAssistant {
+			b.WriteString(m.Content)
 		}
-		if chunk.Error != nil {
-			err = chunk.Error
-			break
-		}
-		fn(chunk)
 	}
-	switch {
-	case err != nil && afterTools:
-		err = fmt.Errorf("%w: %w", ErrModelAfterTools, err)
-	case err == nil:
-		err = ctx.Err()
-	}
-	span.End(err, usage)
-	return usage, err
+	return b.String()
 }
 
 // request is a model request on msgs with the turn's tools, system prompt
@@ -132,13 +96,9 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, error) {
 	telemetry.EmitEvent(ctx, "tacklr.context.handoff", attribute.Int(eventAttrOpenTodos, open))
 	outcome := "ok"
 	msgs := st.Window
-	_, err := a.archive(ctx, msgs[min(len(msgs), 1):])
-	var text string
-	if err == nil {
-		var fallback bool
-		if text, fallback, err = a.handoffText(ctx, msgs, st.Todos); fallback {
-			outcome = "fallback"
-		}
+	text, fallback, err := a.handoffText(ctx, msgs, st.Todos)
+	if fallback {
+		outcome = "fallback"
 	}
 	if err != nil {
 		outcome = telemetry.OutcomeError
@@ -156,6 +116,7 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, error) {
 	if err != nil {
 		return st, err
 	}
+	a.archive(&st, msgs[min(len(msgs), 1):])
 	next := []*message.Message{msgs[0]}
 	if st.Document != "" {
 		next = append(next, planDocument(st.Document))
@@ -173,16 +134,11 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, error) {
 func (a *Harness) summarize(ctx context.Context, window []*message.Message) (string, error) {
 	compressions, _ := telemetry.Meter().Int64Counter("tacklr.context.compress.total", metric.WithDescription("Context window compressions under pressure"))
 	compressions.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelAgent, telemetry.AgentFromContext(ctx))))
-	var body strings.Builder
-	_, err := a.call(ctx, phaseCompress, slices.Concat(window, []*message.Message{{Role: message.RoleDeveloper, Content: summaryInstruction}}), func(chunk LLMResponseChunk) {
-		if chunk.IsComplete && chunk.Type == session.EventMessage {
-			body.WriteString(chunk.Content)
-		}
-	})
+	reply, err := a.call(ctx, phaseCompress, slices.Concat(window, []*message.Message{{Role: message.RoleDeveloper, Content: summaryInstruction}}), nil)
 	if err != nil {
 		return "", fmt.Errorf("context compress stream failed: %w", err)
 	}
-	return body.String(), nil
+	return replyText(reply), nil
 }
 
 // summaryInstruction asks for the summary that replaces a collapsed window.
@@ -225,12 +181,8 @@ Relevant Context for Remaining Todos: Only information the next todos are likely
 	prompt.WriteString(planB.String())
 	prompt.WriteString("</current_plan>")
 
-	var handoff string
-	_, streamErr := a.call(ctx, phaseHandoff, append(slices.Clone(window), &message.Message{Role: message.RoleDeveloper, Content: prompt.String()}), func(chunk LLMResponseChunk) {
-		if chunk.IsComplete && chunk.Type == session.EventMessage {
-			handoff = cmp.Or(chunk.Content, handoff)
-		}
-	})
+	reply, streamErr := a.call(ctx, phaseHandoff, append(slices.Clone(window), &message.Message{Role: message.RoleDeveloper, Content: prompt.String()}), nil)
+	handoff := replyText(reply)
 	if streamErr != nil || strings.TrimSpace(handoff) == "" {
 		slog.WarnContext(ctx, "the model gave no handoff; using plan-derived fallback text",
 			"area", telemetry.AreaModelTasks, "error", streamErr)

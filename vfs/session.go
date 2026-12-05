@@ -54,7 +54,7 @@ func (m *MountSession) mount(spec MountSpec, p Provider) {
 	m.mounts[spec.Point] = mountEntry{provider: p, spec: cloneSpec(spec)}
 }
 
-// Specs returns the durable mount records (checkpoint-safe; no host paths or secrets).
+// Specs returns the durable mount records (safe to log; no host paths or secrets).
 func (m *MountSession) Specs() []MountSpec {
 	m.mu.Lock()
 	defer m.mu.Unlock()

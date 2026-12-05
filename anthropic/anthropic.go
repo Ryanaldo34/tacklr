@@ -127,16 +127,13 @@ func (m *Model) CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, 
 }
 
 // Invoke streams one response to req.
-func (m *Model) Invoke(ctx context.Context, req tacklr.ModelRequest) chan tacklr.LLMResponseChunk {
-	chunks := provider.NewChunks(ctx)
+func (m *Model) Invoke(ctx context.Context, req tacklr.ModelRequest, emit func(tacklr.Delta)) (tacklr.Reply, error) {
 	if err := provider.Ready(m.apiKey, m.model); err != nil {
-		chunks.Fail(err)
-		close(chunks.C)
-		return chunks.C
+		return tacklr.Reply{}, err
 	}
-	s := &stream{chunks: chunks, blocks: map[int]*block{}}
-	provider.Stream(ctx, chunks, m.post("/messages", m.request(req)), s.handle)
-	return chunks.C
+	s := &stream{emit: emit, blocks: map[int]*block{}}
+	err := provider.Stream(ctx, m.post("/messages", m.request(req)), s.handle)
+	return s.reply, err
 }
 
 // post is body sent to path of the API.

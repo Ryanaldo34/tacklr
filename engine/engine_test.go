@@ -25,10 +25,18 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// start is an engine of cfg that shuts down with the test.
+// start is an engine of cfg, whose retries wait milliseconds, that shuts
+// down with the test.
 func start(t *testing.T, cfg engine.Config) *engine.Engine {
 	t.Helper()
-	e, err := engine.New(cfg)
+	return startWithBackoff(t, cfg, 5*time.Millisecond)
+}
+
+// startWithBackoff is an engine of cfg whose first retry waits backoff,
+// that shuts down with the test.
+func startWithBackoff(t *testing.T, cfg engine.Config, backoff time.Duration) *engine.Engine {
+	t.Helper()
+	e, err := engine.NewWithBackoff(t.Context(), cfg, backoff)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,10 +84,6 @@ func refuse(t *testing.T, pool *pgxpool.Pool, schema, cond string) func() {
 	return func() { exec(t, pool, "ALTER TABLE "+schema+".ledger_entries DROP CONSTRAINT refused") }
 }
 
-// prompted is a session's token once a client of the engine that created
-// it took it over: its create's, then the take-over's.
-const prompted ledger.Token = 2
-
 // eventually reports whether done holds within a minute.
 func eventually(done func() bool) bool {
 	deadline := time.Now().Add(time.Minute)
@@ -118,7 +122,7 @@ func newWaiter(name string) *waiter {
 // requests.
 func caller(t *testing.T, tool string, requests *atomic.Int32) tacklr.Model {
 	t.Helper()
-	return testkit.ScriptedModel(t, func(msgs []*message.Message) tacklr.LLMResponseChunk {
+	return testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
 		requests.Add(1)
 		switch last := testkit.LastMessage(msgs); {
 		case last.Role == message.RoleTool:
@@ -152,7 +156,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 		}
 		return "slow-ok", nil
 	}})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) tacklr.LLMResponseChunk {
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
 		requests.Add(1)
 		if results := testkit.ToolResults(msgs); len(results) > 0 {
 			return testkit.Text("done: " + strings.Join(results, ", "))
@@ -222,12 +226,11 @@ func until(t *testing.T, sub *engine.Subscription, done func(session.Event) bool
 	}
 }
 
-// TestEngine_aSessionStoppedMidRequestDoesNotRunItsCallsAgain: an engine
+// TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest: an engine
 // that stops while the model answers a step's results logs nothing for the
-// request. A new engine takes the session back from the log: the calls,
-// which ended, are not run again, and the request is. A copy of the log
-// that lost the calls' entries does not replay, and stays as it was.
-func TestEngine_aSessionStoppedMidRequestDoesNotRunItsCallsAgain(t *testing.T) {
+// request. A new engine takes the session back from the log and makes the
+// request again, on the calls' results.
+func TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	var requests, runs atomic.Int32
@@ -236,7 +239,7 @@ func TestEngine_aSessionStoppedMidRequestDoesNotRunItsCallsAgain(t *testing.T) {
 		runs.Add(1)
 		return "42", nil
 	}})
-	model := testkit.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
+	model := testkit.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
 		results := testkit.ToolResults(msgs)
 		switch {
 		case len(results) == 0:
@@ -276,12 +279,6 @@ func TestEngine_aSessionStoppedMidRequestDoesNotRunItsCallsAgain(t *testing.T) {
 	}
 	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
 	st, stErr := second.Status(ctx, id)
-	tail := copyWithoutCalls(t, L, id, "copy", "proc-3")
-	cfg.Addr = "proc-3"
-	third := start(t, cfg)
-	copyRecover := third.Recover(ctx)
-	copyStop := third.Shutdown(ctx)
-	copied, copyErr := L.Session(ctx, "copy")
 
 	// Assert
 	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != "done: 42, 42" {
@@ -290,35 +287,6 @@ func TestEngine_aSessionStoppedMidRequestDoesNotRunItsCallsAgain(t *testing.T) {
 	if runs.Load() != 2 || requests.Load() != 2 {
 		t.Fatalf("the calls ran %d times, the results were asked about %d times; want 2 and 2", runs.Load(), requests.Load())
 	}
-	if copyRecover != nil || copyStop != nil || copyErr != nil || copied.Tail != tail {
-		t.Fatalf("the copy: recover %v, stop %v, tail %d %v; want it stopped at %d", copyRecover, copyStop, copied.Tail, copyErr, tail)
-	}
-}
-
-// copyWithoutCalls copies id's log through its first Tools step, less the
-// entries of its calls, to a new session to owned by addr, and returns its
-// tail.
-func copyWithoutCalls(t *testing.T, L ledger.Store, id, to session.ID, addr string) session.Seq {
-	t.Helper()
-	ctx := t.Context()
-	all, err := L.Read(ctx, id, 1, 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var entries []ledger.Entry
-	for _, en := range all {
-		if en.Kind != "call" {
-			en.Seq = 0
-			entries = append(entries, en)
-		}
-		if en.Kind == "tools" {
-			break
-		}
-	}
-	if err := L.Create(ctx, ledger.Session{ID: to, Root: to, Owner: ledger.Owner{Addr: addr}}, entries); err != nil {
-		t.Fatal(err)
-	}
-	return session.Seq(len(entries))
 }
 
 // TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith: a session
@@ -356,11 +324,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	if err := first.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := L.Session(ctx, id)
-	if err == nil {
-		err = L.Append(ctx, id, rec.Owner.Token, rec.Tail, []ledger.Entry{{Kind: "wake", Value: json.RawMessage(`{"Kind":"cancel"}`)}})
-	}
-	if err != nil {
+	if _, err := L.Append(ctx, id, "proc", []ledger.Entry{{Kind: "wake", Value: json.RawMessage(`{"Kind":"cancel"}`)}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -389,7 +353,7 @@ func TestEngine_aSessionDeletedWhileItRunsStops(t *testing.T) {
 	agent := tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192, SessionScope: func(ctx context.Context, id string) (brain.Scope, error) {
 		return brain.Scope{}, L.Delete(ctx, session.ID(id))
 	}}
-	e := start(t, engine.Config{Agent: agent, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc", RetryBackoff: 5 * time.Millisecond})
+	e := start(t, engine.Config{Agent: agent, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
@@ -420,7 +384,7 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	for i := range calls {
 		calls[i] = testkit.Call(fmt.Sprintf("c%d", i), "echo", `{}`)
 	}
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) tacklr.LLMResponseChunk {
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
 		if testkit.LastMessage(msgs).Role == message.RoleTool {
 			return testkit.Text("done")
 		}
@@ -474,10 +438,10 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	model := testkit.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
-		ch <- tacklr.LLMResponseChunk{Type: session.EventMessage, Content: "hel"}
-		ch <- tacklr.LLMResponseChunk{Type: session.EventMessage, Content: "lo"}
-		ch <- tacklr.LLMResponseChunk{Type: session.EventMessage, IsComplete: true}
+	model := testkit.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- testkit.Chunk) {
+		ch <- testkit.Chunk{Type: session.EventMessage, Content: "hel"}
+		ch <- testkit.Chunk{Type: session.EventMessage, Content: "lo"}
+		ch <- testkit.Chunk{Type: session.EventMessage, IsComplete: true}
 	})
 	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
 	id, err := e.CreateSession(t.Context(), engine.CreateSession{})

@@ -10,20 +10,33 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
+// Chunk is one piece of a scripted provider's answer, which the provider
+// sends as Responses API events: a piece of message or reasoning text, a
+// complete message or reasoning item (IsComplete, with the text of the
+// pieces before it and its own), the tool calls of a function call, or a
+// failure (Error).
+type Chunk struct {
+	Type       session.EventType
+	Content    string
+	IsComplete bool
+	ToolCalls  []message.ToolCall
+	Error      error
+}
+
 // Reply is what a scripted model answers to a conversation.
-type Reply func(msgs []*message.Message) tacklr.LLMResponseChunk
+type Reply func(msgs []*message.Message) Chunk
 
 // ScriptedModel is HTTPModel answering each request with reply.
 func ScriptedModel(tb testing.TB, reply Reply) tacklr.Model {
 	tb.Helper()
-	return HTTPModel(tb, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
+	return HTTPModel(tb, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- Chunk) {
 		ch <- reply(msgs)
 	})
 }
 
 // Text is a reply of the whole message s.
-func Text(s string) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventMessage, Content: s, IsComplete: true}
+func Text(s string) Chunk {
+	return Chunk{Type: session.EventMessage, Content: s, IsComplete: true}
 }
 
 // Failure is a provider's HTTP error answer: its status and its body.
@@ -36,8 +49,8 @@ func (f Failure) Error() string { return f.Body }
 
 // Fail is a reply that the provider answers with HTTP status and body,
 // which the client classifies as it would a real provider's.
-func Fail(status int, body string) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventError, Error: Failure{Status: status, Body: body}}
+func Fail(status int, body string) Chunk {
+	return Chunk{Type: session.EventError, Error: Failure{Status: status, Body: body}}
 }
 
 // Call is a call of tool name with args, by id.
@@ -46,14 +59,14 @@ func Call(id, name, args string) message.ToolCall {
 }
 
 // Calls is a reply that makes calls.
-func Calls(calls ...message.ToolCall) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventFunctionCall, IsComplete: true, ToolCalls: calls}
+func Calls(calls ...message.ToolCall) Chunk {
+	return Chunk{Type: session.EventFunctionCall, IsComplete: true, ToolCalls: calls}
 }
 
 // CallThenAnswer calls tool with args, and answers "done: " and the tool's
 // result once the call has one.
 func CallThenAnswer(tool, args string) Reply {
-	return func(msgs []*message.Message) tacklr.LLMResponseChunk {
+	return func(msgs []*message.Message) Chunk {
 		if last := LastMessage(msgs); last != nil && last.Role == message.RoleTool {
 			return Text("done: " + last.Content)
 		}

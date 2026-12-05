@@ -1,10 +1,10 @@
 // Package ledger is the durable record of sessions. Each session has a log:
 // the result of every nondeterministic step it ran and every change to its
-// State (its context window and committed state), in the order its one
-// writer appended them. A replay of the log gets each step's recorded result
-// instead of running it again, so a session that crashed goes on from its
-// last entry, and the State at any entry is the one the session had then:
-// a fork runs the next step on it. A Store keeps the record; several backends implement it.
+// State (its context window, its committed state and the runtime's own
+// state), in the order its one writer appended them. The State as of any
+// entry is the one the session had then: a session that crashed goes on
+// from the State at its tail, and a fork runs the next step on the State at
+// an earlier entry. A Store keeps the record; several backends implement it.
 package ledger
 
 import (
@@ -23,11 +23,6 @@ type Hash [sha256.Size]byte
 // HashOf is the hash of data.
 func HashOf(data []byte) Hash { return sha256.Sum256(data) }
 
-// Token fences a session's owner: each Acquire raises it, and an Append
-// must carry the current one, so a process that lost the session can no
-// longer write to it.
-type Token uint64
-
 // Kind says what an entry records.
 type Kind string
 
@@ -39,13 +34,13 @@ type Entry struct {
 	Value json.RawMessage
 	// Changes are the State rows the entry's step changed. The Store keeps
 	// them as the State's rows from this entry on, and State reads them
-	// back; Read and Last return entries without them.
+	// back; Read returns entries without them.
 	Changes []RowChange
 	At      time.Time
 }
 
 // Session is a session's record. Create stores ID, Root, Parent, Created
-// and Owner.Addr; Tail and Owner.Token are the Store's.
+// and Owner; Tail is the Store's.
 type Session struct {
 	ID session.ID
 	// Root is the session at the top of its tree: itself for a session a
@@ -57,59 +52,37 @@ type Session struct {
 	Parent  session.ID
 	Created time.Time
 	// Tail is the Seq of the session's last entry; zero for an empty log.
-	Tail  session.Seq
-	Owner Owner
+	Tail session.Seq
+	// Owner is the address of the process that runs the session, the one
+	// that created it: it never changes, and only it appends.
+	Owner string
 }
 
-// Owner is the process that runs a session: its address and the token its
-// appends carry. A session nobody has acquired has a zero Owner.
-type Owner struct {
-	Addr  string
-	Token Token
-}
-
-var (
-	// ErrConflict is an Append whose expected tail is not the log's: read
-	// the log again from its tail.
-	ErrConflict = errors.New("ledger: the log is past the expected tail")
-	// ErrFenced is a token that is no longer the session's: another process
-	// acquired it, so stop running the session.
-	ErrFenced = errors.New("ledger: the session has a newer owner")
-)
+// ErrFenced is an Append by a process that does not own the session.
+var ErrFenced = errors.New("ledger: the session has another owner")
 
 // Store keeps the ledger. Its methods are safe for concurrent use.
 type Store interface {
-	// Create stores a new session owned by s.Owner.Addr with token 1, and
-	// entries as its log from Seq 1, all of it or none. It fails with
-	// session.ErrExists when the ID is taken.
+	// Create stores a new session owned by s.Owner, with entries as its log
+	// from Seq 1, all of it or none. It fails with session.ErrExists when
+	// the ID is taken.
 	Create(ctx context.Context, s Session, entries []Entry) error
 	// Session is id's record. It fails with session.ErrNotFound.
 	Session(ctx context.Context, id session.ID) (Session, error)
-	// Append adds entries after tail, numbering them from tail+1, with the
-	// State changes they carry, all of them or none. A row value is
-	// stored once per session tree, however many rows and commits hold it.
-	// It fails with session.ErrNotFound, with ErrFenced when tok is not the
-	// session's token, and with ErrConflict when tail is not the log's tail.
-	Append(ctx context.Context, id session.ID, tok Token, tail session.Seq, entries []Entry) error
+	// Append adds entries after the log's tail, numbering them on from it,
+	// with the State changes they carry, all of them or none, and returns
+	// the new tail. A row value is stored once per session tree, however
+	// many rows and commits hold it. It fails with session.ErrNotFound, and
+	// with ErrFenced when owner is not the session's owner.
+	Append(ctx context.Context, id session.ID, owner string, entries []Entry) (session.Seq, error)
 	// Read is id's entries from from through to, in order, of kinds only
 	// (all kinds when kinds is empty); a to past the tail reads to the tail.
 	// It fails with session.ErrNotFound.
 	Read(ctx context.Context, id session.ID, from, to session.Seq, kinds ...Kind) ([]Entry, error)
-	// Last is id's last entry of kind; a zero Entry when it has none. It
-	// fails with session.ErrNotFound.
-	Last(ctx context.Context, id session.ID, kind Kind) (Entry, error)
-	// From is id's entries from its last entry of kind through its tail, in
-	// order; all of them when it has none of kind. It fails with
-	// session.ErrNotFound.
-	From(ctx context.Context, id session.ID, kind Kind) ([]Entry, error)
 	// State is id's State as of entry at: the newest value of each row the
 	// entries through at put and did not delete, in kind and key order. It
 	// fails with session.ErrNotFound.
 	State(ctx context.Context, id session.ID, at session.Seq) ([]Row, error)
-	// Acquire makes addr id's owner when the session's token is expect, and
-	// returns its new token. It fails with session.ErrNotFound, and with
-	// ErrFenced when another process acquired the session first.
-	Acquire(ctx context.Context, id session.ID, addr string, expect Token) (Token, error)
 	// Owned is the IDs of the sessions addr owns, in ID order.
 	Owned(ctx context.Context, addr string) ([]session.ID, error)
 	// Children is the IDs of the sessions whose parent is id, in ID order;

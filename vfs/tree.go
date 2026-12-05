@@ -14,20 +14,6 @@ import (
 // params["name"] to the At name.
 type Request struct {
 	Bindings []mount.Binding
-	// Refresh, if set, gets a new credential for one of Bindings when its
-	// token is near expiry or its source refuses it. Holder installs it on
-	// the binding's TokenHolder.
-	Refresh func(ctx context.Context, binding mount.Binding) (mount.Credential, error)
-}
-
-// Holder returns a TokenHolder with b's token that refreshes through
-// Refresh, or that cannot refresh when Refresh is nil. Pass it to the API
-// opens of b's source (Drive, Graph).
-func (r Request) Holder(b mount.Binding) *TokenHolder {
-	if r.Refresh == nil {
-		return NewTokenHolder(b.Auth, nil)
-	}
-	return NewTokenHolder(b.Auth, func(ctx context.Context) (mount.Credential, error) { return r.Refresh(ctx, b) })
 }
 
 // OpenVFS builds a turn-scoped MountSession. Nil OpenVFS means no VFS.

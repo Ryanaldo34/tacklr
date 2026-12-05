@@ -64,3 +64,44 @@ func TestAuthContextBind_bindsOnlyTheRecipesWhoseProviderHasAToken(t *testing.T)
 		t.Fatalf("bindings = %+v, want docs alone, with its name and the token", binds)
 	}
 }
+
+// TestAuthContext_aNewAliasMountsWithItsOwnToken: a binding whose alias no
+// recipe has adds one, which the turn binds with the token given for that
+// alias.
+func TestAuthContext_aNewAliasMountsWithItsOwnToken(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	auth := session.AuthContext{Bindings: []mount.Binding{
+		{Provider: "gdrive", Params: map[string]string{mount.ParamName: "notes"}, Auth: mount.Credential{Token: "notes-tok"}},
+		{Provider: "gdrive", Auth: mount.Credential{Token: "drive-tok"}},
+	}}
+
+	// Act
+	binds := auth.Bind(auth.Apply(nil))
+
+	// Assert
+	if len(binds) != 1 || binds[0].Alias() != "notes" || binds[0].Auth.Token != "notes-tok" {
+		t.Fatalf("bindings = %+v, want notes with its own token", binds)
+	}
+}
+
+// TestAuthContext_withoutSecretsKeepsTheBindingsButNoCredential: a copy
+// without secrets keeps each binding's provider, params and access, and
+// no credential; the original keeps its own.
+func TestAuthContext_withoutSecretsKeepsTheBindingsButNoCredential(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	auth := session.AuthContext{Drop: []string{"s3"}, Bindings: []mount.Binding{{Provider: "gdrive", Params: map[string]string{mount.ParamName: "docs"}, Auth: mount.Credential{Token: "tok"}, Writable: true}}}
+
+	// Act
+	bare := auth.WithoutSecrets()
+	bare.Bindings[0].Params[mount.ParamName] = "changed"
+
+	// Assert
+	if b := bare.Bindings[0]; b.Auth != (mount.Credential{}) || b.Provider != "gdrive" || !b.Writable || !slices.Equal(bare.Drop, auth.Drop) {
+		t.Fatalf("without secrets = %+v, want the binding without its credential", bare)
+	}
+	if b := auth.Bindings[0]; b.Auth.Token != "tok" || b.Params[mount.ParamName] != "docs" {
+		t.Fatalf("the original became %+v, want it as it was", b)
+	}
+}

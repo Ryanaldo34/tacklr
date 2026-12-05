@@ -74,7 +74,7 @@ func confirm(ctx context.Context, sessions *engine.Engine, id session.ID, ev ses
 }
 ```
 
-The other tool calls of the same reply do not run again. A session can wait for an answer for as long as you need: a waiting session is only its log, and runs no goroutine until the answer comes.
+The other tool calls of the same reply do not run again. When several calls of one reply ask, the session asks them one at a time, in call order. A session can wait for an answer for as long as you need: a waiting session is only its log, and runs no goroutine until the answer comes.
 
 ## Ask for permission
 
@@ -112,7 +112,7 @@ client := sandbox.NewClient("sandbox-host:7443", clientTLS)
 agent.Tools = append(agent.Tools, sandbox.RunCommand(client))
 ```
 
-See [Workspace](workspace.md) for S3, Azure Blob, Google Drive, and Microsoft 365, and `examples/runtime/cmd/supervisor` for a whole supervisor.
+See [Workspace](workspace.md) for S3, Azure Blob, Google Drive, and Microsoft 365.
 
 ## Add a knowledge store
 
@@ -154,7 +154,7 @@ Each specialist runs as its own child session. See [Sessions in production](sess
 
 In production the engine keeps its logs in Postgres, and your backend serves your users from the same process:
 
-- **Your backend** drives sessions through the `*engine.Engine` behind your own API and users. `examples/backend` is a small one: HTTP and server-sent events.
+- **Your backend** drives sessions through the `*engine.Engine` behind your own API and users.
 - **The engine** runs each session that has work in a goroutine, and logs its steps in the ledger. A runtime that restarts calls `Recover` and goes on with the sessions it owned from their logs.
 
 ```go
@@ -171,7 +171,7 @@ func runtime(ctx context.Context, pool *pgxpool.Pool, key []byte, agent tacklr.A
 	if err != nil {
 		return nil, err
 	}
-	e, err := engine.New(engine.Config{Agent: agent, Ledger: ledger, Secrets: &session.SealedSecrets{Store: ledger, Sealer: sealer}, Addr: "runtime-1"})
+	e, err := engine.New(ctx, engine.Config{Agent: agent, Ledger: ledger, Secrets: &session.SealedSecrets{Store: ledger, Sealer: sealer}, Addr: "runtime-1"})
 	if err != nil {
 		return nil, err
 	}
@@ -179,4 +179,4 @@ func runtime(ctx context.Context, pool *pgxpool.Pool, key []byte, agent tacklr.A
 }
 ```
 
-[examples/runtime](../examples/runtime) is a complete production layout with an end-to-end test. [Sessions in production](session.md) covers the configuration.
+[Sessions in production](session.md) covers the configuration.

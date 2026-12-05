@@ -29,7 +29,8 @@ type CallIn struct {
 	// Answers are the user's answers to the call's parks, in order: the
 	// n-th park of a run takes the n-th answer.
 	Answers [][]byte `json:"answers,omitempty"`
-	// JobEnd is the end of the job the call waits on.
+	// JobEnd is the end of the job the call waits on: the call is done
+	// with it.
 	JobEnd  *JobEnd `json:"jobEnd,omitempty"`
 	Running []Job   `json:"running,omitempty"`
 
@@ -72,12 +73,13 @@ type Park struct {
 
 // callWrites is the shared session state one run of a call changed, in
 // order. Commit applies each done call's writes in call order, so calls that
-// ran at once all land, and a later write of a key wins.
+// ran at once all land, and a later write of a key wins. Plan is the plan a
+// plan tool left: plan tools run alone in their round.
 type callWrites struct {
 	State       []stateWrite      `json:"state,omitempty"`
 	Permissions []permissionWrite `json:"permissions,omitempty"`
 	Rests       []restWrite       `json:"rests,omitempty"`
-	Plan        []planOp          `json:"plan,omitempty"`
+	Plan        *planWrite        `json:"plan,omitempty"`
 }
 
 // stateWrite sets a user-state key, or deletes it.
@@ -95,4 +97,10 @@ type permissionWrite struct {
 type restWrite struct {
 	Key  string     `json:"key"`
 	Rest brain.Rest `json:"rest"`
+}
+
+// planWrite is the plan a plan tool's call leaves: its todos and document.
+type planWrite struct {
+	Todos    []Todo `json:"todos"`
+	Document string `json:"document,omitempty"`
 }

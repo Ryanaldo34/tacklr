@@ -14,23 +14,27 @@ import (
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
-// probe is a session's state, its mailbox, and every step it asked for.
+// probe is a session's state, its mailbox, every step it asked for, and
+// what the runner would do for it.
 type probe struct {
-	st      *sessionState
-	mail    []Wake
-	reqs    []string
-	events  []session.Event
-	cancels []session.ID
-	starts  []string
-	spans   []string
-	commits []tacklr.CommitIn
-	last    request
+	st        *sessionState
+	mail      []Wake
+	reqs      []string
+	events    []session.Event
+	cancels   []session.ID
+	starts    []string
+	delivered []tacklr.JobEnd
+	cleans    int
+	spans     []string
+	commits   []tacklr.CommitIn
+	last      request
 }
 
-// drive posts mail to st and starts a run of it.
+// drive posts mail to st, which waits on the step it asks for.
 func drive(st *sessionState, mail ...Wake) *probe {
 	p := &probe{st: st, mail: mail}
-	return p.feed(input{Run: true})
+	p.ask(st.Next)
+	return p
 }
 
 // post puts ws in the session's mailbox.
@@ -39,9 +43,22 @@ func (p *probe) post(ws ...Wake) *probe {
 	return p
 }
 
-// feed advances the session with each input in turn. A take gets the
-// wakes the session takes from its mailbox, as the runtime gives them; a
-// blocking take with none there suspends, and the input is not fed.
+// ask records r, the step the session asks for.
+func (p *probe) ask(r request) {
+	kind := string(r.Kind)
+	if r.Block {
+		kind += "!"
+	}
+	if r.Kind == reqCommit {
+		p.commits = append(p.commits, r.Commit)
+	}
+	p.reqs, p.last = append(p.reqs, kind), r
+}
+
+// feed advances the session with each input in turn, and carries out its
+// effects. A take gets the wakes the session takes from its mailbox, as
+// the runtime gives them; a blocking take with none there suspends, and
+// the input is not fed.
 func (p *probe) feed(ins ...input) *probe {
 	for _, in := range ins {
 		if p.last.Kind == reqTake {
@@ -49,48 +66,42 @@ func (p *probe) feed(ins ...input) *probe {
 				continue
 			}
 		}
-		effects, req := p.st.advance(in)
-		for _, ef := range effects {
+		for _, out := range p.st.advance(in) {
 			switch {
-			case ef.Emit != nil:
-				p.events = append(p.events, *ef.Emit)
+			case out.Emit != nil:
+				p.events = append(p.events, *out.Emit)
+			case out.Begin == nil:
+				p.spans = append(p.spans, out.EndTurn)
+			}
+		}
+		for _, ef := range p.st.Pending {
+			switch {
 			case ef.Start != nil:
 				p.starts = append(p.starts, ef.Start.ID)
 			case ef.Cancel != "":
 				p.cancels = append(p.cancels, ef.Cancel)
-			default:
-				p.spans = append(p.spans, ef.EndTurn)
+			case ef.Deliver != nil:
+				p.delivered = append(p.delivered, *ef.Deliver)
+			case ef.Clean:
+				p.cleans++
 			}
 		}
-		kind := string(req.Kind)
-		if req.Block {
-			kind += "!"
-		}
-		if req.Kind == reqCommit {
-			p.commits = append(p.commits, req.Commit)
-		}
-		p.reqs, p.last = append(p.reqs, kind), req
+		p.st.Pending = nil
+		p.ask(p.st.Next)
 	}
 	return p
 }
 
 // take takes the wakes the session takes from its mailbox now.
 func (p *probe) take() []Wake {
-	var taken, kept []Wake
-	more := true
-	for _, w := range p.mail {
-		if !more {
-			kept = append(kept, w)
-			continue
-		}
-		var take bool
-		if take, more = p.st.takes(w); take {
-			taken = append(taken, w)
-		} else {
-			kept = append(kept, w)
+	var taken []Wake
+	for len(p.mail) > 0 {
+		w := p.mail[0]
+		p.mail, taken = p.mail[1:], append(taken, w)
+		if !p.st.more(w) {
+			break
 		}
 	}
-	p.mail = kept
 	return taken
 }
 
@@ -200,7 +211,7 @@ func TestAdvance_aPromptCommitsAsksTheModelAndEndsWithItsAnswer(t *testing.T) {
 	p := drive(fresh(), said("hi")).to(reqInfer).feed(text("hello")).settle()
 
 	// Assert
-	want := []string{"take!", "begin", "commit", "take", "infer", "commit", "take", "take!"}
+	want := []string{"take!", "commit", "take", "infer", "commit", "take", "take!"}
 	if !slices.Equal(p.reqs, want) || p.end().Type != session.EventComplete || !slices.Equal(p.spans, []string{telemetry.OutcomeOK}) {
 		t.Fatalf("steps %v, end %+v, spans %v; want %v, the end, and one ok span", p.reqs, p.end(), p.spans, want)
 	}
@@ -233,15 +244,15 @@ func TestAdvance_aParkedTurnWaitsAndGoesOnWithItsAnswer(t *testing.T) {
 	}
 }
 
-// TestAdvance_aSecondParkInARoundWaitsForTheFirstsAnswer: a turn parks on
-// one call at a time: a call that parks after the first runs again once
-// the first is answered.
-func TestAdvance_aSecondParkInARoundWaitsForTheFirstsAnswer(t *testing.T) {
+// TestAdvance_eachParkOfAReplyIsAskedInTurn: each call of a reply that
+// parks keeps its park; the turn asks them one at a time, in call order,
+// and an answer runs only the call it answers.
+func TestAdvance_eachParkOfAReplyIsAskedInTurn(t *testing.T) {
 	t.Parallel()
 	// Act
 	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("g1", "g2"), ran(parked("g1"), parked("g2"))).post(answered("g1", "y")).to(reqTools)
-	rerun := len(p.last.Calls)
-	p.feed(ran(done("g1"), parked("g2"))).post(answered("g2", "y")).to(reqTools)
+	first := p.last.Calls
+	p.feed(ran(done("g1"))).post(answered("g2", "y")).to(reqTools)
 	second := p.last.Calls
 	p.feed(ran(done("g2"))).to(reqInfer)
 
@@ -252,19 +263,18 @@ func TestAdvance_aSecondParkInARoundWaitsForTheFirstsAnswer(t *testing.T) {
 			parks = append(parks, ev.MessageID)
 		}
 	}
-	if !slices.Equal(parks, []string{"g1", "g2"}) || rerun != 2 || len(second) != 1 || second[0].In.Tool.ID != "g2" {
-		t.Fatalf("parks %v, %d calls after the first answer, then %v; want g1 then g2, both run again, then g2 alone", parks, rerun, second)
+	if !slices.Equal(parks, []string{"g1", "g2"}) || len(first) != 1 || first[0].In.Tool.ID != "g1" || len(second) != 1 || second[0].In.Tool.ID != "g2" {
+		t.Fatalf("parks %v, runs %v then %v; want g1 then g2 asked, each run alone once answered", parks, first, second)
 	}
 }
 
 // TestAdvance_aResumeWhileTheTurnRunsWaitsForItsPark: a resume that comes
-// while the turn runs stays in the mailbox, and answers the park once the
-// turn parks.
+// while the turn runs is held, and answers the park once the turn parks.
 func TestAdvance_aResumeWhileTheTurnRunsWaitsForItsPark(t *testing.T) {
 	t.Parallel()
 	// Act
 	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), ran(done("c1"))).post(answered("c2", "early")).to(reqInfer)
-	held := len(p.mail)
+	held := len(p.st.Held)
 	p.feed(reply("c2"), ran(parked("c2"))).to(reqTools)
 
 	// Assert
@@ -373,8 +383,9 @@ func TestAdvance_aJobsEndIsItsCallsResultOrAMessage(t *testing.T) {
 }
 
 // TestAdvance_aCloseEndsTheSessionOnceItsTurnDidAndCleansUpOnce: a close
-// while the turn runs waits for it; a close while parked stops the parked
-// turn's jobs. Either way the session ends, then cleans up, once.
+// while the turn runs waits for it to end; a close while parked stops
+// the parked turn's jobs. Either way the session ends and cleans up once,
+// and takes later wakes for nothing.
 func TestAdvance_aCloseEndsTheSessionOnceItsTurnDidAndCleansUpOnce(t *testing.T) {
 	t.Parallel()
 	// Act
@@ -383,12 +394,11 @@ func TestAdvance_aCloseEndsTheSessionOnceItsTurnDidAndCleansUpOnce(t *testing.T)
 	parkedTurn.post(wake(WakeClose), said("late")).settle()
 
 	// Assert
-	want := []string{"take!", "end", "clean", "take!"}
-	if got := running.reqs[len(running.reqs)-4:]; running.end().Type != session.EventComplete || !slices.Equal(got, want) {
-		t.Fatalf("closed while running: end %+v, then %v; want the turn ended, then %v", running.end(), got, want)
+	if running.end().Type != session.EventComplete || running.cleans != 1 || !running.st.Ended {
+		t.Fatalf("closed while running: end %+v, %d cleanups; want the turn ended, then one cleanup", running.end(), running.cleans)
 	}
-	if got := parkedTurn.reqs[len(parkedTurn.reqs)-5:]; !slices.Equal(got, []string{"end", "clean", "take!", "take!", "take!"}) || !slices.Equal(parkedTurn.cancels, []session.ID{"j1"}) {
-		t.Fatalf("closed while parked: %v, stopped %v; want it ended, cleaned once, its job stopped, and the late wakes taken for nothing", got, parkedTurn.cancels)
+	if parkedTurn.cleans != 1 || !slices.Equal(parkedTurn.cancels, []session.ID{"j1"}) || parkedTurn.st.status().State != Complete {
+		t.Fatalf("closed while parked: %d cleanups, stopped %v; want one cleanup, its job stopped, and the session complete", parkedTurn.cleans, parkedTurn.cancels)
 	}
 }
 
@@ -412,18 +422,21 @@ func TestAdvance_aTaskSessionEndsWithItsTurnAndTellsItsParent(t *testing.T) {
 		"a failure":          {drive(task(false), said("go")).to(reqInfer).feed(input{Err: errors.New("broke")}), "broke", true},
 		"a worker":           {worker().feed(input{Out: "built"}), "built", false},
 		"a worker failing":   {worker().feed(input{Err: errors.New("broke")}), "broke", true},
-		"a worker cancelled": {worker().post(wake(WakeCancel)).feed(input{Err: context.Canceled}), "context canceled", true},
+		"a worker cancelled": {worker().post(wake(WakeCancel)).feed(input{Err: context.Canceled}).settle(), "context canceled", true},
 	} {
-		tc.p.to(reqDeliver)
-		if got := tc.p.last.Delivery; got.ID != "s" || got.Name != "ci" || got.Output != tc.output || got.Failed != tc.failed {
+		tc.p.settle()
+		if len(tc.p.delivered) != 1 {
+			t.Fatalf("%s: delivered %+v; want one end", name, tc.p.delivered)
+		}
+		if got := tc.p.delivered[0]; got.ID != "s" || got.Name != "ci" || got.Output != tc.output || got.Failed != tc.failed {
 			t.Errorf("%s: delivered %+v; want %q, failed %v", name, got, tc.output, tc.failed)
 		}
 	}
 	w := worker()
 	asked := w.last
 	w.feed(input{Out: "built"}).settle().post(wake(WakeClose)).settle()
-	if asked.Task != "main" || !slices.Equal(w.reqs[len(w.reqs)-5:], []string{"end", "deliver", "take!", "clean", "take!"}) {
-		t.Fatalf("the worker asked for %+v, then %v; want its job on the prompt, its end delivered, then a cleanup on the close", asked, w.reqs)
+	if asked.Task != "main" || len(w.delivered) != 1 || w.cleans != 1 {
+		t.Fatalf("the worker asked for %+v, delivered %d ends, cleaned up %d times; want its job on the prompt, its end delivered, then a cleanup on the close", asked, len(w.delivered), w.cleans)
 	}
 }
 
@@ -466,7 +479,7 @@ func TestAdvance_theHostsStateAndMCPServersGoWithTheirTurn(t *testing.T) {
 	first := q.st.MCP[0].Name
 	q.post(withMCP("steer", "second"), answered("c1", "y")).to(reqTools)
 	resumed := q.st.MCP[0].Name
-	q.feed(ran(done("c1"))).to(reqInfer).feed(text("ok")).settle().post(said("next")).to(reqBegin)
+	q.feed(ran(done("c1"))).to(reqInfer).feed(text("ok")).settle().post(said("next")).to(reqCommit)
 
 	// Assert
 	if promptState["k"] != "prompt" || resumeState["k"] != "resume" {
@@ -477,10 +490,10 @@ func TestAdvance_theHostsStateAndMCPServersGoWithTheirTurn(t *testing.T) {
 	}
 }
 
-// TestAdvance_aRunGoesOnWithTheTurnASuspendStopped: a session suspended
-// while its turn waits on a job goes on, from its state as JSON, with that
-// turn in a span of its own.
-func TestAdvance_aRunGoesOnWithTheTurnASuspendStopped(t *testing.T) {
+// TestAdvance_aSessionGoesOnFromItsStateAsJSON: a session suspended while
+// its turn waits on a job goes on from its state as its log holds it:
+// the job's end runs the call that waits on it.
+func TestAdvance_aSessionGoesOnFromItsStateAsJSON(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), ran(awaiting("c1", "j1")))
@@ -494,13 +507,11 @@ func TestAdvance_aRunGoesOnWithTheTurnASuspendStopped(t *testing.T) {
 	}
 
 	// Act
-	q := drive(&st, jobDone("j1", "built", false))
-	begun, kind := q.last, q.st.Starting.Kind
-	q.to(reqTools)
+	q := drive(&st, jobDone("j1", "built", false)).to(reqTools)
 
 	// Assert
-	if begun.Kind != reqBegin || kind != "continue" || q.last.Calls[0].In.JobEnd.Output != "built" {
-		t.Fatalf("the run began %+v, then %+v; want a continue span, then the call run with its job's end", begun, q.last)
+	if q.last.Calls[0].In.JobEnd.Output != "built" {
+		t.Fatalf("the session went on with %+v; want the call run with its job's end", q.last)
 	}
 }
 

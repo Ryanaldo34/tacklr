@@ -3,7 +3,7 @@ package vfs
 import "maps"
 
 // MountSpec is the durable, secret-free description of a mount.
-// Safe to JSON into session checkpoints. Never store credentials here.
+// Safe to JSON into the session's log. Never store credentials here.
 type MountSpec struct {
 	Point    string            `json:"point"`
 	Profile  string            `json:"profile"`

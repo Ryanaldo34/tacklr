@@ -47,15 +47,17 @@ func provider(t *testing.T, events ...string) (*httptest.Server, *request) {
 	return srv, got
 }
 
-// invoke runs one request against srv and returns every chunk of the stream.
-func invoke(ctx context.Context, t *testing.T, m *openai.Model, req tacklr.ModelRequest) []tacklr.LLMResponseChunk {
-	t.Helper()
-	ch := m.Invoke(ctx, req)
-	var out []tacklr.LLMResponseChunk
-	for c := range ch {
-		out = append(out, c)
-	}
-	return out
+// invoke runs one request and returns the deltas it streamed, its reply
+// and its error.
+func invoke(ctx context.Context, m *openai.Model, req tacklr.ModelRequest) ([]tacklr.Delta, tacklr.Reply, error) {
+	var deltas []tacklr.Delta
+	reply, err := m.Invoke(ctx, req, func(d tacklr.Delta) { deltas = append(deltas, d) })
+	return deltas, reply, err
+}
+
+// send runs one request for what it sends.
+func send(ctx context.Context, m *openai.Model, req tacklr.ModelRequest) {
+	_, _ = m.Invoke(ctx, req, func(tacklr.Delta) {})
 }
 
 func hello() tacklr.ModelRequest {
@@ -109,7 +111,7 @@ func TestInvoke_requiresAKey(t *testing.T) {
 	t.Parallel()
 	m := openai.New(http.DefaultClient).WithModel("gpt-4o")
 
-	invoked := (<-m.Invoke(t.Context(), hello())).Error
+	_, _, invoked := invoke(t.Context(), m, hello())
 	_, counted := m.CountTokens(t.Context(), hello())
 
 	if !errors.Is(invoked, tacklr.ErrApiKeyNotSet) || !errors.Is(counted, tacklr.ErrApiKeyNotSet) {
@@ -197,7 +199,7 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 			srv, sent := provider(t, `{"type":"response.completed","response":{"status":"completed","usage":`+tc.usage+`}}`, "[DONE]")
 			m := tc.model(srv.Client()).WithApiKey("k").WithURL(srv.URL)
 
-			chunks := invoke(tc.ctx, t, m, tc.req)
+			_, reply, err := invoke(tc.ctx, m, tc.req)
 
 			input, _ := json.Marshal(sent.body["input"])
 			got := want{
@@ -206,10 +208,10 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 				breakpoints: strings.Count(string(input), `"prompt_cache_breakpoint"`),
 				toolChoice:  sent.body["tool_choice"],
 				reasoning:   sent.body["reasoning"],
-				cached:      [2]int{chunks[0].Usage.Cached, chunks[0].Usage.CacheWrite},
+				cached:      [2]int{reply.Usage.Cached, reply.Usage.CacheWrite},
 			}
-			if sent.body["prompt_cache_key"] != "sess-1" || fmt.Sprint(got) != fmt.Sprint(tc.want) || len(chunks) != 1 || chunks[0].Type != session.EventComplete {
-				t.Errorf("key %v, request and usage = %+v, want %+v; chunks %+v", sent.body["prompt_cache_key"], got, tc.want, chunks)
+			if err != nil || sent.body["prompt_cache_key"] != "sess-1" || fmt.Sprint(got) != fmt.Sprint(tc.want) || len(reply.Messages) != 0 {
+				t.Errorf("key %v, request and usage = %+v, want %+v; reply %+v %v", sent.body["prompt_cache_key"], got, tc.want, reply, err)
 			}
 		})
 	}
@@ -226,7 +228,7 @@ func TestInvoke_pinsProviderOnly(t *testing.T) {
 		WithApiKey("k").
 		WithURL(srv.URL)
 
-	invoke(t.Context(), t, m, tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}}})
+	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}}})
 
 	prov, _ := sent.body["provider"].(map[string]any)
 	only, _ := prov["only"].([]any)
@@ -256,7 +258,7 @@ func TestInvoke_sendsEachCallFollowedByItsOutput(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	invoke(t.Context(), t, m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
 		nil,
 		{Role: message.RoleAssistant, Content: "checking", ToolCalls: []message.ToolCall{
 			{ID: "call_1", Name: "greet", Namespace: "ado"},
@@ -290,7 +292,7 @@ func TestInvoke_marksTheLastToolOutputAsACacheBreakpoint(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	invoke(t.Context(), t, m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
 		{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: "call_1", Name: "a"}, {ID: "call_2", Name: "b"}}},
 		{Role: message.RoleTool, ToolCallID: "call_1", Content: "first"},
 		{Role: message.RoleTool, ToolCallID: "call_2", Content: "last"},
@@ -307,7 +309,7 @@ func TestInvoke_sendsUserMediaAfterTheText(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	invoke(t.Context(), t, m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "read this", ContentParts: []message.ContentPart{
 			{Type: message.ContentTypeInputImage},
 			{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "https://example.com/cat.png", Detail: "low"}},
@@ -328,7 +330,7 @@ func TestInvoke_sendsAUserMessageWithNoUsablePartsAsItsText(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	invoke(t.Context(), t, m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
 		{Role: message.RoleUser, ContentParts: []message.ContentPart{{Type: message.ContentTypeInputImage}, {Type: message.ContentTypeInputFile}}},
 	}})
 
@@ -342,7 +344,7 @@ func TestInvoke_sendsAReasoningIDOnlyWithItsCiphertext(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	invoke(t.Context(), t, m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
 		{Role: message.RoleReasoning, MessageID: "rs_store", EncryptedContent: "gAAAAABcipher", Content: "plan"},
 		{Role: message.RoleReasoning, MessageID: "rs_orphan", Content: "after"},
 	}})
@@ -360,7 +362,7 @@ func TestInvoke_sendsToolsAsStrictFunctions(t *testing.T) {
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 	greet := tacklr.NewTool(tacklr.ToolConfig{Name: "greet", Namespace: "ado", Handler: func(context.Context) (string, error) { return "", nil }})
 
-	invoke(t.Context(), t, m, tacklr.ModelRequest{Messages: hello().Messages, Tools: []*tacklr.Tool{greet}})
+	send(t.Context(), m, tacklr.ModelRequest{Messages: hello().Messages, Tools: []*tacklr.Tool{greet}})
 
 	tools, _ := sent.body["tools"].([]any)
 	tool, _ := tools[0].(map[string]any)
@@ -369,12 +371,13 @@ func TestInvoke_sendsToolsAsStrictFunctions(t *testing.T) {
 	}
 }
 
-// TestInvoke_streamsEachOutputItemAsAChunk: text deltas are messages on any
-// item, reasoning deltas, summaries and reasoning text are reasoning, a call
-// keeps its call id or takes its item id and its namespace from its name, a
-// done message is complete, an item
-// whose shape does not parse is left out, and the end reports the usage.
-func TestInvoke_streamsEachOutputItemAsAChunk(t *testing.T) {
+// TestInvoke_streamsDeltasAndRepliesWithEachOutputItem: text deltas are
+// message text on any item, reasoning deltas are reasoning; the reply has
+// each done item: summaries and reasoning text are reasoning, a completed
+// call takes its namespace from its name, a done message is the
+// assistant's; an item whose shape does not parse and an incomplete call
+// are left out, and the reply has the usage.
+func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 	t.Parallel()
 	srv, _ := provider(t,
 		`{"type":"response.output_item.added","item":{"id":"rs_1","type":"reasoning"}}`,
@@ -388,7 +391,7 @@ func TestInvoke_streamsEachOutputItemAsAChunk(t *testing.T) {
 		`{"type":"response.output_item.done","item":{"id":"rs_5","type":"reasoning","summary":"not a list"}}`,
 		`{"type":"response.output_item.done","item":{"type":5}}`,
 		`{"type":"response.output_item.done","item":{"type":"function_call","arguments":5}}`,
-		`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_y","call_id":"call_y","arguments":"{}","name":"ado__echo"}}`,
+		`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_y","call_id":"call_y","arguments":"{}","name":"ado__echo","status":"completed"}}`,
 		`{"type":"response.output_item.done","item":{"id":"msg_0","type":"message"}}`,
 		`{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete","arguments":"{","call_id":"call_x","name":"echo"}}`,
 		`{"type":"response.output_item.done","item":{"id":"msg_m","type":"message","content":[{"type":"refusal","refusal":"x"},{"type":"output_text","text":"hi"}]}}`,
@@ -397,44 +400,40 @@ func TestInvoke_streamsEachOutputItemAsAChunk(t *testing.T) {
 	)
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(srv.URL)
 
-	chunks := invoke(t.Context(), t, m, hello())
+	deltas, reply, err := invoke(t.Context(), m, hello())
 
 	var got []string
-	for _, c := range chunks {
-		line := fmt.Sprintf("%s %s %q complete=%v", c.Type, c.MessageId, c.Content, c.IsComplete)
-		for _, tc := range c.ToolCalls {
-			name := tc.Name
-			if tc.Namespace != "" {
-				name = tc.Namespace + " " + tc.Name
-			}
-			line += fmt.Sprintf(" call %s %s", tc.ID, name)
-		}
-		if c.Type == session.EventComplete {
-			line += fmt.Sprint(" tokens ", c.Usage.Input, c.Usage.Output, c.Usage.Reasoning)
+	for _, d := range deltas {
+		got = append(got, fmt.Sprintf("delta %s %s %q", d.Type, d.MessageID, d.Content))
+	}
+	for _, msg := range reply.Messages {
+		line := fmt.Sprintf("%s %s %q", msg.Role, msg.MessageID, msg.Content)
+		for _, tc := range msg.ToolCalls {
+			line += fmt.Sprintf(" call %s %s %s", tc.ID, tc.Namespace, tc.Name)
 		}
 		got = append(got, line)
 	}
+	got = append(got, fmt.Sprint("tokens ", reply.Usage.Input, reply.Usage.Output, reply.Usage.Reasoning))
 	want := []string{
-		`message rs_1 "<think>internal</think>" complete=false`,
-		`message msg_1 "Hello" complete=false`,
-		`reasoning rs_2 "think" complete=false`,
-		`reasoning rs_2 "sum" complete=false`,
-		`reasoning rs_3 "final summary" complete=true`,
-		`reasoning rs_4 "plain" complete=true`,
-		`function_call  "" complete=false call call_y ado echo`,
-		`message msg_0 "" complete=true`,
-		`function_call  "" complete=false call call_x echo`,
-		`message msg_m "hi" complete=true`,
-		`complete  "" complete=true tokens 10 5 2`,
+		`delta message rs_1 "<think>internal</think>"`,
+		`delta message msg_1 "Hello"`,
+		`delta reasoning rs_2 "think"`,
+		`delta reasoning rs_2 "sum"`,
+		`reasoning rs_3 "final summary"`,
+		`reasoning rs_4 "plain"`,
+		`assistant  "" call call_y ado echo`,
+		`assistant msg_0 ""`,
+		`assistant msg_m "hi"`,
+		`tokens 10 5 2`,
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("chunks =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("stream (%v) =\n%s\nwant\n%s", err, strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
 // TestInvoke_aFailureEndsInATypedError: an error answer and each way a
-// stream can stop without a usable answer end in one error chunk that
-// names the stop reason: a limit, a refusal or the context window is its
+// stream can stop without a usable answer fail with an error that names
+// the stop reason: a limit, a refusal or the context window is its
 // sentinel, a rate limit is a network error the runtime retries.
 func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 	t.Parallel()
@@ -472,12 +471,10 @@ func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 			}
 			m := openai.New(srv.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(srv.URL)
 
-			chunks := invoke(t.Context(), t, m, hello())
+			_, _, err := invoke(t.Context(), m, hello())
 
-			last := chunks[len(chunks)-1]
-			wantChunks := 1 + strings.Count(strings.Join(tc.events, ""), `"delta":"partial"`)
-			if len(chunks) != wantChunks || last.Type != session.EventError || !last.IsComplete || (tc.is != nil && !errors.Is(last.Error, tc.is)) || !strings.Contains(last.Content, tc.says) {
-				t.Errorf("chunks = %+v, want %d ending in an error that is %v and says %q", chunks, wantChunks, tc.is, tc.says)
+			if err == nil || (tc.is != nil && !errors.Is(err, tc.is)) || !strings.Contains(err.Error(), tc.says) {
+				t.Errorf("err = %v, want an error that is %v and says %q", err, tc.is, tc.says)
 			}
 		})
 	}

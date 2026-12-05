@@ -21,7 +21,7 @@ sup, err := supervisor.New(supervisor.Config{
 })
 ```
 
-Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. Each `run_command` sends the session ID and the turn's bindings, and the supervisor opens the tree with them. The runtime example builds its supervisor this way (`examples/runtime/cmd/supervisor`).
+Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. The session's first `run_command` starts its worker with the session ID and the turn's bindings, and the supervisor opens the tree with them. Each later call sends its own bindings, and the supervisor opens the tree again when they changed.
 
 A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its files out of the knowledge store. A member with a binding in the turn takes writes only when its binding is `Writable`. The root, `/workspace` and each member's own directory hold the members: a change to them is `ErrPermission`.
 
@@ -64,16 +64,16 @@ In your supervisor's `Workspace`, build the member from the turn's binding:
 func open(ctx context.Context, id string, req vfs.Request) (*vfs.MountSession, error) {
 	members := []vfs.Member{vfs.At("work", vfs.SessionLocal("/srv/tacklr/work"))}
 	if b, ok := vfs.BindingByName(req.Bindings, "drive"); ok && b.Auth.Token != "" {
-		h := req.Holder(b) // refreshes through the session runtime
+		h := vfs.NewTokenHolder(b.Auth, nil)
 		members = append(members, vfs.At("drive", vfs.Drive(h, "", nil)))
 	}
 	return vfs.Tree(members...)(ctx, id, req)
 }
 ```
 
-The token goes to `session.SealedSecrets`, sealed. It is never in the session's log or its State. It reaches the supervisor only for the length of a `run_command`, and never the VM. See [Sessions in production](session.md#credentials).
+The token goes to `session.SealedSecrets`, sealed. It is never in the session's log or its State. The supervisor holds it while the session's worker runs, and it never reaches the VM. See [Sessions in production](session.md#credentials).
 
-When a token is near expiry, or Drive or Microsoft 365 refuses it, the supervisor asks the session runtime for a new one on the `run_command` stream. Set `sandbox.Client.Refresh` to answer: it gets the session ID and the binding (without its token) and returns a new `mount.Credential`, for example from your identity provider. Without `Refresh`, a source with an expired token fails, and a workspace that cannot open refuses the worker.
+A token lasts until it expires: when it does, or Drive or Microsoft 365 refuses it, the call fails, and the client sends a new token with the next prompt. The next `run_command` carries it, and the supervisor opens the tree with it. A supervisor that can get a new token itself, for example from your identity provider, passes a refresh function as the second argument of `vfs.NewTokenHolder`; the holder calls it when the token is near expiry or refused.
 
 | Provider | Read-only scopes | Writable scopes | Parameters |
 |---|---|---|---|
@@ -84,12 +84,12 @@ An `organization` account needs a `siteId` or a `driveId`, and a SharePoint libr
 
 ## How the agent works on files
 
-The agent has one tool for files, `run_command`. Each call boots a Firecracker microVM on the sandbox host and runs the script with bash in `/workspace`, as an unprivileged user, with native tools (coreutils, git, Python, jq) and no network. The guest mounts `/workspace` over 9P2000.L on a vsock connection, and the supervisor serves it from the tree (`vfs.Files`), so a script reads and writes the sources directly.
+The agent has one tool for files, `run_command`. A session's first call boots its Firecracker microVM on the sandbox host, which stays up for the session's later calls until the session's harness closes; a VM that has ended is booted again by the next call. Each call runs its script with bash in `/workspace`, as an unprivileged user, with native tools (coreutils, git, Python, jq) and no network. The guest mounts `/workspace` over 9P2000.L on a vsock connection, and the supervisor serves it from the tree (`vfs.Files`), so a script reads and writes the sources directly.
 
 - Text, Markdown, JSON, YAML and code read and write as bytes.
 - Google Docs, Sheets, Word (`.docx`) and Excel (`.xlsx`) read as their text and cannot be written. Word and Excel need `WithCodecs(adapters.Codecs()...)` on the tree.
 - Other types, such as images, read and write as bytes.
-- A write goes to the source when the script closes the file. Nothing is cached between calls.
+- A write goes to the source when the script closes the file. Nothing is cached between calls, and only the workspace is sure to last from one call to the next.
 
 `run_command` asks the user for permission unless it is in `AgentOptions.AllowTools`. Without a sandbox client, the agent has no file access. To add the tool yourself, add `sandbox.RunCommand(client)` to `AgentOptions.Tools`.
 

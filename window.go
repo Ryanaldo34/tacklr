@@ -65,7 +65,7 @@ func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, c
 			return st, err
 		}
 		if !collapsed && n > threshold && len(msgs) > protectedPrefixLen(msgs) {
-			if msgs, err = a.collapse(ctx, msgs, len(msgs)); err != nil {
+			if msgs, err = a.collapse(ctx, &st, msgs, len(msgs)); err != nil {
 				return st, err
 			}
 			collapsed, count, round = true, requestCount{}, withoutReasoning(round)
@@ -104,7 +104,7 @@ func (a *Harness) refit(ctx context.Context, st State) (State, error) {
 	if end <= keep {
 		return st, fmt.Errorf("%w: the window has nothing to collapse", session.ErrContextLength)
 	}
-	msgs, err := a.collapse(ctx, st.Window, end)
+	msgs, err := a.collapse(ctx, &st, st.Window, end)
 	if err != nil {
 		return st, err
 	}
@@ -120,20 +120,17 @@ func installPlan(st State) (State, error) {
 	return st.withWindow([]*message.Message{st.Window[0], planDocument(st.Document)}, requestCount{}), nil
 }
 
-// collapse archives msgs[keep:end] and replaces it with one summary of
-// msgs[:end], where keep is the protected prefix.
-func (a *Harness) collapse(ctx context.Context, msgs []*message.Message, end int) ([]*message.Message, error) {
+// collapse archives msgs[keep:end] in st and replaces it with one summary
+// of msgs[:end], where keep is the protected prefix.
+func (a *Harness) collapse(ctx context.Context, st *State, msgs []*message.Message, end int) ([]*message.Message, error) {
 	slog.InfoContext(ctx, "context window over pressure, collapsing it into a summary",
 		"area", telemetry.AreaModelTasks, "max_size", a.opts.MaxWindowSize, "messages", end)
 	keep := protectedPrefixLen(msgs)
-	kept, err := a.archive(ctx, msgs[keep:end])
-	if err != nil {
-		return nil, err
-	}
 	text, err := a.summarize(ctx, msgs[:end])
 	if err != nil {
 		return nil, err
 	}
+	kept := a.archive(st, msgs[keep:end])
 	content := contextSummaryPrefix + text
 	if kept {
 		content += "\n\n" + searchableHistoryNote

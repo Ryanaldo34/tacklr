@@ -52,6 +52,9 @@ type Tool struct {
 	access      ToolAccess
 	// timeout is an optional per-invocation deadline. Zero means none.
 	timeout time.Duration
+	// alone is true for a tool whose calls run alone in their reply's
+	// round (ToolConfig.AllowParallel false).
+	alone bool
 	// onCall is the pre-invoke middleware stack. Each constructor may park.
 	onCall []OnCallFunc
 
@@ -76,7 +79,15 @@ type ToolConfig struct {
 	Namespace   string
 	Category    message.ToolCategory
 	Access      ToolAccess
-	Timeout     time.Duration
+	// Timeout is an optional per-call deadline: a handler still running
+	// at it is abandoned, and the call fails with ErrToolTimeout. Zero
+	// means none.
+	Timeout time.Duration
+	// AllowParallel is whether the tool's calls may run with other calls
+	// of the same reply. Nil means true. A call to a tool that does not
+	// allow it, in a reply with more than one call, fails without running,
+	// for the model to make it alone.
+	AllowParallel *bool
 	// OnCall is the pre-invoke middleware stack. Each constructor may park.
 	// Return nil from a constructor to skip that layer.
 	OnCall []OnCallFunc
@@ -170,6 +181,7 @@ func NewTool(cfg ToolConfig) *Tool {
 		category:    cfg.Category,
 		access:      cfg.Access,
 		timeout:     cfg.Timeout,
+		alone:       cfg.AllowParallel != nil && !*cfg.AllowParallel,
 		onCall:      cfg.OnCall,
 		strict:      true,
 	}

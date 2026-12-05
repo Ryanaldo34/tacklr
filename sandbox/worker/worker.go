@@ -7,8 +7,7 @@
 // which the supervisor serves from the session's tree: the guest never
 // holds a credential. Then it connects to the host's control port and
 // calls Serve, which sends ready and runs each script the supervisor sends
-// with bash. On stop, or when the host closes the connection, it powers
-// the VM off.
+// with bash. When the host closes the connection, it powers the VM off.
 package worker
 
 import (
@@ -92,11 +91,10 @@ func (s stream) Write(p []byte) (int, error) {
 // that goes on. Its client sends one run at a time.
 const queuedRuns = 16
 
-// Serve sends ready, then answers the supervisor's requests on conn until
-// it sends stop or closes the connection, and returns once the runs it got
-// before have ended. Runs go one at a time, with runner, and Serve answers
-// pings while one goes on. It returns an error if the connection fails or
-// carries a frame it cannot read.
+// Serve sends ready, then runs the supervisor's scripts on conn until it
+// closes the connection, and returns once the runs it got before have
+// ended. Runs go one at a time, with runner. It returns an error if the
+// connection fails or carries a frame it cannot read.
 func Serve(conn io.ReadWriter, runner Runner) error {
 	var mu sync.Mutex
 	send := func(write func(io.Writer) error) error {
@@ -121,7 +119,7 @@ func Serve(conn io.ReadWriter, runner Runner) error {
 		}
 		ran <- failed
 	}()
-	err := read(conn, reply, runs)
+	err := read(conn, runs)
 	close(runs)
 	return errors.Join(err, <-ran)
 }
@@ -139,23 +137,20 @@ func run(m wire.Message, runner Runner, send func(func(io.Writer) error) error, 
 	return reply(done)
 }
 
-// read reads the supervisor's frames until stop or the end of the
-// connection: it answers pings, and queues runs on runs. The supervisor
-// sends only those, so the worker ignores any other frame. It returns the
-// error of the connection, or of a frame it cannot read.
-func read(conn io.Reader, reply func(wire.Message) error, runs chan<- wire.Message) error {
+// read queues the supervisor's runs on runs until the end of the
+// connection. The supervisor sends only runs, so the worker ignores any
+// other frame. It returns the error of the connection, or of a frame it
+// cannot read.
+func read(conn io.Reader, runs chan<- wire.Message) error {
 	for {
 		f, err := wire.Read(conn)
-		m := f.Message
 		switch {
-		case errors.Is(err, io.EOF), m.Type == wire.TypeStop:
+		case errors.Is(err, io.EOF):
 			return nil
 		case err != nil:
 			return err
-		case m.Type == wire.TypePing:
-			_ = reply(wire.Message{Type: wire.TypePong, ID: m.ID})
-		case m.Type == wire.TypeRun:
-			runs <- m
+		case f.Message.Type == wire.TypeRun:
+			runs <- f.Message
 		}
 	}
 }

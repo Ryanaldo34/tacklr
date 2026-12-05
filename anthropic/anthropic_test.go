@@ -89,13 +89,11 @@ func quote(s string) string {
 	return string(b)
 }
 
-func collect(t *testing.T, ch chan tacklr.LLMResponseChunk) []tacklr.LLMResponseChunk {
-	t.Helper()
-	var out []tacklr.LLMResponseChunk
-	for c := range ch {
-		out = append(out, c)
-	}
-	return out
+// invoke is m's reply to req, the deltas it streamed and its error.
+func invoke(ctx context.Context, m *anthropic.Model, req tacklr.ModelRequest) ([]tacklr.Delta, tacklr.Reply, error) {
+	var deltas []tacklr.Delta
+	reply, err := m.Invoke(ctx, req, func(d tacklr.Delta) { deltas = append(deltas, d) })
+	return deltas, reply, err
 }
 
 func hello() tacklr.ModelRequest {
@@ -139,7 +137,7 @@ func TestInvoke_requiresAKey(t *testing.T) {
 	t.Parallel()
 	m := anthropic.New(http.DefaultClient).WithModel("claude-opus-5-5")
 
-	invoked := (<-m.Invoke(t.Context(), hello())).Error
+	_, _, invoked := invoke(t.Context(), m, hello())
 	_, counted := m.CountTokens(t.Context(), hello())
 
 	if !errors.Is(invoked, tacklr.ErrApiKeyNotSet) || !errors.Is(counted, tacklr.ErrApiKeyNotSet) {
@@ -150,7 +148,7 @@ func TestInvoke_requiresAKey(t *testing.T) {
 // sent is the body of the one request m sent for req.
 func sent(ctx context.Context, t *testing.T, m *anthropic.Model, a *api, req tacklr.ModelRequest) map[string]any {
 	t.Helper()
-	collect(t, m.Invoke(ctx, req))
+	_, _ = m.Invoke(ctx, req, func(tacklr.Delta) {})
 	return a.requests[len(a.requests)-1]
 }
 
@@ -343,13 +341,13 @@ func TestInvoke_authenticatesWithTheKeyAndTheAPIVersion(t *testing.T) {
 	}
 }
 
-// TestInvoke_streamsAReplyAsChunks: text and thinking stream as deltas and
-// complete with their whole text; a thinking block completes with its
-// JSON for replay, a redacted one too; a tool call completes with its
-// streamed input, its namespace split from its name, or an empty object.
-// Empty text and server blocks send nothing, and the reply completes with
-// its usage, cached input counted as input.
-func TestInvoke_streamsAReplyAsChunks(t *testing.T) {
+// TestInvoke_streamsDeltasAndRepliesWithEachBlock: text and thinking
+// stream as deltas and are messages of the reply with their whole text; a
+// thinking block keeps its JSON for replay, a redacted one too; a tool
+// call has its streamed input, its namespace split from its name, or an
+// empty object. Empty text and server blocks are not in the reply, and
+// its usage counts cached input as input.
+func TestInvoke_streamsDeltasAndRepliesWithEachBlock(t *testing.T) {
 	t.Parallel()
 	m, _ := newAPI(t, sse(start,
 		`{"type":"ping"}`,
@@ -377,21 +375,22 @@ func TestInvoke_streamsAReplyAsChunks(t *testing.T) {
 		`{"type":"content_block_stop","index":7}`,
 		usage("tool_use"), stop))
 
-	got := collect(t, m.Invoke(t.Context(), hello()))
+	deltas, reply, err := invoke(t.Context(), m, hello())
 
-	want := []tacklr.LLMResponseChunk{
-		{Type: session.EventReasoning, MessageId: "msg_1:0", Content: "let me "},
-		{Type: session.EventReasoning, MessageId: "msg_1:0", Content: "see"},
-		{Type: session.EventReasoning, MessageId: "msg_1:0", Content: "let me see", IsComplete: true, EncryptedContent: `{"type":"thinking","thinking":"let me see","signature":"sig"}`},
-		{Type: session.EventMessage, MessageId: "msg_1:1", Content: "on it"},
-		{Type: session.EventMessage, MessageId: "msg_1:1", Content: "on it", IsComplete: true},
-		{Type: session.EventReasoning, MessageId: "msg_1:2", IsComplete: true, EncryptedContent: `{"type":"redacted_thinking","data":"cipher"}`},
-		{Type: session.EventFunctionCall, MessageId: "msg_1:3", IsComplete: true, ToolCalls: []message.ToolCall{{ID: "toolu_1", Type: "tool_use", Name: "greet", Namespace: "ado", Arguments: `{"name":"x"}`, Status: "completed"}}},
-		{Type: session.EventFunctionCall, MessageId: "msg_1:4", IsComplete: true, ToolCalls: []message.ToolCall{{ID: "toolu_2", Type: "tool_use", Name: "get", Arguments: `{}`, Status: "completed"}}},
-		{Type: session.EventComplete, IsComplete: true, Usage: telemetry.TokenUsage{Input: 115, Output: 3, Cached: 100, CacheWrite: 5}},
+	wantDeltas := []tacklr.Delta{
+		{Type: session.EventReasoning, MessageID: "msg_1:0", Content: "let me "},
+		{Type: session.EventReasoning, MessageID: "msg_1:0", Content: "see"},
+		{Type: session.EventMessage, MessageID: "msg_1:1", Content: "on it"},
 	}
-	if g, w := fmt.Sprintf("%+v", got), fmt.Sprintf("%+v", want); g != w {
-		t.Errorf("chunks =\n%s\nwant\n%s", g, w)
+	want := tacklr.Reply{Messages: []*message.Message{
+		{Role: message.RoleReasoning, MessageID: "msg_1:0", Content: "let me see", EncryptedContent: `{"type":"thinking","thinking":"let me see","signature":"sig"}`},
+		{Role: message.RoleAssistant, MessageID: "msg_1:1", Content: "on it"},
+		{Role: message.RoleReasoning, MessageID: "msg_1:2", EncryptedContent: `{"type":"redacted_thinking","data":"cipher"}`},
+		{Role: message.RoleAssistant, MessageID: "msg_1:3", ToolCalls: []message.ToolCall{{ID: "toolu_1", Type: "tool_use", Name: "greet", Namespace: "ado", Arguments: `{"name":"x"}`, Status: "completed"}}},
+		{Role: message.RoleAssistant, MessageID: "msg_1:4", ToolCalls: []message.ToolCall{{ID: "toolu_2", Type: "tool_use", Name: "get", Arguments: `{}`, Status: "completed"}}},
+	}, Usage: telemetry.TokenUsage{Input: 115, Output: 3, Cached: 100, CacheWrite: 5}}
+	if err != nil || !slices.Equal(deltas, wantDeltas) || !reflect.DeepEqual(reply, want) {
+		t.Errorf("deltas %+v, reply %s, %v; want %+v and %s", deltas, fmt.Sprint(reply.Messages, reply.Usage), err, wantDeltas, fmt.Sprint(want.Messages, want.Usage))
 	}
 }
 
@@ -430,9 +429,9 @@ func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := round.Calls[0].In
-	in.State = st
-	if round.Calls[0].Out, err = h.RunCall(t.Context(), in, out); err != nil {
+	c := round.Calls[0]
+	c.In.State = st
+	if round.Calls[0].Out, err = h.RunCall(t.Context(), c, out); err != nil {
 		t.Fatal(err)
 	}
 	if st, err = h.Commit(t.Context(), st, tacklr.CommitIn{Round: round}, out); err != nil {
@@ -500,11 +499,10 @@ func TestInvoke_failuresAreTyped(t *testing.T) {
 			srv := testhttp.New(t, tc.handler)
 			m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
 
-			chunks := collect(t, m.Invoke(t.Context(), hello()))
+			_, _, err := invoke(t.Context(), m, hello())
 
-			last := chunks[len(chunks)-1]
-			if last.Type != session.EventError || !last.IsComplete || !tc.want(last.Error) {
-				t.Errorf("last chunk = %+v", last)
+			if !tc.want(err) {
+				t.Errorf("err = %v", err)
 			}
 		})
 	}

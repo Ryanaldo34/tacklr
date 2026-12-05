@@ -21,13 +21,15 @@ import (
 // calls run at once without sharing state. A run reads its own writes
 // first, then the session's State; it writes only here, and Commit applies
 // the writes of the call's last run once the call is done. A tool may use
-// it from goroutines.
+// it from goroutines; once RunCall returned, its writes and updates go
+// nowhere.
 type CallContext struct {
 	in          CallIn
 	emit        func(session.Event)
 	sessionID   string
 	specialists map[string]*Specialist
 	maxJobs     int
+	resources   *resources
 
 	mu  sync.Mutex
 	out CallOut
@@ -35,8 +37,19 @@ type CallContext struct {
 	// of them refused.
 	asked     int
 	answerErr error
-	// ended is the end of the waited job the run took as its result.
-	ended *JobEnd
+	// sealed is set once RunCall returned.
+	sealed bool
+}
+
+// seal ends the run: it is the run's outcome and the answer a park
+// refused. Later writes land on an outcome no one reads, and later
+// updates are not sent.
+func (cc *CallContext) seal() (CallOut, error) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	out := cc.out
+	cc.out, cc.sealed = CallOut{}, true
+	return out, cc.answerErr
 }
 
 // view is the session's State as the run sees it: its own writes on top,
@@ -48,10 +61,11 @@ func (cc *CallContext) view() State {
 	return cc.in.State.apply(w)
 }
 
-// CurrentToolCallID is this call's id. A call runs again after each answer
-// and job end, and a runtime may run a call again when it did not record
-// its run (a worker died), so a tool with external side effects (a write,
-// a send, a charge) passes the id as its idempotency key.
+// CurrentToolCallID is this call's id. A call's tool can run more than
+// once: again after each answer to its park, and again after a crash that
+// came before its result was logged. A tool with external side effects (a
+// write, a send, a charge) passes the id as its idempotency key so a second
+// run does not repeat them.
 func (cc *CallContext) CurrentToolCallID() string {
 	return cc.in.Tool.ID
 }
@@ -83,7 +97,11 @@ func (cc *CallContext) Plan() []Todo {
 // EmitUpdate sends a progress update for the call to the subscribers that
 // listen now.
 func (cc *CallContext) EmitUpdate(message string) {
-	cc.emit(session.Event{Type: session.EventToolUpdate, Content: message, MessageID: cc.CurrentToolCallID()})
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if !cc.sealed {
+		cc.emit(session.Event{Type: session.EventToolUpdate, Content: message, MessageID: cc.CurrentToolCallID()})
+	}
 }
 
 // StateGet reads key as the call sees it: its own write, else the
@@ -175,16 +193,16 @@ func (cc *CallContext) setRest(tool string, rest brain.Rest) {
 }
 
 // changePlan applies a plan tool's change to the plan the call sees and
-// keeps it for Commit, which replays it on the committed plan.
-func (cc *CallContext) changePlan(op planOp) (ToolOutcome, error) {
+// keeps the plan it leaves for Commit.
+func (cc *CallContext) changePlan(change planChange) (ToolOutcome, error) {
 	v := cc.view()
-	_, _, out, err := op.change()(slices.Clone(v.Todos), v.Document)
+	todos, doc, out, err := change(slices.Clone(v.Todos), v.Document)
 	if err != nil {
 		return ToolOutcome{}, err
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.out.Writes.Plan = append(cc.out.Writes.Plan, op)
+	cc.out.Writes.Plan = &planWrite{Todos: todos, Document: doc}
 	return out, nil
 }
 
@@ -192,7 +210,8 @@ func (cc *CallContext) changePlan(op planOp) (ToolOutcome, error) {
 // registered specialist job.Name on job.Task: a model specialist or one
 // with a Run func. A call that runs again names the same child, so the child
 // starts once. With JobRequest.Wait the call waits and the child's output
-// is its result; otherwise the output arrives later as an inbox message.
+// is its result, without its tool running again; otherwise the output
+// arrives later as an inbox message.
 // Pass the id to Jobs or CancelJob. A request the model can fix fails with
 // a correction.
 func (cc *CallContext) Schedule(_ context.Context, job JobRequest) (Job, error) {
@@ -208,10 +227,6 @@ func (cc *CallContext) Schedule(_ context.Context, job JobRequest) (Job, error) 
 	j := Job{ID: ChildID(cc.sessionID, name, cc.CurrentToolCallID()), Name: name}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	if end := cc.in.JobEnd; job.Wait && end != nil && end.ID == j.ID {
-		cc.ended = end
-		return j, nil
-	}
 	if jobs := cc.jobs(); !slices.ContainsFunc(jobs, func(o Job) bool { return o.ID == j.ID }) {
 		if n := len(jobs); cc.maxJobs > 0 && n >= cc.maxJobs {
 			return Job{}, Correctionf(ErrInvalid, "%s: this session already runs %d jobs, the most it may run at once. Wait for one to finish, or stop one with cancel_child", name, n)

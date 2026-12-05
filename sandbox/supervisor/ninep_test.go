@@ -32,7 +32,7 @@ func serve9P(t *testing.T) (string, p9.File) {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		serveWorkspace(t.Context(), vfs.NewFiles(ms), server)
+		p9.NewServer(newWorkspace(t.Context(), vfs.NewFiles(ms))).Handle(server, server)
 	}()
 	client, err := p9.NewClient(conn)
 	require.NoError(t, err)
@@ -208,7 +208,7 @@ func TestWorkspaceOfATreeWithNoMountsIsAnEmptyDirectory(t *testing.T) {
 	ms, err := vfs.Tree()(t.Context(), t.Name(), vfs.Request{})
 	require.NoError(t, err)
 	server, conn := net.Pipe()
-	go serveWorkspace(t.Context(), vfs.NewFiles(ms), server)
+	go p9.NewServer(newWorkspace(t.Context(), vfs.NewFiles(ms))).Handle(server, server)
 	client, err := p9.NewClient(conn)
 	require.NoError(t, err)
 	defer client.Close()

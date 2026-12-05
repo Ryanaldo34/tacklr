@@ -2,9 +2,9 @@ package engine_test
 
 import (
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/engine"
@@ -25,7 +25,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	w := newWaiter("wait")
 	e := start(t, engine.Config{
 		Agent:  tacklr.AgentOptions{Model: caller(t, "wait", &requests), MaxWindowSize: 8192, Tools: []*tacklr.Tool{w.tool}},
-		Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc", RetryBackoff: 5 * time.Millisecond,
+		Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc",
 	})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
@@ -65,17 +65,15 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	}
 }
 
-// TestEngine_anotherOwnerTakesTheSessionOver: an engine that reads a session
-// another one runs takes it over and runs it from its log; the first
-// engine's next append is fenced off, so it logs nothing more and asks the
-// model nothing more.
-func TestEngine_anotherOwnerTakesTheSessionOver(t *testing.T) {
+// TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven: a process that
+// did not create a session reads its status and head, and every operation
+// that drives it, or adds a child to it, fails naming its owner.
+func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	var requests atomic.Int32
-	w := newWaiter("wait")
 	cfg := engine.Config{
-		Agent:  tacklr.AgentOptions{Model: caller(t, "wait", &requests), MaxWindowSize: 8192, Tools: []*tacklr.Tool{w.tool}},
+		Agent:  tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192},
 		Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc-a",
 	}
 	first := start(t, cfg)
@@ -84,28 +82,26 @@ func TestEngine_anotherOwnerTakesTheSessionOver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	<-w.started
 	cfg.Addr = "proc-b"
 	second := start(t, cfg)
 
 	// Act
-	sub, err := second.Subscribe(ctx, id, 0)
-	if err != nil {
-		t.Fatal(err)
+	st, statusErr := second.Status(ctx, id)
+	_, headErr := second.Head(ctx, id)
+	_, subscribe := second.Subscribe(ctx, id, 0)
+	_, child := second.CreateSession(ctx, engine.CreateSession{Parent: id})
+	driven := map[string]error{
+		"a prompt": second.Prompt(ctx, id, engine.Prompt{Text: "hi"}), "a resume": second.Resume(ctx, id, engine.Resume{}),
+		"a cancel": second.Cancel(ctx, id), "a close": second.Close(ctx, id), "a subscribe": subscribe, "a child": child,
 	}
-	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete })
-	close(w.release)
-	stopErr := first.Shutdown(ctx)
-	st, stErr := second.Status(ctx, id)
 
 	// Assert
-	if end.Type != session.EventComplete || stopErr != nil || stErr != nil || st.Result != "done: wait-ok" {
-		t.Fatalf("end %+v, stop %v, status %+v %v; want the turn ended by the second engine", end, stopErr, st, stErr)
+	if statusErr != nil || headErr != nil || st.State != engine.Running {
+		t.Fatalf("status %+v %v, head %v; want the session read", st, statusErr, headErr)
 	}
-	if requests.Load() != 2 || w.runs.Load() != 2 {
-		t.Fatalf("%d model requests, %d runs of the call; want 2 and 2: the fenced engine went no further", requests.Load(), w.runs.Load())
+	for name, err := range driven {
+		if owned, ok := errors.AsType[*engine.OwnerError](err); !ok || owned.Owner != "proc-a" || !strings.Contains(err.Error(), "proc-a") {
+			t.Errorf("%s: %v; want an error naming proc-a", name, err)
+		}
 	}
 }

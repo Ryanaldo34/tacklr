@@ -2,11 +2,7 @@ package tacklr
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -15,7 +11,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/message"
 
-	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 
@@ -25,9 +20,10 @@ import (
 )
 
 // Harness is an agent as one session runs it: its configuration, tools,
-// MCP clients, specialists, skills and search scope. It holds no session
-// state: each step (Infer, RunCall, Commit) takes the session's State.
-// The engine builds one for the session's agent and bindings.
+// MCP connections, specialists, skills and search scope, and the
+// resources its tools keep open for the session. It holds no State: each
+// step (Infer, RunCall, Commit) takes the session's. Agent.Harness builds
+// one per session, and the engine keeps it for the session's life.
 type Harness struct {
 	opts AgentOptions
 	turn Turn
@@ -39,6 +35,7 @@ type Harness struct {
 	skillSummaries []skills.Summary
 	// Nil: it is not kept.
 	mcpCleanup func()
+	resources  *resources
 	toolRunner *toolRunner
 	// cannotCount is set once the model's CountTokens said it cannot
 	// count: requests are then sized from the window's count alone.
@@ -229,31 +226,26 @@ func (a *Harness) keepsHistory() bool {
 	return a.opts.Brain != nil && strings.TrimSpace(a.turn.ID) != ""
 }
 
-// archive saves messages that leave the window (a collapse or a handoff)
-// as this session's messages, so search finds them and open reads one
-// exactly. It reports whether the session keeps them. A store error stops
-// the collapse or handoff.
-func (a *Harness) archive(ctx context.Context, window []*message.Message) (bool, error) {
+// archive keeps the messages that leave st's window (a collapse or a
+// handoff) as this session's messages, so search finds them and open
+// reads one exactly: a brain write the engine makes once the step is
+// logged. It reports whether the session keeps them.
+func (a *Harness) archive(st *State, window []*message.Message) bool {
 	if !a.keepsHistory() || len(window) == 0 {
-		return a.keepsHistory(), nil
+		return a.keepsHistory()
 	}
 	msgs := make([]brain.SessionMessage, 0, len(window))
-	hash := sha256.New()
 	for _, m := range window {
 		// A Message is strings all the way down: it always encodes.
 		raw, _ := json.Marshal(m)
-		_, _ = hash.Write(raw)
-		_, _ = hash.Write([]byte{0})
 		msgs = append(msgs, brain.SessionMessage{
 			Role:       string(m.Role),
 			Body:       raw,
 			SearchText: messageSearchText(m),
 		})
 	}
-	if err := a.opts.Brain.SaveSessionMessages(ctx, a.scope.Namespace, a.turn.ID, hex.EncodeToString(hash.Sum(nil)), msgs); err != nil {
-		return false, fmt.Errorf("save session messages: %w", err)
-	}
-	return true, nil
+	st.keep(Keep{Scope: a.scope, Session: a.turn.ID, Messages: msgs})
+	return true
 }
 
 func messageSearchText(m *message.Message) string {
@@ -301,26 +293,22 @@ func (a *Harness) findTool(name, namespace string) *Tool {
 // message cancelled before it had one.
 const CancelledToolResultContent = "cancelled: user interrupted the agent"
 
-// streamChunk emits a model chunk as a session.Event: a piece of a
-// message's text is a delta, and a completed message carries its full
-// text. Function-call Category and Title are set on a copy; Name stays
-// programmatic so execution and model history keep using the real tool
-// name. A completion (usage only) and a failure, which ends the turn, are
-// not streamed.
-func (a *Harness) streamChunk(chunk LLMResponseChunk, emit func(session.Event)) {
-	if chunk.Type == "" || chunk.Type == session.EventComplete || chunk.Error != nil {
-		return
-	}
-	ev := session.Event{Type: chunk.Type, MessageID: chunk.MessageId, Content: chunk.Content, Delta: isDelta(chunk)}
-	toolCalls := chunk.ToolCalls
-	if chunk.Type == session.EventFunctionCall && len(chunk.ToolCalls) > 0 {
-		toolCalls = append([]message.ToolCall(nil), chunk.ToolCalls...)
-		for i := range toolCalls {
-			toolCalls[i] = a.withToolPresentation(toolCalls[i])
+// messageEvent is the event of a reply's complete message m: its
+// reasoning, its text, or its tool calls. Each call's Category and Title
+// are set from its tool; Name stays programmatic, so execution and model
+// history keep the real tool name.
+func (a *Harness) messageEvent(m *message.Message) session.Event {
+	ev := session.Event{Type: session.EventMessage, MessageID: m.MessageID, Content: m.Content}
+	switch {
+	case m.Role == message.RoleReasoning:
+		ev.Type = session.EventReasoning
+	case len(m.ToolCalls) > 0:
+		ev.Type = session.EventFunctionCall
+		for _, tc := range m.ToolCalls {
+			ev.ToolCalls = append(ev.ToolCalls, a.withToolPresentation(tc))
 		}
 	}
-	ev.ToolCalls = toolCalls
-	emit(ev)
+	return ev
 }
 
 // withToolPresentation fills Category and Title for client-facing tool events.
@@ -362,26 +350,13 @@ func (a *Harness) emitToolResult(emit func(session.Event), tc message.ToolCall, 
 	return msg
 }
 
-// initMCP discovers MCP tools and appends them. Skips unreachable servers.
+// initMCP connects the MCP servers and appends their tools. An
+// unreachable server is skipped.
 func (a *Harness) initMCP(ctx context.Context) {
 	if len(a.opts.MCPConfigs) == 0 {
 		return
 	}
-
-	configs := make([]session.MCPServer, 0, len(a.opts.MCPConfigs))
-	for _, config := range a.opts.MCPConfigs {
-		resolved, err := config.Resolve(ctx, a.opts.MCPCredentialResolver)
-		if err != nil {
-			slog.WarnContext(ctx, "failed to resolve MCP credentials, skipping",
-				"server", config.Name,
-				"credential_ref", config.CredentialRef,
-				"error", err,
-			)
-			continue
-		}
-		configs = append(configs, resolved)
-	}
-	tools, closeAll := a.opts.MCP.Connect(ctx, configs)
+	tools, closeAll := a.opts.MCP.Connect(ctx, a.opts.MCPConfigs)
 	a.mcpCleanup = closeAll
 	for _, t := range tools {
 		a.tools = append(a.tools, newMCPTool(mcpToolConfig{
@@ -396,12 +371,14 @@ func (a *Harness) initMCP(ctx context.Context) {
 	}
 }
 
-// Close releases the harness's MCP connections.
+// Close releases the harness's MCP connections and the resources its
+// tools keep for the session.
 func (a *Harness) Close() {
 	if a.mcpCleanup != nil {
 		a.mcpCleanup()
 		a.mcpCleanup = nil
 	}
+	a.resources.close()
 }
 
 // KindEpisode is the kind a blocking specialist's result is kept as, so
@@ -419,25 +396,13 @@ func EpisodeKinds() []brain.KindSpec {
 	}}
 }
 
-// keepSpecialistResult saves a blocking specialist's result as an Episode
-// under the session's namespace. The id comes from the namespace and the
-// result, so a retried step saves it once. A failed save is logged: the
-// result is already the call's result.
-func (a *Harness) keepSpecialistResult(ctx context.Context, output string) {
+// keepSpecialistResult keeps a blocking specialist's result as an
+// Episode under the session's namespace: a brain write the engine makes
+// once the step is logged.
+func (a *Harness) keepSpecialistResult(st *State, output string) {
 	output = strings.TrimSpace(output)
 	if a.opts.Brain == nil || output == "" {
 		return
 	}
-	scope := brain.Scope{Namespace: a.scope.Namespace.Clone(), Principals: a.scope.Principals}
-	obj := brain.Object{
-		ID:         uuid.NewSHA1(uuid.NameSpaceURL, []byte("tacklr.episode:"+scope.Namespace.Key()+":"+output)),
-		Kind:       KindEpisode,
-		Title:      "specialist",
-		Content:    output,
-		Namespace:  scope.Namespace,
-		Properties: map[string]any{"session_id": a.turn.ID},
-	}
-	if _, err := a.opts.Brain.Save(ctx, scope, obj); err != nil {
-		slog.ErrorContext(ctx, "keep specialist result", "area", telemetry.AreaModelTasks, "error", err)
-	}
+	st.keep(Keep{Scope: brain.Scope{Namespace: a.scope.Namespace.Clone(), Principals: a.scope.Principals}, Session: a.turn.ID, Episode: output})
 }

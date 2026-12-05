@@ -14,7 +14,7 @@ import (
 // GitCredential is a service-account credential for cloning one git remote.
 // Only GitToken and GitSSHKey make one. It reaches the clone through the git
 // process environment and temp files that are removed after the clone, so it
-// never lands in the checkout's .git/config, a Binding or a checkpoint.
+// never lands in the checkout's .git/config, a Binding or the ledger.
 type GitCredential interface {
 	// cloneEnv returns environment entries for `git clone` and a cleanup that
 	// removes anything it wrote to disk.

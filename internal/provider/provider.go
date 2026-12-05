@@ -1,7 +1,6 @@
 // Package provider holds what the model clients share and no provider's
 // rules: the token count request, the streamed request and its server-sent
-// event loop, the stream of response chunks, the error of an HTTP failure,
-// and the telemetry of a failure.
+// event loop, the error of an HTTP failure, and the telemetry of a failure.
 package provider
 
 import (
@@ -16,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -163,23 +161,20 @@ func Count(ctx context.Context, r Request) (int, error) {
 	return count.InputTokens, nil
 }
 
-// Stream sends r on its own goroutine and gives handle each event of the
-// server-sent event stream that answers it, decoded from JSON as E, then
-// closes chunks. handle is true when its event ended the stream, and its
-// error ends the stream. Every failure is the stream's last chunk and a
-// provider.failed log: the request's error, an event that is not JSON
-// (ErrMalformedStream), or a stream that ends, cut off or with [DONE],
-// before handle ended it (ErrIncompleteStream, a tacklr.ErrNetwork the
-// runtime retries). A stream whose context ended stops without a failure.
-func Stream[E any](ctx context.Context, chunks Chunks, r Request, handle func(E) (bool, error)) {
-	go func() {
-		defer close(chunks.C)
-		err := read(ctx, r, handle)
-		if err == nil || ctx.Err() != nil {
-			return
-		}
-		chunks.Fail(err)
-	}()
+// Stream sends r and gives handle each event of the server-sent event
+// stream that answers it, decoded from JSON as E, until handle ends it:
+// handle is true when its event ended the stream, and its error is the
+// stream's. Stream returns once the stream ended. Its error is the
+// request's, an event that is not JSON (ErrMalformedStream), a stream that
+// ends, cut off or with [DONE], before handle ended it
+// (ErrIncompleteStream, a tacklr.ErrNetwork the runtime retries), or ctx's
+// when it ended first.
+func Stream[E any](ctx context.Context, r Request, handle func(E) (bool, error)) error {
+	err := read(ctx, r, handle)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func read[E any](ctx context.Context, r Request, handle func(E) (bool, error)) error {
@@ -210,32 +205,4 @@ func read[E any](ctx context.Context, r Request, handle func(E) (bool, error)) e
 		return tacklr.Network(fmt.Errorf("%w: %w", ErrIncompleteStream, err))
 	}
 	return tacklr.Network(ErrIncompleteStream)
-}
-
-// Chunks is a stream of response chunks that stops sending once its
-// context ends, so a client goroutine never blocks on a reader that left.
-type Chunks struct {
-	ctx context.Context
-	C   chan tacklr.LLMResponseChunk
-}
-
-// NewChunks is a stream for one request on ctx.
-func NewChunks(ctx context.Context) Chunks {
-	return Chunks{ctx: ctx, C: make(chan tacklr.LLMResponseChunk, 10)}
-}
-
-// Send delivers chunk, or gives up when the context ends while the
-// reader does not take it. It is false when it gave up.
-func (c Chunks) Send(chunk tacklr.LLMResponseChunk) bool {
-	select {
-	case <-c.ctx.Done():
-		return false
-	case c.C <- chunk:
-		return true
-	}
-}
-
-// Fail ends the stream with err.
-func (c Chunks) Fail(err error) {
-	c.Send(tacklr.LLMResponseChunk{Type: session.EventError, Content: err.Error(), Error: err, IsComplete: true})
 }

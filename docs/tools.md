@@ -30,7 +30,8 @@ Put the tool on `AgentOptions.Tools`. The closure is the tool's client for every
 | `Namespace` | Groups tools. The model calls a namespaced tool `namespace__name`. |
 | `Category` | The kind of action (read, edit, search, fetch, execute, ...), for clients. |
 | `Access` | `ToolReadAccess`, `ToolWriteAccess`, `ToolExecuteAccess`, or a mix. A tool with write access runs only after the agent has a plan. |
-| `Timeout` | The longest one call may run. The model gets an error and can retry with a smaller request. |
+| `Timeout` | The longest one call may run. Zero, the default, sets no limit. The model gets an error and can retry with a smaller request. |
+| `AllowParallel` | Whether a call may run with the other calls of the same reply. Nil means yes. Set `new(false)` and a call in a reply with other calls fails without running, so the model makes it alone. The plan tools set it. |
 | `OnCall` | Checks that run before the handler and can ask the user. See [Permissions](#permissions). |
 | `Handler` | The function. |
 
@@ -150,7 +151,7 @@ agent.MCPConfigs = []session.MCPServer{
 
 Each server's tools are namespaced by its name (`github__create_issue`). A server connects when the session's harness is built. Your backend can also name servers for a session, in `CreateSession.MCPServers` or `Prompt.MCPServers`.
 
-Credentials in `Env` and `Headers` are never stored. For a credential the session must keep, set `CredentialRef`, and resolve it with `AgentOptions.MCPCredentialResolver` just before each connection.
+For a session's servers, the engine seals the credentials in `Env` and `Headers` with the session's other secrets and never logs them; the session's harness connects with them, and keeps the connection for the session's life.
 
 ## Skills
 

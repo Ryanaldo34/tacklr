@@ -7,16 +7,17 @@ import (
 	"strings"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
-// stream turns a Messages API event stream into response chunks: text
-// and thinking stream as deltas, and each block completes when it stops.
+// stream turns a Messages API event stream into a reply: text and
+// thinking stream as deltas, and each block is a message of the reply
+// when it stops.
 type stream struct {
-	chunks provider.Chunks
+	emit  func(tacklr.Delta)
+	reply tacklr.Reply
 
 	id     string
 	blocks map[int]*block
@@ -134,7 +135,7 @@ func (s *stream) delta(ev event) {
 // send streams a delta of block index.
 func (s *stream) send(t session.EventType, index int, text string) {
 	if text != "" {
-		s.chunks.Send(tacklr.LLMResponseChunk{Type: t, MessageId: s.blockID(index), Content: text})
+		s.emit(tacklr.Delta{Type: t, MessageID: s.blockID(index), Content: text})
 	}
 }
 
@@ -142,33 +143,32 @@ func (s *stream) blockID(index int) string {
 	return fmt.Sprintf("%s:%d", s.id, index)
 }
 
-// complete sends a stopped block. A thinking block keeps its JSON as the
-// API sent it, which the next request replays unchanged.
+// complete adds a stopped block to the reply. A thinking block keeps its
+// JSON as the API sent it, which the next request replays unchanged.
 func (s *stream) complete(index int, b *block) {
-	chunk := tacklr.LLMResponseChunk{MessageId: s.blockID(index), IsComplete: true}
+	m := &message.Message{Role: message.RoleAssistant, MessageID: s.blockID(index)}
 	switch b.kind {
 	case "text":
 		if b.text.Len() == 0 {
 			return
 		}
-		chunk.Type, chunk.Content = session.EventMessage, b.text.String()
+		m.Content = b.text.String()
 	case "thinking":
-		chunk.Type, chunk.Content = session.EventReasoning, b.text.String()
-		chunk.EncryptedContent = string(encode(struct {
+		m.Role, m.Content = message.RoleReasoning, b.text.String()
+		m.EncryptedContent = string(encode(struct {
 			Type      string `json:"type"`
 			Thinking  string `json:"thinking"`
 			Signature string `json:"signature"`
 		}{"thinking", b.text.String(), b.signature}))
 	case "redacted_thinking":
-		chunk.Type = session.EventReasoning
-		chunk.EncryptedContent = string(encode(struct {
+		m.Role = message.RoleReasoning
+		m.EncryptedContent = string(encode(struct {
 			Type string `json:"type"`
 			Data string `json:"data"`
 		}{"redacted_thinking", b.data}))
 	case "tool_use":
 		namespace, name := message.SplitQualified(b.name)
-		chunk.Type = session.EventFunctionCall
-		chunk.ToolCalls = []message.ToolCall{{
+		m.ToolCalls = []message.ToolCall{{
 			ID:        b.id,
 			Type:      "tool_use",
 			Name:      name,
@@ -179,11 +179,11 @@ func (s *stream) complete(index int, b *block) {
 	default:
 		return
 	}
-	s.chunks.Send(chunk)
+	s.reply.Messages = append(s.reply.Messages, m)
 }
 
 // finish ends a stopped message: a refusal or a limit is the stream's
-// error, anything else completes it with its usage.
+// error, anything else gives the reply its usage.
 func (s *stream) finish() error {
 	switch s.stop {
 	case "refusal":
@@ -194,18 +194,12 @@ func (s *stream) finish() error {
 		return fmt.Errorf("%w: the response reached the context window", session.ErrContextLength)
 	default:
 		u := s.usage
-		s.chunks.Send(tacklr.LLMResponseChunk{
-			Type:       session.EventComplete,
-			IsComplete: true,
-			// The input is what the request sent: the uncached tokens and
-			// those read from and written to the cache.
-			Usage: telemetry.TokenUsage{
-				Input:      u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens,
-				Output:     u.OutputTokens,
-				Cached:     u.CacheReadInputTokens,
-				CacheWrite: u.CacheCreationInputTokens,
-			},
-		})
+		s.reply.Usage = telemetry.TokenUsage{
+			Input:      u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens,
+			Output:     u.OutputTokens,
+			Cached:     u.CacheReadInputTokens,
+			CacheWrite: u.CacheCreationInputTokens,
+		}
 		return nil
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/internal/testhttp"
-	"github.com/ryanaldo34/tacklr/session"
 )
 
 // answer is a handler that answers status and body. A length longer than
@@ -44,25 +43,22 @@ func request(t *testing.T, h http.Handler, gone bool) provider.Request {
 
 type event struct{ Type, Text string }
 
-// stream runs r with a handler that sends each text event's text, ends at
-// an end event and fails at a fail event, and returns every chunk.
-func stream(ctx context.Context, r provider.Request) []tacklr.LLMResponseChunk {
-	chunks := provider.NewChunks(ctx)
-	provider.Stream(ctx, chunks, r, func(ev event) (bool, error) {
+// stream runs r with a handler that keeps each text event's text, ends at
+// an end event and fails at a fail event, and returns the texts and the
+// stream's error.
+func stream(ctx context.Context, r provider.Request) ([]string, error) {
+	var texts []string
+	err := provider.Stream(ctx, r, func(ev event) (bool, error) {
 		switch ev.Type {
 		case "end":
 			return true, nil
 		case "fail":
 			return true, errors.New(ev.Text)
 		}
-		chunks.Send(tacklr.LLMResponseChunk{Content: ev.Text})
+		texts = append(texts, ev.Text)
 		return false, nil
 	})
-	var out []tacklr.LLMResponseChunk
-	for c := range chunks.C {
-		out = append(out, c)
-	}
-	return out
+	return texts, err
 }
 
 func TestStream_postsTheBodyAsJSONAndHandsEachDataPayloadToItsHandler(t *testing.T) {
@@ -76,27 +72,29 @@ func TestStream_postsTheBodyAsJSONAndHandsEachDataPayloadToItsHandler(t *testing
 	}), false)
 	r.Header = http.Header{"X-Api-Key": {"key"}}
 
-	chunks := stream(t.Context(), r)
+	texts, err := stream(t.Context(), r)
 
-	if len(chunks) != 2 || chunks[0].Content != "one" || chunks[1].Content != long {
-		t.Errorf("got %d chunks, want the two text payloads up to the end", len(chunks))
+	if err != nil || len(texts) != 2 || texts[0] != "one" || texts[1] != long {
+		t.Errorf("got %d texts, %v; want the two text payloads up to the end", len(texts), err)
 	}
 	if method != http.MethodPost || contentType != "application/json" || key != "key" || body != `{}` {
 		t.Errorf("got %s %q key %q body %s, want a JSON POST with the key", method, contentType, key, body)
 	}
 }
 
-// TestStream_eachFailureEndsTheStreamInOneErrorChunk: an HTTP error answer
+// TestStream_eachFailureIsTheStreamsError: an HTTP error answer
 // is the classifier's error of its status, even with its body cut; a
 // provider that is gone, a stream that ends, is cut off or says [DONE]
 // before its end are network errors the runtime retries; an event that is
-// not JSON is malformed; a handler's error is the stream's.
-func TestStream_eachFailureEndsTheStreamInOneErrorChunk(t *testing.T) {
+// not JSON is malformed; a handler's error is the stream's; a stream whose
+// context ended fails with the context's error.
+func TestStream_eachFailureIsTheStreamsError(t *testing.T) {
 	t.Parallel()
 	text := "data: {\"text\":\"partial\"}\n"
 	for name, tc := range map[string]struct {
 		handler http.HandlerFunc
 		gone    bool
+		ended   bool
 		want    func(err error) bool
 	}{
 		"an error answer": {handler: answer(http.StatusTooManyRequests, "slow down", 0), want: func(err error) bool {
@@ -118,16 +116,21 @@ func TestStream_eachFailureEndsTheStreamInOneErrorChunk(t *testing.T) {
 		}},
 		"an event that is not JSON": {handler: answer(http.StatusOK, text+"data: {nope\n", 0), want: func(err error) bool { return errors.Is(err, provider.ErrMalformedStream) }},
 		"a handler's error":         {handler: answer(http.StatusOK, text+`data: {"type":"fail","text":"refused"}`+"\n", 0), want: func(err error) bool { return err.Error() == "refused" }},
+		"a context that ended":      {ended: true, handler: answer(http.StatusOK, text, 0), want: func(err error) bool { return errors.Is(err, context.Canceled) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := request(t, tc.handler, tc.gone)
+			ctx, cancel := context.WithCancel(t.Context())
+			if tc.ended {
+				cancel()
+			}
+			defer cancel()
 
-			chunks := stream(t.Context(), r)
+			_, err := stream(ctx, r)
 
-			last := chunks[len(chunks)-1]
-			if last.Type != session.EventError || !last.IsComplete || !tc.want(last.Error) || len(chunks) > 2 {
-				t.Errorf("chunks = %+v", chunks)
+			if !tc.want(err) {
+				t.Errorf("err = %v", err)
 			}
 		})
 	}
@@ -187,35 +190,6 @@ func TestReady_needsAKeyThenAModel(t *testing.T) {
 
 	if !errors.Is(noKey, tacklr.ErrApiKeyNotSet) || !errors.Is(noModel, tacklr.ErrModelNotSet) || ready != nil {
 		t.Errorf("no key = %v, no model = %v, ready = %v", noKey, noModel, ready)
-	}
-}
-
-func TestChunks_sendGivesUpOnceTheContextEndsWhileNoOneReads(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	chunks := provider.NewChunks(ctx)
-	for len(chunks.C) < cap(chunks.C) {
-		chunks.Send(tacklr.LLMResponseChunk{})
-	}
-	cancel()
-
-	sent := chunks.Send(tacklr.LLMResponseChunk{})
-
-	if sent {
-		t.Error("send to a full stream after its context ended = true, want false")
-	}
-}
-
-func TestChunks_failEndsTheStreamWithACompleteErrorChunk(t *testing.T) {
-	t.Parallel()
-	chunks := provider.NewChunks(t.Context())
-	failure := errors.New("boom")
-
-	chunks.Fail(failure)
-
-	got := <-chunks.C
-	if got.Type != session.EventError || !got.IsComplete || got.Content != "boom" || !errors.Is(got.Error, failure) {
-		t.Errorf("chunk = %+v, want a complete error chunk of the failure", got)
 	}
 }
 

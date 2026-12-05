@@ -17,15 +17,17 @@ var ci = &tacklr.Specialist{Name: "ci", Run: func(context.Context, string) (stri
 
 // jobs is a harness of session "jobs" with the researcher specialist, the
 // ci Run specialist, room for one running job and a Brain with no Episode
-// kind, whose build tool schedules a job and twice schedules ci twice in
-// one call.
+// kind, whose build tool notes the job's name and schedules it, waiting
+// on it when asked, and twice schedules ci twice in one call.
 func jobs(t *testing.T) *harness {
 	t.Helper()
 	build := tacklr.NewTool(tacklr.ToolConfig{Name: "build", Handler: func(ctx context.Context, args struct {
 		Name string `json:"name"`
 		Task string `json:"task"`
+		Wait bool   `json:"wait"`
 	}, cc *tacklr.CallContext) (string, error) {
-		job, err := cc.Schedule(ctx, tacklr.JobRequest{Name: args.Name, Task: args.Task})
+		_ = cc.StateSet("built", args.Name)
+		job, err := cc.Schedule(ctx, tacklr.JobRequest{Name: args.Name, Task: args.Task, Wait: args.Wait})
 		return job.ID, err
 	}})
 	twice := tacklr.NewTool(tacklr.ToolConfig{Name: "twice", Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
@@ -84,34 +86,45 @@ func TestSpawnSpecialist_withoutBlockStartsAJobWhoseResultArrivesLater(t *testin
 	}
 }
 
-// TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialistAndEndsWithIt: a
-// spawn that blocks waits on the job it starts; its run after the job
-// ended has the job's output, or a failed job's error, as its result, which
-// its round commits with a Brain that cannot keep it as an Episode.
-func TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialistAndEndsWithIt(t *testing.T) {
+// TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist: a spawn that
+// blocks waits on the job it starts.
+func TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
-	ended := func(output string, failed bool) tacklr.CallIn {
-		in := spawn("")
-		in.JobEnd = &tacklr.JobEnd{Job: tacklr.Job{ID: researcher, Name: "researcher"}, Output: output, Failed: failed}
-		return in
-	}
 
 	waits := runJobCall(t, h, spawn(""))
-	found := runJobCall(t, h, ended("found it", false))
-	broke := runJobCall(t, h, ended("it broke", true))
-	r := round(spawn("").Tool)
-	r.Calls[0] = tacklr.Call{In: ended("found it", false), Out: found}
-	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
 
 	if !waits.Waits() || waits.Await != researcher {
 		t.Fatalf("spawn = %+v, want it to wait on %s", waits, researcher)
 	}
-	if found.Text() != "found it" || broke.Text() != "it broke" {
-		t.Fatalf("job ends = %+v, %+v; want each output as the result", found, broke)
+}
+
+// TestRunCall_aWaitingCallEndsWithItsJob: a call that waits on a job is
+// done with the job's output, or a failed job's error, once the job ended,
+// and its round commits the result with what the call wrote before it
+// waited.
+func TestRunCall_aWaitingCallEndsWithItsJob(t *testing.T) {
+	t.Parallel()
+	h := jobs(t)
+	in := tacklr.CallIn{Tool: call("b1", "build", `{"name":"ci","task":"test","wait":true}`)}
+	waited := runJobCall(t, h, in)
+	ended := func(output string, failed bool) tacklr.Call {
+		c := tacklr.Call{In: in, Out: waited}
+		c.In.JobEnd = &tacklr.JobEnd{Job: tacklr.Job{ID: ciJob, Name: "ci"}, Output: output, Failed: failed}
+		return c
 	}
-	if window := h.st.Window; commitErr != nil || window[len(window)-1].Content != "found it" {
-		t.Fatalf("commit = %v, window %q; want the result committed", commitErr, contents(window))
+
+	built, err := h.Harness.RunCall(t.Context(), ended("built it", false), newStream(t).out)
+	broke, _ := h.Harness.RunCall(t.Context(), ended("it broke", true), newStream(t).out)
+	r := round(in.Tool)
+	r.Calls[0] = tacklr.Call{In: ended("built it", false).In, Out: built}
+	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
+
+	if err != nil || built.Text() != "built it" || broke.Text() != "it broke" {
+		t.Fatalf("job ends = %+v %v, %+v; want each output as the result", built, err, broke)
+	}
+	if window := h.st.Window; commitErr != nil || window[len(window)-1].Content != "built it" || values(t, h)["built"] != "ci" {
+		t.Fatalf("commit = %v, window %q, state %v; want the result and the call's write committed", commitErr, contents(window), values(t, h))
 	}
 }
 

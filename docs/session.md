@@ -15,7 +15,7 @@ ledger, err := ledgerpg.New(pool, ledgerpg.Options{}) // schema "tacklr"
 err = ledger.Setup(ctx)                                // creates what is missing; run on each deploy
 sealer, err := session.NewAESGCM(key) // 32 bytes, or your own session.Sealer over a KMS
 
-sessions, err := engine.New(engine.Config{
+sessions, err := engine.New(ctx, engine.Config{ // checks and builds the agent once
 	Agent:   agent,
 	Ledger:  ledger,
 	Secrets: &session.SealedSecrets{Store: ledger, Sealer: sealer},
@@ -26,11 +26,11 @@ defer sessions.Shutdown(ctx)
 ```
 
 - **A session** runs in a goroutine of its own while it has work, and stops when it waits: for a prompt, an answer, or a job. The next wake starts it again from its log.
-- **Every step is a log entry.** Each model request, commit, tool call and wake is an entry in the session's log in the ledger, appended when it ends, with the events subscribers read. A step that ended never runs again: a session that stops (a crash, a deploy, a failed append) reads its log again and replays the steps it has, then runs the rest.
+- **Every step is a log entry.** Each model request, commit, tool call and wake is an entry in the session's log in the ledger, appended when it ends, with the events subscribers read and the session's state after it. A step that ended never runs again: a session that stops (a crash, a deploy, a failed append) loads the state at its log's tail and goes on from there.
+- **Side effects are data.** Starting or cancelling a job, telling a parent how its job ended, cleaning up after a close, and saving to the agent's brain are recorded in the step's entry, then carried out. A crash before they are done carries them out again from the log.
 - **A tool call** appends its own entry when it ends, so a reply whose calls were cut short runs only the calls that did not end.
-- **An owner.** Each session has one owner, the engine at `Addr`, which holds its fencing token. An engine asked to prompt, resume, cancel, close or subscribe to a session it does not own takes it over, and the old owner's next append is refused, so it writes nothing more. `Status`, `Jobs` and `Head` read the log and take nothing over. Route each session's requests to one runtime, and keep `Addr` stable across restarts: `Recover` takes back the sessions it owned.
-
-[examples/runtime](../examples/runtime) is a complete deployment: the engine and an HTTP API in one program, on Postgres.
+- **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life; the ledger takes appends only from it. An engine asked to prompt, resume, cancel, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns.
+- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session first runs, keeps it while the session is in memory, and builds it again only when the session's MCP servers or their credentials change. It closes with the session.
 
 ## Stores
 
@@ -54,7 +54,7 @@ The engine puts tokens in `SealedSecrets` before it logs the wake, so tokens are
 
 `SealedSecrets` holds only these session credentials, such as a user's Google Drive token. Your own service credentials stay in the sources and tools you build.
 
-When a token expires during a turn, the step fails on its first attempt, and the client sends a new token with the next prompt. For MCP servers, inline `Env` and `Headers` are never stored; a `CredentialRef` is resolved by `AgentOptions.MCPCredentialResolver` when the server connects.
+When a token expires during a turn, the step fails on its first attempt, and the client sends a new token with the next prompt; each later tool call, including the session's warm sandbox worker, uses it. See [Workspace](workspace.md#users-own-folders). The `Env` and `Headers` of the MCP servers in `CreateSession.MCPServers` and `Prompt.MCPServers` go to `SealedSecrets` too, beside the tokens; the log keeps each server without them, and the session's harness connects with them.
 
 Prompts, tool arguments and results are in the log as they are. Encrypt them at rest in your database if you need to.
 
@@ -82,19 +82,19 @@ A job is a **child session** of one of the agent's `Specialists`, with a log of 
 
 ## Retries and idempotency
 
-A step that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx) or a model refusal runs again after a backoff, up to `StepAttempts` times. Any other error stops the step on its first attempt, and the turn sees it.
+A step that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx) or a model refusal runs again after a backoff, up to 3 times. Any other error stops the step on its first attempt, and the turn sees it.
 
 A step that fails on the ledger or the secret storage is not the step's failure: the session's run stops, waits, reads its log again and goes on, until the store is back.
 
 A step can run more than once before its entry is appended, for example when the process dies. Model requests and tool calls change nothing that a later step reads, so this is safe for them. A tool with a side effect outside Tacklr should use `CallContext.CurrentToolCallID` as its idempotency key.
 
-## Settings
+## Limits
 
-| `engine.Config` | Default | Effect |
-|---|---|---|
-| `MaxToolCalls` | 32 | The tool calls of one reply that run at once. |
-| `MaxChildren` | 1,000 | The jobs one session runs at once. |
-| `StepAttempts` | 3 | How many times a step runs. 1 turns retries off. |
-| `RetryBackoff` | 1 second | The first wait between attempts, and before a stopped run reads its log again. It doubles, up to 30 seconds. |
+| Limit | Value |
+|---|---|
+| Tool calls of one reply that run at once | 32 |
+| Jobs one session runs at once | 1,000 |
+| Attempts of a step that fails on the network | 3 |
+| Wait between attempts, and before a stopped run loads its log again | 1 second, doubling up to 30 seconds |
 
 A tool's `Timeout` bounds each of its calls. Give the agent its workspace and shell with `sandbox.RunCommand` among its tools; see [Workspace](workspace.md).

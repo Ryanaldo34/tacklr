@@ -14,27 +14,21 @@ const (
 	TodoStatusInProgress TodoStatus = "in_progress"
 )
 
-// LLMResponseChunk is the streaming unit emitted by a Model's
-// Invoke call. Provider parse only — not client-facing wire.
-type LLMResponseChunk struct {
-	MessageId  string
-	ToolCalls  []message.ToolCall
-	Type       session.EventType
-	Content    string
-	IsComplete bool
-	// Error is the stream's failure, on its last chunk (Type ==
-	// session.EventError): errors.Is finds the stop-reason sentinels
-	// (refusal, max_tokens, …) in it.
-	Error error
+// Delta is a piece of a reply's message or reasoning text as the model
+// streams it (Type session.EventMessage or session.EventReasoning).
+// MessageID names the message it belongs to.
+type Delta struct {
+	Type      session.EventType
+	MessageID string
+	Content   string
+}
 
-	// Usage is the request's token usage when the provider reports it
-	// (on its last chunk); zero is not reported.
-	Usage telemetry.TokenUsage
-
-	// EncryptedContent is the provider's opaque data for a reasoning item,
-	// which only the provider client reads. It is copied onto the Message so
-	// a later request can replay the item without provider-side storage.
-	EncryptedContent string
+// Reply is a model's whole reply: its messages in the order it sent them
+// (reasoning, text, and an assistant message for each tool call) and the
+// token usage the provider reported, zero when it reported none.
+type Reply struct {
+	Messages []*message.Message
+	Usage    telemetry.TokenUsage
 }
 
 // Todo is one item in an agent plan list (create_plan / plan_update stream data).

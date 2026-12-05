@@ -1,15 +1,18 @@
 package tacklr_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -26,15 +29,15 @@ type request struct {
 // a request after the last gets "done", and each request is kept.
 type provider struct {
 	mu       sync.Mutex
-	replies  [][]tacklr.LLMResponseChunk
+	replies  [][]testkit.Chunk
 	requests []request
 }
 
-func (p *provider) respond(_ context.Context, msgs []*message.Message, tools []string, ch chan<- tacklr.LLMResponseChunk) {
+func (p *provider) respond(_ context.Context, msgs []*message.Message, tools []string, ch chan<- testkit.Chunk) {
 	p.mu.Lock()
 	n := len(p.requests)
 	p.requests = append(p.requests, request{msgs: msgs, tools: tools})
-	reply := []tacklr.LLMResponseChunk{text("done")}
+	reply := []testkit.Chunk{text("done")}
 	if n < len(p.replies) {
 		reply = p.replies[n]
 	}
@@ -53,7 +56,7 @@ func (p *provider) sent() []request {
 
 // scripted is the real model client on a provider that answers with
 // replies, in order.
-func scripted(t *testing.T, replies ...[]tacklr.LLMResponseChunk) (tacklr.Model, *provider) {
+func scripted(t *testing.T, replies ...[]testkit.Chunk) (tacklr.Model, *provider) {
 	t.Helper()
 	p := &provider{replies: replies}
 	return testkit.HTTPModel(t, p.respond), p
@@ -62,7 +65,7 @@ func scripted(t *testing.T, replies ...[]tacklr.LLMResponseChunk) (tacklr.Model,
 // counted is scripted on a provider that counts a request's tokens with
 // count (nil: it cannot count). The provider also prices each response
 // with count, so a script that fails its n-th count counts those too.
-func counted(t *testing.T, count func([]*message.Message) (int, error), replies ...[]tacklr.LLMResponseChunk) (tacklr.Model, *provider) {
+func counted(t *testing.T, count func([]*message.Message) (int, error), replies ...[]testkit.Chunk) (tacklr.Model, *provider) {
 	t.Helper()
 	p := &provider{replies: replies}
 	return testkit.CountedHTTPModel(t, p.respond, count), p
@@ -89,12 +92,12 @@ func windowTokens(msgs []*message.Message) (int, error) {
 	return testkit.ContentTokenEstimate(msgs[min(len(msgs), 1):]), nil
 }
 
-func text(s string) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventMessage, Content: s, IsComplete: true}
+func text(s string) testkit.Chunk {
+	return testkit.Chunk{Type: session.EventMessage, Content: s, IsComplete: true}
 }
 
-func calls(tcs ...message.ToolCall) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventFunctionCall, ToolCalls: tcs, IsComplete: true}
+func calls(tcs ...message.ToolCall) testkit.Chunk {
+	return testkit.Chunk{Type: session.EventFunctionCall, ToolCalls: tcs, IsComplete: true}
 }
 
 func call(id, name, args string) message.ToolCall {
@@ -110,7 +113,9 @@ func userMsg(content string) *message.Message {
 // replace it, and RunCall reads it.
 type harness struct {
 	*tacklr.Harness
-	st tacklr.State
+	st    tacklr.State
+	brain *brain.Engine
+	keeps int
 }
 
 // newHarness builds the harness of session id from opts, on an empty State.
@@ -128,27 +133,44 @@ func harnessFor(t *testing.T, opts tacklr.AgentOptions, turn tacklr.Turn) *harne
 		t.Fatal(err)
 	}
 	t.Cleanup(h.Close)
-	return &harness{Harness: h}
+	return &harness{Harness: h, brain: opts.Brain}
 }
 
-// Commit commits in to the session's State.
+// Commit commits in to the session's State, and makes the brain writes
+// it asks for, as the engine does once the step is logged.
 func (h *harness) Commit(ctx context.Context, in tacklr.CommitIn, emit func(session.Event)) error {
 	var err error
 	h.st, err = h.Harness.Commit(ctx, h.st, in, emit)
-	return err
+	return cmp.Or(err, h.keep(ctx))
 }
 
-// Infer asks the model for a reply on the session's State.
+// Infer asks the model for a reply on the session's State, and makes the
+// brain writes it asks for.
 func (h *harness) Infer(ctx context.Context, emit func(session.Event)) (*tacklr.Round, error) {
 	r, st, err := h.Harness.Infer(ctx, h.st, emit)
 	h.st = st
-	return r, err
+	return r, cmp.Or(err, h.keep(ctx))
+}
+
+// keep makes the brain writes the session's steps asked for, each keyed
+// by its place among them.
+func (h *harness) keep(ctx context.Context) error {
+	var keeps []tacklr.Keep
+	keeps, h.st = h.st.Keeps()
+	for _, k := range keeps {
+		h.keeps++
+		k.Key = strconv.Itoa(h.keeps)
+		if err := k.Save(ctx, h.brain); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RunCall runs in on the session's State.
 func (h *harness) RunCall(ctx context.Context, in tacklr.CallIn, emit func(session.Event)) (tacklr.CallOut, error) {
 	in.State = h.st
-	return h.Harness.RunCall(ctx, in, emit)
+	return h.Harness.RunCall(ctx, tacklr.Call{In: in}, emit)
 }
 
 // stream records a step's events.

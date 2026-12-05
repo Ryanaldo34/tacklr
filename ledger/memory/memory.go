@@ -50,7 +50,7 @@ func (s *Store) Create(_ context.Context, sess ledger.Session, entries []ledger.
 	if _, ok := s.sessions[sess.ID]; ok {
 		return session.ErrExists
 	}
-	sess.Tail, sess.Owner.Token = 0, 1
+	sess.Tail = 0
 	r := &record{session: sess}
 	s.sessions[sess.ID] = r
 	s.add(r, entries)
@@ -67,20 +67,18 @@ func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error
 	return r.session, nil
 }
 
-func (s *Store) Append(_ context.Context, id session.ID, tok ledger.Token, tail session.Seq, entries []ledger.Entry) error {
+func (s *Store) Append(_ context.Context, id session.ID, owner string, entries []ledger.Entry) (session.Seq, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
 	switch {
 	case !ok:
-		return session.ErrNotFound
-	case tok != r.session.Owner.Token:
-		return ledger.ErrFenced
-	case tail != r.session.Tail:
-		return ledger.ErrConflict
+		return 0, session.ErrNotFound
+	case owner != r.session.Owner:
+		return 0, ledger.ErrFenced
 	}
 	s.add(r, entries)
-	return nil
+	return r.session.Tail, nil
 }
 
 // add appends entries to r's log, and their rows to its State. Call
@@ -129,43 +127,6 @@ func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq, kin
 	return out, nil
 }
 
-func (s *Store) Last(_ context.Context, id session.ID, kind ledger.Kind) (ledger.Entry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.sessions[id]
-	if !ok {
-		return ledger.Entry{}, session.ErrNotFound
-	}
-	for _, e := range slices.Backward(r.entries) {
-		if e.Kind == kind {
-			e.Value = bytes.Clone(e.Value)
-			return e, nil
-		}
-	}
-	return ledger.Entry{}, nil
-}
-
-func (s *Store) From(_ context.Context, id session.ID, kind ledger.Kind) ([]ledger.Entry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.sessions[id]
-	if !ok {
-		return nil, session.ErrNotFound
-	}
-	from := 0
-	for i, e := range slices.Backward(r.entries) {
-		if e.Kind == kind {
-			from = i
-			break
-		}
-	}
-	out := slices.Clone(r.entries[from:])
-	for i := range out {
-		out[i].Value = bytes.Clone(out[i].Value)
-	}
-	return out, nil
-}
-
 func (s *Store) State(_ context.Context, id session.ID, at session.Seq) ([]ledger.Row, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -192,26 +153,12 @@ func (s *Store) State(_ context.Context, id session.ID, at session.Seq) ([]ledge
 	return out, nil
 }
 
-func (s *Store) Acquire(_ context.Context, id session.ID, addr string, expect ledger.Token) (ledger.Token, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.sessions[id]
-	if !ok {
-		return 0, session.ErrNotFound
-	}
-	if r.session.Owner.Token != expect {
-		return 0, ledger.ErrFenced
-	}
-	r.session.Owner = ledger.Owner{Addr: addr, Token: expect + 1}
-	return expect + 1, nil
-}
-
 func (s *Store) Owned(_ context.Context, addr string) ([]session.ID, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ids []session.ID
 	for id, r := range s.sessions {
-		if r.session.Owner.Addr == addr {
+		if r.session.Owner == addr {
 			ids = append(ids, id)
 		}
 	}

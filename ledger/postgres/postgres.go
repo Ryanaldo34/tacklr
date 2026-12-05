@@ -1,7 +1,6 @@
 // Package postgres is a ledger.Store in Postgres, and the
 // session.SealedStore of the users' sealed tokens beside it. Each method is
-// one statement, so an Append is atomic and one round trip; a second
-// statement runs only to tell apart why a write changed nothing.
+// one statement, so an Append is atomic and one round trip.
 //
 // The host owns the connection pool and passes it in. Every table is
 // qualified by the schema, so the pool needs no search_path. Run
@@ -86,11 +85,10 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_sessions (
 	parent     text NOT NULL,
 	created_at timestamptz NOT NULL,
 	tail       bigint NOT NULL DEFAULT 0,
-	owner      text NOT NULL DEFAULT '',
-	token      bigint NOT NULL DEFAULT 0
+	owner      text NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ledger_sessions_root ON {s}.ledger_sessions (root);
-CREATE INDEX IF NOT EXISTS ledger_sessions_owner ON {s}.ledger_sessions (owner) WHERE owner <> '';
+CREATE INDEX IF NOT EXISTS ledger_sessions_owner ON {s}.ledger_sessions (owner);
 CREATE INDEX IF NOT EXISTS ledger_sessions_parent ON {s}.ledger_sessions (parent) WHERE parent <> '';
 
 CREATE TABLE IF NOT EXISTS {s}.ledger_entries (
@@ -101,7 +99,6 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_entries (
 	at         timestamptz NOT NULL,
 	PRIMARY KEY (session_id, seq)
 );
-CREATE INDEX IF NOT EXISTS ledger_entries_kind ON {s}.ledger_entries (session_id, kind, seq);
 
 CREATE TABLE IF NOT EXISTS {s}.ledger_rows (
 	session_id text NOT NULL REFERENCES {s}.ledger_sessions (id) ON DELETE CASCADE,
@@ -128,14 +125,14 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_secrets (
 func (s *Store) Create(ctx context.Context, sess ledger.Session, entries []ledger.Entry) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, s.sql(`
-			INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner, token)
-			VALUES ($1, $2, $3, $4, $5, 1)`),
-			sess.ID, sess.Root, sess.Parent, sess.Created, sess.Owner.Addr)
+			INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner)
+			VALUES ($1, $2, $3, $4, $5)`),
+			sess.ID, sess.Root, sess.Parent, sess.Created, sess.Owner)
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" {
 			return session.ErrExists
 		}
 		if err == nil {
-			err = s.append(ctx, tx, sess.ID, 1, 0, entries)
+			_, err = s.append(ctx, tx, sess.ID, sess.Owner, entries)
 		}
 		return err
 	})
@@ -143,23 +140,23 @@ func (s *Store) Create(ctx context.Context, sess ledger.Session, entries []ledge
 
 func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, error) {
 	sess := ledger.Session{ID: id}
-	var tail, token uint64
+	var tail uint64
 	err := s.pool.QueryRow(ctx, s.sql(`
-		SELECT root, parent, created_at, tail, owner, token
+		SELECT root, parent, created_at, tail, owner
 		FROM {s}.ledger_sessions WHERE id = $1`), id).
-		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner.Addr, &token)
+		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ledger.Session{}, session.ErrNotFound
 	}
 	if err != nil {
 		return ledger.Session{}, err
 	}
-	sess.Tail, sess.Owner.Token = session.Seq(tail), ledger.Token(token)
+	sess.Tail = session.Seq(tail)
 	return sess, nil
 }
 
-func (s *Store) Append(ctx context.Context, id session.ID, tok ledger.Token, tail session.Seq, entries []ledger.Entry) error {
-	return s.append(ctx, s.pool, id, tok, tail, entries)
+func (s *Store) Append(ctx context.Context, id session.ID, owner string, entries []ledger.Entry) (session.Seq, error) {
+	return s.append(ctx, s.pool, id, owner, entries)
 }
 
 // querier is the pool, or a transaction on it.
@@ -168,7 +165,7 @@ type querier interface {
 }
 
 // append is Append on q.
-func (s *Store) append(ctx context.Context, q querier, id session.ID, tok ledger.Token, tail session.Seq, entries []ledger.Entry) error {
+func (s *Store) append(ctx context.Context, q querier, id session.ID, owner string, entries []ledger.Entry) (session.Seq, error) {
 	kinds := make([]string, len(entries))
 	values := make([][]byte, len(entries))
 	ats := make([]time.Time, len(entries))
@@ -187,42 +184,39 @@ func (s *Store) append(ctx context.Context, q querier, id session.ID, tok ledger
 			rowAt, rowKinds, rowKeys, rowHashes = append(rowAt, int64(i+1)), append(rowKinds, c.Kind), append(rowKeys, c.Key), append(rowHashes, hash)
 		}
 	}
-	var moved bool
-	var token *uint64
+	var tail *uint64
+	var found bool
 	err := q.QueryRow(ctx, s.sql(`
 		WITH moved AS (
-			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($4::text[])
-			WHERE id = $1 AND token = $2 AND tail = $3
-			RETURNING root
+			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($3::text[])
+			WHERE id = $1 AND owner = $2
+			RETURNING root, tail - cardinality($3::text[]) AS base, tail
 		), added AS (
 			INSERT INTO {s}.ledger_entries (session_id, seq, kind, value, at)
-			SELECT $1, $3 + e.n, e.kind, e.value, e.at
-			FROM unnest($4::text[], $5::bytea[], $6::timestamptz[]) WITH ORDINALITY AS e (kind, value, at, n)
-			WHERE EXISTS (SELECT 1 FROM moved)
+			SELECT $1, m.base + e.n, e.kind, e.value, e.at
+			FROM moved m, unnest($3::text[], $4::bytea[], $5::timestamptz[]) WITH ORDINALITY AS e (kind, value, at, n)
 		), rows AS (
 			INSERT INTO {s}.ledger_rows (session_id, kind, key, seq, hash)
-			SELECT $1, r.kind, r.key, $3 + r.n, r.hash
-			FROM unnest($7::bigint[], $8::text[], $9::text[], $10::bytea[]) AS r (n, kind, key, hash)
-			WHERE EXISTS (SELECT 1 FROM moved)
+			SELECT $1, r.kind, r.key, m.base + r.n, r.hash
+			FROM moved m, unnest($6::bigint[], $7::text[], $8::text[], $9::bytea[]) AS r (n, kind, key, hash)
 		), stored AS (
 			INSERT INTO {s}.ledger_values (root, hash, data)
-			SELECT (SELECT root FROM moved), v.hash, v.data
-			FROM unnest($11::bytea[], $12::bytea[]) AS v (hash, data)
-			WHERE EXISTS (SELECT 1 FROM moved)
+			SELECT m.root, v.hash, v.data
+			FROM moved m, unnest($10::bytea[], $11::bytea[]) AS v (hash, data)
 			ON CONFLICT DO NOTHING
 		)
-		SELECT EXISTS (SELECT 1 FROM moved), (SELECT token FROM {s}.ledger_sessions WHERE id = $1)`),
-		id, bigint(uint64(tok)), bigint(uint64(tail)), kinds, values, ats,
-		rowAt, rowKinds, rowKeys, rowHashes, hashes, data).Scan(&moved, &token)
+		SELECT (SELECT tail FROM moved), EXISTS (SELECT 1 FROM {s}.ledger_sessions WHERE id = $1)`),
+		id, owner, kinds, values, ats,
+		rowAt, rowKinds, rowKeys, rowHashes, hashes, data).Scan(&tail, &found)
 	switch {
-	case err != nil || moved:
-		return err
-	case token == nil:
-		return session.ErrNotFound
-	case ledger.Token(*token) != tok:
-		return ledger.ErrFenced
+	case err != nil:
+		return 0, err
+	case tail != nil:
+		return session.Seq(*tail), nil
+	case !found:
+		return 0, session.ErrNotFound
 	}
-	return ledger.ErrConflict
+	return 0, ledger.ErrFenced
 }
 
 func (s *Store) Read(ctx context.Context, id session.ID, from, to session.Seq, kinds ...ledger.Kind) ([]ledger.Entry, error) {
@@ -263,37 +257,6 @@ func (s *Store) entries(rows pgx.Rows) ([]ledger.Entry, error) {
 	return entries, err
 }
 
-func (s *Store) Last(ctx context.Context, id session.ID, kind ledger.Kind) (ledger.Entry, error) {
-	var e nullableEntry
-	err := s.pool.QueryRow(ctx, s.sql(`
-		SELECT e.seq, e.kind, e.value, e.at
-		FROM {s}.ledger_sessions s
-		LEFT JOIN LATERAL (
-			SELECT * FROM {s}.ledger_entries WHERE session_id = s.id AND kind = $2 ORDER BY seq DESC LIMIT 1
-		) e ON true
-		WHERE s.id = $1`), id, kind).Scan(e.targets()...)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ledger.Entry{}, session.ErrNotFound
-	}
-	if err != nil || e.seq == nil {
-		return ledger.Entry{}, err
-	}
-	return e.entry(), nil
-}
-
-func (s *Store) From(ctx context.Context, id session.ID, kind ledger.Kind) ([]ledger.Entry, error) {
-	rows, err := s.pool.Query(ctx, s.sql(`
-		SELECT e.seq, e.kind, e.value, e.at
-		FROM {s}.ledger_sessions s
-		LEFT JOIN {s}.ledger_entries e ON e.session_id = s.id AND e.seq >= coalesce(
-			(SELECT max(seq) FROM {s}.ledger_entries WHERE session_id = s.id AND kind = $2), 1)
-		WHERE s.id = $1 ORDER BY e.seq`), id, kind)
-	if err != nil {
-		return nil, err
-	}
-	return s.entries(rows)
-}
-
 func (s *Store) State(ctx context.Context, id session.ID, at session.Seq) ([]ledger.Row, error) {
 	rows, err := s.pool.Query(ctx, s.sql(`
 		SELECT r.kind, r.key, r.hash IS NOT NULL, v.data
@@ -324,27 +287,6 @@ func (s *Store) State(ctx context.Context, id session.ID, at session.Seq) ([]led
 		err = session.ErrNotFound
 	}
 	return out, err
-}
-
-func (s *Store) Acquire(ctx context.Context, id session.ID, addr string, expect ledger.Token) (ledger.Token, error) {
-	var token *uint64
-	var found bool
-	err := s.pool.QueryRow(ctx, s.sql(`
-		WITH acquired AS (
-			UPDATE {s}.ledger_sessions SET owner = $2, token = token + 1
-			WHERE id = $1 AND token = $3 RETURNING token
-		)
-		SELECT (SELECT token FROM acquired), EXISTS (SELECT 1 FROM {s}.ledger_sessions WHERE id = $1)`),
-		id, addr, bigint(uint64(expect))).Scan(&token, &found)
-	switch {
-	case err != nil:
-		return 0, err
-	case !found:
-		return 0, session.ErrNotFound
-	case token == nil:
-		return 0, ledger.ErrFenced
-	}
-	return ledger.Token(*token), nil
 }
 
 func (s *Store) Owned(ctx context.Context, addr string) ([]session.ID, error) {

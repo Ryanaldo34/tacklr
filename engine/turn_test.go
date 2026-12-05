@@ -123,7 +123,7 @@ func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 		<-ctx.Done()
 		return "", ctx.Err()
 	}})
-	model := testkit.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
+	model := testkit.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
 		switch testkit.LastMessage(msgs).Content {
 		case "hello":
 			ch <- testkit.Text("hi")
@@ -176,7 +176,7 @@ func TestEngine_theSessionsJobsAreListedWhileTheyRun(t *testing.T) {
 		running <- struct{}{}
 		<-release
 	}
-	model := testkit.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
+	model := testkit.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
 		switch testkit.LastMessage(msgs).Content {
 		case "child-task":
 			wait()
@@ -259,7 +259,7 @@ func TestEngine_aRunSpecialistsSessionRunsItOnEachPrompt(t *testing.T) {
 func TestEngine_aSessionTheDeploymentCannotRunFailsItsTurn(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	a := agent(testkit.ScriptedModel(t, func([]*message.Message) tacklr.LLMResponseChunk { return testkit.Text("hi") }))
+	a := agent(testkit.ScriptedModel(t, func([]*message.Message) testkit.Chunk { return testkit.Text("hi") }))
 	a.SessionScope = func(_ context.Context, id string) (brain.Scope, error) {
 		if strings.HasPrefix(id, "unscoped-") {
 			return brain.Scope{}, errors.New("no tenant for " + id)
@@ -335,7 +335,7 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := agent(testkit.ScriptedModel(t, func([]*message.Message) tacklr.LLMResponseChunk { return testkit.Text("hi") }))
+	a := agent(testkit.ScriptedModel(t, func([]*message.Message) testkit.Chunk { return testkit.Text("hi") }))
 	a.Brain, a.SearchNamespace = eng, ns
 	cfg := engine.Config{Agent: a, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"}
 	e := start(t, cfg)
@@ -390,5 +390,45 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 		if !errors.Is(err, session.ErrInvalid) {
 			t.Errorf("%s: %v; want invalid", name, err)
 		}
+	}
+}
+
+// TestEngine_aSpecialistsResultIsKeptInTheBrain: the result of a model
+// specialist a call waited on is kept as an Episode once the turn's step
+// is logged.
+func TestEngine_aSpecialistsResultIsKeptInTheBrain(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	const token = "unique-episode-token"
+	knowledge, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(tacklr.EpisodeKinds()...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := brain.Namespace{{Name: "org", Value: "acme"}}
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
+		switch last := testkit.LastMessage(msgs); {
+		case last.Content == "look":
+			return testkit.Text(token)
+		case last.Role == message.RoleTool:
+			return testkit.Text("done")
+		}
+		return testkit.Calls(testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":true}`))
+	})
+	a := agent(model)
+	a.Brain, a.SearchNamespace = knowledge, ns
+	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}}
+	e := engineOf(t, a)
+	id := create(t, e, engine.CreateSession{})
+
+	// Act
+	end := last(prompt(t, e, id, "go"))
+	page, err := knowledge.Search(t.Context(), brain.Scope{Namespace: ns}, brain.SearchRequest{Query: token, Kind: tacklr.KindEpisode})
+
+	// Assert
+	if end.Type != session.EventComplete || err != nil {
+		t.Fatalf("end %+v, search %v; want the turn answered", end, err)
+	}
+	if hits := slices.Collect(page.Results.Objects()); len(hits) != 1 {
+		t.Fatalf("episodes %+v; want the specialist's result kept once", hits)
 	}
 }

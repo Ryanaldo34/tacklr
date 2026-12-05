@@ -15,11 +15,10 @@ type ID string
 // numbered from 1 with no gaps.
 type Seq uint64
 
-// AuthContext is credentials and mount intent for one work item (Prompt, Resume,
-// or a child session). Protocols map their wire auth into this type.
-// Autonomous hosts set it on the payload that queues the work. Tokens are not
-// stored in the snapshot or the durable history. The runtime writes them to
-// SealedSecrets before the work item runs.
+// AuthContext is credentials and mount intent a prompt or a resume brings
+// to its session. Protocols map their wire auth into this type. Tokens are
+// never in the session's log: the engine writes them to SealedSecrets
+// before it delivers the prompt or resume.
 type AuthContext struct {
 	// Bindings are this slice's mounts and/or provider tokens. A binding with
 	// an alias upserts the recipe. A binding with only provider+token refreshes

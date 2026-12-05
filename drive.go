@@ -18,12 +18,14 @@ type Round struct {
 	// the round commits to; zero when it reported none. Commit gives it to
 	// the window, which sizes the next requests from it.
 	InputTokens int `json:"inputTokens,omitempty"`
+	// Fingerprint is a hash of the system prompt and the tool definitions
+	// the request sent, so a log tells which requests had the same prefix.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
-// Parked is the index of the call that waits on its park, or -1. A round
-// has at most one: when several calls of a reply park, the turn keeps the
-// first park in call order; the others run again after resume, so the user
-// answers one interrupt at a time.
+// Parked is the index of the first call, in call order, that waits on its
+// park, or -1. When several calls of a reply park, each keeps its park and
+// the user answers them one at a time, in call order.
 func (r *Round) Parked() int {
 	return slices.IndexFunc(r.Calls, func(c Call) bool { return c.Out.Parked() })
 }

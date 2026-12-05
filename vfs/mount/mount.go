@@ -8,10 +8,10 @@ import (
 	"time"
 )
 
-// Credential is a session-scoped access token. Never store this on MountSpec,
-// in a checkpoint or in the ledger. Work-item payloads (Prompt/Resume) may
-// carry it; backends must not persist it with recipes. The runtime keeps it
-// in SealedSecrets.
+// Credential is a session-scoped access token. Never store this on MountSpec
+// or in the ledger. A prompt or a resume may carry it to the engine, which
+// keeps it in the session's SealedSecrets; backends must not persist it
+// with recipes.
 type Credential struct {
 	Token     string    `json:"token,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt,omitempty"`

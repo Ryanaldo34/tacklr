@@ -412,7 +412,7 @@ func TestWebTools_runInAHarnessAndReportProgress(t *testing.T) {
 	run := func(name, args string) (string, []string) {
 		var mu sync.Mutex
 		var updates []string
-		c, err := h.RunCall(t.Context(), tacklr.CallIn{Tool: message.ToolCall{ID: name, Name: name, Arguments: args}}, func(ev session.Event) {
+		c, err := h.RunCall(t.Context(), tacklr.Call{In: tacklr.CallIn{Tool: message.ToolCall{ID: name, Name: name, Arguments: args}}}, func(ev session.Event) {
 			if ev.Type == session.EventToolUpdate {
 				mu.Lock()
 				defer mu.Unlock()

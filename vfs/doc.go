@@ -8,8 +8,8 @@
 //   - MountSession — path I/O and ReadText
 //   - Files / OpenFile — the POSIX view a shell sees (the sandbox's 9P server)
 //   - TokenHolder + Binding — session-scoped user-owned credentials (never on MountSpec)
-//   - GitRepo + GitToken / GitSSHKey — git clone onto worker disk; the agent runs git itself
-//   - MountSpec — durable mount description (checkpoint-safe; one record per /workspace/<name>)
+//   - GitRepo + GitToken / GitSSHKey — git clone onto local disk; the agent runs git itself
+//   - MountSpec — durable mount description (safe to log; one record per /workspace/<name>)
 //   - WorkspacePoint — /workspace (the only top-level mount)
 //   - Provider / Open / S3API — custom backends (Blob uses S3API).
 //     Hosts construct default backends from this package (Local, S3, Blob,

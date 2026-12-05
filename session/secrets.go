@@ -9,11 +9,13 @@ import (
 	"sync"
 )
 
-// Secrets is the session-scoped secret bag. It is not stored in the snapshot
-// or the durable history. Auth holds VFS credentials. Add fields here when
-// more work-item secrets need the same path.
+// Secrets is a session's credentials, which its log never holds: Auth is
+// its mounts' credentials, and MCP its MCP servers with their inline
+// credentials (Env and Headers), as the last create or prompt that named
+// servers sent them.
 type Secrets struct {
 	Auth AuthContext
+	MCP  []MCPServer
 }
 
 // SealedStore keeps each session's sealed secrets as opaque bytes.
@@ -43,8 +45,7 @@ type SealedSecrets struct {
 }
 
 // NewMemorySecretStorage returns a SealedSecrets in process memory, sealed
-// with a random key, for tests and single-process workers. Client and
-// worker must share the same instance.
+// with a random key, for tests and a single process.
 func NewMemorySecretStorage() *SealedSecrets {
 	key := make([]byte, 32)
 	_, _ = rand.Read(key) // crypto/rand.Read never fails (Go 1.24+)
@@ -53,15 +54,26 @@ func NewMemorySecretStorage() *SealedSecrets {
 }
 
 // Put replaces the session's Auth when secrets.Auth.Bindings is
-// non-empty; empty Bindings (including drop-only) leave the bag.
+// non-empty, and its MCP servers when secrets.MCP is non-nil; the rest of
+// the bag stays. It also fails as Get does.
 func (s *SealedSecrets) Put(ctx context.Context, sessionID ID, secrets Secrets) error {
 	if sessionID == "" {
 		return errors.New("secrets: session id is required")
 	}
-	if len(secrets.Auth.Bindings) == 0 {
+	if len(secrets.Auth.Bindings) == 0 && secrets.MCP == nil {
 		return nil
 	}
-	plain, _ := json.Marshal(secrets) // strings, times and maps of strings only
+	bag, err := s.Get(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if len(secrets.Auth.Bindings) > 0 {
+		bag.Auth = secrets.Auth
+	}
+	if secrets.MCP != nil {
+		bag.MCP = secrets.MCP
+	}
+	plain, _ := json.Marshal(bag) // strings, times and maps of strings only
 	sealed, err := s.Sealer.Seal(ctx, plain, []byte(sessionID))
 	if err != nil {
 		return fmt.Errorf("secrets %q: seal: %w", sessionID, err)

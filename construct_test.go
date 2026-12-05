@@ -42,8 +42,6 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 	remote := func(name, url string) session.MCPServer {
 		return session.MCPServer{Name: name, Type: session.MCPHTTP, URL: url}
 	}
-	vaulted := remote("remote", "https://example.test")
-	vaulted.CredentialRef = "vault://remote"
 	cases := map[string]struct {
 		opts tacklr.AgentOptions
 		want string
@@ -58,7 +56,6 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 		"a duplicate MCP server": {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{
 			remote("remote", "https://example.test/a"), remote("remote", "https://example.test/b"),
 		}}, "duplicate MCP server"},
-		"a credential ref without a resolver": {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{vaulted}}, "credential resolver is required"},
 		"a nil specialist":                    {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{nil}}, "must not be nil"},
 		"a specialist without a name":         {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Model: model}}}, "Name is required"},
 		"a specialist without a model or run": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w"}}}, "exactly one of Model and Run"},
@@ -91,14 +88,6 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 	}
 }
 
-// expiredVault is the host's credential store: each reference it holds
-// has expired.
-type expiredVault struct{}
-
-func (expiredVault) ResolveMCP(context.Context, string) (session.MCPCredentials, error) {
-	return session.MCPCredentials{}, errors.New("expired")
-}
-
 // skillPack is a local skills directory with one skill.
 func skillPack(t *testing.T, name, description, instructions string) skills.Dir {
 	t.Helper()
@@ -116,8 +105,8 @@ func skillPack(t *testing.T, name, description, instructions string) skills.Dir 
 // TestNewHarness_twoBuildsSendTheSameRequestPrefix: two harnesses built
 // from the same inputs, as on two workers, send the model the same tools
 // in the same order and the same system prompt, so the provider's prompt
-// cache holds across a rebuild. The tools are the reachable MCP servers'
-// in name order (a server whose credentials do not resolve is skipped),
+// cache holds across a rebuild. The tools are the MCP server's in name
+// order,
 // and the prompt carries the skills catalog, the specialists in name order,
 // the knowledge store and the host's instructions. read_skill reads a
 // skill's body, and an MCP tool runs on its server.
@@ -142,11 +131,9 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 		MCP: mcp.Client{},
 		MCPConfigs: []session.MCPServer{
 			{Name: "svc", Type: session.MCPHTTP, URL: hs.URL},
-			{Name: "vault", Type: session.MCPHTTP, URL: hs.URL, CredentialRef: "vault://svc"},
 		},
-		MCPCredentialResolver: expiredVault{},
-		Skills:                skillPack(t, "research", "Research carefully", "Verify claims."),
-		Brain:                 eng, SearchNamespace: storetest.Namespace(t, "org", "acme"),
+		Skills: skillPack(t, "research", "Research carefully", "Verify claims."),
+		Brain:  eng, SearchNamespace: storetest.Namespace(t, "org", "acme"),
 		Specialists: []*tacklr.Specialist{{Name: "writer", Description: "Writes.", Model: model}, {Name: "analyst", Model: model}},
 	}
 	var skill []string
