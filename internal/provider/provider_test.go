@@ -48,7 +48,7 @@ type event struct{ Type, Text string }
 // an end event and fails at a fail event, and returns every chunk.
 func stream(ctx context.Context, r provider.Request) []tacklr.LLMResponseChunk {
 	chunks := provider.NewChunks(ctx)
-	provider.Stream(ctx, chunks, r, "summary", func(ev event) (bool, error) {
+	provider.Stream(ctx, chunks, r, func(ev event) (bool, error) {
 		switch ev.Type {
 		case "end":
 			return true, nil
@@ -130,27 +130,6 @@ func TestStream_eachFailureEndsTheStreamInOneErrorChunk(t *testing.T) {
 				t.Errorf("chunks = %+v", chunks)
 			}
 		})
-	}
-}
-
-func TestStream_aCallCancelledWhileItWaitsEndsTheStreamWithoutAFailure(t *testing.T) {
-	t.Parallel()
-	r := request(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "data: {\"text\":\"x\"}\n\n")
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-	}), false)
-	ctx, cancel := context.WithCancel(t.Context())
-	chunks := provider.NewChunks(ctx)
-	provider.Stream(ctx, chunks, r, "", func(ev event) (bool, error) {
-		cancel()
-		return false, nil
-	})
-
-	_, failed := <-chunks.C
-
-	if failed {
-		t.Error("a cancelled stream sent a chunk, want it closed")
 	}
 }
 
@@ -240,30 +219,26 @@ func TestChunks_failEndsTheStreamWithACompleteErrorChunk(t *testing.T) {
 	}
 }
 
+// TestAPIStatusError_saysItsStatusCodeMessageAndClass: a timeout, a rate
+// limit and a server failure are network errors the runtime retries.
 func TestAPIStatusError_saysItsStatusCodeMessageAndClass(t *testing.T) {
 	t.Parallel()
 	for want, tc := range map[string]struct {
-		err   *provider.APIStatusError
-		class string
+		err     *provider.APIStatusError
+		class   string
+		network bool
 	}{
-		"provider HTTP 401 (auth): bad key": {&provider.APIStatusError{Status: 401, Code: "auth", Body: " bad key\n"}, "provider_4xx"},
-		"provider HTTP 500: down":           {&provider.APIStatusError{Status: 500, Body: "down"}, "provider_5xx"},
-		"provider HTTP 200: no error body":  {&provider.APIStatusError{Status: 200}, "other"},
+		"provider HTTP 401 (auth): bad key": {&provider.APIStatusError{Status: 401, Code: "auth", Body: " bad key\n"}, "provider_4xx", false},
+		"provider HTTP 408: slow":           {&provider.APIStatusError{Status: 408, Body: "slow"}, "provider_4xx", true},
+		"provider HTTP 429: slow down":      {&provider.APIStatusError{Status: 429, Body: "slow down"}, "provider_4xx", true},
+		"provider HTTP 529: down":           {&provider.APIStatusError{Status: 529, Body: "down"}, "provider_5xx", true},
+		"provider HTTP 200: no error body":  {&provider.APIStatusError{Status: 200}, "other", false},
 	} {
 		err := tc.err
 		got := err.Error()
 
-		if got != want || err.ProviderHTTPStatus() != err.Status || err.ProviderErrorCode() != err.Code || err.ErrorClass() != tc.class {
-			t.Errorf("error = %q (status %d, code %q, class %s), want %q of class %s", got, err.ProviderHTTPStatus(), err.ProviderErrorCode(), err.ErrorClass(), want, tc.class)
-		}
-	}
-}
-
-func TestRetryable_isATimeoutARateLimitOrAServerFailure(t *testing.T) {
-	t.Parallel()
-	for status, want := range map[int]bool{408: true, 429: true, 500: true, 529: true, 400: false, 401: false, 404: false} {
-		if got := provider.Retryable(status); got != want {
-			t.Errorf("Retryable(%d) = %v, want %v", status, got, want)
+		if got != want || err.ProviderHTTPStatus() != err.Status || err.ProviderErrorCode() != err.Code || err.ErrorClass() != tc.class || errors.Is(fmt.Errorf("wrapped: %w", err), tacklr.ErrNetwork) != tc.network {
+			t.Errorf("error = %q (status %d, code %q, class %s), want %q of class %s, network %v", got, err.ProviderHTTPStatus(), err.ProviderErrorCode(), err.ErrorClass(), want, tc.class, tc.network)
 		}
 	}
 }

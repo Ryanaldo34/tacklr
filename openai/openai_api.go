@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/session"
@@ -12,10 +11,6 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
 )
-
-// APIStatusError is an HTTP error answer from the provider. Find it in a
-// wrapped chain with errors.As.
-type APIStatusError = provider.APIStatusError
 
 type apiErrorDetail struct {
 	Code    string `json:"code"`
@@ -30,18 +25,18 @@ type incompleteDetail struct {
 // classifyProviderFailure is the error of an HTTP error answer: its
 // error object's message, code and type, or the body when it has none.
 // High-confidence refusal and limit signals wrap the session stop-reason
-// sentinels; everything else is *APIStatusError.
+// sentinels; everything else is *provider.APIStatusError.
 func classifyProviderFailure(status int, body []byte) error {
 	var answer struct {
 		Error apiErrorDetail `json:"error"`
 	}
 	_ = json.Unmarshal(body, &answer)
 	e := answer.Error
-	return classifyAPIStatus(&APIStatusError{Status: status, Body: cmp.Or(e.Message, string(body)), Code: e.Code}, e.Type)
+	return classifyAPIStatus(&provider.APIStatusError{Status: status, Body: cmp.Or(e.Message, string(body)), Code: e.Code}, e.Type)
 }
 
 // classifyAPIStatus applies refusal/max-token signals to a structured provider error.
-func classifyAPIStatus(apiErr *APIStatusError, errType string) error {
+func classifyAPIStatus(apiErr *provider.APIStatusError, errType string) error {
 	lower := strings.ToLower(apiErr.Body + " " + apiErr.Code + " " + errType)
 	if isRefusalSignal(lower) {
 		return fmt.Errorf("%w: %w", session.ErrModelRefused, apiErr)
@@ -51,9 +46,6 @@ func classifyAPIStatus(apiErr *APIStatusError, errType string) error {
 	}
 	if isMaxTokensSignal(lower) {
 		return fmt.Errorf("%w: %w", session.ErrMaxTokens, apiErr)
-	}
-	if provider.Retryable(apiErr.Status) {
-		return tacklr.Network(apiErr)
 	}
 	return apiErr
 }
@@ -154,41 +146,6 @@ type promptCacheBreakpoint struct {
 	Mode string `json:"mode"`
 }
 
-// promptCache shapes a Responses request for one model family before send.
-// GPT-5.6+ gets implicit options + content-block breakpoints. xAI/Grok gets
-// prompt_cache_key plus x-grok-conv-id and must not see GPT-5.6-only fields.
-type promptCache interface {
-	apply(*responsesRequest)
-	headers(http.Header)
-	breakpoints() bool
-}
-
-func newPromptCache(model, baseURL, key string) promptCache {
-	if strings.Contains(strings.ToLower(baseURL), "x.ai") || strings.HasPrefix(strings.ToLower(model), "grok") {
-		return grokCache{key: key}
-	}
-	return gptCache{key: key}
-}
-
-type grokCache struct{ key string }
-
-func (c grokCache) apply(req *responsesRequest) { req.PromptCacheKey = c.key }
-func (c grokCache) headers(h http.Header) {
-	if c.key != "" {
-		h.Set("x-grok-conv-id", c.key)
-	}
-}
-func (c grokCache) breakpoints() bool { return false }
-
-type gptCache struct{ key string }
-
-func (c gptCache) apply(req *responsesRequest) {
-	req.PromptCacheKey = c.key
-	req.PromptCache = &promptCacheOptions{Mode: "implicit", TTL: "30m"}
-}
-func (gptCache) headers(http.Header) {}
-func (gptCache) breakpoints() bool   { return true }
-
 // reasoningDetail is the Responses API reasoning config.
 // Azure OpenAI / Foundry and OpenAI stream shareable thought text via
 // response.reasoning_summary_text.delta when Summary is set (e.g. "auto").
@@ -270,15 +227,16 @@ type reasoningSummaryPart struct {
 	Text string `json:"text"`
 }
 
-var modelContextLimits = map[string]int{
-	"gpt-5.5":          1000000,
-	"gpt-5.4":          1000000,
-	"gpt-5.4-mini":     400000,
-	"gpt-5.4-nano":     400000,
-	"o1-preview":       200000,
-	"o1-pro":           200000,
-	"o3":               200000,
-	"o3-mini":          200000,
-	"o3-pro":           200000,
-	"o3-deep-research": 200000,
+// contextWindows are the context windows of model id prefixes, the most
+// specific first.
+var contextWindows = []struct {
+	prefix string
+	tokens int
+}{
+	{"gpt-5.4-mini", 400_000},
+	{"gpt-5.4-nano", 400_000},
+	{"gpt-5", 1_000_000},
+	{"o1", 200_000},
+	{"o3", 200_000},
+	{"o4", 200_000},
 }

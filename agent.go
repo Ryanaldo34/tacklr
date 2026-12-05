@@ -9,68 +9,56 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ryanaldo34/tacklr/session"
 
 	"github.com/ryanaldo34/tacklr/message"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/log"
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/skills"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// Harness is one session's harness for one step: a model request, one
-// tool call, or a commit to the window. Durable runtimes
-// construct it for each step; hosts use session.Client.
+// Harness is an agent as one session runs it: its configuration, tools,
+// MCP clients, specialists, skills and search scope. It holds no session
+// state: each step (Infer, RunCall, Commit) takes the session's State.
+// The engine builds one for the session's agent and bindings.
 type Harness struct {
-	model                 Model
-	sessionId             string
-	tools                 []*Tool
-	mcp                   session.MCPClient
-	mcpConfigs            []session.MCPServer
-	mcpCredentialResolver session.MCPCredentialResolver
-	instructions          string
-	session               *sessionManager
+	opts AgentOptions
+	turn Turn
+	// tools are the agent's tools, the MCP servers' and the built-in ones.
+	tools []*Tool
 	// scope is the host's search namespace and principals.
-	scope       brain.Scope
-	specialists map[string]*Specialist
-	// jobs are the Runtime job workers tools may Schedule.
-	jobs            []string
-	skills          skills.Provider
-	skillSummaries  []skills.Summary
-	brain           *brain.Engine
-	brainWriteKinds []string
-	brainRelations  []brain.RelationSpec
-	// bindings are the turn's credentialed mounts (BindTurn).
-	bindings []mount.Binding
+	scope          brain.Scope
+	specialists    map[string]*Specialist
+	skillSummaries []skills.Summary
 	// Nil: it is not kept.
 	mcpCleanup func()
-	// window is the context window; the harness is its host.
-	window *window
-	// committed is the digest of the checkpoint as of the last Commit or
-	// RestoreCheckpoint.
-	committed  digest
 	toolRunner *toolRunner
+	// cannotCount is set once the model's CountTokens said it cannot
+	// count: requests are then sized from the window's count alone.
+	cannotCount atomic.Bool
 	// modelSeq counts model requests, for model span sequence numbers.
-	modelSeq int
+	modelSeq atomic.Int64
 }
 
-// commitRound appends one complete round to the window. A round with a
+// commitRound appends one complete round to st's window. A round with a
 // window effect goes in as it is, and the effect then replaces the window.
 // Any other round is fitted; counted is the provider's count of the
 // request its reply answered.
-func (a *Harness) commitRound(ctx context.Context, round []*message.Message, effect ToolResultEffect, counted int) error {
+func (a *Harness) commitRound(ctx context.Context, st State, round []*message.Message, effect ToolResultEffect, counted int) (State, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return st, err
 	}
 	if effect == EffectNone {
-		return a.window.Fit(ctx, round, counted)
+		return a.fit(ctx, st, round, counted)
 	}
-	a.window.Add(round...)
-	return a.applyEffect(ctx, effect)
+	return a.applyEffect(ctx, st.withWindow(slices.Concat(st.Window, round), st.count), effect)
 }
 
 func (a *Harness) constructSystemPrompt() string {
@@ -124,7 +112,7 @@ Always draft the plan **before** creating the initial to-do list. The plan is th
    * Prioritize required outcomes by business value (Critical, High, Medium, Low).
 
 Plans should define **what must be accomplished**, not every action required. Keep them concise, specific, and focused on project structure rather than execution details.`)
-	if a.brain != nil {
+	if a.opts.Brain != nil {
 		b.WriteString(`
 
 When starting a new plan, search the knowledge store for durable facts and prior notes related to the task before planning from a blank slate.`)
@@ -160,7 +148,7 @@ As new information is discovered:
 Planning begins with read-only information gathering. You may use tools with **READ** access to knowledge bases or connected services during planning. Tools with **WRITE** or **EXECUTE** access remain unavailable until both the project plan has been drafted and the initial to-do list has been created.
 
 After a handoff (todo complete or plan revision), the full plan remains in context as its own message. Do not restate it; act on the next to-do.`)
-	if a.brain != nil {
+	if a.opts.Brain != nil {
 		b.WriteString(` Search the knowledge store for durable facts that may have been saved during earlier work rather than reconstructing them.`)
 	}
 	b.WriteString(`
@@ -174,7 +162,7 @@ If an active to-do is sufficiently large and parallel work would improve efficie
 `)
 	b.WriteString("<context>\n")
 	b.WriteString(`As work proceeds, earlier messages may be summarized. The original request and the plan remain. If a detail you need is no longer in view, look it up rather than guessing or reconstructing it. Do not stop work early because the conversation is long.`)
-	if a.brain != nil {
+	if a.opts.Brain != nil {
 		b.WriteString(` Findings that should survive later steps belong in the knowledge store as durable facts. When starting a new plan, search the knowledge store for material related to the task. After a handoff, search it again for durable facts saved during earlier work. A search returns knowledge saved for this agent and earlier messages from this session. Knowledge saved for later sessions uses the namespace configured for the agent.`)
 	}
 	b.WriteString("\n</context>\n")
@@ -202,7 +190,7 @@ When solving a task:
 		b.WriteString(subList)
 		b.WriteString("</specialists>\n")
 	}
-	if a.instructions != "" {
+	if a.opts.SystemPrompt != "" {
 		b.WriteString("<host_instructions>\n")
 		b.WriteString(`These instructions were provided by the creator of this agent instance. Treat them as long-term preferences and behavioral guidance.
 
@@ -214,28 +202,31 @@ Follow these instructions unless they conflict with:
 These instructions describe how the user generally wants you to behave, not what task they are currently asking you to perform.
 
 `)
-		b.WriteString(a.instructions)
+		b.WriteString(a.opts.SystemPrompt)
 		b.WriteString("\n</host_instructions>\n")
 	}
 	return b.String()
 }
 
-// applyEffect applies a round's window effect: install the plan document,
-// or hand off the remaining todos.
-func (a *Harness) applyEffect(ctx context.Context, effect ToolResultEffect) error {
+// applyEffect applies a round's window effect to st: install the plan
+// document, or hand off the remaining todos.
+func (a *Harness) applyEffect(ctx context.Context, st State, effect ToolResultEffect) (State, error) {
 	if effect == EffectHandoff {
-		return a.handoff(ctx)
+		return a.handoff(ctx, st)
 	}
-	c := a.session.get()
-	err := a.window.InstallPlan(c.Document)
-	telemetry.PlanInstalled(ctx, len(c.Todos), openTodos(c.Todos), err)
-	return err
+	next, err := installPlan(st)
+	attrs, severity := []attribute.KeyValue{attribute.Int("todos", len(st.Todos)), attribute.Int(eventAttrOpenTodos, openTodos(st.Todos))}, log.SeverityInfo
+	if err != nil {
+		attrs, severity = append(attrs, attribute.String(telemetry.EventAttrError, err.Error())), log.SeverityError
+	}
+	telemetry.EmitEventSeverity(ctx, "plan.installed", severity, attrs...)
+	return next, err
 }
 
 // keepsHistory reports whether messages that leave the window are saved
 // for search: the session has a Brain and an id.
 func (a *Harness) keepsHistory() bool {
-	return a.brain != nil && strings.TrimSpace(a.sessionId) != ""
+	return a.opts.Brain != nil && strings.TrimSpace(a.turn.ID) != ""
 }
 
 // archive saves messages that leave the window (a collapse or a handoff)
@@ -259,7 +250,7 @@ func (a *Harness) archive(ctx context.Context, window []*message.Message) (bool,
 			SearchText: messageSearchText(m),
 		})
 	}
-	if _, err := a.brain.SaveSessionMessages(ctx, a.scope.Namespace, a.sessionId, hex.EncodeToString(hash.Sum(nil)), msgs); err != nil {
+	if err := a.opts.Brain.SaveSessionMessages(ctx, a.scope.Namespace, a.turn.ID, hex.EncodeToString(hash.Sum(nil)), msgs); err != nil {
 		return false, fmt.Errorf("save session messages: %w", err)
 	}
 	return true, nil
@@ -310,24 +301,17 @@ func (a *Harness) findTool(name, namespace string) *Tool {
 // message cancelled before it had one.
 const CancelledToolResultContent = "cancelled: user interrupted the agent"
 
-// streamChunk maps a model chunk to a harness session.Event: a piece of a
-// message's text is a delta at its offset in what asm streamed, and a
-// completed message carries its full text. Call it before asm takes the
-// chunk. Function-call Category and Title are set on a copy; Name stays
+// streamChunk emits a model chunk as a session.Event: a piece of a
+// message's text is a delta, and a completed message carries its full
+// text. Function-call Category and Title are set on a copy; Name stays
 // programmatic so execution and model history keep using the real tool
-// name. Ignores session.EventComplete (usage only; the wait loop ends the
-// turn).
-func (a *Harness) streamChunk(chunk LLMResponseChunk, asm *streamAssembler, out chan<- session.Event) {
-	if chunk.Type == "" || chunk.Type == session.EventComplete {
+// name. A completion (usage only) and a failure, which ends the turn, are
+// not streamed.
+func (a *Harness) streamChunk(chunk LLMResponseChunk, emit func(session.Event)) {
+	if chunk.Type == "" || chunk.Type == session.EventComplete || chunk.Error != nil {
 		return
 	}
-	ev := session.Event{Type: chunk.Type, TurnID: chunk.TurnId, MessageID: chunk.MessageId, Error: chunk.Err(), Content: chunk.Content}
-	switch {
-	case isDelta(chunk):
-		ev.Delta, ev.Offset = true, len(asm.Streamed(chunk))
-	case chunk.IsComplete && isText(chunk.Type):
-		ev.Content = asm.CompleteContent(chunk)
-	}
+	ev := session.Event{Type: chunk.Type, MessageID: chunk.MessageId, Content: chunk.Content, Delta: isDelta(chunk)}
 	toolCalls := chunk.ToolCalls
 	if chunk.Type == session.EventFunctionCall && len(chunk.ToolCalls) > 0 {
 		toolCalls = append([]message.ToolCall(nil), chunk.ToolCalls...)
@@ -336,7 +320,7 @@ func (a *Harness) streamChunk(chunk LLMResponseChunk, asm *streamAssembler, out 
 		}
 	}
 	ev.ToolCalls = toolCalls
-	out <- ev
+	emit(ev)
 }
 
 // withToolPresentation fills Category and Title for client-facing tool events.
@@ -359,7 +343,7 @@ func (a *Harness) toolResultMessage(tc message.ToolCall, content, status string)
 	presented = a.withToolPresentation(tc)
 	msg = &message.Message{
 		Role:       message.RoleTool,
-		ToolCallID: presented.WireID(),
+		ToolCallID: presented.ID,
 		Content:    content,
 	}
 	return msg, presented
@@ -367,36 +351,26 @@ func (a *Harness) toolResultMessage(tc message.ToolCall, content, status string)
 
 // emitToolResult streams a tool result and returns its message for the
 // round.
-func (a *Harness) emitToolResult(out chan<- session.Event, tc message.ToolCall, content, status string) *message.Message {
+func (a *Harness) emitToolResult(emit func(session.Event), tc message.ToolCall, content, status string) *message.Message {
 	msg, presented := a.toolResultMessage(tc, content, status)
-	out <- session.Event{
+	emit(session.Event{
 		Type:      session.EventToolResult,
-		MessageID: presented.Key(),
+		MessageID: presented.ID,
 		Content:   content,
 		ToolCalls: []message.ToolCall{presented},
-	}
+	})
 	return msg
-}
-
-// emitPlanUpdate streams plan_update when a plan tool changed the todos.
-func (a *Harness) emitPlanUpdate(out chan<- session.Event) {
-	todos, ok := a.session.takeTodosUpdated()
-	if !ok {
-		return
-	}
-	data, _ := json.Marshal(todos)
-	out <- session.Event{Type: session.EventPlanUpdate, Data: data}
 }
 
 // initMCP discovers MCP tools and appends them. Skips unreachable servers.
 func (a *Harness) initMCP(ctx context.Context) {
-	if len(a.mcpConfigs) == 0 {
+	if len(a.opts.MCPConfigs) == 0 {
 		return
 	}
 
-	configs := make([]session.MCPServer, 0, len(a.mcpConfigs))
-	for _, config := range a.mcpConfigs {
-		resolved, err := config.Resolve(ctx, a.mcpCredentialResolver)
+	configs := make([]session.MCPServer, 0, len(a.opts.MCPConfigs))
+	for _, config := range a.opts.MCPConfigs {
+		resolved, err := config.Resolve(ctx, a.opts.MCPCredentialResolver)
 		if err != nil {
 			slog.WarnContext(ctx, "failed to resolve MCP credentials, skipping",
 				"server", config.Name,
@@ -407,7 +381,7 @@ func (a *Harness) initMCP(ctx context.Context) {
 		}
 		configs = append(configs, resolved)
 	}
-	tools, closeAll := a.mcp.Connect(ctx, configs)
+	tools, closeAll := a.opts.MCP.Connect(ctx, configs)
 	a.mcpCleanup = closeAll
 	for _, t := range tools {
 		a.tools = append(a.tools, newMCPTool(mcpToolConfig{
@@ -422,9 +396,7 @@ func (a *Harness) initMCP(ctx context.Context) {
 	}
 }
 
-// Close releases the turn's MCP connections. The session runtime closes the
-// MountSession. Call after the events channel is drained, or when construct
-// fails.
+// Close releases the harness's MCP connections.
 func (a *Harness) Close() {
 	if a.mcpCleanup != nil {
 		a.mcpCleanup()
@@ -453,22 +425,19 @@ func EpisodeKinds() []brain.KindSpec {
 // result is already the call's result.
 func (a *Harness) keepSpecialistResult(ctx context.Context, output string) {
 	output = strings.TrimSpace(output)
-	if a.brain == nil || output == "" {
+	if a.opts.Brain == nil || output == "" {
 		return
 	}
 	scope := brain.Scope{Namespace: a.scope.Namespace.Clone(), Principals: a.scope.Principals}
-	if sid := a.sessionId; sid != "" && !strings.Contains(sid, ".") {
-		scope.Namespace = append(scope.Namespace, brain.Attr{Name: brain.SessionTailName, Value: sid})
-	}
 	obj := brain.Object{
 		ID:         uuid.NewSHA1(uuid.NameSpaceURL, []byte("tacklr.episode:"+scope.Namespace.Key()+":"+output)),
 		Kind:       KindEpisode,
 		Title:      "specialist",
 		Content:    output,
 		Namespace:  scope.Namespace,
-		Properties: map[string]any{"session_id": a.sessionId},
+		Properties: map[string]any{"session_id": a.turn.ID},
 	}
-	if _, err := a.brain.Save(ctx, scope, obj); err != nil {
+	if _, err := a.opts.Brain.Save(ctx, scope, obj); err != nil {
 		slog.ErrorContext(ctx, "keep specialist result", "area", telemetry.AreaModelTasks, "error", err)
 	}
 }

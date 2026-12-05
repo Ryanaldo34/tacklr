@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"fmt"
+	"net/url"
 	"path"
 	"strings"
 )
@@ -16,10 +17,18 @@ func CleanPath(s string) (string, error) {
 	return path.Clean(s), nil
 }
 
-func validMemberName(name string) error {
-	name = strings.TrimSpace(name)
-	if name == "" || strings.ContainsAny(name, "/\\\x00") || name == "." || name == ".." {
-		return fmt.Errorf("%w: alias must be one path segment", ErrInvalidPath)
+// validSegment refuses s unless it is one path segment: not empty, "." or
+// "..", and no slash, backslash or NUL.
+func validSegment(s string) error {
+	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "/\\\x00") {
+		return fmt.Errorf("%w: %q is not one path segment", ErrInvalidPath, s)
 	}
 	return nil
+}
+
+// sessionDir is the one host directory name of a session: its id with
+// slashes escaped, since a child session's id has them.
+func sessionDir(id string) (string, error) {
+	dir := url.PathEscape(id)
+	return dir, validSegment(dir)
 }

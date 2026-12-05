@@ -72,7 +72,7 @@ func TestGraph_contract(t *testing.T) {
 func prefixedBackend(t *testing.T, open vfs.Open) vfstest.Backend {
 	t.Helper()
 	ms, err := vfs.Tree(vfs.At("data", open))(t.Context(), "sess-contract", vfs.Request{
-		Bindings: []mount.Binding{{Params: map[string]string{mount.ParamName: "data", "prefix": uuid.NewString()}}},
+		Bindings: []mount.Binding{{Writable: true, Params: map[string]string{mount.ParamName: "data", "prefix": uuid.NewString()}}},
 	})
 	if err != nil {
 		t.Fatal(err)

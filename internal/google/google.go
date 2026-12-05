@@ -4,8 +4,8 @@
 package google
 
 import (
+	"bytes"
 	"context"
-	"io"
 	"mime/multipart"
 	"net/textproto"
 	"net/url"
@@ -15,31 +15,14 @@ import (
 
 // Upload sends meta and media as one multipart/related upload through c and
 // decodes the reply into out.
-func Upload(ctx context.Context, c rest.Client, method, path string, q url.Values, meta any, mediaMIME string, media io.Reader, out any) error {
-	pr, pw := io.Pipe()
-	mw := multipart.NewWriter(pw)
-	go func() {
-		pw.CloseWithError(writeParts(mw, rest.Encode(meta), mediaMIME, media))
-	}()
+func Upload(ctx context.Context, c rest.Client, method, path string, q url.Values, meta any, mediaMIME string, media []byte, out any) error {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, _ := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/json; charset=UTF-8"}})
+	_, _ = part.Write(rest.Encode(meta))
+	part, _ = mw.CreatePart(textproto.MIMEHeader{"Content-Type": {mediaMIME}})
+	_, _ = part.Write(media)
+	_ = mw.Close()
 	q.Set("uploadType", "multipart")
-	err := c.Stream(ctx, method, path, q, "multipart/related; boundary="+mw.Boundary(), pr, out)
-	_ = pr.Close()
-	return err
-}
-
-func writeParts(mw *multipart.Writer, meta []byte, mediaMIME string, media io.Reader) error {
-	part, err := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/json; charset=UTF-8"}})
-	if err == nil {
-		_, err = part.Write(meta)
-	}
-	if err == nil {
-		part, err = mw.CreatePart(textproto.MIMEHeader{"Content-Type": {mediaMIME}})
-	}
-	if err == nil {
-		_, err = io.Copy(part, media)
-	}
-	if err == nil {
-		err = mw.Close()
-	}
-	return err
+	return c.Send(ctx, method, path, q, "multipart/related; boundary="+mw.Boundary(), body.Bytes(), out)
 }

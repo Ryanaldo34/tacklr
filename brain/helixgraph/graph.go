@@ -81,14 +81,11 @@ const (
 
 var edgeMetaProps = []string{propEdgeNote, propEdgeStatus, propEdgeRole, propEdgeConfidence, propEdgeEvidenceID, propEdgeCreatedAt, propEdgeUpdatedAt}
 
-// indexPollInterval is how often Open checks index builds.
-const indexPollInterval = 50 * time.Millisecond
-
-// conflictBackoff and maxConflictBackoff bound the wait before exec replays a
-// conflicted request.
+// minBackoff and maxBackoff bound the jittered, doubling wait between two
+// tries of poll.
 const (
-	conflictBackoff    = 5 * time.Millisecond
-	maxConflictBackoff = 200 * time.Millisecond
+	minBackoff = 5 * time.Millisecond
+	maxBackoff = 200 * time.Millisecond
 )
 
 // Options configures Open.
@@ -123,7 +120,9 @@ type Graph struct {
 }
 
 // Open returns a graph over client after it creates every index opts needs
-// and they are active.
+// and they are active. Until then it creates them again (a build under way
+// comes back as its operation) while a build runs or Helix, or a gateway in
+// front of it, fails for a moment, until ctx ends.
 func Open(ctx context.Context, client *helix.Client, opts Options) (*Graph, error) {
 	g := &Graph{
 		client:       client,
@@ -149,22 +148,32 @@ func Open(ctx context.Context, client *helix.Client, opts Options) (*Graph, erro
 			indexes[fmt.Sprintf("edge_vector_%d", i)] = helix.EdgeVectorIndex(rel, propEdgeEmbedding, opts.Dimension, metric, propTenant)
 		}
 	}
-	// A Helix that is starting, or a gateway in front of it, fails a request
-	// for a moment; Open retries those until ctx ends. Creating the indexes
-	// again is safe: a build already under way comes back as its operation.
-	for {
+	err := poll(ctx, func() (bool, error) {
 		err := g.createIndexes(ctx, indexes)
-		if err == nil {
-			return g, nil
-		}
-		if !transient(err) {
-			return nil, fmt.Errorf("helixgraph: open: %w", err)
+		return transient(err) || errors.Is(err, errBuilding), err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("helixgraph: open: %w", err)
+	}
+	return g, nil
+}
+
+// poll runs try until it reports no need to try again, waiting a jittered,
+// doubling while between tries. When ctx ends first, poll returns the last
+// try's error joined with ctx's.
+func poll(ctx context.Context, try func() (again bool, err error)) error {
+	wait := minBackoff
+	for {
+		again, err := try()
+		if !again {
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("helixgraph: open: %w", errors.Join(err, ctx.Err()))
-		case <-time.After(indexPollInterval):
+			return errors.Join(err, ctx.Err())
+		case <-time.After(wait/2 + rand.N(wait)):
 		}
+		wait = min(2*wait, maxBackoff)
 	}
 }
 
@@ -187,7 +196,11 @@ func transient(err error) bool {
 	return false
 }
 
-// createIndexes creates indexes in one request, then waits for each build.
+// errBuilding is an index build that is queued or running.
+var errBuilding = errors.New("index build under way")
+
+// createIndexes creates indexes in one request, then checks the build of
+// each that is not active yet. It fails with errBuilding while one builds.
 func (g *Graph) createIndexes(ctx context.Context, indexes map[string]helix.IndexSpec) error {
 	q := helix.WriteQuery("brain_create_indexes")
 	names := make([]string, 0, len(indexes))
@@ -213,18 +226,6 @@ func (g *Graph) createIndexes(ctx context.Context, indexes map[string]helix.Inde
 		default: // already active
 			continue
 		}
-		if err := g.awaitIndex(ctx, name, op); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// awaitIndex polls an index operation until it succeeds.
-func (g *Graph) awaitIndex(ctx context.Context, name string, op helix.IndexOperationID) error {
-	tick := time.NewTicker(indexPollInterval)
-	defer tick.Stop()
-	for {
 		req := helix.ReadQuery("brain_index_operation").VarAs("op", helix.G().GetIndexOperation(string(op))).Returning("op")
 		var out struct {
 			Op json.RawMessage `json:"op"`
@@ -238,37 +239,23 @@ func (g *Graph) awaitIndex(ctx context.Context, name string, op helix.IndexOpera
 		}
 		switch status.(type) {
 		case *helix.IndexOperationSucceeded:
-			return nil
 		case *helix.IndexOperationQueued, *helix.IndexOperationRunning:
+			return fmt.Errorf("index %s: %w", name, errBuilding)
 		default: // blocked or aborted: it needs an operator
 			return fmt.Errorf("index %s build stopped: %+v", name, status)
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-tick.C:
-		}
 	}
+	return nil
 }
 
 // exec runs req. Helix runs each request as one optimistic transaction, so
 // concurrent writers conflict; a conflicted request committed nothing, so
-// exec replays it after a jittered, doubling wait until it lands or ctx
-// ends.
+// exec replays it until it lands or ctx ends.
 func (g *Graph) exec(ctx context.Context, req helix.Request, out any, opts ...helix.ExecOption) error {
-	wait := conflictBackoff
-	for {
+	return poll(ctx, func() (bool, error) {
 		err := g.client.Exec(ctx, req, out, opts...)
-		if !helix.IsConflict(err) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return errors.Join(err, ctx.Err())
-		case <-time.After(wait/2 + rand.N(wait)):
-		}
-		wait = min(2*wait, maxConflictBackoff)
-	}
+		return helix.IsConflict(err), err
+	})
 }
 
 // token is a fixed-length hex hash of an attr or principal, so no token
@@ -324,13 +311,13 @@ type scopeFilter struct {
 	readable helix.Predicate
 }
 
-func newScopeFilter(param func(name, value string) helix.ParamRef, scope brain.Namespace, principals []string) scopeFilter {
-	f := scopeFilter{tenant: param("tenant", scope.Tenant().Key())}
-	for i, a := range scope[1:] {
+func newScopeFilter(param func(name, value string) helix.ParamRef, scope brain.Scope) scopeFilter {
+	f := scopeFilter{tenant: param("tenant", scope.Namespace.Tenant().Key())}
+	for i, a := range scope.Namespace[1:] {
 		f.attrs = append(f.attrs, helix.PredContainsExpr(propNamespace, param(fmt.Sprintf("ns%d", i), member(attrToken(a))).Expr()))
 	}
 	readable := []helix.Predicate{helix.PredEq(propReaders, "")}
-	for i, p := range principals {
+	for i, p := range scope.Principals {
 		readable = append(readable, helix.PredContainsExpr(propReaders, param(fmt.Sprintf("principal%d", i), member(principalToken(p))).Expr()))
 	}
 	f.readable = helix.PredOr(readable...)
@@ -553,11 +540,11 @@ func (g *Graph) Remove(ctx context.Context, id uuid.UUID) error {
 	return g.exec(ctx, req, nil, helix.WriterOnly())
 }
 
-// Erase implements brain.Index in one write: it drops every node the scope's
+// Erase implements brain.Graph in one write: it drops every node the scope's
 // namespace covers, whatever its readers, and Helix drops their edges.
 func (g *Graph) Erase(ctx context.Context, scope brain.Scope) error {
 	q := helix.WriteQuery("brain_erase")
-	covered := newScopeFilter(q.ParamString, scope.Namespace, nil).covered()
+	covered := newScopeFilter(q.ParamString, brain.Scope{Namespace: scope.Namespace}).covered()
 	req := q.VarAs("dropped", helix.G().NWithLabelWhere(nodeLabel, covered).Drop().Count()).Returning()
 	return g.exec(ctx, req, nil, helix.WriterOnly())
 }
@@ -658,11 +645,11 @@ func (r edgeRow) meta() brain.EdgeMeta {
 // (and are among q.IDs when set), fused with the graph's Ranking. A
 // tenant-wide scope with no filters or ids ranks from the index (see
 // visiblePlan); otherwise Helix ranks within the readable candidates.
-func (g *Graph) FindObjects(ctx context.Context, sq brain.ObjectSearch) ([]brain.ScoredID, error) {
+func (g *Graph) FindObjects(ctx context.Context, sc brain.Scope, sq brain.ObjectSearch) ([]brain.ScoredID, error) {
 	extra := filterPredicates(sq.Filters)
 	vec := g.queryVector(ctx, sq.Query)
 	q := helix.ReadQuery("brain_find_objects")
-	scope := newScopeFilter(q.ParamString, sq.Namespace, sq.Principals)
+	scope := newScopeFilter(q.ParamString, sc)
 	candidates := func() *helix.Traversal { return helix.G().NWithLabelWhere(nodeLabel, scope.nodes(extra...)) }
 	if len(sq.IDs) > 0 {
 		ids := make([]string, len(sq.IDs))
@@ -674,7 +661,7 @@ func (g *Graph) FindObjects(ctx context.Context, sq brain.ObjectSearch) ([]brain
 			return helix.G().NWhere(helix.SourceIsInExpr(propObjectID, in.Expr())).Where(scope.nodes(extra...))
 		}
 	}
-	p := g.planVisible(q, "", scope, sq.Limit, len(sq.Namespace) > 1 || len(extra) > 0 || len(sq.IDs) > 0,
+	p := g.planVisible(q, "", scope, sq.Limit, len(sc.Namespace) > 1 || len(extra) > 0 || len(sq.IDs) > 0,
 		func(bounded *helix.Traversal) *helix.Traversal { return bounded },
 		func(name string) *helix.Traversal { return helix.G().N(helix.NodeVar(name)) })
 	project := func(rank string) []helix.Projection {
@@ -752,7 +739,7 @@ func (g *Graph) queryVector(ctx context.Context, query string) []float32 {
 // the edges of one relation the namespace covers whose two ends the query
 // can read. A tenant-wide scope excludes the edges of the tenant's hidden
 // nodes. Helix rejects a relation not in Options.EdgeRelations.
-func (g *Graph) FindLinks(ctx context.Context, lq brain.LinkSearch) ([]brain.EdgeSearchHit, error) {
+func (g *Graph) FindLinks(ctx context.Context, sc brain.Scope, lq brain.LinkSearch) ([]brain.EdgeSearchHit, error) {
 	rels := g.relations
 	if lq.RelationType != "" {
 		rels = []string{lq.RelationType}
@@ -762,13 +749,13 @@ func (g *Graph) FindLinks(ctx context.Context, lq brain.LinkSearch) ([]brain.Edg
 	}
 	vec := g.queryVector(ctx, lq.Query)
 	q := helix.ReadQuery("brain_find_links")
-	scope := newScopeFilter(q.ParamString, lq.Namespace, lq.Principals)
+	scope := newScopeFilter(q.ParamString, sc)
 	query := q.ParamString("query", lq.Query)
 	plans := make([]*visiblePlan, len(rels))
 	for i, rel := range rels {
 		// Each relation's plan shares the request; the later plans build on
 		// the earlier ones' query.
-		p := g.planVisible(q, fmt.Sprintf("r%d_", i), scope, lq.Limit, len(lq.Namespace) > 1,
+		p := g.planVisible(q, fmt.Sprintf("r%d_", i), scope, lq.Limit, len(sc.Namespace) > 1,
 			func(bounded *helix.Traversal) *helix.Traversal {
 				return bounded.BothE(rel).Dedup().Limit(g.maxOverfetch + 1)
 			},

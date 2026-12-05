@@ -38,9 +38,11 @@ type TokenHolder struct {
 // DefaultTokenRefreshSkew refreshes a short-lived token before its hard expiry.
 const DefaultTokenRefreshSkew = time.Minute
 
-// NewTokenHolder returns a holder with the initial credential.
-func NewTokenHolder(c mount.Credential) *TokenHolder {
-	return &TokenHolder{cred: c}
+// NewTokenHolder returns a holder with the initial credential that gets a
+// new one from refresh. A nil refresh never refreshes: the token works
+// until it expires.
+func NewTokenHolder(c mount.Credential, refresh TokenRefreshFunc) *TokenHolder {
+	return &TokenHolder{cred: c, refresh: refresh}
 }
 
 // Current returns a copy of the credential. Token is present; callers must not log it.
@@ -48,13 +50,6 @@ func (h *TokenHolder) Current() mount.Credential {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.cred
-}
-
-// SetRefresh installs the optional client token callback used after a 401.
-func (h *TokenHolder) SetRefresh(fn TokenRefreshFunc) {
-	h.mu.Lock()
-	h.refresh = fn
-	h.mu.Unlock()
 }
 
 // Token is the token to send, refreshed first when it expires within
@@ -102,8 +97,7 @@ func (h *TokenHolder) Refresh(ctx context.Context, stale string) error {
 			return err
 		}
 	}
-	fn := h.refresh
-	if fn == nil {
+	if h.refresh == nil {
 		h.mu.Unlock()
 		return ErrAuthExpired
 	}
@@ -112,7 +106,7 @@ func (h *TokenHolder) Refresh(ctx context.Context, stale string) error {
 	done := h.refreshDone
 	h.mu.Unlock()
 
-	cred, err := fn(ctx)
+	cred, err := h.refresh(ctx)
 	if err != nil {
 		if !errors.Is(err, ErrAuthExpired) {
 			err = fmt.Errorf("%w: %w", ErrAuthExpired, err)
@@ -133,14 +127,14 @@ func (h *TokenHolder) Refresh(ctx context.Context, stale string) error {
 }
 
 // apiClient is a REST API client (Google, Graph) at base (def when base is
-// empty) that authenticates with holder and returns the vfs error mapErr
-// gives an error reply.
-func apiClient(holder *TokenHolder, base, def string, httpClient *http.Client, mapErr func(*rest.Error) error) rest.Client {
+// empty) that authenticates with holder and returns the StatusErr of an
+// error reply.
+func apiClient(holder *TokenHolder, base, def string, httpClient *http.Client) rest.Client {
 	return rest.Client{
 		Base:     cmp.Or(base, def),
 		HTTP:     cmp.Or(httpClient, http.DefaultClient),
 		Token:    holder.Token,
 		Refresh:  holder.Refresh,
-		MapError: mapErr,
+		MapError: func(e *rest.Error) error { return StatusErr(e.Code, e) },
 	}
 }

@@ -11,7 +11,6 @@ const (
 	mimeGoogleDocument = "application/vnd.google-apps.document"
 	mimeGoogleFolder   = "application/vnd.google-apps.folder"
 	mimeGoogleShortcut = "application/vnd.google-apps.shortcut"
-	mimeExportHTMLZip  = "application/zip"
 )
 
 // DocTab is one document tab (Docs includeTabsContent).
@@ -57,7 +56,7 @@ func (d *richBody) reproject() {
 	d.starts = lineStartsOf(d.html)
 	for i := range d.tree {
 		if i < len(spans) {
-			d.tree[i].Style.Span = spans[i]
+			d.tree[i].Style.Span = spanOf(d.html, d.starts, spans[i].StartLine, spans[i].EndLine)
 		}
 	}
 }

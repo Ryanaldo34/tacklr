@@ -17,7 +17,7 @@ import (
 // probe is a session's state, its mailbox, and every step it asked for.
 type probe struct {
 	st      *sessionState
-	mail    []session.Wake
+	mail    []Wake
 	reqs    []string
 	events  []session.Event
 	cancels []session.ID
@@ -28,13 +28,13 @@ type probe struct {
 }
 
 // drive posts mail to st and starts a run of it.
-func drive(st *sessionState, mail ...session.Wake) *probe {
+func drive(st *sessionState, mail ...Wake) *probe {
 	p := &probe{st: st, mail: mail}
 	return p.feed(input{Run: true})
 }
 
 // post puts ws in the session's mailbox.
-func (p *probe) post(ws ...session.Wake) *probe {
+func (p *probe) post(ws ...Wake) *probe {
 	p.mail = append(p.mail, ws...)
 	return p
 }
@@ -75,8 +75,8 @@ func (p *probe) feed(ins ...input) *probe {
 }
 
 // take takes the wakes the session takes from its mailbox now.
-func (p *probe) take() []session.Wake {
-	var taken, kept []session.Wake
+func (p *probe) take() []Wake {
+	var taken, kept []Wake
 	more := true
 	for _, w := range p.mail {
 		if !more {
@@ -129,55 +129,57 @@ func (p *probe) end() session.Event {
 	return p.events[len(p.events)-1]
 }
 
-func wake(kind string) session.Wake { return session.Wake{Kind: kind} }
+func wake(kind string) Wake { return Wake{Kind: kind} }
 
-func said(text string) session.Wake {
-	return session.Wake{Kind: session.WakePrompt, Prompt: session.Prompt{UserMessage: &message.Message{Role: message.RoleUser, Content: text}}}
+func said(text string) Wake {
+	return Wake{Kind: WakePrompt, Prompt: Prompt{UserMessage: &message.Message{Role: message.RoleUser, Content: text}}}
 }
 
-func answered(id, value string) session.Wake {
-	return session.Wake{Kind: session.WakeResume, Resume: session.Resume{Responses: map[string][]byte{id: []byte(value)}}}
+func answered(id, value string) Wake {
+	return Wake{Kind: WakeResume, Resume: Resume{Responses: map[string][]byte{id: []byte(value)}}}
 }
 
-func jobDone(job, out string, failed bool) session.Wake {
-	return session.Wake{Kind: session.WakeJob, Job: session.JobEnd{ID: session.ID(job), Result: session.JobResult{Output: out, Failed: failed}}}
+func jobDone(job, out string, failed bool) Wake {
+	return Wake{Kind: WakeJob, Job: tacklr.JobEnd{Job: tacklr.Job{ID: job, Name: "ci"}, Output: out, Failed: failed}}
 }
 
-func text(answer string) input { return input{Reply: tacklr.Reply{Result: answer}} }
+func text(answer string) input { return input{Round: &tacklr.Round{Result: answer}} }
 
 func reply(ids ...string) input {
-	calls := make([]message.ToolCall, len(ids))
-	for i, id := range ids {
-		calls[i] = message.ToolCall{ID: id, Name: id}
+	r := &tacklr.Round{}
+	for _, id := range ids {
+		r.Calls = append(r.Calls, call(id))
 	}
-	return input{Reply: tacklr.Reply{Calls: calls}}
+	return input{Round: r}
 }
 
 func ran(calls ...tacklr.Call) input { return input{Calls: calls} }
 
-func call(id string) tacklr.Call { return tacklr.NewCall(message.ToolCall{ID: id, Name: id}, 0) }
+func call(id string) tacklr.Call {
+	return tacklr.Call{In: tacklr.CallIn{Tool: message.ToolCall{ID: id, Name: id}}}
+}
 
 func done(id string) tacklr.Call {
 	c := call(id)
-	c.Done = true
+	c.Out.Result = &message.Message{Role: message.RoleTool, ToolCallID: id}
 	return c
 }
 
 func parked(id string) tacklr.Call {
 	c := call(id)
-	c.Park = &tacklr.Park{InterruptID: id}
+	c.Out.Park = &tacklr.Park{InterruptID: id}
 	return c
 }
 
 func awaiting(id, job string) tacklr.Call {
 	c := call(id)
-	c.Await, c.Starts = job, []tacklr.JobStart{{ID: job, Name: "ci"}}
+	c.Out.Await, c.Out.Starts = job, []tacklr.JobStart{{ID: job, Name: "ci"}}
 	return c
 }
 
 func startsJob(id, job string) tacklr.Call {
 	c := done(id)
-	c.Starts = []tacklr.JobStart{{ID: job, Name: "ci"}}
+	c.Out.Starts = []tacklr.JobStart{{ID: job, Name: "ci"}}
 	return c
 }
 
@@ -187,7 +189,7 @@ func failed(id string, err error) tacklr.Call {
 	return c
 }
 
-func fresh() *sessionState { return newState("s", session.Identity{}, nil, nil) }
+func fresh() *sessionState { return newState("s", Identity{}, nil, nil) }
 
 // TestAdvance_aPromptCommitsAsksTheModelAndEndsWithItsAnswer: a prompt
 // starts a turn: its span, its commit, the wakes queued, the model's
@@ -202,7 +204,7 @@ func TestAdvance_aPromptCommitsAsksTheModelAndEndsWithItsAnswer(t *testing.T) {
 	if !slices.Equal(p.reqs, want) || p.end().Type != session.EventComplete || !slices.Equal(p.spans, []string{telemetry.OutcomeOK}) {
 		t.Fatalf("steps %v, end %+v, spans %v; want %v, the end, and one ok span", p.reqs, p.end(), p.spans, want)
 	}
-	if st := p.st.status(); st.State != session.Complete || st.Result != "hello" {
+	if st := p.st.status(); st.State != Complete || st.Result != "hello" {
 		t.Fatalf("status %+v; want it complete with the answer", st)
 	}
 }
@@ -218,7 +220,7 @@ func TestAdvance_aParkedTurnWaitsAndGoesOnWithItsAnswer(t *testing.T) {
 
 	// Act
 	p.post(said("steer"), answered("c1", "yes")).to(reqTools)
-	answer := string(p.last.Calls[0].Answer)
+	answer := string(p.last.Calls[0].In.Answers[0])
 	p.feed(ran(done("c1"))).to(reqInfer)
 
 	// Assert
@@ -250,7 +252,7 @@ func TestAdvance_aSecondParkInARoundWaitsForTheFirstsAnswer(t *testing.T) {
 			parks = append(parks, ev.MessageID)
 		}
 	}
-	if !slices.Equal(parks, []string{"g1", "g2"}) || rerun != 2 || len(second) != 1 || second[0].Key() != "g2" {
+	if !slices.Equal(parks, []string{"g1", "g2"}) || rerun != 2 || len(second) != 1 || second[0].In.Tool.ID != "g2" {
 		t.Fatalf("parks %v, %d calls after the first answer, then %v; want g1 then g2, both run again, then g2 alone", parks, rerun, second)
 	}
 }
@@ -266,7 +268,7 @@ func TestAdvance_aResumeWhileTheTurnRunsWaitsForItsPark(t *testing.T) {
 	p.feed(reply("c2"), ran(parked("c2"))).to(reqTools)
 
 	// Assert
-	if held != 1 || string(p.last.Calls[0].Answer) != "early" {
+	if held != 1 || string(p.last.Calls[0].In.Answers[0]) != "early" {
 		t.Fatalf("%d wakes held, then %+v; want the resume held, then c2 run with its answer", held, p.last)
 	}
 }
@@ -276,10 +278,10 @@ func TestAdvance_aResumeWhileTheTurnRunsWaitsForItsPark(t *testing.T) {
 // no id fails the turn.
 func TestAdvance_anAnswerToNoParkedCallFailsTheTurn(t *testing.T) {
 	t.Parallel()
-	parkedOn := func(w session.Wake) *probe {
+	parkedOn := func(w Wake) *probe {
 		return drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), ran(parked("c1"))).post(w).settle()
 	}
-	both := session.Wake{Kind: session.WakeResume, Resume: session.Resume{Responses: map[string][]byte{"c1": nil, "nope": nil}}}
+	both := Wake{Kind: WakeResume, Resume: Resume{Responses: map[string][]byte{"c1": nil, "nope": nil}}}
 	for name, p := range map[string]*probe{
 		"in place of the parked call's":   parkedOn(answered("nope", "y")),
 		"beside the parked call's":        parkedOn(both),
@@ -300,7 +302,7 @@ func TestAdvance_anAnswerToNoParkedCallFailsTheTurn(t *testing.T) {
 // it makes no event.
 func TestAdvance_aCancelFailsTheTurnWhereverItIs(t *testing.T) {
 	t.Parallel()
-	cancel := wake(session.WakeCancel)
+	cancel := wake(WakeCancel)
 	asking := func() *probe { return drive(fresh(), said("go")).to(reqInfer) }
 	for name, tc := range map[string]struct {
 		p    *probe
@@ -341,7 +343,7 @@ func TestAdvance_aJobsEndIsItsCallsResultOrAMessage(t *testing.T) {
 	t.Parallel()
 	// Act
 	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), ran(awaiting("c1", "j1"))).post(jobDone("j1", "built", false)).to(reqTools)
-	waited := p.last.Calls[0].JobEnd
+	waited := p.last.Calls[0].In.JobEnd
 	p.feed(ran(startsJob("c1", "j2"))).to(reqInfer).feed(text("waiting")).to(reqTake).feed(input{})
 	waiting := p.last
 	p.post(jobDone("gone", "late", false)).feed(input{})
@@ -352,7 +354,7 @@ func TestAdvance_aJobsEndIsItsCallsResultOrAMessage(t *testing.T) {
 	parkedJob := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1", "c2"), ran(parked("c1"), startsJob("c2", "j4"))).post(jobDone("j4", "out", false)).feed(input{})
 
 	stop := done("c2")
-	stop.Cancels = []string{"j3"}
+	stop.Out.Cancels = []string{"j3"}
 	q := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), ran(startsJob("c1", "j3"))).to(reqInfer).feed(reply("c2"), ran(stop)).to(reqInfer).feed(text("done")).settle()
 
 	// Assert
@@ -376,9 +378,9 @@ func TestAdvance_aJobsEndIsItsCallsResultOrAMessage(t *testing.T) {
 func TestAdvance_aCloseEndsTheSessionOnceItsTurnDidAndCleansUpOnce(t *testing.T) {
 	t.Parallel()
 	// Act
-	running := drive(fresh(), said("go")).to(reqInfer).post(wake(session.WakeClose)).feed(text("hi")).settle()
-	parkedTurn := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1", "c2"), ran(parked("c1"), startsJob("c2", "j1"))).post(wake(session.WakeClose)).settle()
-	parkedTurn.post(wake(session.WakeClose), said("late")).settle()
+	running := drive(fresh(), said("go")).to(reqInfer).post(wake(WakeClose)).feed(text("hi")).settle()
+	parkedTurn := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1", "c2"), ran(parked("c1"), startsJob("c2", "j1"))).post(wake(WakeClose)).settle()
+	parkedTurn.post(wake(WakeClose), said("late")).settle()
 
 	// Assert
 	want := []string{"take!", "end", "clean", "take!"}
@@ -392,33 +394,35 @@ func TestAdvance_aCloseEndsTheSessionOnceItsTurnDidAndCleansUpOnce(t *testing.T)
 
 // TestAdvance_aTaskSessionEndsWithItsTurnAndTellsItsParent: a task
 // session ends with its turn and tells its parent its answer or failure; a
-// worker's runs its job on the prompt. A close after the end cleans it up.
+// Run specialist's runs on the prompt. A close after the end cleans it up.
 func TestAdvance_aTaskSessionEndsWithItsTurnAndTellsItsParent(t *testing.T) {
 	t.Parallel()
-	task := func(worker string) *sessionState {
-		return newState("s", session.Identity{Parent: "p", Task: true, Worker: worker}, nil, nil)
+	task := func(runs bool) *sessionState {
+		st := newState("s", Identity{Specialist: "ci", Parent: "p", Task: true}, nil, nil)
+		st.runs = runs
+		return st
 	}
-	worker := func() *probe { return drive(task("ci"), said("main")).to(reqJob) }
+	worker := func() *probe { return drive(task(true), said("main")).to(reqRun) }
 	for name, tc := range map[string]struct {
 		p      *probe
 		output string
 		failed bool
 	}{
-		"an answer":          {drive(task(""), said("go")).to(reqInfer).feed(text("done")), "done", false},
-		"a failure":          {drive(task(""), said("go")).to(reqInfer).feed(input{Err: errors.New("broke")}), "broke", true},
+		"an answer":          {drive(task(false), said("go")).to(reqInfer).feed(text("done")), "done", false},
+		"a failure":          {drive(task(false), said("go")).to(reqInfer).feed(input{Err: errors.New("broke")}), "broke", true},
 		"a worker":           {worker().feed(input{Out: "built"}), "built", false},
 		"a worker failing":   {worker().feed(input{Err: errors.New("broke")}), "broke", true},
-		"a worker cancelled": {worker().post(wake(session.WakeCancel)).feed(input{Err: context.Canceled}), "context canceled", true},
+		"a worker cancelled": {worker().post(wake(WakeCancel)).feed(input{Err: context.Canceled}), "context canceled", true},
 	} {
 		tc.p.to(reqDeliver)
-		if got := tc.p.last.Delivery; got.ID != "s" || got.Result.Output != tc.output || got.Result.Failed != tc.failed {
+		if got := tc.p.last.Delivery; got.ID != "s" || got.Name != "ci" || got.Output != tc.output || got.Failed != tc.failed {
 			t.Errorf("%s: delivered %+v; want %q, failed %v", name, got, tc.output, tc.failed)
 		}
 	}
 	w := worker()
 	asked := w.last
-	w.feed(input{Out: "built"}).settle().post(wake(session.WakeClose)).settle()
-	if asked.Job != "ci" || asked.Task != "main" || !slices.Equal(w.reqs[len(w.reqs)-5:], []string{"end", "deliver", "take!", "clean", "take!"}) {
+	w.feed(input{Out: "built"}).settle().post(wake(WakeClose)).settle()
+	if asked.Task != "main" || !slices.Equal(w.reqs[len(w.reqs)-5:], []string{"end", "deliver", "take!", "clean", "take!"}) {
 		t.Fatalf("the worker asked for %+v, then %v; want its job on the prompt, its end delivered, then a cleanup on the close", asked, w.reqs)
 	}
 }
@@ -443,7 +447,7 @@ func TestAdvance_aCommitThatFailsFailsTheTurn(t *testing.T) {
 func TestAdvance_theHostsStateAndMCPServersGoWithTheirTurn(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	withMCP := func(text, server string) session.Wake {
+	withMCP := func(text, server string) Wake {
 		w := said(text)
 		w.Prompt.MCPServers = []session.MCPServer{{Name: server}}
 		return w
@@ -491,42 +495,43 @@ func TestAdvance_aRunGoesOnWithTheTurnASuspendStopped(t *testing.T) {
 
 	// Act
 	q := drive(&st, jobDone("j1", "built", false))
-	begun := q.last
+	begun, kind := q.last, q.st.Starting.Kind
 	q.to(reqTools)
 
 	// Assert
-	if begun.Kind != reqBegin || begun.Turn.Kind != "continue" || q.last.Calls[0].JobEnd.Output != "built" {
+	if begun.Kind != reqBegin || kind != "continue" || q.last.Calls[0].In.JobEnd.Output != "built" {
 		t.Fatalf("the run began %+v, then %+v; want a continue span, then the call run with its job's end", begun, q.last)
 	}
 }
 
-// TestStatus_namesTheSessionsKindAndHowItsTurnEnded: a session's status
-// names its kind and its turn's state, and a turn's outcome how it ended.
-func TestStatus_namesTheSessionsKindAndHowItsTurnEnded(t *testing.T) {
+// TestStatus_namesTheSessionsSpecialistAndHowItsTurnEnded: a session's
+// status names its specialist and its turn's state, and a turn's outcome
+// how it ended.
+func TestStatus_namesTheSessionsSpecialistAndHowItsTurnEnded(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		state   sessionState
-		status  session.Status
+		status  Status
 		outcome string
 	}{
 		"a parked specialist": {
-			sessionState{SessionID: "s", Identity: session.Identity{Specialist: "r", Parent: "p"}, Phase: phaseParked},
-			session.Status{ID: "s", Parent: "p", Specialist: "r", Kind: session.KindSpecialist, State: session.Running, Waiting: true},
+			sessionState{SessionID: "s", Identity: Identity{Specialist: "r", Parent: "p"}, Phase: phaseParked},
+			Status{ID: "s", Parent: "p", Specialist: "r", State: Running, Waiting: true},
 			telemetry.OutcomeYield,
 		},
-		"a worker that failed": {
-			sessionState{SessionID: "s", Identity: session.Identity{Worker: "ci"}, Terminal: session.Failed, Err: errors.New("broke")},
-			session.Status{ID: "s", Specialist: "ci", Kind: session.KindWorker, State: session.Failed},
+		"a job that failed": {
+			sessionState{SessionID: "s", Identity: Identity{Specialist: "ci"}, Terminal: Failed, Err: errors.New("broke")},
+			Status{ID: "s", Specialist: "ci", State: Failed},
 			telemetry.OutcomeError,
 		},
 		"a cancelled turn": {
-			sessionState{SessionID: "s", Terminal: session.Failed, Err: context.Canceled},
-			session.Status{ID: "s", State: session.Failed},
+			sessionState{SessionID: "s", Terminal: Failed, Err: context.Canceled},
+			Status{ID: "s", State: Failed},
 			telemetry.OutcomeCancelled,
 		},
 		"a closed session": {
 			sessionState{SessionID: "s", Phase: phaseClosed, Result: "r"},
-			session.Status{ID: "s", State: session.Complete, Result: "r"},
+			Status{ID: "s", State: Complete, Result: "r"},
 			telemetry.OutcomeOK,
 		},
 	} {

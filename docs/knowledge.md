@@ -89,7 +89,7 @@ Every record belongs to a **namespace**: an ordered list of named values, such a
 | `open` | Read a whole record by its id or an indexed file's path, with its kind's fields. |
 | `related` | List a record's parts, its parent, and the records linked to it. |
 | `save` | Write a record of a kind in `BrainWriteKinds`. Its description lists each of those kinds with its registered description and fields. Registered only when that list is not empty. |
-| `link` | Add or remove a link between two records, with a note and a role. With `BrainRelations`, it offers only those relations, describes each and the kinds at its ends, and refuses a link between other kinds. Registered only with a graph. |
+| `link` | Add or remove a link between two records, with a note and a role. With `brain.WithRelations` on the engine, it offers only those relations and describes each and the kinds at its ends, and the engine refuses a link between other kinds. Registered only with a graph. |
 
 The agent usually works in this order: `search` to find candidates, `search` with a kind and filters to narrow, `open` or `related` to read and walk, then `run_command` on a file's path to see its current content.
 
@@ -115,8 +115,6 @@ Filters test the record. The filter keys are `kind`, `title`, `created_after`, `
 | Evidence on each result | 3 snippets of 240 characters | `EngineConfig.EvidenceN`, `SnippetCap` |
 | Newer records rank higher | No | `brain.Ranking.Decay` on the store or the graph |
 
-`brain.WithReranker` reorders the first candidates with your own reranker before the page is cut.
-
 ## Related records and links
 
 `related` follows two kinds of connection:
@@ -139,7 +137,7 @@ Without a graph, `related` returns containment only, and the agent has no `link`
 A workspace file is indexed when your code calls `MountIndexer.IndexPath`. Nothing else indexes a file: a later write does not update the index.
 
 ```go
-idx, err := vfsindex.NewMountIndexer(ms, eng, scope)
+idx, err := vfsindex.NewMountIndexer(vfsindex.MountIndexer{VFS: ms, Brain: eng, Scope: scope})
 result, err := idx.IndexPath(ctx, "/workspace/work/notes.md")
 ```
 
@@ -153,7 +151,7 @@ Register the `Document` and `Chunk` kinds with `vfsindex.MountIndexKinds()` when
 
 ## Session messages and specialist results
 
-When a session's window collapses or hands off, the messages that leave it are saved as **session messages** first. They are in the session's own namespace (the host namespace plus `session=<id>`), so `search` in that session finds them and no other session does. Closing the session deletes them.
+When a session's window collapses or hands off, the messages that leave it are saved as **session messages** first: one `SessionWindow` record per window, with a `SessionMessage` part per message. They are in the session's own namespace (the host namespace plus `session=<id>`), so `search` in that session finds them and no other session does. Closing the session erases them, and `PurgeDeleted` removes windows last saved before its cutoff.
 
 The result of a blocking specialist is saved as an `Episode` record, so later sessions in the namespace can find it. Register `tacklr.EpisodeKinds()` when you register kinds of your own.
 
@@ -161,15 +159,15 @@ The result of a blocking specialist is saved as an `Episode` record, so later se
 
 | Situation | Result |
 |---|---|
-| The embedder fails while saving | The write fails and leaves nothing behind. A session message is saved without vectors. |
+| The embedder fails while saving | The write fails and leaves nothing behind, a session window too. |
 | The embedder fails while searching | The search ranks by words only. |
-| The graph fails while searching | The error is logged and the store's results return, unless `EngineConfig.FailOnGraphError`. |
-| The graph write fails after the store write | The record stays in the store, and the error wraps `brain.ErrIndexPut`. Save it again after you fix the graph. |
+| The graph fails while searching | The error is logged and the store's results return. |
+| The graph write fails after the store write | The record stays in the store, and the error wraps `brain.ErrGraphPut`. Save it again after you fix the graph. |
 | Two writers re-index one file | The second gets `ErrConflict`, and `IndexPath` reads the file again. |
 | A re-index fails part-way | The previous chunks stay until a new set commits. |
 | The embedding model changes | Old vectors drop out of vector search, and the next re-index embeds those parts again. |
 
-To delete data, `SoftDelete` hides a record, `PurgeDeleted` and `PurgeSessionMessages` delete hidden data, and `Erase` deletes everything under a scope from the graph first, then the store. `brain.WithAudit` records every read and write.
+To delete data, `SoftDelete` hides a record, `PurgeDeleted` deletes hidden data and old session windows, and `Erase` deletes everything under a scope from the graph first, then the store. `brain.WithAudit` records every read and write.
 
 ## Write a backend
 

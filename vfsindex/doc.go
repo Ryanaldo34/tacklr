@@ -23,7 +23,8 @@
 //
 // Plain text streams through content-defined chunking (ChunkSizes): a
 // boundary depends only on nearby bytes, so an edit changes only the chunks
-// around it. Markdown, Docs and Sheets chunk by block. A file whose
+// around it. Markdown, Docs and Sheets chunk by block: the lines of its
+// text each block spans (Span). A file whose
 // FileInfo.Version and readers match the Document is not opened. A re-index
 // embeds and writes only chunks whose text changed. Live file bytes stay the
 // source of truth.

@@ -50,10 +50,25 @@ type StyleMeta struct {
 	Attributes map[string]string
 }
 
-// Span is a line-based content address (1-based half-open).
+// Span is a content address in a document's Text: the 1-based half-open
+// lines [StartLine, EndLine), and the byte range [Start, End) of their text
+// without the line end of the last.
 type Span struct {
 	StartLine int
 	EndLine   int
+	Start     int
+	End       int
+}
+
+// spanOf is the Span of lines [startLine, endLine) of text, whose line
+// starts are starts. endLine past the last line ends at the end of text;
+// no lines are no bytes.
+func spanOf(text string, starts []int, startLine, endLine int) Span {
+	s := Span{StartLine: startLine, EndLine: endLine, Start: starts[startLine-1], End: len(text)}
+	if endLine <= len(starts) {
+		s.End = max(s.Start, starts[endLine-1]-1)
+	}
+	return s
 }
 
 // Block is a structural unit (heading region, paragraph, …).

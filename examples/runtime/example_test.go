@@ -211,7 +211,7 @@ func releases(t *testing.T) tacklr.Model {
 		last := msgs[len(msgs)-1]
 		call := func(name, args string) {
 			ch <- tacklr.LLMResponseChunk{Type: session.EventFunctionCall, IsComplete: true,
-				ToolCalls: []message.ToolCall{{ID: "fc_" + name, CallID: "call_" + name, Name: name, Arguments: args}}}
+				ToolCalls: []message.ToolCall{{ID: "call_" + name, Name: name, Arguments: args}}}
 		}
 		switch {
 		case tacklr.IsPlanDocument(last):

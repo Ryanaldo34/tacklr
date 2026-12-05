@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/rest"
 )
 
@@ -18,37 +19,6 @@ const (
 	defaultTimeout = 45 * time.Second
 	maxErrorBody   = 512
 )
-
-// ErrService is a host/network/auth/rate-limit failure (not a model-fixable query).
-var ErrService = errors.New("service failed")
-
-// StatusError is an Exa HTTP status. QueryFixable is a 4xx the model can correct
-// (not 401/403/429). Those plus 5xx unwrap as ErrService.
-type StatusError struct {
-	Op     string
-	Status int
-	Body   string
-}
-
-func (e *StatusError) Error() string {
-	return fmt.Sprintf("exa %s: status %d: %s", e.Op, e.Status, e.Body)
-}
-
-func (e *StatusError) Unwrap() error {
-	if e.Status == 401 || e.Status == 403 || e.Status == 429 || e.Status >= 500 {
-		return ErrService
-	}
-	return nil
-}
-
-func (e *StatusError) QueryFixable() bool {
-	return e.Status >= 400 && e.Status < 500 && e.Status != 401 && e.Status != 403 && e.Status != 429
-}
-
-func (e *StatusError) PublicationDomain() bool {
-	return strings.Contains(e.Body, "UNSUPPORTED_PUBLICATION") ||
-		strings.Contains(strings.ToLower(e.Body), "not supported for category=publication")
-}
 
 // Exa calls Exa’s Search and Contents APIs. NewExa sets its fields.
 type Exa struct {
@@ -94,13 +64,16 @@ func (c *Exa) Contents(ctx context.Context, req ContentsRequest) (*ContentsRespo
 	return &out, nil
 }
 
-// post sends req to op and decodes the answer into out. An error status
-// is a *StatusError; any other failure, such as a network failure or an
-// answer that does not decode, is ErrService.
+// post sends req to op and decodes the answer into out. An answer Exa
+// refuses as a query the model can fix, including a domain filter on
+// publications, is a tacklr.Correction; a 401 is tacklr.ErrAuthExpired;
+// any other failure, such as a rate limit, a server or network failure or
+// an answer that does not decode, is tacklr.ErrFailed.
 func (c *Exa) post(ctx context.Context, op string, req, out any) error {
 	if c.APIKey == "" {
 		return fmt.Errorf("exa: API key is required")
 	}
+	var refused error
 	api := rest.Client{
 		Base:   strings.TrimRight(c.BaseURL, "/") + "/",
 		HTTP:   c.HTTPClient,
@@ -110,14 +83,25 @@ func (c *Exa) post(ctx context.Context, op string, req, out any) error {
 			if len(body) > maxErrorBody {
 				body = body[:maxErrorBody] + "…"
 			}
-			return &StatusError{Op: op, Status: e.Code, Body: cmp.Or(body, http.StatusText(e.Code))}
+			failed := fmt.Errorf("exa %s: status %d: %s", op, e.Code, cmp.Or(body, http.StatusText(e.Code)))
+			switch {
+			case strings.Contains(body, "UNSUPPORTED_PUBLICATION") || strings.Contains(strings.ToLower(body), "not supported for category=publication"):
+				refused = tacklr.Correction(failed, "category=publication cannot filter by domain. Omit category, or drop include_domains/exclude_domains, then search again")
+			case e.Code == http.StatusUnauthorized:
+				refused = fmt.Errorf("credentials expired: %w", errors.Join(tacklr.ErrAuthExpired, failed))
+			case e.Code/100 == 4 && e.Code != http.StatusForbidden && e.Code != http.StatusTooManyRequests:
+				refused = tacklr.Correction(failed, "the search provider rejected that request. Simplify filters (omit category or domain lists) and retry")
+			default:
+				refused = fmt.Errorf("the search provider failed: %w", errors.Join(tacklr.ErrFailed, failed))
+			}
+			return refused
 		},
 	}
 	err := api.Call(ctx, http.MethodPost, op, nil, req, out)
-	if _, ok := errors.AsType[*StatusError](err); err != nil && !ok {
-		return fmt.Errorf("exa %s: %w", op, errors.Join(ErrService, err))
+	if err == nil || errors.Is(err, refused) {
+		return err
 	}
-	return err
+	return fmt.Errorf("exa %s: the search provider failed: %w", op, errors.Join(tacklr.ErrFailed, err))
 }
 
 // SearchRequest is the subset of POST /search we use for agent tools.

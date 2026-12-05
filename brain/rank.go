@@ -16,10 +16,9 @@ const defaultRRFk = 60
 // rrf fuses best-first lists by reciprocal rank fusion (Cormack, Clarke and
 // Buettcher, 2009): an item scores the sum of 1/(k+r) over the lists that
 // rank it at 1-based r, so the lists' own scores, which are not comparable,
-// play no part. The first list that ranks an item supplies it, and merge
-// folds each later copy into it. The result is best first; tie orders equal
-// scores.
-func rrf[T any, K comparable](k int, lists [][]T, key func(T) K, score func(*T) *float64, merge func(into *T, from T), tie func(a, b T) int) []T {
+// play no part. The first list that ranks an item supplies it. The result
+// is best first; tie orders equal scores.
+func rrf[T any, K comparable](k int, lists [][]T, key func(T) K, score func(*T) *float64, tie func(a, b T) int) []T {
 	at := map[K]int{}
 	var out []T
 	for _, list := range lists {
@@ -30,8 +29,6 @@ func rrf[T any, K comparable](k int, lists [][]T, key func(T) K, score func(*T) 
 				at[key(item)] = i
 				*score(&item) = 0
 				out = append(out, item)
-			} else {
-				merge(&out[i], item)
 			}
 			*score(&out[i]) += 1 / float64(k+rank+1)
 		}
@@ -41,20 +38,6 @@ func rrf[T any, K comparable](k int, lists [][]T, key func(T) K, score func(*T) 
 }
 
 func scoredScore(h *ScoredID) *float64 { return &h.Score }
-
-// mergeScored keeps the newest time of a and b and fills what a lacks from b.
-func mergeScored(a *ScoredID, b ScoredID) {
-	if b.UpdatedAt.After(a.UpdatedAt) {
-		a.UpdatedAt = b.UpdatedAt
-	}
-	a.ParentID = cmp.Or(a.ParentID, b.ParentID)
-	a.Title = cmp.Or(a.Title, b.Title)
-	a.Content = cmp.Or(a.Content, b.Content)
-	a.Position = cmp.Or(a.Position, b.Position)
-	if a.Properties == nil {
-		a.Properties = b.Properties
-	}
-}
 
 func cmpUUID(a, b uuid.UUID) int {
 	return bytes.Compare(a[:], b[:])
@@ -98,12 +81,12 @@ type Ranking struct {
 // first. The lists are changed in place.
 func (r Ranking) Fuse(lists ...[]ScoredID) []ScoredID {
 	age(r, lists, scoredScore, func(h ScoredID) time.Time { return h.UpdatedAt })
-	return rrf(cmp.Or(r.RRFk, defaultRRFk), lists, func(h ScoredID) uuid.UUID { return h.ID }, scoredScore, mergeScored,
+	return rrf(cmp.Or(r.RRFk, defaultRRFk), lists, func(h ScoredID) uuid.UUID { return h.ID }, scoredScore,
 		func(a, b ScoredID) int { return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmpUUID(a.ID, b.ID)) })
 }
 
-// FuseEdges fuses ranked edge lists the same way, best first. An edge in
-// several lists keeps its first hit's metadata; decay uses Meta.UpdatedAt.
+// FuseEdges fuses ranked edge lists the same way, best first; decay uses
+// Meta.UpdatedAt.
 func (r Ranking) FuseEdges(lists ...[]EdgeSearchHit) []EdgeSearchHit {
 	type edgeKey struct {
 		from, to uuid.UUID
@@ -112,7 +95,7 @@ func (r Ranking) FuseEdges(lists ...[]EdgeSearchHit) []EdgeSearchHit {
 	score := func(h *EdgeSearchHit) *float64 { return &h.Score }
 	age(r, lists, score, func(h EdgeSearchHit) time.Time { return h.Meta.UpdatedAt })
 	return rrf(cmp.Or(r.RRFk, defaultRRFk), lists, func(h EdgeSearchHit) edgeKey { return edgeKey{h.FromID, h.ToID, h.RelationType} }, score,
-		func(*EdgeSearchHit, EdgeSearchHit) {}, func(EdgeSearchHit, EdgeSearchHit) int { return 0 })
+		func(EdgeSearchHit, EdgeSearchHit) int { return 0 })
 }
 
 // age multiplies each list's scores by exp(-Decay * age in days) and

@@ -2,13 +2,10 @@ package session
 
 import (
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
-
-	"github.com/ryanaldo34/tacklr/message"
 )
 
 // SessionID is the durable agent session identifier.
@@ -32,20 +29,6 @@ type AuthContext struct {
 	Drop []string `json:"drop,omitempty"`
 }
 
-// Identity is who a session is and what it mounts. The session's runtime
-// holds it and builds each turn's harness from it. Its mounts hold no
-// credentials: each turn applies its own.
-type Identity struct {
-	Specialist string
-	// Worker, when set, means this session is a named JobHandler child.
-	Worker string
-	Parent ID
-	Mounts []MountRecipe
-	// Task says the session runs its first prompt, its task, then ends: a
-	// child a tool started. Its runtime puts the task first in its mailbox.
-	Task bool `json:",omitempty"`
-}
-
 // MountRecipe is secret-free VFS context remembered across turns.
 // It records where a mount came from (provider, alias, backend ids). File
 // contents are never stored; providers lazy-load on open/read.
@@ -57,98 +40,13 @@ type MountRecipe struct {
 	Writable  bool              `json:"writable,omitempty"`
 }
 
-// CreateSession is the typed input for Runtime.CreateSession.
-type CreateSession struct {
-	SessionID  ID
-	MCPServers []MCPServer
-	// Mounts seeds the session recipe cache (no secrets). Tokens arrive on Prompt.
-	Mounts []MountRecipe
-	// Parent, when set, makes this a child session of that parent. The child
-	// reuses the same wait loop. Empty MCPServers/Mounts inherit from parent.
-	Parent ID
-	// Specialist selects an assistant on the agent's Specialists list.
-	// Required with Parent for spawn_specialist children.
-	Specialist string
-	// Worker selects a named job handler. Exclusive with Specialist.
-	// The child session runs that handler instead of a model.
-	Worker string
-	// State is host values for the session's user state
-	// (JSON-serializable). The first step writes them into the checkpoint;
-	// tools read them with CallContext.StateGet. No tokens or clients.
-	// Child sessions do not inherit this map.
-	State map[string]any
-}
-
-// Validate reports a session no runtime can create: one that is both a
-// specialist and a worker (ErrInvalid).
-func (req CreateSession) Validate() error {
-	if req.Worker != "" && req.Specialist != "" {
-		return fmt.Errorf("%w: specialist and worker are exclusive", ErrInvalid)
-	}
-	return nil
-}
-
-// Prompt is the typed input for Runtime.Prompt.
-type Prompt struct {
-	Text        string
-	UserMessage *message.Message
-	// MCPServers, when non-nil, replaces session-scoped MCP configs for this turn.
-	MCPServers []MCPServer
-	Auth       AuthContext
-	// State is host values the turn's first step writes into the
-	// session's user state. JSON-serializable values only. No tokens or
-	// clients.
-	State map[string]any
-}
-
-// Resume is the typed input for Runtime.Resume (HITL answer plus optional auth).
-type Resume struct {
-	Responses map[string][]byte
-	Auth      AuthContext
-	// State is host values the resumed step writes into the session's
-	// user state.
-	State map[string]any
-}
-
-// SessionState is parent-facing session/job state. Child HITL does not change
-// this from running until the interrupt is resolved and the child completes,
-// fails, or is cancelled.
-type State string
-
-const (
-	Running  State = "running"
-	Complete State = "complete"
-	Failed   State = "failed"
-	Unknown  State = "unknown"
-)
-
-const (
-	// SessionKindSpecialist is Status.Kind for spawn_specialist children.
-	KindSpecialist = "specialist"
-	// SessionKindWorker is Status.Kind for a named job-handler child.
-	KindWorker = "worker"
-)
-
-// SessionStatus is a value type returned by Runtime.Status. Not an interface.
-type Status struct {
-	ID         ID
-	Parent     ID
-	State      State
-	Specialist string
-	Kind       string
-	Result     string
-	// Waiting is true while the session is parked for HITL. Parent-facing
-	// State stays running until that interrupt is resolved.
-	Waiting bool
-}
-
 var (
 	// ErrNotFound is a session that is unknown, closed, or already torn down.
 	ErrNotFound = errors.New("session not found")
 	// ErrExists is CreateSession with an id that is already live.
 	ErrExists = errors.New("session already exists")
-	// ErrInvalid is a request a Client rejects before it reaches a session:
-	// state JSON cannot hold, or a specialist and a worker together.
+	// ErrInvalid is a request refused before it reaches a session: state
+	// JSON cannot hold.
 	ErrInvalid = errors.New("invalid session request")
 )
 

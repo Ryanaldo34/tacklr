@@ -1,7 +1,7 @@
 package telemetry
 
-// Span names. A turn is one trace, from the caller's request to the
-// answer, across every process and runtime it touches:
+// A turn is one trace, from the caller's request to the answer, across
+// every process and runtime it touches:
 //
 //	invoke_agent {agent}        INTERNAL the turn (gen_ai.* invoke_agent)
 //	  chat {model}              CLIENT   one model request (gen_ai.* chat)
@@ -19,9 +19,6 @@ package telemetry
 // go on span-correlated logs (EmitEvent, slog with the context), never on
 // spans. Metric labels are closed enums and configuration ids only: never
 // a session id.
-const (
-	SpanHandoff = "tacklr.context.handoff"
-)
 
 // GenAI operation names (gen_ai.operation.name), which name their spans.
 const (
@@ -52,25 +49,15 @@ const (
 
 // Tacklr's own attribute keys (static identifiers and closed enums).
 const (
-	AttrTurnKind      = "tacklr.turn.kind" // prompt | resume | continue
-	AttrParentSession = "tacklr.session.parent"
-	AttrToolNS        = "tacklr.tool.namespace"
-	AttrModelPhase    = "tacklr.model.phase" // turn | handoff | compress
-	AttrOutcome       = "tacklr.outcome"
-	AttrErrorCode     = "tacklr.error.code" // the provider's error code
-)
-
-// Model phase values for AttrModelPhase (closed enum).
-const (
-	ModelPhaseTurn     = "turn"
-	ModelPhaseHandoff  = "handoff"
-	ModelPhaseCompress = "compress"
+	AttrToolNS     = "tacklr.tool.namespace"
+	AttrModelPhase = "tacklr.model.phase"
+	AttrOutcome    = "tacklr.outcome"
+	AttrErrorCode  = "tacklr.error.code" // the provider's error code
 )
 
 // GenAI provider values (closed enum).
 const (
 	GenAIProviderAnthropic = "anthropic"
-	GenAIProviderAzure     = "azure.openai"
 	GenAIProviderOpenAI    = "openai"
 	GenAIProviderUnknown   = "unknown"
 )
@@ -91,37 +78,15 @@ const (
 	ErrorClassOther     = "other"
 )
 
-// Handoff outcome values.
-const (
-	HandoffOutcomeOK       = "ok"
-	HandoffOutcomeFallback = "fallback"
-	HandoffOutcomeError    = "error"
-)
-
 // Log event names (OTel Logs Record.SetEventName): what happened within an
 // operation, with its dynamic values as attributes.
 const (
-	EventModelRequest   = "gen_ai.request"
-	EventProviderFailed = "provider.failed"
-	EventToolFailed     = "tool.failed"
-	EventPlanInstalled  = "plan.installed"
-	EventTurnStarted    = "turn.started"
-	EventTurnEnded      = "turn.ended"
+	EventToolFailed = "tool.failed"
 )
 
 // Attribute keys on log events (dynamic values).
 const (
-	EventAttrOutcome      = "outcome"
-	EventAttrInputItems   = "input_items"
-	EventAttrMessages     = "context.messages"
-	EventAttrToolPairs    = "context.tool_pairs"
-	EventAttrAfterTools   = "after_tools"
-	EventAttrSeq          = "seq"
-	EventAttrPromptLength = "prompt.length"
-	EventAttrResumes      = "resumes"
-	EventAttrTodos        = "todos"
-	EventAttrOpenTodos    = "todos.open"
-	EventAttrError        = "error"
+	EventAttrError = "error"
 )
 
 // Area values for the "area" field of Tacklr's slog records: which part of
@@ -130,13 +95,33 @@ const (
 	AreaRuntime    = "runtime"
 	AreaHarness    = "harness"
 	AreaModelTasks = "model_tasks"
-	AreaContext    = "context"
 )
 
-// Outcome values for AttrOutcome / EventAttrOutcome.
+// Outcome values for AttrOutcome.
 const (
 	OutcomeOK        = "ok"
 	OutcomeError     = "error"
 	OutcomeCancelled = "cancelled"
 	OutcomeYield     = "yield"
+)
+
+// Metric names. The model's are the semantic conventions'
+// (gen_ai.client.*). Prometheus export writes '.' as '_'.
+const (
+	MetricToolCalls     = "tacklr.tool.calls"
+	MetricToolDuration  = "tacklr.tool.duration"
+	MetricModelDuration = "gen_ai.client.operation.duration"
+	MetricTokenUsage    = "gen_ai.client.token.usage"
+)
+
+// Metric label keys: closed enums and configuration ids only, never free
+// text or a session id.
+const (
+	LabelAgent      = AttrGenAIAgentName
+	LabelOutcome    = "outcome"
+	LabelTool       = AttrGenAIToolName
+	LabelToolNS     = AttrToolNS
+	LabelStatus     = "status"
+	LabelModelPhase = AttrModelPhase
+	LabelErrorType  = AttrErrorType
 )

@@ -90,8 +90,8 @@ func (e Embedding) EmbedOne(ctx context.Context, text string) ([]float32, error)
 
 // TreePart is one part of a tree write as EmbedBatches hands it to a
 // backend. A Reused part is live already: only its ID, ParentID, Namespace,
-// Position and Properties are set. A new part is the whole object, with its
-// embedding when the backend embeds.
+// Readers, Position and Properties are set. A new part is the whole object,
+// with its embedding when the backend embeds.
 type TreePart struct {
 	Object Object
 	Reused bool
@@ -142,7 +142,7 @@ func (e Embedding) EmbedBatches(ctx context.Context, parts iter.Seq2[Indexed, er
 		n++
 		if reuse(p.ID) {
 			batch = append(batch, TreePart{Reused: true, Object: Object{
-				ID: p.ID, ParentID: p.ParentID, Namespace: p.Namespace,
+				ID: p.ID, ParentID: p.ParentID, Namespace: p.Namespace, Readers: p.Readers,
 				Position: p.Position, Properties: p.Properties,
 			}})
 			texts = append(texts, "")

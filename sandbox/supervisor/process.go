@@ -16,13 +16,6 @@ import (
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 )
 
-// The vsock ports that the guest connects to on the host: the control
-// frames, and the 9P2000.L server of /workspace.
-const (
-	controlPort   = 1024
-	workspacePort = 564
-)
-
 // guestCID is the guest's vsock address. Each VM has its own vsock
 // device, so every guest has the same one.
 const guestCID = 3
@@ -112,10 +105,10 @@ func startProcess(m machine) (_ *process, err error) {
 		}
 	}()
 	vsock := filepath.Join(dir, "v.sock")
-	if p.control, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, controlPort)); err != nil {
+	if p.control, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, wire.ControlPort)); err != nil {
 		return nil, fmt.Errorf("supervisor: the control socket: %w", err)
 	}
-	if p.workspace, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, workspacePort)); err != nil {
+	if p.workspace, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, wire.WorkspacePort)); err != nil {
 		return nil, fmt.Errorf("supervisor: the workspace socket: %w", err)
 	}
 	var config vmConfig

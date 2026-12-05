@@ -4,7 +4,7 @@ This guide covers running sessions for real users: the engine and its ledger, cr
 
 ## The engine
 
-Package `engine` runs sessions. It is a `session.Client`, so your backend drives sessions through it directly, in the same process:
+Package `engine` runs sessions. Your backend drives sessions through its `*engine.Engine` directly, in the same process:
 
 ```go
 cfg, err := pgxpool.ParseConfig(databaseURL)
@@ -36,7 +36,7 @@ defer sessions.Shutdown(ctx)
 
 | Store | Holds |
 |---|---|
-| `ledger.Store` | Each session's log, and its checkpoint (its context window, plan, state, and permission answers) as rows the log's commits change. A commit writes only the rows that changed. `ledger/postgres` keeps it in Postgres, and `ledger/memory` in the process, for tests. |
+| `ledger.Store` | Each session's log, and its State (its context window, plan, state, permission answers and search cursors) as rows the log's steps change. A step writes only the rows it changed, and `State` reads the State as of any entry. `ledger/postgres` keeps it in Postgres, and `ledger/memory` in the process, for tests. |
 | `session.SealedStore` | The credentials users send, which `session.SealedSecrets` seals with the session id, so one session's row cannot be opened as another's. `ledger/postgres` keeps them in Postgres beside the ledger, and `session.NewMemorySecretStorage` in the process, for tests. |
 
 To use your own database, implement the interfaces, and run the shared contract tests in `ledger/ledgertest`.
@@ -50,7 +50,7 @@ Credentials belong to the work, not to the connection. A client sends them with 
 | `CreateSession.Mounts` | Recipes for the user's folders: provider, name, and folder ids. No secrets. |
 | `Prompt.Auth`, `Resume.Auth` | Access tokens, and folders to add or drop. |
 
-The engine puts tokens in `SealedSecrets` before it logs the wake, so tokens are never in the log or the checkpoint. A session reads them when it builds its harness, and a child session without its own falls back to its root session's. `Close` deletes them.
+The engine puts tokens in `SealedSecrets` before it logs the wake, so tokens are never in the log or the State. A session reads them when it builds its harness, and a child session without its own falls back to its root session's. `Close` deletes them.
 
 `SealedSecrets` holds only these session credentials, such as a user's Google Drive token. Your own service credentials stay in the sources and tools you build.
 
@@ -60,7 +60,7 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 
 ## Live streaming
 
-`Subscribe` follows a session's log: the events after a sequence, then each new one as it is appended. The model's text deltas go live from the engine to the subscribers that listen now; they are never stored. A subscriber that joins later reads whole messages from the log.
+`Subscribe` reads a session's events after a sequence, then follows the session as it emits: one stream, in the order the session emitted, with the model's text deltas between the logged events. Deltas go only to the subscribers that listen now and are never stored; a subscriber that joins later, or falls far behind, misses them and reads whole messages from the log. It never misses a logged event.
 
 ## Prompts, cancel, and close
 
@@ -72,15 +72,9 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 
 ## Specialists and jobs
 
-A specialist or a job runs as a **child session**, with a log of its own. `Client.Jobs` lists a session's children that have not ended, in ID order, `Status` reports one, and `Cancel` and `Close` reach them too.
+A job is a **child session** of one of the agent's `Specialists`, with a log of its own, at `{parent}/j/{specialist}/{call}`. A specialist has a `Model` (with its own instructions and tools) or a `Run` func that runs on the job's task, never both. The model starts a job with `spawn_specialist`, a tool with `CallContext.Schedule`. `Engine.Jobs` lists a session's running jobs, the same list the model's `list_children` gets; `Status` reports one, and `Cancel` and `Close` reach them too. A session a host creates with a `Parent` belongs to the parent's tree (it closes and is deleted with it) but is not one of its jobs.
 
-| | Specialist | Job |
-|---|---|---|
-| Is | An agent from `AgentOptions.Specialists` | A `session.JobHandler` from `engine.Config.Jobs` |
-| Started by | The model, with `spawn_specialist` | A tool, with `CallContext.Schedule` |
-| Session id | `{parent}/w/{specialist}/{call}` | `{parent}/j/{name}/{call}` |
-
-- **Blocking** (`spawn_specialist` with `block`, the default, or `Schedule` with `Wait`): the call waits for the child, and the child's output is the call's result.
+- **Blocking** (`spawn_specialist` with `block`, the default, or `Schedule` with `Wait`): the call waits for the child, and the child's output is the call's result. A model specialist's result is also saved as an `Episode` in the agent's brain.
 - **Not blocking**: the call returns at once. When the child ends, its result enters the parent's window as a new message. The turn does not complete while children run.
 - **A child that fails** does not fail the parent. The parent gets the failure as the child's result.
 - **A question in a child** pauses the child, not the parent. Resume it on the child's id.
@@ -98,9 +92,8 @@ A step can run more than once before its entry is appended, for example when the
 
 | `engine.Config` | Default | Effect |
 |---|---|---|
-| `Jobs` | none | The jobs tools can start, by name. |
 | `MaxToolCalls` | 32 | The tool calls of one reply that run at once. |
-| `MaxChildren` | 1,000 | The children one session runs at once. |
+| `MaxChildren` | 1,000 | The jobs one session runs at once. |
 | `StepAttempts` | 3 | How many times a step runs. 1 turns retries off. |
 | `RetryBackoff` | 1 second | The first wait between attempts, and before a stopped run reads its log again. It doubles, up to 30 seconds. |
 

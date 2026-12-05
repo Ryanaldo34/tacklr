@@ -8,8 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/uuid"
-
 	"github.com/ryanaldo34/tacklr"
 )
 
@@ -74,8 +72,7 @@ func TestUserSelection_refusesAnInvalidAnswer(t *testing.T) {
 // TestToolPermission_resolvesEachKindOfAnswer: a permission prompt
 // serializes only what the client shows, resolves each default option to
 // its kind (allowed or not), and refuses an answer that is not JSON, has no
-// or a wrongly typed optionId, names an unknown option, or an option of an
-// unknown kind.
+// or a wrongly typed optionId, or names an unknown option.
 func TestToolPermission_resolvesEachKindOfAnswer(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -97,7 +94,6 @@ func TestToolPermission_resolvesEachKindOfAnswer(t *testing.T) {
 		}
 	}
 	p := &tacklr.ToolPermissionInterrupt{Options: tacklr.DefaultPermissionOptions()}
-	odd := &tacklr.ToolPermissionInterrupt{Options: []tacklr.PermissionOption{{OptionID: "weird", Name: "W", Kind: "nope"}}}
 
 	invalid := []error{
 		p.Return([]byte(`x`)),
@@ -105,50 +101,15 @@ func TestToolPermission_resolvesEachKindOfAnswer(t *testing.T) {
 		p.Return([]byte(`{"optionId":1}`)),
 		p.Return([]byte(`{"optionId":"nope"}`)),
 	}
-	unknownKind := odd.Return([]byte(`{"optionId":"weird"}`))
 
 	for i, err := range invalid {
 		if !errors.Is(err, tacklr.ErrInvalidPayload) {
 			t.Errorf("answer %d = %v, want ErrInvalidPayload", i, err)
 		}
 	}
-	if unknownKind == nil || !strings.Contains(unknownKind.Error(), `unknown permission kind "nope"`) || !strings.Contains(p.Error(), `"options"`) {
-		t.Fatalf("an option of an unknown kind = %v, want it refused", unknownKind)
+	if !strings.Contains(p.Error(), `"options"`) {
+		t.Fatalf("error = %q, want the options", p.Error())
 	}
-}
-
-// hostInterrupt is an interrupt type a host registers.
-type hostInterrupt struct{ name string }
-
-func (h hostInterrupt) TypeName() string           { return h.name }
-func (h hostInterrupt) Serialize() ([]byte, error) { return []byte(`{}`), nil }
-func (h hostInterrupt) Return([]byte) error        { return nil }
-func (h hostInterrupt) Error() string              { return h.name }
-
-// TestRegisterInterrupt_makesATypeReadableOnce: the built-in types and a
-// host's registered type are found by name, an unknown type is not, and a
-// type registers once.
-func TestRegisterInterrupt_makesATypeReadableOnce(t *testing.T) {
-	// Each run registers a type of its own: the registry is the process's.
-	host := "host_" + uuid.NewString()
-	tacklr.RegisterInterrupt(func() tacklr.Interrupt { return hostInterrupt{name: host} })
-	var found []string
-	for _, name := range []string{"user_selection_choice", "tool_permission", tacklr.TypeAuthExpired, host} {
-		if intr, ok := tacklr.NewInterrupt(name); ok {
-			found = append(found, intr.TypeName())
-		}
-	}
-	_, unknown := tacklr.NewInterrupt("missing_type")
-
-	if strings.Join(found, ",") != "user_selection_choice,tool_permission,auth_expired,"+host || unknown {
-		t.Fatalf("found %v (unknown found %v), want each registered type", found, unknown)
-	}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("a second registration of a type was accepted")
-		}
-	}()
-	tacklr.RegisterInterrupt(func() tacklr.Interrupt { return hostInterrupt{name: host} })
 }
 
 // TestAuthExpired_namesTheToolAndResumesOnAnyAnswer: an expired credential

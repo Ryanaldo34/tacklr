@@ -4,15 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 
+	"github.com/ryanaldo34/tacklr/internal/google/drive"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
@@ -54,9 +53,9 @@ func TestDrive_aFolderIDMustNameAFolderThatResolves(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	fx := testdrive.Tree()
-	fx.Add("", vfs.DriveMeta{ID: "root", Name: "My Drive", MimeType: "application/vnd.google-apps.folder"}, nil)
-	fx.Add("root-a", vfs.DriveMeta{ID: "dangle", Name: "dangle", MimeType: "application/vnd.google-apps.shortcut", TargetID: "gone"}, nil)
-	fx.Add("root-a", vfs.DriveMeta{ID: "loop", Name: "loop", MimeType: "application/vnd.google-apps.shortcut", TargetID: "loop"}, nil)
+	fx.Add("", drive.File{ID: "root", Name: "My Drive", MimeType: "application/vnd.google-apps.folder"}, nil)
+	fx.Add("root-a", drive.File{ID: "dangle", Name: "dangle", MimeType: "application/vnd.google-apps.shortcut", ShortcutDetails: &drive.ShortcutDetails{TargetID: "gone"}}, nil)
+	fx.Add("root-a", drive.File{ID: "loop", Name: "loop", MimeType: "application/vnd.google-apps.shortcut", ShortcutDetails: &drive.ShortcutDetails{TargetID: "loop"}}, nil)
 	open := testdrive.Open(t, fx, nil)
 	at := func(folderID string) error {
 		_, err := mountDriveErr(t, open, mount.Binding{Params: map[string]string{mount.ParamFolderID: folderID}})
@@ -97,55 +96,24 @@ func TestDrive_anAmbiguousNameIsRefused(t *testing.T) {
 	}
 }
 
-// TestDrive_aDriveAPIWithNoFindResolvesByListing: a host DriveAPI that
-// embeds the Google client has no Find, so a path resolves by listing
-// whole folders.
-func TestDrive_aDriveAPIWithNoFindResolvesByListing(t *testing.T) {
+// TestDrive_aGoogleDocOrSheetReadsFromItsAPI: a Google Doc reads from the
+// Docs API and a Sheet from the Sheets API. The shell sees it as its text.
+func TestDrive_aGoogleDocOrSheetReadsFromItsAPI(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	srv := testhttp.New(t, testdrive.Tree())
-	noFind := struct{ vfs.DriveAPI }{vfs.NewGoogleDrive(vfs.NewTokenHolder(mount.Credential{Token: "t"}), srv.URL+"/", srv.Client())}
-	ms := mountDriveWith(t, vfs.Drive(noFind), mount.Binding{Params: map[string]string{mount.ParamFolderID: "root-a"}})
-
-	got, err := ms.Route(ctx, "/workspace/contracts/acme/note.md").ReadFile(ctx)
-
-	if err != nil || string(got) != "# hi\n\n" {
-		t.Fatalf("read = %q %v", got, err)
-	}
-}
-
-// export sets the HTML export of the Drive file id.
-func export(t *testing.T, fx *testdrive.FX, id string, data []byte) {
-	t.Helper()
-	fx.Edit(t, id, func(n *testdrive.Node) { n.Export = data })
-}
-
-// TestDrive_aGoogleDocOrSheetReadsFromItsAPIOnAWritableMountElseItsExport:
-// a writable mount reads a Google Doc or Sheet from the Docs or Sheets API,
-// and a read-only one from its HTML export. The shell sees it as its text.
-func TestDrive_aGoogleDocOrSheetReadsFromItsAPIOnAWritableMountElseItsExport(t *testing.T) {
-	t.Parallel()
-	budget, err := os.ReadFile("testdata/drive_export_budget.zip")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for name, c := range map[string]struct {
-		writable bool
 		file, id string
-		node     testdrive.Node
+		api      string
 		want     string
 	}{
-		"a Doc from the Docs API":     {true, "Spec", "doc1", testdrive.Node{API: []byte(`{"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "from the API\n"}}]}}]}}`)}, "from the API"},
-		"a Doc from its export":       {false, "Spec", "doc1", testdrive.Node{Export: []byte("<p>exported</p>")}, "exported"},
-		"a Sheet from the Sheets API": {true, "Budget", "sheet1", testdrive.Node{API: []byte(`{"sheets": [{"properties": {"sheetId": 1, "title": "Budget"}, "data": [{"rowData": [{"values": [{"formattedValue": "43", "userEnteredValue": {"formulaValue": "A1+1"}}]}]}]}]}`)}, "=A1+1"},
-		"a Sheet from its export":     {false, "Budget", "sheet1", testdrive.Node{Export: budget}, "42"},
+		"a Doc":   {"Spec", "doc1", `{"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "from the API\n"}}]}}]}}`, "from the API"},
+		"a Sheet": {"Budget", "sheet1", `{"sheets": [{"properties": {"sheetId": 1, "title": "Budget"}, "data": [{"rowData": [{"values": [{"formattedValue": "43", "userEnteredValue": {"formulaValue": "A1+1"}}]}]}]}]}`, "=A1+1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			fx := testdrive.Tree()
-			fx.Edit(t, c.id, func(n *testdrive.Node) { n.API, n.Export = c.node.API, c.node.Export })
-			ms := mountDrive(t, fx, c.writable)
+			fx.Edit(t, c.id, func(n *testdrive.Node) { n.API = []byte(c.api) })
+			ms := mountDrive(t, fx, false)
 			p := "/workspace/contracts/" + c.file
 
 			doc, err := ms.Route(ctx, p).ReadText(ctx)
@@ -188,13 +156,18 @@ func TestDrive_aGoogleFileHasItsTypeAndVersionAndTakesNoBytes(t *testing.T) {
 }
 
 // TestDrive_aGoogleFileReadsWhatItKeptUntilDriveReportsAChange: a Doc
-// Drive reports unchanged reads the export it kept, and a Doc Drive
-// reports modified reads its new export.
+// Drive reports unchanged reads the document it kept, and a Doc Drive
+// reports modified reads its new document.
 func TestDrive_aGoogleFileReadsWhatItKeptUntilDriveReportsAChange(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	fx := testdrive.Tree()
-	export(t, fx, "doc1", []byte("<p>v1</p>"))
+	setDoc := func(text string) {
+		fx.Edit(t, "doc1", func(n *testdrive.Node) {
+			n.API = []byte(`{"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "` + text + `"}}]}}]}}`)
+		})
+	}
+	setDoc("v1")
 	ms := mountDrive(t, fx, false)
 	read := func() string {
 		doc, err := ms.Route(ctx, "/workspace/contracts/Spec").ReadText(ctx)
@@ -204,10 +177,10 @@ func TestDrive_aGoogleFileReadsWhatItKeptUntilDriveReportsAChange(t *testing.T) 
 		return doc.(vfs.Structured).Blocks()[0].Text
 	}
 	first := read()
-	export(t, fx, "doc1", []byte("<p>v2</p>"))
+	setDoc("v2")
 
 	kept := read()
-	fx.Edit(t, "doc1", func(n *testdrive.Node) { n.Meta.ModTime = n.Meta.ModTime.Add(time.Second) })
+	fx.Edit(t, "doc1", func(n *testdrive.Node) { n.Meta.ModifiedTime = n.Meta.ModifiedTime.Add(time.Second) })
 	changed := read()
 
 	if first != "v1" || kept != "v1" || changed != "v2" {
@@ -215,7 +188,7 @@ func TestDrive_aGoogleFileReadsWhatItKeptUntilDriveReportsAChange(t *testing.T) 
 	}
 }
 
-// TestDrive_aFailedDriveCallEndsTheOperation: a Drive, Docs or Sheets call
+// TestDrive_aFailedDriveCallEndsTheOperation: a Drive or Docs call
 // that the server refuses ends the read or write that made it with the
 // error of the call.
 func TestDrive_aFailedDriveCallEndsTheOperation(t *testing.T) {
@@ -233,12 +206,11 @@ func TestDrive_aFailedDriveCallEndsTheOperation(t *testing.T) {
 	}{
 		"a refused listing":           {false, refused("files.list", "root-a"), "", routeOps["list"], vfs.ErrPermission},
 		"a refused file":              {false, refused("files.media", "note"), "acme/note.md", routeOps["text"], vfs.ErrPermission},
-		"a refused export":            {false, refused("files.export", "sheet1"), "Budget", routeOps["text"], vfs.ErrPermission},
 		"a refused Docs read":         {true, refused("documents.get", "doc1"), "Spec", routeOps["text"], vfs.ErrPermission},
 		"a refused trash":             {true, refused("files.update", "nda"), "nda.pdf", routeOps["remove"], vfs.ErrPermission},
 		"a refused upload":            {true, refused("files.update", "nda"), "nda.pdf", write, vfs.ErrPermission},
-		"a refused root of a write":   {true, refused("files.get", "root-a"), "nda.pdf", write, vfs.ErrPermission},
-		"a refused parent of a write": {true, testdrive.Fault{Call: "files.get", ID: "root-a", Skip: 1, Status: http.StatusForbidden}, "new.txt", write, vfs.ErrPermission},
+		"a refused lookup of a write": {true, refused("files.list", "root-a"), "new.txt", write, vfs.ErrPermission},
+		"a refused folder of a write": {true, refused("files.create", ""), "dir/new.txt", write, vfs.ErrPermission},
 		"a refused new folder":        {true, refused("files.create", ""), "new", routeOps["mkdir"], vfs.ErrPermission},
 		"a refused lookup of a path":  {true, refused("files.list", "sub"), "acme/x", routeOps["mkdir"], vfs.ErrPermission},
 	} {

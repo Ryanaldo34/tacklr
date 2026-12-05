@@ -18,16 +18,16 @@ func TestNewBrainTools_saveAndLinkDescribeTheHostSchema(t *testing.T) {
 			{Name: "status", Type: brain.FieldTypeString, Required: true, Enum: []string{"open", "closed"}, Description: "Where it stands."},
 		}},
 		brain.KindSpec{Kind: "Person", IsParent: true},
+	), brain.WithRelations(
+		brain.RelationSpec{Relation: "stakeholder", Description: "a person on the deal", From: []string{"Deal"}, To: []string{"Person"}},
+		brain.RelationSpec{Relation: "mentions"},
 	))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	tools := map[string]*Tool{}
-	for _, tool := range newBrainTools(eng, brain.Scope{}, "s", []string{"Deal", "Person", "Memory"}, []brain.RelationSpec{
-		{Relation: "stakeholder", Description: "a person on the deal", From: []string{"Deal"}, To: []string{"Person"}},
-		{Relation: "mentions"},
-	}) {
+	for _, tool := range newBrainTools(eng, brain.Scope{}, "s", []string{"Deal", "Person", "Memory"}) {
 		tools[tool.Name()] = tool
 	}
 

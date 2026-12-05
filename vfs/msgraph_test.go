@@ -261,8 +261,7 @@ func parseGraphPath(p string) (driveID, itemID, rel, tail string) {
 }
 
 func mustGraph(srv *httptest.Server, account string) vfs.Open {
-	holder := vfs.NewTokenHolder(mount.Credential{Token: "tok"})
-	return vfs.Graph(vfs.NewMicrosoftGraph(holder, srv.URL+"/", srv.Client()), account)
+	return vfs.Graph(vfs.NewTokenHolder(mount.Credential{Token: "tok"}, nil), srv.URL+"/", srv.Client(), account)
 }
 
 // mountGraphHTTP mounts the personal drive of srv at /workspace/legal.
@@ -379,8 +378,8 @@ func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 	}
 }
 
-// TestGraph_aCallGraphRefusesFailsTheOperation: a stat, list, lookup, new
-// folder or write whose Graph call is refused fails with ErrPermission.
+// TestGraph_aCallGraphRefusesFailsTheOperation: a list, lookup, new folder
+// or write whose Graph call is refused fails with ErrPermission.
 func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 	t.Parallel()
 	write := func(ctx context.Context, r vfs.Route) error { return r.WriteFile(ctx, []byte("x")) }
@@ -389,12 +388,11 @@ func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 		path             string
 		op               func(context.Context, vfs.Route) error
 	}{
-		"a stat of the root":      {http.MethodGet, "root", "", "", routeOps["stat"]},
-		"a list":                  {http.MethodGet, "root", "children", "", routeOps["list"]},
-		"a lookup before a write": {http.MethodGet, "f1", "", "a.txt", write},
-		"the root of a new file":  {http.MethodGet, "root", "", "new.txt", write},
-		"a lookup before a mkdir": {http.MethodGet, "f1", "", "a.txt/x", routeOps["mkdir"]},
-		"a new folder":            {http.MethodPost, "root", "children", "sub", routeOps["mkdir"]},
+		"a list":                   {http.MethodGet, "root", "children", "", routeOps["list"]},
+		"a lookup before a write":  {http.MethodGet, "f1", "", "a.txt", write},
+		"a lookup before a mkdir":  {http.MethodGet, "f1", "", "a.txt/x", routeOps["mkdir"]},
+		"a new folder":             {http.MethodPost, "root", "children", "sub", routeOps["mkdir"]},
+		"the folder of a new file": {http.MethodPost, "root", "children", "sub/new.txt", write},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -1,21 +1,16 @@
 package vfs
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
-	"fmt"
-	"path"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"golang.org/x/net/html"
 )
 
-// DocsCodec decodes a Google Doc into a rich document: the JSON of the
-// Docs API (documents.get with every tab), or its HTML export, zipped or
-// not. It does not implement IdentityCodec.
+// DocsCodec decodes the JSON of the Docs API (documents.get with every
+// tab) into a rich document. It does not implement IdentityCodec.
 type DocsCodec struct{}
 
 // MediaTypes implements Codec.
@@ -23,79 +18,12 @@ func (DocsCodec) MediaTypes() []string {
 	return []string{mimeGoogleDocument}
 }
 
-// Decode implements Codec. HTML must be valid UTF-8.
+// Decode implements Codec.
 func (DocsCodec) Decode(ctx context.Context, virtualPath, mediaType string, data []byte) (Document, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if looksLikeJSON(data) {
-		return decodeDocsJSON(virtualPath, mediaType, data)
-	}
-	if looksLikeZip(data) {
-		files, err := unzipHTML(data)
-		if err != nil {
-			return nil, err
-		}
-		data = files[0].body
-		for _, f := range files {
-			if strings.EqualFold(path.Base(f.name), "index.html") {
-				data = f.body
-				break
-			}
-			if !strings.Contains(f.name, "/") {
-				data = f.body
-			}
-		}
-	}
-	if !utf8.Valid(data) {
-		return nil, ErrInvalidUTF8
-	}
-	blocks, err := decodeDocsHTML(data)
-	if err != nil {
-		return nil, err
-	}
-	return NewRichDocument(virtualPath, mediaType, blocks), nil
-}
-
-func looksLikeZip(data []byte) bool {
-	return len(data) >= 2 && data[0] == 'P' && data[1] == 'K'
-}
-
-// htmlFile is one HTML file of a Drive export zip.
-type htmlFile struct {
-	name, title string
-	body        []byte
-}
-
-// unzipHTML is the HTML files of a Drive export zip, in order, each up to
-// MaxReadFileBytes.
-func unzipHTML(data []byte) ([]htmlFile, error) {
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrNotSupported, err)
-	}
-	var out []htmlFile
-	for _, f := range zr.File {
-		base := path.Base(f.Name)
-		ext := strings.ToLower(path.Ext(base))
-		if f.FileInfo().IsDir() || (ext != ".html" && ext != ".htm") {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		body, err := readAll(rc, int64(min(f.UncompressedSize64, MaxReadFileBytes+1)))
-		_ = rc.Close()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, htmlFile{name: f.Name, title: strings.TrimSuffix(base, path.Ext(base)), body: body})
-	}
-	if len(out) == 0 {
-		return nil, ErrNotSupported
-	}
-	return out, nil
+	return decodeDocsJSON(virtualPath, mediaType, data)
 }
 
 func decodeDocsHTML(raw []byte) ([]Block, error) {

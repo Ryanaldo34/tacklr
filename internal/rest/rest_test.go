@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -91,8 +90,7 @@ func TestACallThatCannotBeSentFails(t *testing.T) {
 // TestARefusedTokenRefreshesAndTheRequestGoesOnceMore: a 401 refreshes the
 // token it refused and sends the request again with its body. A refresh
 // that fails, or leaves no token to send, ends the call with its error,
-// and a request refused again, or whose body is a stream that cannot be
-// sent again, fails with the API's 401 reply.
+// and a request refused again fails with the API's 401 reply.
 func TestARefusedTokenRefreshesAndTheRequestGoesOnceMore(t *testing.T) {
 	t.Parallel()
 	errRefresh := errors.New("refresh failed")
@@ -103,7 +101,6 @@ func TestARefusedTokenRefreshesAndTheRequestGoesOnceMore(t *testing.T) {
 	cases := map[string]struct {
 		next       string
 		refreshErr error
-		stream     bool
 		want       error
 		refreshed  []string
 	}{
@@ -111,7 +108,6 @@ func TestARefusedTokenRefreshesAndTheRequestGoesOnceMore(t *testing.T) {
 		"a failed refresh ends the call":     {refreshErr: errRefresh, want: errRefresh, refreshed: []string{"stale"}},
 		"a refresh with no token ends it":    {want: errNoToken, refreshed: []string{"stale"}},
 		"a token refused again is the reply": {next: "also-refused", want: refused, refreshed: []string{"stale"}},
-		"a stream is not sent again":         {next: "fresh", stream: true, want: refused},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -120,13 +116,8 @@ func TestARefusedTokenRefreshesAndTheRequestGoesOnceMore(t *testing.T) {
 			src := &tokens{current: "stale", next: c.next, refreshErr: c.refreshErr}
 			client := src.client(srv.URL + "/")
 			var out result
-			var err error
 
-			if c.stream {
-				err = client.Stream(t.Context(), http.MethodPost, "files", nil, "application/json", io.NopCloser(strings.NewReader(`{"sent":"x"}`)), &out)
-			} else {
-				err = client.Call(t.Context(), http.MethodPost, "files", nil, result{Sent: "x"}, &out)
-			}
+			err := client.Call(t.Context(), http.MethodPost, "files", nil, result{Sent: "x"}, &out)
 
 			require.Equal(t, c.want, err)
 			if c.want == nil {

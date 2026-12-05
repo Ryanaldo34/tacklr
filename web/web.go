@@ -78,48 +78,23 @@ func runWebSearch(ctx context.Context, client *Exa, args webSearchArgs) (string,
 		return "", err
 	}
 	resp, err := client.Search(ctx, req)
-	if retryExaConflict(err) {
+	if errors.Is(err, tacklr.ErrCorrection) {
 		notes = append(notes, "Provider rejected those filters; retried on the open web.")
 		req.Category, req.IncludeDomains, req.ExcludeDomains = "", nil, nil
 		resp, err = client.Search(ctx, req)
 	}
 	if err != nil {
-		return "", mapExaErr("web_search", err)
+		return "", err
 	}
 	if emptySearch(resp) && hasSearchFilters(req) {
 		notes = append(notes, "No hits with those filters; retried on the open web.")
 		req.Category, req.IncludeDomains, req.ExcludeDomains = "", nil, nil
 		resp, err = client.Search(ctx, req)
 		if err != nil {
-			return "", mapExaErr("web_search", err)
+			return "", err
 		}
 	}
 	return formatWebSearchResult(req.Query, req.Type, resp, notes), nil
-}
-
-func retryExaConflict(err error) bool {
-	if st, ok := errors.AsType[*StatusError](err); ok {
-		return st.PublicationDomain() || st.QueryFixable()
-	}
-	return false
-}
-
-func mapExaErr(name string, err error) error {
-	if st, ok := errors.AsType[*StatusError](err); ok {
-		if st.PublicationDomain() {
-			return tacklr.Correction(err, name+": category=publication cannot filter by domain. Omit category, or drop include_domains/exclude_domains, then search again")
-		}
-		if st.QueryFixable() {
-			return tacklr.Correction(err, name+": the search provider rejected that request. Simplify filters (omit category or domain lists) and retry")
-		}
-		if st.Status == 401 {
-			return fmt.Errorf("%s: credentials expired: %w", name, errors.Join(tacklr.ErrAuthExpired, err))
-		}
-	}
-	if errors.Is(err, ErrService) {
-		return fmt.Errorf("%s: the search provider failed: %w", name, errors.Join(tacklr.ErrFailed, err))
-	}
-	return err
 }
 
 func emptySearch(resp *SearchResponse) bool {
@@ -384,7 +359,7 @@ func runWebFetch(ctx context.Context, client *Exa, args webFetchArgs) (string, e
 	}
 	resp, err := client.Contents(ctx, req)
 	if err != nil {
-		return "", mapExaErr("web_fetch", err)
+		return "", err
 	}
 	return formatWebFetchResult(req.URLs, resp), nil
 }

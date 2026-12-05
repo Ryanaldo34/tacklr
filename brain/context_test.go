@@ -37,8 +37,7 @@ func TestEngine_aWriteCancelledWhileEmbeddingStoresNothing(t *testing.T) {
 	}
 
 	saved, saveErr := run(func(ctx context.Context, eng *brain.Engine) error {
-		_, err := eng.SaveSessionMessages(ctx, scope.Namespace, "s1", "k", msgs)
-		return err
+		return eng.SaveSessionMessages(ctx, scope.Namespace, "s1", "k", msgs)
 	})
 	stored, treeErr := run(func(ctx context.Context, eng *brain.Engine) error {
 		_, err := eng.PutTree(ctx, scope, brain.Object{Kind: "Document", Title: "doc"}, brain.Parts(parts...))

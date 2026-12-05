@@ -26,12 +26,14 @@ func TestMountIndexer_sourceReadersLimitSearchAndAnACLChangeReindexes(t *testing
 		t.Fatal(err)
 	}
 	ns := storetest.Namespace(t, "org", uuid.NewString())
-	idx, err := vfsindex.NewMountIndexer(ms, eng, brain.Scope{Namespace: ns, Principals: []string{"group:finance", "group:board"}})
+	sharing := []string{"group:finance", "group:finance"}
+	idx, err := vfsindex.NewMountIndexer(vfsindex.MountIndexer{
+		VFS: ms, Brain: eng, Scope: brain.Scope{Namespace: ns, Principals: []string{"group:finance", "group:board"}},
+		Readers: func(context.Context, string, vfs.FileInfo) ([]string, error) { return sharing, nil },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharing := []string{"group:finance", "group:finance"}
-	idx.Readers = func(context.Context, string, vfs.FileInfo) ([]string, error) { return sharing, nil }
 	const file = "/workspace/work/budget.txt"
 	if err := ms.Route(ctx, file).WriteFile(ctx, []byte("fy27 budget forecast\n")); err != nil {
 		t.Fatal(err)

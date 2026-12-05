@@ -215,55 +215,6 @@ func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	}
 }
 
-// TestSearch_aRerankerReordersAndDropsTheTopResults: a reranker gets the query
-// and sets the order and the number of results; a failing reranker fails the
-// search.
-func TestSearch_aRerankerReordersAndDropsTheTopResults(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := brain.NewMemoryStore()
-	plain, err := brain.NewEngine(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var asked string
-	// The reranker reverses the objects and drops the last.
-	reranked, err := brain.NewEngine(store, brain.WithReranker(func(_ context.Context, query string, objs []brain.RichObject) ([]brain.RichObject, error) {
-		asked = query
-		out := slices.Clone(objs)
-		slices.Reverse(out)
-		return out[:len(out)-1], nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	errRerank := errors.New("rerank down")
-	failing, err := brain.NewEngine(store, brain.WithReranker(func(context.Context, string, []brain.RichObject) ([]brain.RichObject, error) {
-		return nil, errRerank
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := brain.Scope{Namespace: tenant(t)}
-	save(t, plain, scope, brain.Object{Kind: "Note", Title: "alpha alpha alpha"})
-	save(t, plain, scope, brain.Object{Kind: "Note", Title: "alpha beta"})
-	save(t, plain, scope, brain.Object{Kind: "Note", Title: "alpha beta gamma delta"})
-	query := brain.SearchRequest{Query: "alpha"}
-
-	base, _ := plain.Search(ctx, scope, query)
-	got, gotErr := reranked.Search(ctx, scope, query)
-	_, failErr := failing.Search(ctx, scope, query)
-
-	want := titlesOf(slices.Collect(base.Results.Objects()))
-	slices.Reverse(want)
-	if gotErr != nil || !slices.Equal(titlesOf(slices.Collect(got.Results.Objects())), want[:2]) || asked != "alpha" {
-		t.Errorf("reranked for %q = %v %v, want %v reversed without the last, for alpha", asked, titlesOf(slices.Collect(got.Results.Objects())), gotErr, titlesOf(slices.Collect(base.Results.Objects())))
-	}
-	if !errors.Is(failErr, errRerank) {
-		t.Errorf("failing reranker = %v, want its error", failErr)
-	}
-}
-
 // TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord: a search
 // with only a kind lists it newest first, a search within a record or one of
 // its parts returns that record's matching parts, and a search near a record

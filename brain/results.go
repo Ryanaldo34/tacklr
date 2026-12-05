@@ -117,15 +117,6 @@ func (r ref) key() string {
 	return r.ID.String()
 }
 
-// mergeRef folds a later source's copy of a result into a: a keeps the first
-// evidence, and stays a graph hit to check only when every copy is one.
-func mergeRef(a *ref, b ref) {
-	if a.Evidence == nil {
-		a.Evidence = b.Evidence
-	}
-	a.Check = a.Check && b.Check
-}
-
 type restJSON struct {
 	Refs      []ref      `json:"refs,omitempty"`
 	Filter    FilterPlan `json:"filter,omitempty"`
@@ -171,7 +162,7 @@ func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (P
 			if e.graph == nil {
 				return Page{}, fmt.Errorf("%w: continuing a graph walk needs a graph", ErrUnsupported)
 			}
-			next, err := e.graph.Neighborhood(ctx, e.walkQuery(scope, walk, rest.filter, limit-len(results), false))
+			next, err := e.graph.Neighborhood(ctx, scope, e.walkQuery(walk, rest.filter, limit-len(results), false))
 			if err != nil {
 				return Page{}, fmt.Errorf("brain: graph walk: %w", err)
 			}

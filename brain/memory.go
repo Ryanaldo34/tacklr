@@ -21,20 +21,17 @@ import (
 // It embeds with its own Embedding (none means lexical search only) and
 // fuses its channels by reciprocal rank.
 type MemoryStore struct {
-	embedding   Embedding
-	mu          sync.RWMutex
-	objects     map[uuid.UUID]Object
-	kinds       map[string]ObjectKind
-	sessionMsgs map[uuid.UUID]sessionRow
-	sessionKeys map[string]map[string]int
-	treeRevs    map[uuid.UUID]int64
+	embedding Embedding
+	mu        sync.RWMutex
+	objects   map[uuid.UUID]Object
+	kinds     map[string]ObjectKind
+	treeRevs  map[uuid.UUID]int64
 }
 
 // MemoryOption configures NewMemoryStore.
 type MemoryOption func(*MemoryStore)
 
-// WithMemoryEmbedding sets how the store embeds objects, parts, session
-// messages and queries.
+// WithMemoryEmbedding sets how the store embeds objects, parts and queries.
 func WithMemoryEmbedding(e Embedding) MemoryOption {
 	return func(s *MemoryStore) { s.embedding = e }
 }
@@ -42,11 +39,9 @@ func WithMemoryEmbedding(e Embedding) MemoryOption {
 // NewMemoryStore returns an empty memory-backed store.
 func NewMemoryStore(opts ...MemoryOption) *MemoryStore {
 	s := &MemoryStore{
-		objects:     make(map[uuid.UUID]Object),
-		kinds:       make(map[string]ObjectKind),
-		sessionMsgs: make(map[uuid.UUID]sessionRow),
-		sessionKeys: make(map[string]map[string]int),
-		treeRevs:    make(map[uuid.UUID]int64),
+		objects:  make(map[uuid.UUID]Object),
+		kinds:    make(map[string]ObjectKind),
+		treeRevs: make(map[uuid.UUID]int64),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -82,7 +77,7 @@ func (s *MemoryStore) PutTree(ctx context.Context, scope Scope, parent Indexed, 
 	rev := s.treeRevs[p.ID]
 	reusable := map[uuid.UUID]struct{}{}
 	for id, obj := range s.objects {
-		if obj.ParentID != nil && *obj.ParentID == p.ID && obj.DeletedAt == nil && scope.CanRead(obj) && obj.EmbeddingModel == model {
+		if obj.ParentID != nil && *obj.ParentID == p.ID && live(scope, obj) && obj.EmbeddingModel == model {
 			reusable[id] = struct{}{}
 		}
 	}
@@ -126,10 +121,9 @@ func (s *MemoryStore) PutTree(ctx context.Context, scope Scope, parent Indexed, 
 		obj := part.Object
 		if part.Reused {
 			old := s.objects[obj.ID]
-			old.Position, old.Properties, old.DeletedAt = obj.Position, obj.Properties, nil
+			old.Position, old.Properties, old.Namespace, old.Readers, old.DeletedAt = obj.Position, obj.Properties, obj.Namespace, obj.Readers, nil
 			obj = old
 		}
-		obj.Namespace, obj.Readers = stored.Namespace.Clone(), slices.Clone(stored.Readers)
 		s.storeLocked(obj)
 	}
 	s.treeRevs[p.ID] = rev + 1
@@ -167,7 +161,7 @@ func (s *MemoryStore) SoftDelete(_ context.Context, scope Scope, id uuid.UUID) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	obj, ok := s.objects[id]
-	if !ok || obj.DeletedAt != nil || !scope.CanRead(obj) {
+	if !ok || !live(scope, obj) {
 		return fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	now := time.Now().UTC()
@@ -187,7 +181,9 @@ func (s *MemoryStore) PurgeDeleted(_ context.Context, scope Scope, before time.T
 	defer s.mu.Unlock()
 	n := 0
 	for id, obj := range s.objects {
-		if obj.DeletedAt != nil && obj.DeletedAt.Before(before) && scope.Namespace.Covers(obj.Namespace) {
+		_, saved := obj.Namespace.session()
+		expired := (obj.DeletedAt != nil && obj.DeletedAt.Before(before)) || (saved && obj.UpdatedAt.Before(before))
+		if expired && scope.Namespace.Covers(obj.Namespace) {
 			delete(s.objects, id)
 			delete(s.treeRevs, id)
 			n++
@@ -202,7 +198,7 @@ func (s *MemoryStore) Erase(_ context.Context, scope Scope) ([]uuid.UUID, error)
 	defer s.mu.Unlock()
 	var parents []uuid.UUID
 	for id, obj := range s.objects {
-		if !scope.CanRead(obj) {
+		if !scope.Namespace.Covers(obj.Namespace) {
 			continue
 		}
 		if obj.ParentID == nil {
@@ -210,11 +206,6 @@ func (s *MemoryStore) Erase(_ context.Context, scope Scope) ([]uuid.UUID, error)
 		}
 		delete(s.objects, id)
 		delete(s.treeRevs, id)
-	}
-	for id, row := range s.sessionMsgs {
-		if scope.Namespace.Covers(row.namespace) {
-			delete(s.sessionMsgs, id)
-		}
 	}
 	return parents, nil
 }
@@ -250,15 +241,15 @@ func (s *MemoryStore) GetMany(_ context.Context, scope Scope, ids []uuid.UUID) (
 }
 
 func (s *MemoryStore) getLocked(scope Scope, id uuid.UUID) (Object, error) {
-	if obj, ok := s.objects[id]; ok && obj.DeletedAt == nil && scope.CanRead(obj) {
+	if obj, ok := s.objects[id]; ok && live(scope, obj) {
 		return obj.clone(), nil
 	}
-	if sid := strings.TrimSpace(scope.SessionID); sid != "" {
-		if row, ok := s.sessionMsgs[id]; ok && row.sessionID == sid {
-			return row.object(), nil
-		}
-	}
 	return Object{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+}
+
+// live reports whether obj is not soft-deleted and scope can read it.
+func live(scope Scope, obj Object) bool {
+	return obj.DeletedAt == nil && scope.CanRead(obj)
 }
 
 // GetByProperty implements Store.
@@ -266,21 +257,9 @@ func (s *MemoryStore) GetByProperty(_ context.Context, scope Scope, key, value s
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, obj := range s.objects {
-		if obj.DeletedAt != nil {
-			continue
+		if got, ok := obj.Properties[key].(string); ok && got == value && live(scope, obj) {
+			return obj.clone(), nil
 		}
-		if !scope.CanRead(obj) {
-			continue
-		}
-		got, ok := obj.Properties[key]
-		if !ok {
-			continue
-		}
-		sval, ok := got.(string)
-		if !ok || sval != value {
-			continue
-		}
-		return obj.clone(), nil
 	}
 	return Object{}, fmt.Errorf("%w: %s=%s", ErrNotFound, key, value)
 }
@@ -301,9 +280,7 @@ func (s *MemoryStore) GetTree(_ context.Context, scope Scope, id uuid.UUID, limi
 			t.Parent = &parent
 		}
 	}
-	if _, saved := s.objects[obj.ID]; saved {
-		t.Parts = s.partsLocked(scope, record, limit)
-	}
+	t.Parts = s.partsLocked(scope, record, limit)
 	return t, nil
 }
 
@@ -312,7 +289,7 @@ func (s *MemoryStore) GetTree(_ context.Context, scope Scope, id uuid.UUID, limi
 func (s *MemoryStore) partsLocked(scope Scope, record uuid.UUID, limit int) []Object {
 	var out []Object
 	for _, obj := range s.objects {
-		if obj.DeletedAt == nil && obj.ParentID != nil && *obj.ParentID == record && scope.CanRead(obj) {
+		if obj.ParentID != nil && *obj.ParentID == record && live(scope, obj) {
 			out = append(out, obj.clone())
 		}
 	}
@@ -346,7 +323,7 @@ func (s *MemoryStore) ListKinds(_ context.Context) ([]ObjectKind, error) {
 	return out, nil
 }
 
-// Search implements Store. It ranks records, parts and the session's messages by a
+// Search implements Store. It ranks records and parts by a
 // TF×IDF lexical score and, unless q.Exact, by cosine similarity to the
 // query's embedding (same model only; a failed query embedding leaves the
 // lexical list alone); q.Exact adds case-fold substring and
@@ -367,13 +344,7 @@ func (s *MemoryStore) Search(ctx context.Context, scope Scope, q RecordSearch) (
 	defer s.mu.RUnlock()
 	parts := s.candidateRows(scope, q.Filters, q.IDs)
 	if q.Within != uuid.Nil {
-		record := q.Within
-		if w, ok := s.objects[q.Within]; ok && w.ParentID != nil {
-			record = *w.ParentID
-		}
-		parts = slices.DeleteFunc(parts, func(o Object) bool { return o.ParentID == nil || *o.ParentID != record })
-	} else if len(q.IDs) == 0 {
-		parts = s.appendSessionParts(scope, parts)
+		parts = slices.DeleteFunc(parts, func(o Object) bool { return o.ParentID == nil || *o.ParentID != q.Within })
 	}
 	lists := [][]ScoredID{lexicalScores(parts, q.Query)}
 	if q.Exact {
@@ -471,7 +442,7 @@ func trigramScores(parts []Object, query string) []ScoredID {
 func (s *MemoryStore) candidateRows(scope Scope, plan FilterPlan, ids []uuid.UUID) []Object {
 	out := make([]Object, 0)
 	for _, obj := range s.objects {
-		if obj.DeletedAt != nil || !scope.CanRead(obj) {
+		if !live(scope, obj) {
 			continue
 		}
 		record := obj
@@ -496,7 +467,7 @@ func (s *MemoryStore) listRecords(scope Scope, plan FilterPlan, ids []uuid.UUID,
 	defer s.mu.RUnlock()
 	var records []Object
 	for _, obj := range s.objects {
-		if obj.ParentID == nil && obj.DeletedAt == nil && scope.CanRead(obj) && plan.Match(obj) && amongIDs(ids, obj.ID) {
+		if obj.ParentID == nil && live(scope, obj) && plan.Match(obj) && amongIDs(ids, obj.ID) {
 			records = append(records, obj)
 		}
 	}
@@ -511,20 +482,7 @@ func (s *MemoryStore) listRecords(scope Scope, plan FilterPlan, ids []uuid.UUID,
 }
 
 func (obj Object) scored(score float64) ScoredID {
-	var props map[string]any
-	if obj.Properties != nil {
-		props = maps.Clone(obj.Properties)
-	}
-	return ScoredID{
-		ID:         obj.ID,
-		Score:      score,
-		UpdatedAt:  obj.UpdatedAt,
-		ParentID:   obj.ParentID,
-		Title:      obj.Title,
-		Content:    obj.Content,
-		Position:   obj.Position,
-		Properties: props,
-	}
+	return ScoredID{ID: obj.ID, Score: score, UpdatedAt: obj.UpdatedAt, ParentID: obj.ParentID, Title: obj.Title, Content: obj.Content, Position: obj.Position}
 }
 
 func (o Object) searchText() string {

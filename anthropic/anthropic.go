@@ -6,7 +6,6 @@ package anthropic
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -25,17 +24,6 @@ const (
 	defaultMaxTokens = 64000
 )
 
-var (
-	// ErrIncompleteStream is a stream that closed before message_stop.
-	ErrIncompleteStream = provider.ErrIncompleteStream
-	// ErrMalformedStream is a stream event that is not valid JSON.
-	ErrMalformedStream = provider.ErrMalformedStream
-)
-
-// APIStatusError is an HTTP error answer from the API. Find it in a
-// wrapped chain with errors.As.
-type APIStatusError = provider.APIStatusError
-
 // Model holds only model and endpoint settings. Each request carries its
 // own prompt, so one Model is safe to share across sessions.
 type Model struct {
@@ -51,12 +39,7 @@ type Model struct {
 // New is a client over client, whose requests carry their trace context
 // (W3C traceparent). A nil client is http.DefaultClient's settings.
 func New(client *http.Client) *Model {
-	c := http.Client{}
-	if client != nil {
-		c = *client
-	}
-	c.Transport = telemetry.Transport(c.Transport)
-	return &Model{httpClient: &c, baseURL: defaultBaseURL}
+	return &Model{httpClient: provider.NewClient(client), baseURL: defaultBaseURL}
 }
 
 // WithApiKey sets the API key, sent as x-api-key.
@@ -114,7 +97,7 @@ func (m *Model) MaxContextWindow() (int, error) {
 		return m.contextWindow, nil
 	}
 	if !isClaude(m.model) {
-		return 0, fmt.Errorf("max context window: unknown model %q: %w", m.model, tacklr.ErrUnknownModel)
+		return 0, provider.UnknownModel(m.model)
 	}
 	if hasPrefix(m.model, smallWindowModels) {
 		return 200_000, nil
@@ -140,19 +123,20 @@ func (m *Model) CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, 
 	if err := provider.Ready(m.apiKey, m.model); err != nil {
 		return 0, err
 	}
-	return provider.Count(ctx, m.post("/messages/count_tokens", m.request(ctx, req).counted()))
+	return provider.Count(ctx, m.post("/messages/count_tokens", m.request(req).counted()))
 }
 
 // Invoke streams one response to req.
-func (m *Model) Invoke(ctx context.Context, req tacklr.ModelRequest) (chan tacklr.LLMResponseChunk, error) {
-	if err := provider.Ready(m.apiKey, m.model); err != nil {
-		return nil, err
-	}
-	wire := m.request(ctx, req)
+func (m *Model) Invoke(ctx context.Context, req tacklr.ModelRequest) chan tacklr.LLMResponseChunk {
 	chunks := provider.NewChunks(ctx)
+	if err := provider.Ready(m.apiKey, m.model); err != nil {
+		chunks.Fail(err)
+		close(chunks.C)
+		return chunks.C
+	}
 	s := &stream{chunks: chunks, blocks: map[int]*block{}}
-	provider.Stream(ctx, chunks, m.post("/messages", wire), wire.summary(), s.handle)
-	return chunks.C, nil
+	provider.Stream(ctx, chunks, m.post("/messages", m.request(req)), s.handle)
+	return chunks.C
 }
 
 // post is body sent to path of the API.
@@ -167,7 +151,7 @@ func (m *Model) post(path string, body any) provider.Request {
 }
 
 // request is req on the wire, with this model's settings.
-func (m *Model) request(ctx context.Context, req tacklr.ModelRequest) request {
+func (m *Model) request(req tacklr.ModelRequest) request {
 	r := request{
 		Model:        m.model,
 		MaxTokens:    m.maxTokens,
@@ -180,7 +164,7 @@ func (m *Model) request(ctx context.Context, req tacklr.ModelRequest) request {
 	if r.MaxTokens <= 0 {
 		r.MaxTokens = defaultMaxTokens
 	}
-	if tacklr.ToolChoiceNone(ctx) && len(r.Tools) > 0 {
+	if req.ToolChoiceNone && len(r.Tools) > 0 {
 		r.ToolChoice = &toolChoice{Type: "none"}
 	}
 	if !hasPrefix(m.model, noAdaptiveThinkingModels) {

@@ -1,6 +1,7 @@
 package tacklr
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -9,18 +10,23 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 )
 
-// Specialist describes a nested session a harness can spawn via spawn_specialist.
-// Specs may nest via Specialists. Child sessions inherit the parent world through
-// AgentOptions.WithSpecialist (VFS, brain, MCP, interceptors). Spec fields replace
-// model, instructions, tools, and nested Specialists. They skip planningWriteLock.
+// Specialist is a child session the agent starts with spawn_specialist, or
+// a tool with CallContext.Schedule: a job. It has a Model or a Run func,
+// exactly one. A model specialist keeps the agent's world (VFS, brain,
+// MCP, interceptors); its fields replace model, instructions, tools and
+// nested Specialists, and it skips the plan lock. A Run specialist runs
+// Run on its task, and its output is the job's result.
 type Specialist struct {
-	Tools        []*Tool
-	Instructions string
+	Name        string
+	Description string
+
 	Model        Model
-	Name         string
-	Description  string
-	// Specialists are nested workers available to this worker when it runs.
+	Instructions string
+	Tools        []*Tool
+	// Specialists are the specialists this one may start.
 	Specialists []*Specialist
+
+	Run func(ctx context.Context, task string) (string, error)
 }
 
 // initSpecialists registers worker specs. Invalid or duplicate specs are
@@ -49,8 +55,8 @@ func validateSpecialist(spec *Specialist) error {
 	if spec.Name == "" {
 		return fmt.Errorf("tacklr: Specialist.Name is required")
 	}
-	if spec.Model == nil {
-		return fmt.Errorf("tacklr: Specialist.Model is required")
+	if (spec.Model == nil) == (spec.Run == nil) {
+		return fmt.Errorf("tacklr: Specialist %s needs exactly one of Model and Run", spec.Name)
 	}
 	for _, nested := range spec.Specialists {
 		if err := validateSpecialist(nested); err != nil {
@@ -104,7 +110,7 @@ func (a *Harness) listChildrenTool() *Tool {
 	return NewTool(ToolConfig{
 		Name:        "list_children",
 		DisplayName: "List jobs",
-		Description: "Return the current jobs (id, name, status) without waiting. Status stays running while a specialist is waiting for user input. Returns \"No jobs.\" when none exist, otherwise a list. Finished job results arrive as later messages; this call does not return those bodies.",
+		Description: "Return the running jobs (id, name) without waiting. A specialist waiting for user input still runs. Returns \"No jobs.\" when none run, otherwise a list. Finished job results arrive as later messages; this call does not return those bodies.",
 		Category:    message.ToolCategoryExecute,
 		Handler:     listChildren,
 	})
@@ -120,9 +126,9 @@ func (a *Harness) cancelChildTool() *Tool {
 	})
 }
 
-// FindSpecialist returns the named worker from specs, including nested Specialists.
+// FindSpecialist is the specialist name in specs or nested in them; nil
+// when there is none.
 func FindSpecialist(specs []*Specialist, name string) *Specialist {
-	name = strings.TrimSpace(name)
 	for _, spec := range specs {
 		if spec.Name == name {
 			return spec
@@ -132,20 +138,4 @@ func FindSpecialist(specs []*Specialist, name string) *Specialist {
 		}
 	}
 	return nil
-}
-
-// WithSpecialist overlays a worker spec onto the parent session world. The child
-// keeps parent MCP, brain, interceptors, and the turn binding from BindTurn.
-// Model, tools, nested workers, and instructions come from spec. Planning write
-// lock is off. The session runtime opens a new tree for the child.
-func (o AgentOptions) WithSpecialist(spec *Specialist) AgentOptions {
-	out := o
-	out.SystemPrompt = spec.Instructions
-	if spec.Model != nil {
-		out.Model = spec.Model
-	}
-	out.Tools = slices.Clone(spec.Tools)
-	out.Specialists = spec.Specialists
-	out.skipPlanningLock = true
-	return out
 }

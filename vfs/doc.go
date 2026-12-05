@@ -11,12 +11,11 @@
 //   - GitRepo + GitToken / GitSSHKey — git clone onto worker disk; the agent runs git itself
 //   - MountSpec — durable mount description (checkpoint-safe; one record per /workspace/<name>)
 //   - WorkspacePoint — /workspace (the only top-level mount)
-//   - Provider / Open / S3API / DriveAPI / GraphAPI — custom backends (Blob uses S3API).
+//   - Provider / Open / S3API — custom backends (Blob uses S3API).
 //     Hosts construct default backends from this package (Local, S3, Blob,
-//     Drive, Graph, Git). NewGoogleDrive, NewGoogleDocs, NewGoogleSheets and
-//     NewMicrosoftGraph call the Google and Graph REST APIs over net/http.
-//     A Google Doc or Sheet reads as the bytes its codec decodes: the JSON
-//     of the Docs or Sheets API on a writable mount, else the HTML export.
+//     Drive, Graph, Git). Drive and Graph call the Google and Graph REST
+//     APIs over net/http. A Google Doc or Sheet reads as the JSON of the
+//     Docs or Sheets API, which its codec decodes.
 //     The S3 and Azure Blob SDK adapters are in packages vfs/awss3 and
 //     vfs/azureblob, so this package does not link those SDKs.
 //   - File, FileInfo, DirEntry — I/O types (File is io.ReadCloser + io.ReaderAt + Stat).
@@ -29,7 +28,7 @@
 //     (Drive's Google Docs and Sheets), and what the host adds with
 //     OpenVFS.WithCodecs (vfs/adapters has Word and Excel). Nothing registers
 //     a codec on import; a second codec for a type returns ErrAlreadyRegistered
-//   - DetectMediaType, size-cap constants, sentinel errors (including ErrAuthExpired, ErrAmbiguous, ErrPermission, ErrAlreadyRegistered)
+//   - StatusErr (an API's HTTP status as a sentinel), size-cap constants, sentinel errors (including ErrAuthExpired, ErrAmbiguous, ErrPermission, ErrAlreadyRegistered)
 //
 // Codecs own IR translation: Route.OpenDocument reads a file's bytes and
 // decodes them with the codec for its media type, and providers only move

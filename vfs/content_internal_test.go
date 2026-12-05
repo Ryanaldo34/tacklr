@@ -27,7 +27,12 @@ func TestMediaTypeOf_takesTheDeclaredTypeElseTheNameElseTheBytes(t *testing.T) {
 		"text with a control byte is text":        {"", "README", []byte("hello\x01world"), "text/plain"},
 		"sniffed HTML that is not UTF-8 is bytes": {"", "page", []byte("<html>\xff"), "application/octet-stream"},
 	} {
-		got := mediaTypeOf(c.declared, c.file, c.sample)
+		var sample func() []byte
+		if c.sample != nil {
+			sample = func() []byte { return c.sample }
+		}
+
+		got := mediaTypeOf(c.declared, c.file, sample)
 
 		if got != c.want {
 			t.Errorf("%s: mediaTypeOf(%q, %q) = %q, want %q", name, c.declared, c.file, got, c.want)

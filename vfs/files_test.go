@@ -145,9 +145,9 @@ func TestFiles_refusesWhatTheViewCannotDo(t *testing.T) {
 		err  error
 		want error
 	}{
-		{"a new entry in the root", files.Mkdir(ctx, "/x"), vfs.ErrPermission},
+		{"a new entry beside the workspace", files.Mkdir(ctx, "/x"), vfs.ErrNotMounted},
 		{"removing a root entry", files.Remove(ctx, "/workspace"), vfs.ErrPermission},
-		{"a move out of the root", files.Rename(ctx, "/workspace", "/workspace/work/x"), vfs.ErrPermission},
+		{"a move of the workspace", files.Rename(ctx, "/workspace", "/workspace/work/x"), vfs.ErrIsDir},
 		{"a move of a missing file", files.Rename(ctx, "/workspace/work/none", "/workspace/work/x"), vfs.ErrNotExist},
 		{"a move into a read-only mount", files.Rename(ctx, "/workspace/work/note.txt", "/workspace/ro/note.txt"), vfs.ErrReadOnly},
 		{"a move of a document", files.Rename(ctx, "/workspace/work/Spec.docx", "/workspace/work/Old.docx"), vfs.ErrReadOnly},

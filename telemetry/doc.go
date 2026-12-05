@@ -7,7 +7,9 @@
 // Package telemetry/export installs the SDK providers and exporters (OTLP,
 // Prometheus) a host process sends them to.
 //
-// Span starters, Instruments.Record*, attribute constants, and EmitEvent are
-// for the harness and the session package. Hosts must not start tacklr spans or
-// record harness metrics; that can break traces and double-count metrics.
+// It is plumbing only: the GenAI chat and execute_tool spans, the context
+// values every span of a session carries, and the attribute and metric
+// names they share. The harness and the engine own their own spans, logs
+// and metrics. Hosts must not start tacklr spans or record harness
+// metrics; that can break traces and double-count metrics.
 package telemetry

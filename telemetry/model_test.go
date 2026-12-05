@@ -163,33 +163,31 @@ func (o observed) span(t *testing.T, name string, attrs ...attribute.KeyValue) s
 }
 
 // TestModelSpan_recordsTheRequestAndItsOutcome: a model request is a
-// client span named chat and its model, with the provider from the API
-// base URL, the phase, and the session and agent of its step; its window
-// and sequence are on its gen_ai.request log. It ends with its outcome,
-// the provider-reported usage and, on failure, error.type, the HTTP status
-// and the provider's error code (cut to 64 bytes). The GenAI metrics count
-// its duration and its tokens by type. A span ends once.
+// client span named chat and its model, with its provider, its phase, and
+// the session and agent of its step. It ends with its outcome, the
+// provider-reported usage and, on failure, error.type, the HTTP status and
+// the provider's error code (cut to 64 bytes). The GenAI metrics count its
+// duration and its tokens by type.
 func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 	o := observe(t)
 	code := strings.Repeat("c", 80)
 	rateLimited := fmt.Errorf("invoke: %w", &provider.APIStatusError{Status: http.StatusTooManyRequests, Body: "slow down", Code: code})
-	step := telemetry.Step(t.Context(), nil, "agent-1", "s1")
-	azure := telemetry.ContextWithModelIdentity(step, telemetry.NewModelIdentity("gpt-4o", "https://res.openai.azure.com/"))
+	step := telemetry.ContextWithAgent(telemetry.ContextWithSessionID(t.Context(), "s1"), "agent-1")
+	gpt := telemetry.ModelIdentity{Provider: telemetry.GenAIProviderOpenAI, Model: "gpt-4o"}
 
-	_, ok := telemetry.StartModelSpan(telemetry.ContextWithAfterTools(azure), telemetry.ModelPhaseTurn, 1, telemetry.WindowShape{Messages: 3, ToolPairs: 1})
+	_, ok := telemetry.StartModelSpan(step, gpt, "turn")
 	ok.End(nil, telemetry.TokenUsage{Input: 10, Output: 5, Reasoning: 2, Cached: 4, CacheWrite: 3})
-	ok.End(errors.New("ended twice"), telemetry.TokenUsage{})
-	_, limited := telemetry.StartModelSpan(telemetry.ContextWithModelIdentity(step, telemetry.NewModelIdentity("gpt-4o", "https://api.openai.com/v1")), telemetry.ModelPhaseHandoff, 0, telemetry.WindowShape{})
+	_, limited := telemetry.StartModelSpan(step, gpt, "handoff")
 	limited.End(rateLimited, telemetry.TokenUsage{})
-	_, cancelled := telemetry.StartModelSpan(telemetry.ContextWithModelIdentity(step, telemetry.NewModelIdentity("llama", "http://localhost:11434")), telemetry.ModelPhaseCompress, 2, telemetry.WindowShape{})
+	_, cancelled := telemetry.StartModelSpan(step, telemetry.ModelIdentity{Model: "llama"}, "compress")
 	cancelled.End(context.Canceled, telemetry.TokenUsage{})
-	_, bare := telemetry.StartModelSpan(t.Context(), telemetry.ModelPhaseCompress, 0, telemetry.WindowShape{})
+	_, bare := telemetry.StartModelSpan(t.Context(), telemetry.ModelIdentity{}, "compress")
 	bare.End(nil, telemetry.TokenUsage{})
 
-	turn := o.span(t, "chat gpt-4o", attribute.String(telemetry.AttrModelPhase, telemetry.ModelPhaseTurn))
+	turn := o.span(t, "chat gpt-4o", attribute.String(telemetry.AttrModelPhase, "turn"))
 	if want := []attribute.KeyValue{
 		attribute.String(telemetry.AttrGenAIOperationName, telemetry.OperationChat),
-		attribute.String(telemetry.AttrGenAIProviderName, telemetry.GenAIProviderAzure),
+		attribute.String(telemetry.AttrGenAIProviderName, telemetry.GenAIProviderOpenAI),
 		attribute.String(telemetry.AttrGenAIRequestModel, "gpt-4o"),
 		attribute.String(telemetry.AttrGenAIConversationID, "s1"),
 		attribute.String(telemetry.AttrGenAIAgentName, "agent-1"),
@@ -202,7 +200,6 @@ func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 		t.Fatalf("chat span = %v (%v), want %v as a client span", turn.Attributes(), turn.SpanKind(), want)
 	}
 	failed := o.span(t, "chat gpt-4o",
-		attribute.String(telemetry.AttrGenAIProviderName, telemetry.GenAIProviderOpenAI),
 		attribute.String(telemetry.AttrOutcome, telemetry.OutcomeError),
 		attribute.String(telemetry.AttrErrorType, "provider_4xx"),
 		attribute.Int(telemetry.AttrHTTPStatus, http.StatusTooManyRequests),
@@ -223,9 +220,6 @@ func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 	}
 	if tokens[0] != 10 || tokens[1] != 5 || tokens[2] != 2 {
 		t.Fatalf("input, output, reasoning tokens = %v, want 10, 5, 2", tokens)
-	}
-	if events := strings.Join(o.events.names(), " "); strings.Count(events, telemetry.EventModelRequest+"/INFO") != 4 {
-		t.Fatalf("events = %v, want a %s log for each request", events, telemetry.EventModelRequest)
 	}
 }
 
@@ -255,35 +249,22 @@ func TestErrorType_isTheContextsOrTheClassTheErrorNames(t *testing.T) {
 	}
 }
 
-// TestSpans_recordToolHandoffAndPlanOutcomes: a tool call is an
-// execute_tool span of its name, call id and type, with the session and
-// agent of its step: it ends ok, as an error (whose text is on its
-// tool.failed log), or parked (yield). A handoff span ends with its
-// outcome; a plan install is a plan.installed log. The tool and handoff
-// metrics count each under the agent; a checkpoint save and a connection
-// count too. Each span ends once, and an event needs a name.
-func TestSpans_recordToolHandoffAndPlanOutcomes(t *testing.T) {
+// TestToolSpan_recordsTheCallsOutcome: a tool call is an execute_tool
+// span of its name, call id and type, with the session and agent of its
+// step: it ends ok, as an error (whose text is on its tool.failed log), or
+// parked (yield). The tool metrics count each under the agent. An event
+// needs a name.
+func TestToolSpan_recordsTheCallsOutcome(t *testing.T) {
 	o := observe(t)
-	step := telemetry.Step(t.Context(), nil, "agent-1", "s1")
-	global := t.Context()
+	step := telemetry.ContextWithAgent(telemetry.ContextWithSessionID(t.Context(), "s1"), "agent-1")
 
 	_, okTool := telemetry.StartToolSpan(step, telemetry.Tool{Name: "grep", CallID: "call-1", Type: telemetry.ToolTypeFunction})
 	okTool.Finish("success", nil)
 	_, failedTool := telemetry.StartToolSpan(step, telemetry.Tool{Name: "read", Namespace: "docs", CallID: "call-2", Type: telemetry.ToolTypeExtension})
 	failedTool.Finish("error", errors.New("boom"))
-	failedTool.Finish("success", nil)
 	_, parked := telemetry.StartToolSpan(step, telemetry.Tool{Name: "deploy", CallID: "call-3", Type: telemetry.ToolTypeFunction})
 	parked.Finish("interrupt", nil)
-	_, okHandoff := telemetry.StartHandoffSpan(step, 2)
-	okHandoff.End(telemetry.HandoffOutcomeOK, nil)
-	_, failedHandoff := telemetry.StartHandoffSpan(step, 1)
-	failedHandoff.End(telemetry.HandoffOutcomeError, errors.New("handoff"))
-	failedHandoff.End(telemetry.HandoffOutcomeOK, nil)
-	telemetry.PlanInstalled(step, 3, 2, nil)
-	telemetry.PlanInstalled(step, 3, 2, errors.New("install"))
-	telemetry.RecordCheckpointAttempt(global, nil)
-	telemetry.RecordCheckpointAttempt(global, errors.New("save failed"))
-	telemetry.EmitEvent(global, "")
+	telemetry.EmitEvent(t.Context(), "")
 
 	session := attribute.String(telemetry.AttrGenAIConversationID, "s1")
 	o.span(t, "execute_tool grep", session, attribute.String(telemetry.AttrGenAIToolCallID, "call-1"), attribute.String(telemetry.AttrOutcome, telemetry.OutcomeOK))
@@ -291,97 +272,37 @@ func TestSpans_recordToolHandoffAndPlanOutcomes(t *testing.T) {
 		t.Fatalf("failed tool span status = %v, want an error", s.Status())
 	}
 	o.span(t, "execute_tool deploy", attribute.String(telemetry.AttrOutcome, telemetry.OutcomeYield))
-	o.span(t, telemetry.SpanHandoff, session, attribute.String(telemetry.AttrOutcome, telemetry.HandoffOutcomeOK))
-	if s := o.span(t, telemetry.SpanHandoff, attribute.String(telemetry.AttrOutcome, telemetry.HandoffOutcomeError)); s.Status().Code != codes.Error {
-		t.Fatalf("failed handoff span status = %v, want an error", s.Status())
-	}
 	agent := attribute.String(telemetry.LabelAgent, "agent-1")
-	for _, tc := range []struct {
-		name  string
-		attrs []attribute.KeyValue
-		want  int64
-	}{
-		{telemetry.MetricToolCalls, []attribute.KeyValue{agent, attribute.String(telemetry.LabelStatus, "success")}, 1},
-		{telemetry.MetricToolCalls, []attribute.KeyValue{agent, attribute.String(telemetry.LabelStatus, "error")}, 1},
-		{telemetry.MetricHandoffTotal, []attribute.KeyValue{agent, attribute.String(telemetry.LabelOutcome, telemetry.HandoffOutcomeOK)}, 1},
-		{telemetry.MetricHandoffTotal, []attribute.KeyValue{agent, attribute.String(telemetry.LabelOutcome, telemetry.HandoffOutcomeError)}, 1},
-		{telemetry.MetricCheckpointSave, []attribute.KeyValue{attribute.String(telemetry.LabelOutcome, telemetry.OutcomeOK)}, 1},
-		{telemetry.MetricCheckpointSave, []attribute.KeyValue{attribute.String(telemetry.LabelOutcome, telemetry.OutcomeError)}, 1},
-	} {
-		if got := o.count(t, tc.name, tc.attrs...); got != tc.want {
-			t.Errorf("%s %v = %d, want %d", tc.name, tc.attrs, got, tc.want)
+	for _, status := range []string{"success", "error", "interrupt"} {
+		if got := o.count(t, telemetry.MetricToolCalls, agent, attribute.String(telemetry.LabelStatus, status)); got != 1 {
+			t.Errorf("%s calls = %d, want 1", status, got)
 		}
 	}
-	events := strings.Join(o.events.names(), " ")
-	for _, want := range []string{telemetry.EventToolFailed + "/WARN", telemetry.EventPlanInstalled + "/INFO", telemetry.EventPlanInstalled + "/ERROR", telemetry.SpanHandoff + "/INFO"} {
-		if !strings.Contains(events, want) {
-			t.Errorf("events = %v, want %s", events, want)
-		}
+	if events := strings.Join(o.events.names(), " "); events != telemetry.EventToolFailed+"/WARN" {
+		t.Errorf("events = %v, want only the failed tool's", events)
 	}
 }
 
-// TestTurn_isASpanOfItsParentsTraceThatLinksWhatResumedIt: a turn's span
-// is invoke_agent of its agent, a child of the span its carrier holds,
-// with the session, its parent session, its kind and runtime, and a link
-// to the span that resumed it. It ends ok, cancelled, or as an error whose
-// text is on its turn.ended log; the turn metrics count it while it runs
-// and by outcome once it ended. A context with no span has no carrier,
-// and an empty carrier changes no context and links nothing.
-func TestTurn_isASpanOfItsParentsTraceThatLinksWhatResumedIt(t *testing.T) {
-	o := observe(t)
-	parent, end := telemetry.Tracer().Start(t.Context(), "session/prompt")
-	resumer, endResumer := telemetry.Tracer().Start(t.Context(), "session/request_permission")
-	carrier, link := telemetry.Inject(parent), telemetry.Inject(resumer)
-	end.End()
-	endResumer.End()
-	turn := telemetry.Turn{Agent: "researcher", Session: "child", Parent: "s1", Kind: "resume"}
+// TestCarrier_continuesOrLinksTheSpanItCarries: a carrier of a span gives
+// a context whose spans are its children, and a link to it; a context with
+// no span has no carrier, and no carrier changes no context and links
+// nothing.
+func TestCarrier_continuesOrLinksTheSpanItCarries(t *testing.T) {
+	observe(t)
+	ctx, span := telemetry.Tracer().Start(t.Context(), "prompt")
+	defer span.End()
 
-	ctx, ok := telemetry.StartTurn(carrier.Context(context.Background()), turn, link, nil)
-	telemetry.TurnStarted(ctx, 0, 1)
-	ok.End(telemetry.OutcomeOK, nil)
-	_, cancelled := telemetry.StartTurn(context.Background(), turn)
-	cancelled.End(telemetry.OutcomeCancelled, context.Canceled)
-	_, failed := telemetry.StartTurn(context.Background(), turn)
-	failed.End(telemetry.OutcomeError, errors.New("model down"))
-	none := telemetry.Inject(t.Context())
-	_, linked := telemetry.Carrier(nil).Link()
+	carrier, none := telemetry.Inject(ctx), telemetry.Inject(t.Context())
+	link, linked := carrier.Link()
+	_, child := telemetry.Tracer().Start(carrier.Context(context.Background()), "turn")
+	_, unlinked := none.Link()
 
-	spans := map[string]sdktrace.ReadOnlySpan{}
-	for _, s := range o.spans.Ended() {
-		if s.Name() == "invoke_agent researcher" {
-			for _, kv := range s.Attributes() {
-				if kv.Key == telemetry.AttrOutcome {
-					spans[kv.Value.AsString()] = s
-				}
-			}
-		}
+	parent := child.(sdktrace.ReadOnlySpan).Parent()
+	if parent.SpanID() != span.SpanContext().SpanID() || !linked || link.SpanContext.SpanID() != span.SpanContext().SpanID() {
+		t.Fatalf("child of %v, link %v %v; want the carried span", parent.SpanID(), link.SpanContext.SpanID(), linked)
 	}
-	resumed := spans[telemetry.OutcomeOK]
-	if resumed == nil || resumed.Parent().SpanID() != trace.SpanContextFromContext(parent).SpanID() || len(resumed.Links()) != 1 ||
-		resumed.Links()[0].SpanContext.SpanID() != trace.SpanContextFromContext(resumer).SpanID() {
-		t.Fatalf("resumed turn = %v, want a child of the prompt's span that links the resumer's", resumed)
-	}
-	if !hasAll(attribute.NewSet(resumed.Attributes()...), []attribute.KeyValue{
-		attribute.String(telemetry.AttrGenAIOperationName, telemetry.OperationInvokeAgent),
-		attribute.String(telemetry.AttrGenAIConversationID, "child"),
-		attribute.String(telemetry.AttrParentSession, "s1"),
-	}) {
-		t.Fatalf("turn attributes = %v", resumed.Attributes())
-	}
-	for _, outcome := range []string{telemetry.OutcomeCancelled, telemetry.OutcomeError} {
-		if s := spans[outcome]; s == nil || s.Status().Code != codes.Error {
-			t.Fatalf("%s turn = %v, want an error status", outcome, s)
-		}
-	}
-	agent := attribute.String(telemetry.LabelAgent, "researcher")
-	if active, total := o.count(t, telemetry.MetricTurnActive, agent), o.count(t, telemetry.MetricTurnTotal, agent); active != 0 || total != 3 {
-		t.Fatalf("active = %d, total = %d; want none running and the 3 turns counted", active, total)
-	}
-	if events := strings.Join(o.events.names(), " "); !strings.Contains(events, telemetry.EventTurnStarted+"/INFO") || !strings.Contains(events, telemetry.EventTurnEnded+"/ERROR") {
-		t.Fatalf("events = %v, want the turn's start and its failure", events)
-	}
-	if none != nil || linked {
-		t.Fatalf("carrier of no span = %v, link of none = %v; want neither", none, linked)
+	if none != nil || unlinked || none.Context(t.Context()) != t.Context() {
+		t.Fatalf("carrier of no span = %v, linked %v; want none", none, unlinked)
 	}
 }
 

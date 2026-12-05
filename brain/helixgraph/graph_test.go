@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -36,56 +38,46 @@ func TestHelixGraph_contract(t *testing.T) {
 }
 
 // TestOpen_failsUntilHelixHasBuiltEveryIndex: Open fails on a bad index
-// receipt or status, waits while Helix is not listening or an index builds,
-// and retries past one gateway error or create conflict.
+// receipt, a failed or malformed build status, or a stopped build; it tries
+// again through a reset connection, a gateway error, a conflict and a
+// running build until every index is active, and gives up when ctx ends.
 func TestOpen_failsUntilHelixHasBuiltEveryIndex(t *testing.T) {
 	t.Parallel()
-	// Opens that should succeed get a deadline too: a Helix that is gone
-	// fails the test instead of leaving it waiting.
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	// Nothing listens on port 9 (discard), so every request fails to connect.
-	unreachable, err := helix.NewClient("http://127.0.0.1:9")
-	if err != nil {
-		t.Fatal(err)
+	ctx := t.Context()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{}") }))
+	t.Cleanup(backend.Close)
+	p := proxyTo(t, backend.URL)
+	create, status := "brain_create_indexes", "brain_index_operation"
+	op := uuid.NewString()
+	accepted := answer(create, http.StatusOK, `{"text":{"kind":"accepted","operation_id":"`+op+`","index_id":"1","generation":"1"},`+
+		`"tenant":{"kind":"existing_operation","operation_id":"`+op+`"},"object_id":{"kind":"already_active","index_id":"2","generation":"1"}}`)
+	build := func(state string) string {
+		return `{"op":{"status":"` + state + `","blocker_code":"invalid_source_data","operation_id":"` + op + `","index_id":"1","generation":"1","operation_kind":"build","family":"text","stage":"scan","attempt":1,"progress":{"entities":"0","input_bytes":"0","output_operations":"0","output_bytes":"0"}}}`
 	}
-	helixProxy := newHelixProxy(t)
-	// newIndex makes Open build an index no other test has, so it waits on it.
-	newIndex := func() helixgraph.Options {
-		return helixgraph.Options{Dimension: graphtest.Dimension, EdgeRelations: []string{"r" + strings.ReplaceAll(uuid.NewString(), "-", "")}}
-	}
-	running := `{"status":"running","operation_id":"%s","index_id":"1","generation":"1","operation_kind":"build","family":"text","stage":"scan","attempt":1,"progress":{"entities":"0","input_bytes":"0","output_operations":"0","output_bytes":"0"}}`
-	blocked := `{"op":{"status":"blocked","blocker_code":"invalid_source_data","operation_id":"%s","index_id":"1","generation":"1","operation_kind":"build","family":"text","stage":"scan","attempt":1,"progress":{"entities":"0","input_bytes":"0","output_operations":"0","output_bytes":"0"}}}`
+	once := func(r faultproxy.Rule) faultproxy.Rule { r.Once = true; return r }
 
 	errs := map[string]error{}
-	helixProxy.failWith("brain_create_indexes", `{"text":{"kind":"unknown"}}`)
-	_, errs["index receipt"] = helixgraph.Open(ctx, helixProxy.client, helixtest.Options())
-	// Another Open's build of the index, which Helix does not know.
-	helixProxy.failWith("brain_create_indexes", `{"text":{"kind":"existing_operation","operation_id":"%s"}}`)
-	_, errs["another open's build"] = helixgraph.Open(ctx, helixProxy.client, helixtest.Options())
-	helixProxy.fail("brain_index_operation", http.StatusInternalServerError, "")
-	_, errs["index status request"] = helixgraph.Open(ctx, helixProxy.client, newIndex())
-	helixProxy.fail("brain_index_operation", http.StatusOK, `{"op":{}}`)
-	_, errs["index status"] = helixgraph.Open(ctx, helixProxy.client, newIndex())
-	helixProxy.failWith("brain_index_operation", blocked)
-	_, errs["blocked index"] = helixgraph.Open(ctx, helixProxy.client, newIndex())
-	helixProxy.failWith("brain_index_operation", `{"op":`+running+`}`)
-	short, cancel := context.WithTimeout(ctx, 3*indexPoll)
-	_, waited := helixgraph.Open(short, helixProxy.client, newIndex())
-	cancel()
-	// Helix is not listening yet: Open waits for it until the deadline.
-	starting, cancel := context.WithTimeout(ctx, 3*indexPoll)
-	_, notListening := helixgraph.Open(starting, unreachable, helixtest.Options())
-	cancel()
-	// A gateway in front of Helix failed one request.
-	helixProxy.failOnce("brain_index_operation", http.StatusBadGateway)
-	_, afterGateway := helixgraph.Open(ctx, helixProxy.client, newIndex())
-	// Another Open is creating the same indexes.
-	helixProxy.failOnce("brain_create_indexes", http.StatusConflict)
-	_, afterConflict := helixgraph.Open(ctx, helixProxy.client, helixtest.Options())
-	helixProxy.fail("brain_create_indexes", http.StatusConflict, "")
-	conflicted, cancel := context.WithTimeout(ctx, 3*indexPoll)
-	_, keptConflicting := helixgraph.Open(conflicted, helixProxy.client, helixtest.Options())
+	for name, rules := range map[string][]faultproxy.Rule{
+		"a bad receipt":      {answer(create, http.StatusOK, `{"text":{"kind":"unknown"}}`)},
+		"a failed status":    {accepted, answer(status, http.StatusInternalServerError, "")},
+		"a malformed status": {accepted, answer(status, http.StatusOK, `{"op":{}}`)},
+		"a blocked build":    {accepted, answer(status, http.StatusOK, build("blocked"))},
+	} {
+		p.Set(rules...)
+		_, errs[name] = helixgraph.Open(ctx, p.client, helixtest.Options())
+	}
+	p.Set(
+		once(faultproxy.Rule{Match: query(create), Fault: faultproxy.Reset()}),
+		once(answer(create, http.StatusBadGateway, "")),
+		once(answer(create, http.StatusConflict, "")),
+		accepted,
+		once(answer(status, http.StatusOK, build("running"))),
+		answer(status, http.StatusOK, build("succeeded")),
+	)
+	_, retried := helixgraph.Open(ctx, p.client, helixtest.Options())
+	p.Set(accepted, answer(status, http.StatusOK, build("running")))
+	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	_, building := helixgraph.Open(short, p.client, helixtest.Options())
 	cancel()
 
 	for name, err := range errs {
@@ -93,20 +85,11 @@ func TestOpen_failsUntilHelixHasBuiltEveryIndex(t *testing.T) {
 			t.Errorf("open with %s succeeded, want an error", name)
 		}
 	}
-	if !errors.Is(waited, context.DeadlineExceeded) {
-		t.Errorf("open while an index keeps running = %v, want the deadline", waited)
+	if retried != nil {
+		t.Errorf("open through a reset, a gateway error, a conflict and a running build = %v, want it active", retried)
 	}
-	if !errors.Is(notListening, context.DeadlineExceeded) {
-		t.Errorf("open while Helix is not listening = %v, want it to wait until the deadline", notListening)
-	}
-	if afterGateway != nil {
-		t.Errorf("open after one gateway error = %v, want it to retry and succeed", afterGateway)
-	}
-	if afterConflict != nil {
-		t.Errorf("open after a conflict with another open = %v, want it to retry and succeed", afterConflict)
-	}
-	if !errors.Is(keptConflicting, context.DeadlineExceeded) {
-		t.Errorf("open while every create conflicts = %v, want it to give up at the deadline", keptConflicting)
+	if !errors.Is(building, context.DeadlineExceeded) {
+		t.Errorf("open while a build keeps running = %v, want the deadline", building)
 	}
 }
 
@@ -200,8 +183,8 @@ func TestEngine_aFailingHelixLeavesTheStoreTheSourceOfTruth(t *testing.T) {
 	left, leftErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "doc"})
 
 	for name, err := range map[string]error{"save": saveErr, "put tree": treeErr, "hung save": hungErr} {
-		if !errors.Is(err, brain.ErrIndexPut) {
-			t.Errorf("%s on a failing graph = %v, want ErrIndexPut", name, err)
+		if !errors.Is(err, brain.ErrGraphPut) {
+			t.Errorf("%s on a failing graph = %v, want ErrGraphPut", name, err)
 		}
 	}
 	if !errors.Is(hungErr, context.DeadlineExceeded) {
@@ -217,11 +200,11 @@ func TestEngine_aFailingHelixLeavesTheStoreTheSourceOfTruth(t *testing.T) {
 	if foundErr != nil || titles(found) != "written" || titles(hung) != "hung" || len(kids) != 0 {
 		t.Errorf("search on a failing graph = %q %v and %q, parts %v, want the store's written and hung records, and no parts", titles(found), foundErr, titles(hung), kids)
 	}
-	if !errors.Is(removeErr, brain.ErrIndexRemove) || otherErr != nil {
-		t.Errorf("soft delete on a failing graph = %v, then open = %v, want ErrIndexRemove and the row kept", removeErr, otherErr)
+	if !errors.Is(removeErr, brain.ErrGraphRemove) || otherErr != nil {
+		t.Errorf("soft delete on a failing graph = %v, then open = %v, want ErrGraphRemove and the row kept", removeErr, otherErr)
 	}
-	if !errors.Is(eraseErr, brain.ErrIndexRemove) || keptErr != nil {
-		t.Errorf("erase on a failing graph = %v, then open = %v, want ErrIndexRemove and the rows kept", eraseErr, keptErr)
+	if !errors.Is(eraseErr, brain.ErrGraphRemove) || keptErr != nil {
+		t.Errorf("erase on a failing graph = %v, then open = %v, want ErrGraphRemove and the rows kept", eraseErr, keptErr)
 	}
 	if retryErr != nil || !errors.Is(erasedErr, brain.ErrNotFound) || leftErr != nil || len(left.Results) != 0 {
 		t.Errorf("erase again once the graph is back = %v, open %v, search %+v %v, want everything gone from store and graph", retryErr, erasedErr, left.Results, leftErr)
@@ -250,19 +233,22 @@ func titles(p brain.Page) string {
 	return strings.Join(out, ",")
 }
 
-// indexPoll is longer than helixgraph's index poll interval.
-const indexPoll = 200 * time.Millisecond
-
-// helixProxy is a fault proxy in front of the shared Helix, and a client
-// that goes through it.
+// helixProxy is a fault proxy in front of a Helix, and a client that goes
+// through it.
 type helixProxy struct {
 	*faultproxy.Proxy
 	client *helix.Client
 }
 
+// newHelixProxy is a proxy in front of a Helix of the test's own.
 func newHelixProxy(t *testing.T) helixProxy {
 	t.Helper()
-	target, err := url.Parse(helixtest.Start(t))
+	return proxyTo(t, helixtest.Start(t))
+}
+
+func proxyTo(t *testing.T, base string) helixProxy {
+	t.Helper()
+	target, err := url.Parse(base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,18 +272,14 @@ func query(name string) func(*http.Request) bool {
 	}
 }
 
-// fail answers the query with status and body. A %s in body is the
-// operation id of an index build no other test has.
-func (p helixProxy) fail(name string, status int, body string) {
-	p.Set(faultproxy.Rule{Match: query(name), Fault: faultproxy.Answer(status, strings.ReplaceAll(body, "%s", uuid.NewString()))})
+// answer answers the requests for the query with status and body.
+func answer(name string, status int, body string) faultproxy.Rule {
+	return faultproxy.Rule{Match: query(name), Fault: faultproxy.Answer(status, body)}
 }
+
+func (p helixProxy) fail(name string, status int, body string) { p.Set(answer(name, status, body)) }
 
 func (p helixProxy) failWith(name, body string) { p.fail(name, http.StatusOK, body) }
-
-// failOnce answers one request for the query with status.
-func (p helixProxy) failOnce(name string, status int) {
-	p.Set(faultproxy.Rule{Match: query(name), Fault: faultproxy.Answer(status, ""), Once: true})
-}
 
 func (p helixProxy) hang(name string) {
 	p.Set(faultproxy.Rule{Match: query(name), Fault: faultproxy.Hang()})
@@ -345,8 +327,8 @@ func TestGraph_searchPastMaxOverfetchRanksOnlyReadableElements(t *testing.T) {
 	link(edges, b, secret, "veca")
 	link(edges, a, b, "vecb")
 
-	objects, objErr := g.FindObjects(ctx, brain.ObjectSearch{Namespace: nodes, Query: word + " veca", Limit: 1})
-	found, edgeErr := g.FindLinks(ctx, brain.LinkSearch{Namespace: edges, RelationType: graphtest.EdgeSearchLabel, Query: word + " veca", Limit: 1})
+	objects, objErr := g.FindObjects(ctx, brain.Scope{Namespace: nodes}, brain.ObjectSearch{Query: word + " veca", Limit: 1})
+	found, edgeErr := g.FindLinks(ctx, brain.Scope{Namespace: edges}, brain.LinkSearch{RelationType: graphtest.EdgeSearchLabel, Query: word + " veca", Limit: 1})
 
 	if objErr != nil || len(objects) != 1 || objects[0].ID != open {
 		t.Errorf("object search past the overfetch = %+v %v, want the readable node", objects, objErr)

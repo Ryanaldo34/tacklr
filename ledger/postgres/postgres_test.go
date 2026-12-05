@@ -133,7 +133,7 @@ func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
 	_, readErr := s.Read(ctx, "s", 1, 9)
 	_, lastErr := s.Last(ctx, "s", "wake")
 	_, fromErr := s.From(ctx, "s", "wake")
-	_, checkpointErr := s.Checkpoint(ctx, "s", 1)
+	_, stateErr := s.State(ctx, "s", 1)
 	_, acquireErr := s.Acquire(ctx, "s", "proc", 0)
 	_, ownedErr := s.Owned(ctx, "proc")
 	_, childrenErr := s.Children(ctx, "s")
@@ -150,7 +150,7 @@ func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
 		"owned":      ownedErr,
 		"children":   childrenErr,
 		"delete":     s.Delete(ctx, "s"),
-		"checkpoint": checkpointErr,
+		"state":      stateErr,
 		"put sealed": s.PutSealed(ctx, "s", nil),
 		"get sealed": getSealedErr,
 		"del sealed": s.DeleteSealed(ctx, "s"),

@@ -41,13 +41,13 @@ These replace the window, so the round that asks for them goes in without a fit:
 The bound can be too low, for example when a message refers to a file that is larger in tokens than in bytes. When the provider refuses a request as too long (`session.ErrContextLength`):
 
 1. The `Infer` step collapses the window. The summary covers the messages that the last counted request carried, which the provider accepted, so the summary request fits.
-2. The same step asks the model again, once, and returns the checkpoint rows the collapse changed for the runtime to store.
+2. The same step asks the model again, once. The State it returns has the collapse, whether that request succeeds or not, and the step's log entry keeps the rows it changed.
 
 A second refusal, or a window with nothing to collapse, fails the turn with `session.ErrContextLength`.
 
-## Checkpoints
+## The log
 
-The window is saved in the session's checkpoint: one row for each message, and one row for the last count. A save writes only the rows that changed, so adding a round writes only its messages. A restored session, such as one an engine takes back from its log, sizes its next request from the saved count.
+The window is part of the session's State, which the log keeps as rows: one for each message, and one for the last count. A step's entry has only the rows it changed, so adding a round writes only its messages. A session loaded from its log, such as one an engine takes back, sizes its next request from the saved count.
 
 The system prompt and the tools stay the same for the life of a session's harness, so the provider's prompt cache and the saved count stay valid. A harness is built again only when the session's MCP servers or credentials change.
 

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"io/fs"
 	"path"
 	"slices"
 	"strings"
@@ -88,7 +87,7 @@ func (m *MountSession) memberEntries() []DirEntry {
 	prefix := mount.WorkspacePoint + "/"
 	out := make([]DirEntry, 0, len(m.mounts))
 	for mp := range m.mounts {
-		out = append(out, DirEntry{Name: strings.TrimPrefix(mp, prefix), IsDir: true, Type: fs.ModeDir})
+		out = append(out, DirEntry{Name: strings.TrimPrefix(mp, prefix), IsDir: true})
 	}
 	slices.SortFunc(out, func(a, b DirEntry) int { return cmp.Compare(a.Name, b.Name) })
 	return out
@@ -149,14 +148,11 @@ func (m *MountSession) lookup(virtualPath string) (Route, error) {
 			Rel:      strings.TrimPrefix(strings.TrimPrefix(cleaned, bestPoint), "/"),
 		}, nil
 	}
-	if cleaned == "/" {
-		return Route{Point: "/"}, nil
+	if cleaned == "/" || cleaned == mount.WorkspacePoint {
+		return Route{Point: cleaned}, nil
 	}
 	if !m.hasWorkspaceLocked() {
 		return Route{}, ErrNotMounted
-	}
-	if cleaned == mount.WorkspacePoint {
-		return Route{Point: mount.WorkspacePoint}, nil
 	}
 	if strings.HasPrefix(cleaned, mount.WorkspacePoint+"/") {
 		return Route{

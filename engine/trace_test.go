@@ -86,7 +86,6 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 		Name: "lookup", Handler: func(context.Context) (string, error) { return "42", nil },
 	})
 	call := func(ch chan<- tacklr.LLMResponseChunk, tc message.ToolCall) {
-		tc.CallID = tc.ID
 		ch <- tacklr.LLMResponseChunk{Type: session.EventFunctionCall, IsComplete: true, ToolCalls: []message.ToolCall{tc}}
 	}
 	say := func(ch chan<- tacklr.LLMResponseChunk, text string) {
@@ -137,7 +136,7 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	// Arrange
 	ctx := t.Context()
 	mcpURL, mcpTraces := tracedMCPServer(t)
-	id, err := sessions.CreateSession(ctx, session.CreateSession{MCPServers: []session.MCPServer{{Type: session.MCPHTTP, Name: "kb", URL: mcpURL}}})
+	id, err := sessions.CreateSession(ctx, engine.CreateSession{MCPServers: []session.MCPServer{{Type: session.MCPHTTP, Name: "kb", URL: mcpURL}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,13 +157,13 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 
 	// Act
 	promptCtx, promptSpan := telemetry.Tracer().Start(caller, "prompt request")
-	if err := sessions.Prompt(promptCtx, id, session.Prompt{Text: "ship it"}); err != nil {
+	if err := sessions.Prompt(promptCtx, id, engine.Prompt{Text: "ship it"}); err != nil {
 		t.Fatal(err)
 	}
 	promptSpan.End()
 	asked := next(t, sub, session.EventInterrupt)
 	resumeCtx, resumeSpan := telemetry.Tracer().Start(caller, "resume request")
-	if err := sessions.Resume(resumeCtx, id, session.Resume{Responses: map[string][]byte{asked.MessageID: []byte(`{"optionId":"allow-once"}`)}}); err != nil {
+	if err := sessions.Resume(resumeCtx, id, engine.Resume{Responses: map[string][]byte{asked.MessageID: []byte(`{"optionId":"allow-once"}`)}}); err != nil {
 		t.Fatal(err)
 	}
 	resumeSpan.End()
@@ -219,7 +218,7 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 
 // next reads sub until an event of kind that ends or parks the turn, and
 // returns it; it fails the test on another such event or after 30 seconds.
-func next(t *testing.T, sub session.Subscription, kind session.EventType) session.Event {
+func next(t *testing.T, sub *engine.Subscription, kind session.EventType) session.Event {
 	t.Helper()
 	for {
 		select {

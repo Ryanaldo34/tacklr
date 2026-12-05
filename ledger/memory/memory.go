@@ -25,16 +25,19 @@ type Store struct {
 type record struct {
 	session ledger.Session
 	entries []ledger.Entry
-	// rows are the checkpoint's row versions in Seq order; a deleted row's
+	// rows are the State's row versions in Seq order; a deleted row's
 	// version has a zero hash.
 	rows []version
 }
 
 type version struct {
 	seq  session.Seq
-	row  session.CheckpointRow
+	row  row
 	hash ledger.Hash
 }
+
+// row names one row of a State.
+type row struct{ kind, key string }
 
 // New returns an empty Store.
 func New() *Store {
@@ -47,7 +50,6 @@ func (s *Store) Create(_ context.Context, sess ledger.Session, entries []ledger.
 	if _, ok := s.sessions[sess.ID]; ok {
 		return session.ErrExists
 	}
-	sess.Mounts = cloneMounts(sess.Mounts)
 	sess.Tail, sess.Owner.Token = 0, 1
 	r := &record{session: sess}
 	s.sessions[sess.ID] = r
@@ -62,9 +64,7 @@ func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error
 	if !ok {
 		return ledger.Session{}, session.ErrNotFound
 	}
-	sess := r.session
-	sess.Mounts = cloneMounts(sess.Mounts)
-	return sess, nil
+	return r.session, nil
 }
 
 func (s *Store) Append(_ context.Context, id session.ID, tok ledger.Token, tail session.Seq, entries []ledger.Entry) error {
@@ -83,7 +83,7 @@ func (s *Store) Append(_ context.Context, id session.ID, tok ledger.Token, tail 
 	return nil
 }
 
-// add appends entries to r's log, and their rows to its checkpoint. Call
+// add appends entries to r's log, and their rows to its State. Call
 // it with s.mu held.
 func (s *Store) add(r *record, entries []ledger.Entry) {
 	values := s.values[r.session.Root]
@@ -94,7 +94,7 @@ func (s *Store) add(r *record, entries []ledger.Entry) {
 	for _, e := range entries {
 		r.session.Tail++
 		for _, c := range e.Changes {
-			v := version{seq: r.session.Tail, row: session.CheckpointRow{Kind: c.Kind, Key: c.Key}}
+			v := version{seq: r.session.Tail, row: row{c.Kind, c.Key}}
 			if !c.Delete {
 				v.hash = ledger.HashOf(c.Value)
 				if _, ok := values[v.hash]; !ok {
@@ -166,27 +166,27 @@ func (s *Store) From(_ context.Context, id session.ID, kind ledger.Kind) ([]ledg
 	return out, nil
 }
 
-func (s *Store) Checkpoint(_ context.Context, id session.ID, at session.Seq) ([]session.CheckpointEntry, error) {
+func (s *Store) State(_ context.Context, id session.ID, at session.Seq) ([]ledger.Row, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
 	if !ok {
 		return nil, session.ErrNotFound
 	}
-	newest := map[session.CheckpointRow]ledger.Hash{}
+	newest := map[row]ledger.Hash{}
 	for _, v := range r.rows {
 		if v.seq > at {
 			break
 		}
 		newest[v.row] = v.hash
 	}
-	rows := slices.SortedFunc(maps.Keys(newest), func(a, b session.CheckpointRow) int {
-		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key))
+	rows := slices.SortedFunc(maps.Keys(newest), func(a, b row) int {
+		return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.key, b.key))
 	})
-	out := make([]session.CheckpointEntry, 0, len(rows))
+	out := make([]ledger.Row, 0, len(rows))
 	for _, row := range rows {
 		if h := newest[row]; h != (ledger.Hash{}) {
-			out = append(out, session.CheckpointEntry{Kind: row.Kind, Key: row.Key, Value: bytes.Clone(s.values[r.session.Root][h])})
+			out = append(out, ledger.Row{Kind: row.kind, Key: row.key, Value: bytes.Clone(s.values[r.session.Root][h])})
 		}
 	}
 	return out, nil
@@ -242,12 +242,4 @@ func (s *Store) Delete(_ context.Context, root session.ID) error {
 	}
 	delete(s.values, root)
 	return nil
-}
-
-func cloneMounts(mounts []session.MountRecipe) []session.MountRecipe {
-	out := slices.Clone(mounts)
-	for i := range out {
-		out[i].Params, out[i].SourceIDs = maps.Clone(out[i].Params), slices.Clone(out[i].SourceIDs)
-	}
-	return out
 }

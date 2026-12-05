@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -15,92 +14,138 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 )
 
-// answered is c with answer to its park, for its next run.
-func answered(c tacklr.Call, answer string) tacklr.Call {
-	c.Answer = []byte(answer)
-	return c
+// answered is in with answer to the call's next park, for its next run.
+func answered(in tacklr.CallIn, answer string) tacklr.CallIn {
+	in.Answers = append(slices.Clip(in.Answers), []byte(answer))
+	return in
 }
 
 // parkType is the interrupt type a parked call waits on.
-func parkType(t *testing.T, c tacklr.Call) string {
+func parkType(t *testing.T, out tacklr.CallOut) string {
 	t.Helper()
-	if c.Park == nil {
-		t.Fatalf("call %+v did not park", c)
+	if !out.Parked() {
+		t.Fatalf("call %+v did not park", out)
 	}
 	var p struct {
 		Type string `json:"type"`
 	}
-	if err := json.Unmarshal(c.Park.Data, &p); err != nil {
+	if err := json.Unmarshal(out.Park.Data, &p); err != nil {
 		t.Fatal(err)
 	}
 	return p.Type
 }
 
-// note parks on a choice; its run after the answer reports what it reads
-// of the state, writes k and new, and reads its own write back.
-var note = tacklr.NewTool(tacklr.ToolConfig{Name: "note", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-	if _, err := cc.Park(&tacklr.UserSelectionInterrupt{Options: []tacklr.UserChoice{{Title: "A"}, {Title: "B"}}}); err != nil {
-		cc.StateDelete("old")
-		return "", errors.Join(cc.StateSet("k", "before"), err)
-	}
-	k, _ := cc.StateGet("k")
-	_, old := cc.StateGet("old")
-	kept, _ := cc.StateGet("kept")
-	if err := errors.Join(cc.StateSet("k", "after"), cc.StateSet("new", 1)); err != nil {
-		return "", err
-	}
-	mine, _ := cc.StateGet("k")
-	return fmt.Sprintf("k=%v old=%v kept=%v mine=%v", k, old, kept, mine), nil
-}})
-
-// noted is a harness whose state holds old and kept, and a round of one
-// note call that ran, parked, and ran again after its answer.
-func noted(t *testing.T) (*tacklr.Harness, *tacklr.Round) {
+// run is one run of in on h; a failed run fails the test.
+func run(t *testing.T, h *harness, in tacklr.CallIn) tacklr.CallOut {
 	t.Helper()
-	model, _ := scripted(t)
-	h := newHarness(t, "writes", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{note}})
-	out := newStream(t).out
-	if _, err := h.Commit(t.Context(), tacklr.CommitIn{State: map[string]any{"old": true, "kept": true}, Users: []*message.Message{userMsg("go")}}, out); err != nil {
-		t.Fatal(err)
-	}
-	r := tacklr.NewRound(reply(call("n1", "note", "{}")))
-	parked, err := h.RunCall(t.Context(), r.Calls[0], out)
+	out, err := h.RunCall(t.Context(), in, newStream(t).out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Calls[0], err = h.RunCall(t.Context(), answered(parked, `{"selectionIdx":1}`), out); err != nil {
+	return out
+}
+
+// choice is a question of two options.
+func choice() *tacklr.UserSelectionInterrupt {
+	return &tacklr.UserSelectionInterrupt{Options: []tacklr.UserChoice{{Title: "A"}, {Title: "B"}}}
+}
+
+// TestRunCall_aCallThatRunsAgainCommitsItsLastRunsWritesOnce: a call that
+// counts, then asks, runs again after the answer; its round commits the
+// count of its last run, and the call reads its own write over the
+// committed state.
+func TestRunCall_aCallThatRunsAgainCommitsItsLastRunsWritesOnce(t *testing.T) {
+	t.Parallel()
+	count := tacklr.NewTool(tacklr.ToolConfig{Name: "count", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		n, _ := cc.StateGet("n")
+		next := 1.0
+		if f, ok := n.(float64); ok {
+			next = f + 1
+		}
+		if err := cc.StateSet("n", next); err != nil {
+			return "", err
+		}
+		if _, err := cc.Park(choice()); err != nil {
+			return "", err
+		}
+		mine, _ := cc.StateGet("n")
+		kept, _ := cc.StateGet("kept")
+		return fmt.Sprint(mine, kept), nil
+	}})
+	model, _ := scripted(t)
+	h := newHarness(t, "writes", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{count}})
+	if err := h.Commit(t.Context(), tacklr.CommitIn{State: map[string]any{"kept": true}, Users: []*message.Message{userMsg("go")}}, newStream(t).out); err != nil {
 		t.Fatal(err)
 	}
-	return h, r
-}
+	r := round(call("n1", "count", "{}"))
+	run(t, h, r.Calls[0].In)
+	r.Calls[0].In = answered(r.Calls[0].In, `{"selectionIdx":1}`)
+	r.Calls[0].Out = run(t, h, r.Calls[0].In)
 
-// TestRunCall_aCallReadsItsOwnWritesOverTheCommittedState: a call that
-// wrote before it parked reads those writes on its run after the answer,
-// and its new writes over the committed state.
-func TestRunCall_aCallReadsItsOwnWritesOverTheCommittedState(t *testing.T) {
-	t.Parallel()
+	err := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
 
-	_, r := noted(t)
-
-	if got := r.Calls[0].Body.Text(); got != "k=before old=false kept=true mine=after" {
-		t.Fatalf("note after resume = %q, want its own writes over the committed state", got)
+	if got := r.Calls[0].Out.Text(); err != nil || got != "1 true" || values(t, h)["n"] != 1.0 {
+		t.Fatalf("count = %q, committed n = %v (%v); want one count, read back over the committed state", got, values(t, h)["n"], err)
 	}
 }
 
-// TestRunCall_aToolStepChangesNoStateUntilItsRoundCommits: the state is as
-// committed until the round's Commit applies the call's writes in order.
-func TestRunCall_aToolStepChangesNoStateUntilItsRoundCommits(t *testing.T) {
+// TestRunCall_aHandlerThatAsksTwiceFinishesWithBothAnswers: a tool that
+// asks two questions parks on each in turn and finishes with both answers.
+func TestRunCall_aHandlerThatAsksTwiceFinishesWithBothAnswers(t *testing.T) {
 	t.Parallel()
-	h, r := noted(t)
-	before := checkpoint(t, h).state
+	twice := tacklr.NewTool(tacklr.ToolConfig{Name: "twice", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		var picked []string
+		for range 2 {
+			intr, err := cc.Park(choice())
+			if err != nil {
+				return "", err
+			}
+			picked = append(picked, intr.(*tacklr.UserSelectionInterrupt).ConfirmedChoice.Title)
+		}
+		return strings.Join(picked, ","), nil
+	}})
+	model, _ := scripted(t)
+	h := newHarness(t, "twice", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{twice}})
+	in := tacklr.CallIn{Tool: call("t1", "twice", "{}")}
 
-	_, err := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
+	first := run(t, h, in)
+	second := run(t, h, answered(in, `{"selectionIdx":1}`))
+	done := run(t, h, answered(answered(in, `{"selectionIdx":1}`), `{"selectionIdx":0}`))
 
-	if want := map[string]any{"old": true, "kept": true}; !maps.Equal(before, want) {
-		t.Fatalf("state before the commit = %v, want %v", before, want)
+	if !first.Parked() || !second.Parked() || done.Text() != "B,A" {
+		t.Fatalf("runs = %+v, %+v, then %q; want two parks, then both answers", first, second, done.Text())
 	}
-	if want := map[string]any{"k": "after", "kept": true, "new": float64(1)}; err != nil || !maps.Equal(checkpoint(t, h).state, want) {
-		t.Fatalf("state after the commit = %v %v, want %v", checkpoint(t, h).state, err, want)
+}
+
+// TestCommit_aRoundCommitsTheWritesOfItsDoneCallsOnly: a round with a call
+// that wrote and parked, committed past it, keeps the done call's writes.
+func TestCommit_aRoundCommitsTheWritesOfItsDoneCallsOnly(t *testing.T) {
+	t.Parallel()
+	set := tacklr.NewTool(tacklr.ToolConfig{Name: "set", Handler: func(_ context.Context, args struct {
+		Key string `json:"key"`
+		Ask bool   `json:"ask"`
+	}, cc *tacklr.CallContext) (string, error) {
+		if err := cc.StateSet(args.Key, true); err != nil {
+			return "", err
+		}
+		if args.Ask {
+			_, err := cc.Park(choice())
+			return "", err
+		}
+		return "set", nil
+	}})
+	model, _ := scripted(t)
+	h := newHarness(t, "done-only", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{set}})
+	prompt(t, h, "go")
+	r := round(call("a", "set", `{"key":"asked","ask":true}`), call("b", "set", `{"key":"done"}`))
+	for i := range r.Calls {
+		r.Calls[i].Out = run(t, h, r.Calls[i].In)
+	}
+
+	err := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
+
+	if got := values(t, h); err != nil || len(got) != 1 || got["done"] != true {
+		t.Fatalf("committed state = %v (%v); want the done call's write alone", got, err)
 	}
 }
 
@@ -113,17 +158,10 @@ func TestRunCall_anAllowAlwaysAnswerLandsAtCommit(t *testing.T) {
 	model, _ := scripted(t)
 	h := newHarness(t, "allow-always", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate}})
 	prompt(t, h, "go")
-	out := newStream(t).out
-	r := tacklr.NewRound(reply(call("g1", "gate", "{}")))
-	parked, err := h.RunCall(t.Context(), r.Calls[0], out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r.Calls[0], err = h.RunCall(t.Context(), answered(parked, `{"optionId":"allow-always"}`), out); err != nil {
-		t.Fatal(err)
-	}
+	r := round(call("g1", "gate", "{}"))
+	r.Calls[0].Out = run(t, h, answered(r.Calls[0].In, `{"optionId":"allow-always"}`))
 
-	_, err = h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	err := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
 
 	if again := result(t, h, call("g2", "gate", "{}")); err != nil || again != "gate-ok" {
 		t.Fatalf("gate after the commit = %q %v, want it to run without a prompt", again, err)
@@ -147,40 +185,6 @@ func TestCallContext_aStateValueJSONCannotHoldIsTheToolsError(t *testing.T) {
 	}
 }
 
-// TestRunCall_aSecondRunOfACallSeesItsFirstRunsWrites: when a host
-// interceptor runs a call twice, the second run sees the first run's
-// writes: create_plan finds the plan it made, and a gated tool its own
-// reject-always answer, so it is rejected without a second prompt.
-func TestRunCall_aSecondRunOfACallSeesItsFirstRunsWrites(t *testing.T) {
-	t.Parallel()
-	twice := func(ctx context.Context, inv tacklr.ToolInvocation, next tacklr.ToolCallFunc) (tacklr.ToolOutcome, error) {
-		out, err := next(ctx, inv)
-		if _, parked := errors.AsType[tacklr.Interrupt](err); parked {
-			return out, err
-		}
-		return next(ctx, inv)
-	}
-	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", OnCall: []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
-	model, _ := scripted(t)
-	h := newHarness(t, "twice", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate}, ToolInterceptors: []tacklr.ToolInterceptor{twice}})
-	prompt(t, h, "go")
-	out := newStream(t).out
-	parked, err := h.RunCall(t.Context(), tacklr.NewCall(call("g1", "gate", "{}"), 0), out)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	plan := result(t, h, call("p1", "create_plan", `{"plan":"doc","todos":[{"title":"a"}]}`))
-	gated, err := h.RunCall(t.Context(), answered(parked, `{"optionId":"reject-always"}`), out)
-
-	if !strings.Contains(plan, "active plan already exists") {
-		t.Fatalf("create_plan run twice = %q, want the second run to find the call's own plan", plan)
-	}
-	if err != nil || !gated.Done || !strings.Contains(gated.Body.Text(), "rejected by the user") {
-		t.Fatalf("gate run twice = %+v %v, want the second run rejected by the call's own answer", gated, err)
-	}
-}
-
 // TestRunCall_callsOfOneReplyRunAtOnceOnOneHarness: two calls of one reply
 // run at the same time on one harness; each sees only its own state writes,
 // and both land at commit in call order.
@@ -195,7 +199,7 @@ func TestRunCall_callsOfOneReplyRunAtOnceOnOneHarness(t *testing.T) {
 			return "", err
 		}
 		both.Done()
-		both.Wait() // the other call has written k too
+		both.Wait()
 		seen, _ := cc.StateGet("k")
 		return seen.(string), nil
 	}})
@@ -203,67 +207,42 @@ func TestRunCall_callsOfOneReplyRunAtOnceOnOneHarness(t *testing.T) {
 	h := newHarness(t, "at-once", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{set}})
 	prompt(t, h, "go")
 	out := newStream(t).out
-	r := tacklr.NewRound(reply(call("a", "set", `{"value":"a"}`), call("b", "set", `{"value":"b"}`)))
+	r := round(call("a", "set", `{"value":"a"}`), call("b", "set", `{"value":"b"}`))
 
 	var runs sync.WaitGroup
 	errs := make([]error, len(r.Calls))
 	for i := range r.Calls {
-		runs.Go(func() { r.Calls[i], errs[i] = h.RunCall(t.Context(), r.Calls[i], out) })
+		runs.Go(func() { r.Calls[i].Out, errs[i] = h.RunCall(t.Context(), r.Calls[i].In, out) })
 	}
 	runs.Wait()
-	_, commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
 
 	if err := errors.Join(errs[0], errs[1], commitErr); err != nil {
 		t.Fatal(err)
 	}
-	state := checkpoint(t, h)
-	if got := contents(state.window[len(state.window)-2:]); !slices.Equal(got, []string{"a", "b"}) || state.state["k"] != "b" {
-		t.Fatalf("results %q, committed k = %v; want each call to see only its own write, applied in call order", got, state.state["k"])
+	window, k := h.st.Window, values(t, h)["k"]
+	if got := contents(window[len(window)-2:]); !slices.Equal(got, []string{"a", "b"}) || k != "b" {
+		t.Fatalf("results %q, committed k = %v; want each call to see only its own write, applied in call order", got, k)
 	}
 }
 
-// hostChoice is an interrupt type a host defines and does not register.
-type hostChoice struct{}
-
-func (hostChoice) TypeName() string           { return "host_choice" }
-func (hostChoice) Serialize() ([]byte, error) { return []byte(`{}`), nil }
-func (hostChoice) Return([]byte) error        { return nil }
-func (hostChoice) Error() string              { return "host choice" }
-
-// asked is a harness with the host tool, and its run of ask_user_choice
-// with args, stored as JSON and read back as a runtime does.
-func asked(t *testing.T, args string) (*tacklr.Harness, tacklr.Call) {
+// asked is a harness and the input of an ask_user_choice call with args.
+func asked(t *testing.T, args string) (*harness, tacklr.CallIn) {
 	t.Helper()
-	host := tacklr.NewTool(tacklr.ToolConfig{Name: "host", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		_, err := cc.Park(hostChoice{})
-		return "", err
-	}})
 	model, _ := scripted(t)
-	h := newHarness(t, "ask", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{host}})
-	c, err := h.RunCall(t.Context(), tacklr.NewCall(call("q1", "ask_user_choice", args), 0), newStream(t).out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stored, err := json.Marshal(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var parked tacklr.Call
-	if err := json.Unmarshal(stored, &parked); err != nil {
-		t.Fatal(err)
-	}
-	return h, parked
+	return newHarness(t, "ask", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}), tacklr.CallIn{Tool: call("q1", "ask_user_choice", args)}
 }
 
 // TestAskUserChoice_parksTheCallOnTheQuestion: ask_user_choice parks its
 // call on the question for the user, by the call's id.
 func TestAskUserChoice_parksTheCallOnTheQuestion(t *testing.T) {
 	t.Parallel()
+	h, in := asked(t, `{"question":"Which approach?","choices":[{"title":"Fast"},{"title":"Careful"}]}`)
 
-	_, parked := asked(t, `{"question":"Which approach?","choices":[{"title":"Fast"},{"title":"Careful"}]}`)
+	parked := run(t, h, in)
 
-	if parkType(t, parked) != "user_selection_choice" || !strings.Contains(string(parked.Park.Data), "Which approach?") || parked.Park.InterruptID != "q1" || parked.Body.Text() != "" {
-		t.Fatalf("park = %+v, want the question for the user and no result yet", parked.Park)
+	if parkType(t, parked) != "user_selection_choice" || !strings.Contains(string(parked.Park.Data), "Which approach?") || parked.Park.InterruptID != "q1" {
+		t.Fatalf("park = %+v, want the question for the user", parked.Park)
 	}
 }
 
@@ -271,17 +250,18 @@ func TestAskUserChoice_parksTheCallOnTheQuestion(t *testing.T) {
 // ask_user_choice cannot ask is the tool's error, not a park.
 func TestAskUserChoice_aBadQuestionIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
+	h, in := asked(t, `{"question":"q","choices":[{"title":"a"}]}`)
 
-	_, c := asked(t, `{"question":"q","choices":[{"title":"a"}]}`)
+	out := run(t, h, in)
 
-	if c.Park != nil || !strings.Contains(c.Body.Text(), "at least 2 choices") {
-		t.Fatalf("ask = %+v %q, want the bad question named", c.Park, c.Body.Text())
+	if !strings.Contains(out.Text(), "at least 2 choices") {
+		t.Fatalf("ask = %+v, want the bad question named", out)
 	}
 }
 
 // TestAskUserChoice_theChoiceIsTheCallsResult: the call's run after the
 // user's answer has the choice, with its description when it has one, as
-// its result, which a reader of the stored body reads back.
+// its result.
 func TestAskUserChoice_theChoiceIsTheCallsResult(t *testing.T) {
 	t.Parallel()
 	for answer, want := range map[string]string{
@@ -290,79 +270,27 @@ func TestAskUserChoice_theChoiceIsTheCallsResult(t *testing.T) {
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
-			h, parked := asked(t, `{"question":"Which?","choices":[{"title":"Fast"},{"title":"Careful","description":"more tests"}]}`)
+			h, in := asked(t, `{"question":"Which?","choices":[{"title":"Fast"},{"title":"Careful","description":"more tests"}]}`)
 
-			chosen, err := h.RunCall(t.Context(), answered(parked, answer), newStream(t).out)
+			chosen := run(t, h, answered(in, answer))
 
-			body, _ := json.Marshal(chosen.Body)
-			text, textErr := tacklr.ResultText(body)
-			if err != nil || textErr != nil || chosen.Body.Text() != want || text != want {
-				t.Fatalf("chosen = %q (stored %q) %v %v, want %q", chosen.Body.Text(), text, err, textErr, want)
+			if chosen.Text() != want {
+				t.Fatalf("chosen = %q, want %q", chosen.Text(), want)
 			}
 		})
 	}
 }
 
-// TestRunCall_anInvalidAnswerFailsTheStepAndLeavesTheCallParked: an
-// answer the park refuses fails the step; the call still waits on it.
-func TestRunCall_anInvalidAnswerFailsTheStepAndLeavesTheCallParked(t *testing.T) {
+// TestRunCall_anInvalidAnswerFailsTheRun: an answer the park refuses fails
+// the run, naming the call.
+func TestRunCall_anInvalidAnswerFailsTheRun(t *testing.T) {
 	t.Parallel()
-	h, parked := asked(t, `{"question":"Which?","choices":[{"title":"a"},{"title":"b"}]}`)
+	h, in := asked(t, `{"question":"Which?","choices":[{"title":"a"},{"title":"b"}]}`)
 
-	_, err := h.RunCall(t.Context(), answered(parked, `{}`), newStream(t).out)
+	_, err := h.RunCall(t.Context(), answered(in, `{}`), newStream(t).out)
 
-	chosen, chosenErr := h.RunCall(t.Context(), answered(parked, `{"selectionIdx":0}`), newStream(t).out)
-	if err == nil || chosenErr != nil || chosen.Body.Text() != `User selected "a"` {
-		t.Fatalf("invalid answer = %v, then %q %v; want the step to fail and the park to take a valid answer", err, chosen.Body.Text(), chosenErr)
-	}
-}
-
-// TestRunCall_anAnswerToACallThatIsNotParkedFails: an answer to a call
-// that does not wait on one fails with ErrInterruptNotFound.
-func TestRunCall_anAnswerToACallThatIsNotParkedFails(t *testing.T) {
-	t.Parallel()
-	model, _ := scripted(t)
-	h := newHarness(t, "not-parked", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
-
-	_, err := h.RunCall(t.Context(), answered(tacklr.NewCall(call("q3", "ask_user_choice", "{}"), 0), `{"selectionIdx":0}`), newStream(t).out)
-
-	if !errors.Is(err, tacklr.ErrInterruptNotFound) {
-		t.Fatalf("answer = %v, want ErrInterruptNotFound", err)
-	}
-}
-
-// TestCallContext_aParkOfAnUnregisteredTypeIsTheToolsError: a park on a
-// type no one registered could not be read back, so it fails the tool.
-func TestCallContext_aParkOfAnUnregisteredTypeIsTheToolsError(t *testing.T) {
-	t.Parallel()
-	h, _ := asked(t, `{"question":"q","choices":[{"title":"a"},{"title":"b"}]}`)
-
-	got := result(t, h, call("h1", "host", "{}"))
-
-	if !strings.Contains(got, `"host_choice" is not registered`) {
-		t.Fatalf("host = %q, want the unregistered type named", got)
-	}
-}
-
-// TestCallBody_refusesABodyItCannotRead: a body that is not JSON, or parks
-// on a type this process cannot read, does not decode.
-func TestCallBody_refusesABodyItCannotRead(t *testing.T) {
-	t.Parallel()
-	for name, body := range map[string]string{
-		"not JSON":                 `[`,
-		"a park that is no object": `{"park":1}`,
-		"an unknown park type":     `{"park":{"type":"nope","data":{}}}`,
-		"park data of no shape":    `{"park":{"type":"tool_permission","data":[]}}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			err := json.Unmarshal([]byte(body), new(tacklr.CallBody))
-
-			if err == nil {
-				t.Fatalf("body %s decoded, want it refused", body)
-			}
-		})
+	if !errors.Is(err, tacklr.ErrInvalidPayload) || !strings.Contains(err.Error(), "q1") {
+		t.Fatalf("invalid answer = %v, want the run failed naming the call", err)
 	}
 }
 
@@ -387,9 +315,7 @@ func TestOnCall_permissionParksUntilTheUserAnswers(t *testing.T) {
 		}})
 	}
 	skip := func(tacklr.ToolInvocation) tacklr.Interrupt { return nil }
-	choose := func(tacklr.ToolInvocation) tacklr.Interrupt {
-		return &tacklr.UserSelectionInterrupt{Question: "which?", Options: []tacklr.UserChoice{{Title: "a"}, {Title: "b"}}}
-	}
+	choose := func(tacklr.ToolInvocation) tacklr.Interrupt { return choice() }
 	model, _ := scripted(t)
 	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{
 		tool("mutate", skip, tacklr.ToolPermissionOnCall),
@@ -398,39 +324,31 @@ func TestOnCall_permissionParksUntilTheUserAnswers(t *testing.T) {
 	}}
 	h := newHarness(t, "permission", opts)
 	prompt(t, h, "go")
-	out := newStream(t).out
-	run := func(h *tacklr.Harness, c tacklr.Call) tacklr.Call {
-		t.Helper()
-		c, err := h.RunCall(t.Context(), c, out)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
-	}
+	mutate := tacklr.CallIn{Tool: call("m1", "mutate", `{"path":"/a"}`)}
+	two := tacklr.CallIn{Tool: call("t1", "two", `{"path":"/b"}`)}
 
-	parked := run(h, tacklr.NewCall(call("m1", "mutate", `{"path":"/a"}`), 0))
-	allowed := run(h, answered(parked, `{"optionId":"allow-once"}`))
-	parkedAgain := run(h, tacklr.NewCall(call("m2", "mutate", `{"path":"/a"}`), 0))
-	two := run(h, tacklr.NewCall(call("t1", "two", `{"path":"/b"}`), 0))
-	second := run(h, answered(two, `{"optionId":"allow-once"}`))
-	both := run(h, answered(second, `{"selectionIdx":1}`))
-	r := tacklr.NewRound(reply(call("g1", "gate", "{}")))
-	r.Calls[0] = run(h, answered(run(h, r.Calls[0]), `{"optionId":"reject-always"}`))
-	_, commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
-	rows, _ := h.Checkpoint()
+	parked := run(t, h, mutate)
+	allowed := run(t, h, answered(mutate, `{"optionId":"allow-once"}`))
+	parkedAgain := run(t, h, tacklr.CallIn{Tool: call("m2", "mutate", `{"path":"/a"}`)})
+	first := run(t, h, two)
+	second := run(t, h, answered(two, `{"optionId":"allow-once"}`))
+	both := run(t, h, answered(answered(two, `{"optionId":"allow-once"}`), `{"selectionIdx":1}`))
+	r := round(call("g1", "gate", "{}"))
+	r.Calls[0].Out = run(t, h, answered(r.Calls[0].In, `{"optionId":"reject-always"}`))
+	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
 	opts.AllowTools = []string{"mutate", "gate"}
 	grants := newHarness(t, "permission", opts)
-	restoreErr := grants.RestoreCheckpoint(rows)
-	granted := run(grants, tacklr.NewCall(call("m3", "mutate", `{"path":"/c"}`), 0))
-	overGrant := run(grants, tacklr.NewCall(call("g2", "gate", "{}"), 0))
+	grants.st = h.st
+	granted := run(t, grants, tacklr.CallIn{Tool: call("m3", "mutate", `{"path":"/c"}`)})
+	overGrant := run(t, grants, tacklr.CallIn{Tool: call("g2", "gate", "{}")})
 
-	if parkType(t, parked) != "tool_permission" || allowed.Body.Text() != "mutate ran on /a" || parkType(t, parkedAgain) != "tool_permission" {
-		t.Fatalf("allow-once = %q, then %+v; want the run, then a new park", allowed.Body.Text(), parkedAgain.Park)
+	if parkType(t, parked) != "tool_permission" || allowed.Text() != "mutate ran on /a" || parkType(t, parkedAgain) != "tool_permission" {
+		t.Fatalf("allow-once = %q, then %+v; want the run, then a new park", allowed.Text(), parkedAgain.Park)
 	}
-	if parkType(t, two) != "tool_permission" || parkType(t, second) != "user_selection_choice" || both.Body.Text() != "two ran on /b" || runs["two"] != 1 {
-		t.Fatalf("two layers = %q after %d runs, want one park per layer, then one run", both.Body.Text(), runs["two"])
+	if parkType(t, first) != "tool_permission" || parkType(t, second) != "user_selection_choice" || both.Text() != "two ran on /b" || runs["two"] != 1 {
+		t.Fatalf("two layers = %q after %d runs, want one park per layer, then one run", both.Text(), runs["two"])
 	}
-	if commitErr != nil || restoreErr != nil || !strings.Contains(r.Calls[0].Body.Text(), "rejected by the user") || granted.Body.Text() != "mutate ran on /c" || !strings.Contains(overGrant.Body.Text(), "rejected by the user") {
-		t.Fatalf("reject-always = %q; granted %q; reject-always over a grant %q (%v %v); want the denial, the grant's run, then the denial", r.Calls[0].Body.Text(), granted.Body.Text(), overGrant.Body.Text(), commitErr, restoreErr)
+	if commitErr != nil || !strings.Contains(r.Calls[0].Out.Text(), "rejected by the user") || granted.Text() != "mutate ran on /c" || !strings.Contains(overGrant.Text(), "rejected by the user") {
+		t.Fatalf("reject-always = %q; granted %q; reject-always over a grant %q (%v); want the denial, the grant's run, then the denial", r.Calls[0].Out.Text(), granted.Text(), overGrant.Text(), commitErr)
 	}
 }

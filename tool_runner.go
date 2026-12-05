@@ -2,6 +2,7 @@ package tacklr
 
 import (
 	"context"
+	"slices"
 )
 
 // ToolInvocation is one tool call in the interceptor chain.
@@ -58,54 +59,41 @@ func ToolPermissionOnCall(inv ToolInvocation) Interrupt {
 	}
 }
 
-// onCallMiddleware runs Tool.OnCall constructors in order. A layer the call
-// completed before a park is not asked again.
-func onCallMiddleware(ctx context.Context, inv ToolInvocation, next ToolCallFunc) (ToolOutcome, error) {
+// onCall runs the tool's OnCall checks in order, before the handler: each
+// asks the user, unless the check is a permission prompt the user's
+// always-answer or the host's AllowTools already answers. A denied
+// permission ends the call for the model to correct.
+func (a *Harness) onCall(ctx context.Context, inv ToolInvocation, next ToolCallFunc) (ToolOutcome, error) {
+	cc := inv.CallContext
 	for _, ctor := range inv.Tool.onCall {
-		if err := applyOnCallLayer(&inv, ctor); err != nil {
-			return ToolOutcome{}, err
+		intr := ctor(inv)
+		if intr == nil {
+			continue
 		}
+		perm, isPerm := intr.(*ToolPermissionInterrupt)
+		decided := permNone
+		if isPerm {
+			decided = cc.view().permissions[perm.ToolName]
+			if decided == permNone && slices.Contains(a.opts.AllowTools, perm.ToolName) {
+				decided = permAllowAlways
+			}
+		}
+		switch decided {
+		case permAllowAlways:
+			continue
+		case permNone:
+			if err := cc.ask(intr); err != nil {
+				return ToolOutcome{}, err
+			}
+			if !isPerm {
+				continue
+			}
+			cc.remember(perm)
+			if perm.Allowed {
+				continue
+			}
+		}
+		return ToolOutcome{}, Correctionf(ErrToolPermissionDenied, "%s was rejected by the user. Do not retry this tool unless the task can proceed another way", inv.Tool.QualifiedName())
 	}
 	return next(ctx, inv)
-}
-
-func applyOnCallLayer(inv *ToolInvocation, ctor OnCallFunc) error {
-	cc := inv.CallContext
-	intr := ctor(*inv)
-	if intr == nil {
-		return nil
-	}
-	typeName := intr.TypeName()
-	if layer, ok := cc.layer(typeName); ok {
-		inv.ArgsJSON = layer.Args
-		return nil
-	}
-	if answered, ok := cc.takeAnswer(typeName); ok {
-		denied := false
-		if perm, ok := answered.(*ToolPermissionInterrupt); ok {
-			cc.rememberAnswer(perm)
-			denied = !perm.Allowed
-		}
-		return finishOnCallLayer(inv, typeName, denied)
-	}
-	if perm, ok := intr.(*ToolPermissionInterrupt); ok {
-		switch cc.decision(perm.ToolName) {
-		case permDenyAlways:
-			return finishOnCallLayer(inv, typeName, true)
-		case permAllowAlways:
-			return finishOnCallLayer(inv, typeName, false)
-		}
-	}
-	return cc.park(intr)
-}
-
-// finishOnCallLayer ends a layer: a denied call fails for the model to
-// correct; an allowed one keeps the layer, so the call's run after a later
-// park skips it.
-func finishOnCallLayer(inv *ToolInvocation, typeName string, denied bool) error {
-	if denied {
-		return Correctionf(ErrToolPermissionDenied, "%s was rejected by the user. Do not retry this tool unless the task can proceed another way", inv.Tool.QualifiedName())
-	}
-	inv.CallContext.recordLayer(onCallLayer{TypeName: typeName, Args: inv.ArgsJSON})
-	return nil
 }

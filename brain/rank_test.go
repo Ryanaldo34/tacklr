@@ -13,15 +13,15 @@ import (
 	"github.com/ryanaldo34/tacklr/brain"
 )
 
-// TestRanking_fusesListsByRankAfterAgingEach: an id high in two lists leads
-// and takes the metadata a later list adds; with decay, a fresh hit passes an
-// equal stale one, and a hit with no time keeps its score. Edges fuse the
-// same way, and decay ages them by their own time.
+// TestRanking_fusesListsByRankAfterAgingEach: an id high in two lists
+// leads; with decay, a fresh hit passes an equal stale one, and a hit with no
+// time keeps its score. Edges fuse the same way, and decay ages them by their
+// own time.
 func TestRanking_fusesListsByRankAfterAgingEach(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
-	a, b, c, parent := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	a, b, c := uuid.New(), uuid.New(), uuid.New()
 	stale, fresh, timeless := uuid.New(), uuid.New(), uuid.New()
 	from, staleTo, freshTo := uuid.New(), uuid.New(), uuid.New()
 	oldEdge := brain.EdgeSearchHit{FromID: from, ToID: staleTo, RelationType: "about", Score: 1, Meta: brain.EdgeMeta{UpdatedAt: now.AddDate(0, -6, 0)}}
@@ -29,7 +29,7 @@ func TestRanking_fusesListsByRankAfterAgingEach(t *testing.T) {
 
 	fused := brain.Ranking{}.Fuse(
 		[]brain.ScoredID{{ID: a, Score: 9, UpdatedAt: now.Add(-time.Hour)}, {ID: b, Score: 8}, {ID: c, Score: 1}},
-		[]brain.ScoredID{{ID: c, Score: 9}, {ID: a, Score: 5, UpdatedAt: now, ParentID: &parent, Title: "t", Content: "c", Position: new(3), Properties: map[string]any{"k": 1}}},
+		[]brain.ScoredID{{ID: c, Score: 9}, {ID: a, Score: 5}},
 	)
 	aged := brain.Ranking{Decay: 0.02, Now: clock}.Fuse([]brain.ScoredID{
 		{ID: stale, Score: 1, UpdatedAt: now.AddDate(0, 0, -30)},
@@ -48,10 +48,6 @@ func TestRanking_fusesListsByRankAfterAgingEach(t *testing.T) {
 	}
 	if !slices.Equal(ids(fused), []uuid.UUID{a, c, b}) {
 		t.Errorf("fused = %v, want a (in both lists high), c, b", ids(fused))
-	}
-	if top := fused[0]; !top.UpdatedAt.Equal(now) || top.ParentID == nil || *top.ParentID != parent || top.Title != "t" ||
-		top.Content != "c" || top.Position == nil || *top.Position != 3 || top.Properties["k"] != 1 {
-		t.Errorf("fused a = %+v, want the newer time and the metadata of the second list", top)
 	}
 	if !slices.Equal(ids(aged), []uuid.UUID{fresh, timeless, stale}) {
 		t.Errorf("aged = %v, want the fresh hit, the hit with no time, then the stale hit", ids(aged))

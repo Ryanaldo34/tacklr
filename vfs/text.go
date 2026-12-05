@@ -29,8 +29,5 @@ func (TextCodec) Decode(ctx context.Context, path, mediaType string, data []byte
 	if !utf8.Valid(data) {
 		return nil, ErrInvalidUTF8
 	}
-	if mediaType == "" || mediaType == "application/octet-stream" {
-		mediaType = "text/plain"
-	}
 	return NewTextDocument(path, mediaType, "utf-8", unsafe.String(unsafe.SliceData(data), len(data))), nil
 }

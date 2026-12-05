@@ -7,23 +7,16 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-	"sync"
 
-	"github.com/ryanaldo34/tacklr/session"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/message"
-
+	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
-
-// streamAssembler accumulates stream deltas by type and message id.
-type streamAssembler struct {
-	buf map[string]string
-}
-
-func newStreamAssembler() *streamAssembler {
-	return &streamAssembler{buf: make(map[string]string)}
-}
 
 // isDelta reports whether chunk is a piece of a message or reasoning
 // text: not complete, with content.
@@ -35,75 +28,87 @@ func isText(t session.EventType) bool {
 	return t == session.EventMessage || t == session.EventReasoning
 }
 
-func streamKey(chunk LLMResponseChunk) string {
-	return string(chunk.Type) + ":" + chunk.MessageId
-}
-
-// Streamed is the text chunk's message streamed so far.
-func (s *streamAssembler) Streamed(chunk LLMResponseChunk) string {
-	return s.buf[streamKey(chunk)]
-}
-
-func (s *streamAssembler) AddDelta(chunk LLMResponseChunk) {
-	if isDelta(chunk) {
-		s.buf[streamKey(chunk)] += chunk.Content
-	}
-}
-
-// CompleteContent is a completed message's text: what streamed, which
-// readers already have a part of, else the completion's own Content.
-func (s *streamAssembler) CompleteContent(chunk LLMResponseChunk) string {
-	return cmp.Or(s.buf[streamKey(chunk)], chunk.Content)
-}
-
-// MessageFromComplete builds a context-window Message for a completed
+// messageFromComplete builds a context-window Message for a completed
 // message or reasoning chunk (not function calls).
-func (s *streamAssembler) MessageFromComplete(chunk LLMResponseChunk) *message.Message {
+func messageFromComplete(chunk LLMResponseChunk) *message.Message {
 	role := message.RoleAssistant
 	if chunk.Type == session.EventReasoning {
 		role = message.RoleReasoning
 	}
 	return &message.Message{
 		Role:             role,
-		Content:          s.CompleteContent(chunk),
+		Content:          chunk.Content,
 		ToolCalls:        append([]message.ToolCall(nil), chunk.ToolCalls...),
 		MessageID:        chunk.MessageId,
 		EncryptedContent: chunk.EncryptedContent,
 	}
 }
 
-// invokeTurn calls the model on the committed window. The window changes
-// only when a round commits or a window effect applies, never here.
-func (a *Harness) invokeTurn(ctx context.Context) <-chan LLMResponseChunk {
-	msgs := a.window.Messages()
-	a.modelSeq++
-	ctx = a.modelIdentity(ctx)
-	ctx, span := telemetry.StartModelSpan(ctx, telemetry.ModelPhaseTurn, a.modelSeq, windowShape(msgs))
-	return watchModelStream(ctx, span, a.invoke(ctx, a.request(msgs)))
-}
+// The phases of a model request (tacklr.model.phase): a turn's reply, a
+// handoff, or the summary of a collapse.
+const (
+	phaseTurn     = "turn"
+	phaseHandoff  = "handoff"
+	phaseCompress = "compress"
+)
 
-// invoke sends req to the model. A request the model cannot send is a
-// stream of that one error, so each reader has one failure path.
-func (a *Harness) invoke(ctx context.Context, req ModelRequest) <-chan LLMResponseChunk {
-	ch, err := a.model.Invoke(ctx, req)
-	if err == nil {
-		return ch
+// eventAttrOpenTodos is how many todos of the plan are open, on the logs of
+// a handoff and of a plan's install.
+const eventAttrOpenTodos = "todos.open"
+
+// call is one model request on msgs for phase, in its chat span: each
+// chunk goes to fn until the stream ends, fails, or ctx ends, which is its
+// error, and the usage the provider reported is its own. Only a turn's
+// request may call tools: the others keep them on the wire, so the request
+// prefix matches a turn's. A turn's request that fails after the round's
+// tools fails with ErrModelAfterTools.
+func (a *Harness) call(ctx context.Context, phase string, msgs []*message.Message, fn func(LLMResponseChunk)) (telemetry.TokenUsage, error) {
+	seq := a.modelSeq.Add(1)
+	afterTools := phase == phaseTurn && len(msgs) > 0 && msgs[len(msgs)-1].Role == message.RoleTool
+	pairs := 0
+	for _, m := range msgs {
+		if m.Role == message.RoleAssistant && len(m.ToolCalls) > 0 {
+			pairs++
+		}
 	}
-	failed := make(chan LLMResponseChunk, 1)
-	failed <- LLMResponseChunk{Type: session.EventError, Content: err.Error(), Error: err, IsComplete: true}
-	close(failed)
-	return failed
-}
-
-// modelIdentity adds the model's static GenAI identity to ctx for spans.
-func (a *Harness) modelIdentity(ctx context.Context) context.Context {
-	return telemetry.ContextWithModelIdentity(ctx, a.model.ModelTelemetryIdentity())
+	ctx, span := telemetry.StartModelSpan(ctx, a.opts.Model.ModelTelemetryIdentity(), phase)
+	telemetry.EmitEvent(ctx, "gen_ai.request",
+		attribute.Int64("seq", seq),
+		attribute.Int("context.messages", len(msgs)),
+		attribute.Int("context.tool_pairs", pairs),
+		attribute.Bool("after_tools", afterTools),
+	)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req := a.request(msgs)
+	req.ToolChoiceNone = phase != phaseTurn
+	events := a.opts.Model.Invoke(ctx, req)
+	var usage telemetry.TokenUsage
+	var err error
+	for chunk := range events {
+		if chunk.Usage != (telemetry.TokenUsage{}) {
+			usage = chunk.Usage
+		}
+		if chunk.Error != nil {
+			err = chunk.Error
+			break
+		}
+		fn(chunk)
+	}
+	switch {
+	case err != nil && afterTools:
+		err = fmt.Errorf("%w: %w", ErrModelAfterTools, err)
+	case err == nil:
+		err = ctx.Err()
+	}
+	span.End(err, usage)
+	return usage, err
 }
 
 // request is a model request on msgs with the turn's tools, system prompt
 // and cache key, so a token count measures exactly what a request sends.
 func (a *Harness) request(msgs []*message.Message) ModelRequest {
-	return ModelRequest{Messages: msgs, Tools: a.tools, SystemPrompt: a.constructSystemPrompt(), CacheKey: a.sessionId}
+	return ModelRequest{Messages: msgs, Tools: a.tools, SystemPrompt: a.constructSystemPrompt(), CacheKey: a.turn.ID}
 }
 
 // openTodos is how many todos of plan are not completed.
@@ -117,53 +122,67 @@ func openTodos(plan []Todo) int {
 	return open
 }
 
-// handoff hands off the remaining todos: the window becomes the goal, the
-// plan document and a handoff the model writes (handoffText).
-func (a *Harness) handoff(ctx context.Context) error {
-	c := a.session.get()
-	plan, planDoc := c.Todos, c.Document
-	open := openTodos(plan)
-	ctx, span := telemetry.StartHandoffSpan(ctx, open)
-	usedFallback := false
-	err := a.window.HandOff(ctx, planDoc, open > 0, func(ctx context.Context, window []*message.Message) (string, error) {
-		text, fallback, err := a.handoffText(a.modelIdentity(ctx), window, plan)
-		usedFallback = fallback
-		return text, err
-	})
+// handoff hands off st's remaining todos: the window after the first user
+// message is archived, then replaced with that message, the plan document
+// (when there is one), the handoff the model writes of the window
+// (handoffText), and, while todos are open, a nudge to continue.
+func (a *Harness) handoff(ctx context.Context, st State) (State, error) {
+	open := openTodos(st.Todos)
+	ctx, span := telemetry.Tracer().Start(ctx, "tacklr.context.handoff", trace.WithAttributes(telemetry.Identity(ctx)...))
+	telemetry.EmitEvent(ctx, "tacklr.context.handoff", attribute.Int(eventAttrOpenTodos, open))
+	outcome := "ok"
+	msgs := st.Window
+	_, err := a.archive(ctx, msgs[min(len(msgs), 1):])
+	var text string
+	if err == nil {
+		var fallback bool
+		if text, fallback, err = a.handoffText(ctx, msgs, st.Todos); fallback {
+			outcome = "fallback"
+		}
+	}
 	if err != nil {
-		span.End(telemetry.HandoffOutcomeError, err)
-		return err
+		outcome = telemetry.OutcomeError
+		span.RecordError(err)
+		span.SetAttributes(attribute.String(telemetry.AttrErrorType, telemetry.ErrorClassOther))
+		span.SetStatus(codes.Error, telemetry.ErrorClassOther)
 	}
-	outcome := telemetry.HandoffOutcomeOK
-	if usedFallback {
-		outcome = telemetry.HandoffOutcomeFallback
+	span.SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
+	span.End()
+	handoffs, _ := telemetry.Meter().Int64Counter("tacklr.context.handoff.total", metric.WithDescription("Context handoffs after plan progress"))
+	handoffs.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(telemetry.LabelAgent, telemetry.AgentFromContext(ctx)),
+		attribute.String(telemetry.LabelOutcome, outcome),
+	))
+	if err != nil {
+		return st, err
 	}
-	span.End(outcome, nil)
-	return nil
+	next := []*message.Message{msgs[0]}
+	if st.Document != "" {
+		next = append(next, planDocument(st.Document))
+	}
+	next = append(next, &message.Message{Role: message.RoleDeveloper, Content: text})
+	if open > 0 {
+		next = append(next, &message.Message{Role: message.RoleDeveloper, Content: continuePlanNudge})
+	}
+	return st.withWindow(next, requestCount{}), nil
 }
 
 // summarize is the model's summary of window, for a collapse. Tools and
 // the live system prompt stay so the request prefix matches a normal turn;
 // tool_choice=none prevents calls.
 func (a *Harness) summarize(ctx context.Context, window []*message.Message) (string, error) {
-	telemetry.Metrics().RecordCompress(ctx, telemetry.AgentFromContext(ctx))
-	a.modelSeq++
-	invokeMsgs := slices.Concat(window, []*message.Message{{Role: message.RoleDeveloper, Content: summaryInstruction}})
-	mctx, mspan := telemetry.StartModelSpan(a.modelIdentity(ctx), telemetry.ModelPhaseCompress, a.modelSeq, windowShape(invokeMsgs))
-	events := a.invoke(ContextWithToolChoiceNone(mctx), a.request(invokeMsgs))
+	compressions, _ := telemetry.Meter().Int64Counter("tacklr.context.compress.total", metric.WithDescription("Context window compressions under pressure"))
+	compressions.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelAgent, telemetry.AgentFromContext(ctx))))
 	var body strings.Builder
-	var streamErr error
-	var usage telemetry.TokenUsage
-	for chunk := range events {
-		mergeTokenUsage(&usage, chunk)
-		if err := chunk.Err(); err != nil {
-			streamErr = fmt.Errorf("context compress stream failed: %w", err)
-			break
+	_, err := a.call(ctx, phaseCompress, slices.Concat(window, []*message.Message{{Role: message.RoleDeveloper, Content: summaryInstruction}}), func(chunk LLMResponseChunk) {
+		if chunk.IsComplete && chunk.Type == session.EventMessage {
+			body.WriteString(chunk.Content)
 		}
-		body.WriteString(chunk.Content)
+	})
+	if err != nil {
+		return "", fmt.Errorf("context compress stream failed: %w", err)
 	}
-	mspan.End(streamErr, usage)
-	return body.String(), streamErr
+	return body.String(), nil
 }
 
 // summaryInstruction asks for the summary that replaces a collapsed window.
@@ -206,125 +225,18 @@ Relevant Context for Remaining Todos: Only information the next todos are likely
 	prompt.WriteString(planB.String())
 	prompt.WriteString("</current_plan>")
 
-	invokeWindow := append(slices.Clone(window), &message.Message{Role: message.RoleDeveloper, Content: prompt.String()})
-	mctx, mspan := telemetry.StartModelSpan(ctx, telemetry.ModelPhaseHandoff, 0, windowShape(invokeWindow))
-	events := a.invoke(ContextWithToolChoiceNone(mctx), a.request(invokeWindow))
-	asm := newStreamAssembler()
 	var handoff string
-	var streamErr error
-	var usage telemetry.TokenUsage
-	for chunk := range events {
-		mergeTokenUsage(&usage, chunk)
-		if err := chunk.Err(); err != nil {
-			streamErr = fmt.Errorf("handoff model stream failed: %w", err)
-			break
-		}
-		asm.AddDelta(chunk)
+	_, streamErr := a.call(ctx, phaseHandoff, append(slices.Clone(window), &message.Message{Role: message.RoleDeveloper, Content: prompt.String()}), func(chunk LLMResponseChunk) {
 		if chunk.IsComplete && chunk.Type == session.EventMessage {
-			handoff = cmp.Or(asm.CompleteContent(chunk), handoff)
+			handoff = cmp.Or(chunk.Content, handoff)
 		}
-	}
-	mspan.End(streamErr, usage)
+	})
 	if streamErr != nil || strings.TrimSpace(handoff) == "" {
 		slog.WarnContext(ctx, "the model gave no handoff; using plan-derived fallback text",
 			"area", telemetry.AreaModelTasks, "error", streamErr)
 		return fallbackHandoffContent(plan), true, nil
 	}
 	return handoff, false, nil
-}
-
-func windowShape(msgs []*message.Message) telemetry.WindowShape {
-	pairs := 0
-	for _, m := range msgs {
-		if m != nil && m.Role == message.RoleAssistant && len(m.ToolCalls) > 0 {
-			pairs++
-		}
-	}
-	return telemetry.WindowShape{Messages: len(msgs), ToolPairs: pairs}
-}
-
-// mergeTokenUsage keeps the last count a provider reported for each kind.
-func mergeTokenUsage(u *telemetry.TokenUsage, chunk LLMResponseChunk) {
-	u.Input = cmp.Or(chunk.InputTokens, u.Input)
-	u.Output = cmp.Or(chunk.OutputTokens, u.Output)
-	u.Reasoning = cmp.Or(chunk.ReasoningTokens, u.Reasoning)
-	u.Cached = cmp.Or(chunk.CachedTokens, u.Cached)
-	u.CacheWrite = cmp.Or(chunk.CacheWriteTokens, u.CacheWrite)
-}
-
-// watchModelStream ends the model span when the stream closes, cancels, or errors.
-// Drains remaining provider chunks so the span ends if the harness stops reading.
-func watchModelStream(ctx context.Context, span *telemetry.ModelSpan, in <-chan LLMResponseChunk) <-chan LLMResponseChunk {
-	out := make(chan LLMResponseChunk, 16)
-	go func() {
-		defer close(out)
-		var streamErr error
-		var usage telemetry.TokenUsage
-		var endOnce sync.Once
-		end := func(err error) {
-			endOnce.Do(func() { span.End(err, usage) })
-		}
-		defer func() { end(streamErr) }()
-
-		forward := func(chunk LLMResponseChunk) (stop bool) {
-			select {
-			case out <- chunk:
-				return false
-			case <-ctx.Done():
-				streamErr = ctx.Err()
-				end(streamErr)
-				return true
-			}
-		}
-
-		// Drop already-buffered chunks without blocking. A blocking drain
-		// keeps a fast producer alive and starves its ctx.Done.
-		drainIn := func() {
-			for {
-				select {
-				case _, ok := <-in:
-					if !ok {
-						return
-					}
-				default:
-					return
-				}
-			}
-		}
-
-		for {
-			if err := ctx.Err(); err != nil {
-				streamErr = err
-				end(streamErr)
-				drainIn()
-				return
-			}
-			select {
-			case <-ctx.Done():
-				streamErr = ctx.Err()
-				end(streamErr)
-				drainIn()
-				return
-			case chunk, ok := <-in:
-				if !ok {
-					end(streamErr)
-					return
-				}
-				mergeTokenUsage(&usage, chunk)
-				if streamErr = chunk.Err(); streamErr != nil {
-					_ = forward(chunk)
-					end(streamErr)
-					drainIn()
-					return
-				}
-				if forward(chunk) {
-					drainIn()
-					return
-				}
-			}
-		}
-	}()
-	return out
 }
 
 // fallbackHandoffContent builds a plan-derived handoff when the model stream

@@ -10,21 +10,16 @@ import (
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/skills"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// AgentOptions is the one agent, and the argument to NewHarness. A session
-// runtime calls BindTurn to attach the session id and credentials for each
-// turn. The agent's workspace (package workspace) adds its skills to these
-// options for the turns that have one.
+// AgentOptions is the one agent, and the argument to NewHarness with the
+// session it runs for.
 type AgentOptions struct {
 	// MaxWindowSize is the context window in tokens. Zero uses the model's
 	// reported window.
 	MaxWindowSize uint
 	SystemPrompt  string
 	Model         Model
-	// sessionID is the thread id for this turn. BindTurn sets it.
-	sessionID string
 	// Name is the label used in logs. It does not select behavior.
 	Name string
 	// Tools are host tools, including optional tools from web, shell and
@@ -39,10 +34,12 @@ type AgentOptions struct {
 	// MCPCredentialResolver resolves durable references immediately before
 	// connection. Inline client credentials remain session-scoped.
 	MCPCredentialResolver session.MCPCredentialResolver
-	Specialists           []*Specialist
+	// Specialists are the jobs a session may start: model specialists and
+	// Run funcs, by name.
+	Specialists []*Specialist
 	// ToolInterceptors wrap each tool call (outermost first). Built-in
 	// planning lock and OnCall middleware are installed after these.
-	// Hosts cannot omit the planning lock; specialists skip it via WithSpecialist.
+	// Hosts cannot omit the planning lock; specialist sessions skip it.
 	ToolInterceptors []ToolInterceptor
 	// AllowTools are tools (by the name the model calls them, namespace__name
 	// for a namespaced tool) that run without a permission prompt. A user's
@@ -64,10 +61,6 @@ type AgentOptions struct {
 	// Empty: no save tool. Register them with brain.WithKinds or ApplyKinds.
 	// Ignored when Brain is nil.
 	BrainWriteKinds []string
-	// BrainRelations are the relations the link tool may write. It lists
-	// each with its meaning and the kinds at its ends, and refuses any other
-	// relation or a link between other kinds. Empty: any relation label.
-	BrainRelations []brain.RelationSpec
 	// SearchNamespace is the host ceiling for brain tools: the widest
 	// namespace a session may read or write. Each tool call may add attrs
 	// to narrow it; it cannot change ceiling values. Required when Brain is
@@ -87,62 +80,82 @@ type AgentOptions struct {
 	// host can give a child its parent's scope. An error fails the step
 	// that asked.
 	SessionScope func(ctx context.Context, sessionID string) (brain.Scope, error)
-	// skipPlanningLock is set only by WithSpecialist. The parent session always
-	// gates write tools on an active plan.
-	skipPlanningLock bool
-	// jobs are the Runtime job workers the runtime registered. BindTurn
-	// sets them.
-	jobs []string
-	// bindings are the turn's mounts with their credentials. BindTurn sets
-	// them.
-	bindings []mount.Binding
 }
 
-// BindTurn attaches the per-turn session id, the names of the Runtime job
-// workers the runtime registered, and the turn's credentialed mounts, which
-// tools read with CallContext.Bindings. The session runtime calls BindTurn.
-func BindTurn(opts AgentOptions, id string, jobs []string, bindings []mount.Binding) AgentOptions {
-	opts.sessionID = id
-	opts.jobs = jobs
-	opts.bindings = bindings
-	return opts
+// Turn is the session a harness runs the agent for.
+type Turn struct {
+	// ID is the session's id.
+	ID string
+	// Specialist is the specialist the session runs, by name; empty runs
+	// the agent itself.
+	Specialist string
+	// MaxJobs is how many jobs the session may run at once (zero: no
+	// limit).
+	MaxJobs int
 }
 
-// NewHarness builds a Harness for one turn slice.
-// Session runtimes call this after BindTurn. Hosts use a session.Client.
-func NewHarness(ctx context.Context, opts AgentOptions) (*Harness, error) {
+// NewHarness builds the Harness of opts for turn's session. A specialist
+// session runs its specialist on the agent's world. Hosts use the engine.
+func NewHarness(ctx context.Context, opts AgentOptions, turn Turn) (*Harness, error) {
+	if turn.Specialist != "" {
+		spec := FindSpecialist(opts.Specialists, turn.Specialist)
+		if spec == nil {
+			return nil, fmt.Errorf("%w: specialist %q", ErrNotFound, turn.Specialist)
+		}
+		opts.SystemPrompt, opts.Model, opts.Tools, opts.Specialists = spec.Instructions, spec.Model, slices.Clone(spec.Tools), spec.Specialists
+	}
+	scope, err := opts.sessionScope(ctx, turn.ID)
+	if err != nil {
+		return nil, err
+	}
+	opts.SearchNamespace, opts.SearchPrincipals = scope.Namespace, scope.Principals
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
 	h := &Harness{
-		scope:                 brain.Scope{Namespace: opts.SearchNamespace.Clone(), Principals: slices.Clone(opts.SearchPrincipals)},
-		model:                 opts.Model,
-		instructions:          opts.SystemPrompt,
-		session:               newSessionManager(),
-		tools:                 opts.Tools,
-		mcp:                   opts.MCP,
-		mcpConfigs:            opts.MCPConfigs,
-		mcpCredentialResolver: opts.MCPCredentialResolver,
-		skills:                opts.Skills,
-		brain:                 opts.Brain,
-		brainWriteKinds:       opts.BrainWriteKinds,
-		brainRelations:        opts.BrainRelations,
-		sessionId:             opts.sessionID,
-		bindings:              opts.bindings,
-		jobs:                  opts.jobs,
-		specialists:           make(map[string]*Specialist),
+		opts:        opts,
+		turn:        turn,
+		scope:       brain.Scope{Namespace: opts.SearchNamespace.Clone(), Principals: slices.Clone(opts.SearchPrincipals)},
+		tools:       opts.Tools,
+		specialists: make(map[string]*Specialist),
 	}
-	h.window = newWindow(opts.Model, h, int(opts.MaxWindowSize))
 	chain := slices.Clone(opts.ToolInterceptors)
-	if !opts.skipPlanningLock {
+	if turn.Specialist == "" {
 		chain = append(chain, h.planningWriteLock)
 	}
-	h.toolRunner = newToolRunner(append(chain, onCallMiddleware)...)
-	if err := h.finishInit(ctx, opts); err != nil {
+	h.toolRunner = newToolRunner(append(chain, h.onCall)...)
+	if err := h.finishInit(ctx); err != nil {
 		h.Close()
 		return nil, err
 	}
 	return h, nil
+}
+
+// sessionScope is the brain scope of session id: the one SessionScope
+// gives it, else SearchNamespace and SearchPrincipals.
+func (opts AgentOptions) sessionScope(ctx context.Context, id string) (brain.Scope, error) {
+	if opts.SessionScope == nil {
+		return brain.Scope{Namespace: opts.SearchNamespace, Principals: opts.SearchPrincipals}, nil
+	}
+	scope, err := opts.SessionScope(ctx, id)
+	if err != nil {
+		return brain.Scope{}, fmt.Errorf("session %s scope: %w", id, err)
+	}
+	return scope, nil
+}
+
+// ForgetSession deletes the messages session id saved in the agent's
+// brain, in the session's own namespace. An agent without a brain saved
+// none.
+func ForgetSession(ctx context.Context, opts AgentOptions, id string) error {
+	if opts.Brain == nil {
+		return nil
+	}
+	scope, err := opts.sessionScope(ctx, id)
+	if err != nil {
+		return err
+	}
+	return opts.Brain.Erase(ctx, brain.Scope{Namespace: scope.Namespace.ForSession(id)})
 }
 
 // Validate checks the construction contract and fills MaxWindowSize from the
@@ -155,9 +168,6 @@ func (opts *AgentOptions) Validate() error {
 		size, err := opts.Model.MaxContextWindow()
 		if err != nil {
 			return fmt.Errorf("tacklr: resolve model context window: %w", err)
-		}
-		if size <= 0 {
-			return fmt.Errorf("tacklr: MaxWindowSize is required when the model does not report a context window")
 		}
 		opts.MaxWindowSize = uint(size)
 	}
@@ -191,16 +201,21 @@ func (opts *AgentOptions) Validate() error {
 	return nil
 }
 
-func (h *Harness) finishInit(ctx context.Context, opts AgentOptions) error {
+func (h *Harness) finishInit(ctx context.Context) error {
 	if err := h.initSkills(ctx); err != nil {
 		return fmt.Errorf("initialize skills: %w", err)
 	}
 	h.initMCP(ctx)
-	if err := h.initSpecialists(opts.Specialists); err != nil {
+	if err := h.initSpecialists(h.opts.Specialists); err != nil {
 		return err
 	}
 	h.injectBuiltinTools()
-	return h.grantTools(opts.AllowTools)
+	for _, name := range h.opts.AllowTools {
+		if !slices.ContainsFunc(h.tools, func(t *Tool) bool { return t.QualifiedName() == name }) {
+			return fmt.Errorf("tacklr: AgentOptions.AllowTools: %q is not a registered tool", name)
+		}
+	}
+	return nil
 }
 
 // injectBuiltinTools registers the plan, brain and specialist tools.
@@ -212,44 +227,27 @@ func (a *Harness) injectBuiltinTools() {
 		newListPlanTool(),
 		askUserChoiceTool,
 	)
-	if a.brain != nil {
-		a.tools = append(a.tools, newBrainTools(a.brain, a.scope, a.sessionId, a.brainWriteKinds, a.brainRelations)...)
+	if a.opts.Brain != nil {
+		a.tools = append(a.tools, newBrainTools(a.opts.Brain, a.scope, a.turn.ID, a.opts.BrainWriteKinds)...)
 	}
 	if len(a.specialists) > 0 {
 		a.tools = append(a.tools, a.spawnTool(), a.listChildrenTool(), a.cancelChildTool())
 	}
 }
 
-// grantTools lets the named tools run without a permission prompt. Each
-// name must be a registered tool's QualifiedName.
-func (a *Harness) grantTools(names []string) error {
-	if len(names) == 0 {
-		return nil
-	}
-	granted := make(map[string]bool, len(names))
-	for _, name := range names {
-		if !slices.ContainsFunc(a.tools, func(t *Tool) bool { return t.QualifiedName() == name }) {
-			return fmt.Errorf("tacklr: AgentOptions.AllowTools: %q is not a registered tool", name)
-		}
-		granted[name] = true
-	}
-	a.session.granted = granted
-	return nil
-}
-
 // planningWriteLock blocks write tools until create_plan has set a plan.
 func (a *Harness) planningWriteLock(ctx context.Context, inv ToolInvocation, next ToolCallFunc) (ToolOutcome, error) {
-	if inv.Tool.access.Allows(WritePermission) && len(a.session.get().Todos) == 0 {
+	if inv.Tool.access.Allows(WritePermission) && len(inv.CallContext.in.State.Todos) == 0 {
 		return ToolOutcome{}, fmt.Errorf("%w: write tools are locked until create_plan establishes a todo list", ErrToolPermissionDenied)
 	}
 	return next(ctx, inv)
 }
 
 func (a *Harness) initSkills(ctx context.Context) error {
-	if a.skills == nil {
+	if a.opts.Skills == nil {
 		return nil
 	}
-	listed, err := a.skills.List(ctx)
+	listed, err := a.opts.Skills.List(ctx)
 	if err != nil {
 		return err
 	}
@@ -267,7 +265,7 @@ func (a *Harness) skillTool() *Tool {
 		Handler: func(ctx context.Context, args struct {
 			Name string `json:"name" desc:"Skill name from the available skills catalog"`
 		}) (string, error) {
-			skill, err := a.skills.Read(ctx, args.Name)
+			skill, err := a.opts.Skills.Read(ctx, args.Name)
 			if err != nil {
 				return "", err
 			}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/session"
@@ -29,45 +30,34 @@ type Model struct {
 	reasoningSummary string
 	httpClient       *http.Client
 	baseURL          string
-	// promptCacheFor overrides cache-profile resolution when non-nil.
-	// NewOpenRouter pins OpenRouter's key-only profile here.
-	promptCacheFor func(model, baseURL, key string) promptCache
+	// keyOnlyCache sends prompt_cache_key alone: OpenRouter rejects the
+	// GPT-5.6 cache options.
+	keyOnlyCache bool
 	// providerOnly pins routing to these provider slugs with fallbacks off.
 	// Empty leaves provider choice to the endpoint.
 	providerOnly []string
 }
 
-var (
-	// ErrIncompleteStream is a stream that closed before its terminal event.
-	ErrIncompleteStream = provider.ErrIncompleteStream
-	// ErrMalformedStream is a stream event that is not valid JSON.
-	ErrMalformedStream = provider.ErrMalformedStream
-)
+// promptCache is a request's cache profile for the model and endpoint.
+// Every profile sends key as prompt_cache_key. xAI also reads it as
+// x-grok-conv-id and rejects the GPT-5.6 fields; GPT-5.6+ gets its cache
+// options and content-block breakpoints.
+type promptCache struct {
+	key         string
+	grokHeader  bool
+	breakpoints bool
+}
 
-// promptCache resolves the cache profile for this strategy's model and
-// endpoint and the request's cache key (prompt_cache_key, and
-// x-grok-conv-id on xAI). A strategy may pin its own profile.
 func (s *Model) promptCache(key string) promptCache {
-	key = strings.TrimSpace(key)
-	if s.promptCacheFor != nil {
-		return s.promptCacheFor(s.model, s.baseURL, key)
-	}
-	return newPromptCache(s.model, s.baseURL, key)
+	grok := strings.Contains(strings.ToLower(s.baseURL), "x.ai") || strings.HasPrefix(strings.ToLower(s.model), "grok")
+	return promptCache{key: strings.TrimSpace(key), grokHeader: grok && !s.keyOnlyCache, breakpoints: !grok && !s.keyOnlyCache}
 }
 
 // New is a model client over client, whose requests carry their trace
 // context (W3C traceparent), so a gateway before the provider continues
 // the turn's trace. A nil client is http.DefaultClient's settings.
 func New(client *http.Client) *Model {
-	c := http.Client{}
-	if client != nil {
-		c = *client
-	}
-	c.Transport = telemetry.Transport(c.Transport)
-	return &Model{
-		httpClient: &c,
-		baseURL:    "https://api.openai.com/v1",
-	}
+	return &Model{httpClient: provider.NewClient(client), baseURL: "https://api.openai.com/v1"}
 }
 
 func (s *Model) WithApiKey(key string) *Model {
@@ -82,7 +72,7 @@ func (s *Model) WithModel(model string) *Model {
 
 // ModelTelemetryIdentity names the provider and model for model spans.
 func (s *Model) ModelTelemetryIdentity() telemetry.ModelIdentity {
-	return telemetry.NewModelIdentity(s.model, s.baseURL)
+	return telemetry.ModelIdentity{Provider: telemetry.GenAIProviderOpenAI, Model: s.model}
 }
 
 func (s *Model) WithURL(url string) *Model {
@@ -119,27 +109,15 @@ func (s *Model) SupportsMIME(mimeType string) bool {
 	return modelSupportsMIME(s.model, mimeType)
 }
 
+// MaxContextWindow is the window of the first of contextWindows whose
+// prefix the model id has.
 func (s *Model) MaxContextWindow() (int, error) {
-	if limit, ok := modelContextLimits[s.model]; ok {
-		return limit, nil
-	}
-	prefixes := []string{
-		"o1-",
-		"o3-",
-		"o4-",
-		"gpt-5",
-	}
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(s.model, prefix) {
-			if strings.HasPrefix(s.model, "o1") || strings.HasPrefix(s.model, "o3") || strings.HasPrefix(s.model, "o4") {
-				return 200000, nil
-			}
-			if strings.HasPrefix(s.model, "gpt-5") {
-				return 1000000, nil
-			}
+	for _, w := range contextWindows {
+		if strings.HasPrefix(s.model, w.prefix) {
+			return w.tokens, nil
 		}
 	}
-	return 0, fmt.Errorf("max context window: unknown model %q: %w", s.model, tacklr.ErrUnknownModel)
+	return 0, provider.UnknownModel(s.model)
 }
 
 // CountTokens counts req's input tokens with /responses/input_tokens. A
@@ -149,67 +127,70 @@ func (s *Model) CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, 
 	if err := provider.Ready(s.apiKey, s.model); err != nil {
 		return 0, err
 	}
-	_, input, tools := requestInput(req, s.promptCache(req.CacheKey))
-	return provider.Count(ctx, s.post("/responses/input_tokens", countTokensRequest{Model: s.model, Input: input, Tools: tools}, nil))
+	input, tools := requestInput(req, s.promptCache(req.CacheKey))
+	return provider.Count(ctx, s.post("/responses/input_tokens", countTokensRequest{Model: s.model, Input: input, Tools: tools}))
 }
 
 // Invoke streams one response to req.
-func (s *Model) Invoke(ctx context.Context, req tacklr.ModelRequest) (chan tacklr.LLMResponseChunk, error) {
+func (s *Model) Invoke(ctx context.Context, req tacklr.ModelRequest) chan tacklr.LLMResponseChunk {
+	chunks := provider.NewChunks(ctx)
 	if err := provider.Ready(s.apiKey, s.model); err != nil {
-		return nil, err
+		chunks.Fail(err)
+		close(chunks.C)
+		return chunks.C
 	}
 	cache := s.promptCache(req.CacheKey)
-	items, input, tools := requestInput(req, cache)
+	input, tools := requestInput(req, cache)
 	body := responsesRequest{
-		Model:   s.model,
-		Input:   input,
-		Tools:   tools,
-		Stream:  true,
-		Include: []string{"reasoning.encrypted_content"},
+		Model:          s.model,
+		Input:          input,
+		Tools:          tools,
+		Stream:         true,
+		Include:        []string{"reasoning.encrypted_content"},
+		PromptCacheKey: cache.key,
+	}
+	if cache.breakpoints {
+		body.PromptCache = &promptCacheOptions{Mode: "implicit", TTL: "30m"}
 	}
 	if len(s.providerOnly) > 0 {
 		body.Provider = &providerPreferences{Only: s.providerOnly}
 	}
-	if tacklr.ToolChoiceNone(ctx) {
+	if req.ToolChoiceNone {
 		body.ToolChoice = "none"
 	}
-	cache.apply(&body)
 	if s.reasoning != "" || s.reasoningSummary != "" {
 		body.Reasoning = &reasoningDetail{Effort: s.reasoning, Summary: s.reasoningSummary}
 	}
-	chunks := provider.NewChunks(ctx)
 	r := &reader{chunks: chunks}
-	provider.Stream(ctx, chunks, s.post("/responses", body, cache.headers), summarizeInputItems(items), r.handle)
-	return chunks.C, nil
+	post := s.post("/responses", body)
+	if cache.grokHeader && cache.key != "" {
+		post.Header.Set("x-grok-conv-id", cache.key)
+	}
+	provider.Stream(ctx, chunks, post, r.handle)
+	return chunks.C
 }
 
-// post is body sent to path of the provider, authorized with the API key,
-// with the headers that header adds.
-func (s *Model) post(path string, body any, header func(http.Header)) provider.Request {
-	h := http.Header{"Authorization": {"Bearer " + s.apiKey}}
-	if header != nil {
-		header(h)
-	}
+// post is body sent to path of the provider, authorized with the API key.
+func (s *Model) post(path string, body any) provider.Request {
 	raw, _ := json.Marshal(body)
 	return provider.Request{
 		Client:   s.httpClient,
 		URL:      strings.TrimRight(s.baseURL, "/") + path,
-		Header:   h,
+		Header:   http.Header{"Authorization": {"Bearer " + s.apiKey}},
 		Body:     raw,
 		Classify: classifyProviderFailure,
 	}
 }
 
-// requestInput is req's Responses input items, the items as one JSON array,
-// and its tools as JSON (nil when it has none). Each item is JSON that
-// json.Marshal built, so the array always encodes.
-func requestInput(req tacklr.ModelRequest, cache promptCache) (items []json.RawMessage, input, tools json.RawMessage) {
-	items = marshalMessagesToInput(req.Messages, req.SystemPrompt, cache.breakpoints())
-	input, _ = json.Marshal(items)
+// requestInput is req's Responses input items as one JSON array, and its
+// tools as JSON (nil when it has none). Each item is an input type of
+// this package, so both always encode.
+func requestInput(req tacklr.ModelRequest, cache promptCache) (input, tools json.RawMessage) {
+	input, _ = json.Marshal(inputItems(req.Messages, req.SystemPrompt, cache.breakpoints))
 	if len(req.Tools) > 0 {
 		tools, _ = json.Marshal(functionTools(req.Tools))
 	}
-	return items, input, tools
+	return input, tools
 }
 
 // event is a Responses API stream event, with the fields of its terminal
@@ -281,13 +262,12 @@ func (r *reader) handle(ev event) (bool, error) {
 		}
 		var usage tacklr.LLMResponseChunk
 		if u := ev.Response.Usage; u != nil {
-			usage.InputTokens, usage.OutputTokens = u.InputTokens, u.OutputTokens
-			usage.ReasoningTokens = u.ReasoningTokens
+			usage.Usage = telemetry.TokenUsage{Input: u.InputTokens, Output: u.OutputTokens, Reasoning: u.ReasoningTokens}
 			if d := u.OutputTokensDetails; d != nil && d.ReasoningTokens > 0 {
-				usage.ReasoningTokens = d.ReasoningTokens
+				usage.Usage.Reasoning = d.ReasoningTokens
 			}
 			if d := u.InputTokensDetails; d != nil {
-				usage.CachedTokens, usage.CacheWriteTokens = d.CachedTokens, d.CacheWriteTokens
+				usage.Usage.Cached, usage.Usage.CacheWrite = d.CachedTokens, d.CacheWriteTokens
 			}
 		}
 		usage.Type, usage.IsComplete = session.EventComplete, true
@@ -311,7 +291,7 @@ func terminalError(ev event) error {
 	if reason := cmp.Or(strings.TrimSpace(detail.Reason), strings.TrimSpace(ev.Reason)); reason != "" {
 		return classifyIncompleteReason(reason)
 	}
-	failed := &APIStatusError{Status: http.StatusOK}
+	failed := &provider.APIStatusError{Status: http.StatusOK}
 	switch e := cmp.Or(ev.Response.Error, ev.Error); {
 	case e != nil:
 		failed.Body, failed.Code = cmp.Or(e.Message, e.Type), e.Code
@@ -408,27 +388,12 @@ func (r *reader) functionCall(raw json.RawMessage) {
 	if err := json.Unmarshal(raw, &fc); err != nil {
 		return
 	}
-	namespace, name := "", fc.Name
-	if ns, n, ok := strings.Cut(fc.Name, "__"); ok {
-		namespace, name = ns, n
-	}
-	// llama.cpp (and some local servers) only set call_id; OpenAI often sets both.
-	// Normalize so the tool call ID / harness CurrentToolCallID are never empty when
-	// either field is present.
-	id := fc.ID
-	callID := fc.CallID
-	if id == "" {
-		id = callID
-	}
-	if callID == "" {
-		callID = id
-	}
+	namespace, name := message.SplitQualified(fc.Name)
 	r.chunks.Send(tacklr.LLMResponseChunk{
 		Type: session.EventFunctionCall,
 		ToolCalls: []message.ToolCall{{
-			ID:        id,
+			ID:        fc.CallID,
 			Type:      "function_call",
-			CallID:    callID,
 			Name:      name,
 			Namespace: namespace,
 			Arguments: fc.Arguments,
@@ -483,64 +448,30 @@ func (r *reader) reasoning(raw json.RawMessage) {
 	})
 }
 
-func marshalMessagesToInput(messages []*message.Message, systemPrompt string, stampBreakpoints bool) []json.RawMessage {
+// inputItems are the Responses input items of messages after the system
+// prompt. With breakpoints, the system prompt, the plan and the last tool
+// output are cache breakpoints.
+func inputItems(messages []*message.Message, systemPrompt string, breakpoints bool) []any {
 	// Responses API requires each function_call to be immediately followed by its
 	// function_call_output (same call_id). Parallel tool batches must interleave
 	// call→output, not emit all calls then all outputs.
 	paired := make(map[*message.Message]bool)
-	var items []json.RawMessage
-	lastToolOut := -1
-
-	// v is an input type of this package, which always encodes.
-	appendJSON := func(v any) {
-		b, _ := json.Marshal(v)
-		items = append(items, b)
+	var items []any
+	var lastToolOut *functionCallOutputRequest
+	cached := func(text string) []any {
+		return []any{inputTextPart{Type: "input_text", Text: text, PromptCacheBreakpoint: &promptCacheBreakpoint{Mode: "explicit"}}}
 	}
 
 	if text := strings.TrimSpace(systemPrompt); text != "" {
-		if stampBreakpoints {
-			appendJSON(multiInputRequest{
-				Role: string(message.RoleDeveloper),
-				Content: []any{inputTextPart{
-					Type: "input_text", Text: text,
-					PromptCacheBreakpoint: &promptCacheBreakpoint{Mode: "explicit"},
-				}},
-			})
+		if breakpoints {
+			items = append(items, multiInputRequest{Role: string(message.RoleDeveloper), Content: cached(text)})
 		} else {
-			appendJSON(easyInputRequest{Role: string(message.RoleDeveloper), Content: text})
+			items = append(items, easyInputRequest{Role: string(message.RoleDeveloper), Content: text})
 		}
-	}
-
-	takeToolOutput := func(tc message.ToolCall) *message.Message {
-		wire, key := tc.WireID(), tc.Key()
-		var byKey *message.Message
-		for _, m := range messages {
-			if m == nil || m.Role != message.RoleTool || paired[m] {
-				continue
-			}
-			// Prefer the Responses call_id. A leftover result keyed by the
-			// provider item id (fc_…) must not steal a later call_ result.
-			if wire != "" && m.ToolCallID == wire {
-				paired[m] = true
-				return m
-			}
-			if byKey == nil && key != "" && m.ToolCallID == key {
-				byKey = m
-			}
-		}
-		if byKey != nil {
-			paired[byKey] = true
-			return byKey
-		}
-		return nil
 	}
 
 	appendFunctionCall := func(tc message.ToolCall) {
-		callID := tc.WireID()
-		name := tc.Name
-		if tc.Namespace != "" {
-			name = tc.Namespace + "__" + tc.Name
-		}
+		callID := tc.ID
 		args := tc.Arguments
 		if args == "" {
 			args = "{}"
@@ -549,21 +480,26 @@ func marshalMessagesToInput(messages []*message.Message, systemPrompt string, st
 		if tc.Status == string(message.StatusInProgress) || tc.Status == string(message.StatusIncomplete) {
 			status = tc.Status
 		}
-		appendJSON(functionCallInputRequest{
+		items = append(items, functionCallInputRequest{
 			Type:      "function_call",
 			CallID:    callID,
-			Name:      name,
+			Name:      message.QualifiedName(tc.Namespace, tc.Name),
 			Arguments: args,
 			Status:    status,
 		})
-		if out := takeToolOutput(tc); out != nil {
-			appendJSON(functionCallOutputRequest{
+		i := slices.IndexFunc(messages, func(m *message.Message) bool {
+			return m != nil && m.Role == message.RoleTool && !paired[m] && m.ToolCallID == callID
+		})
+		if i >= 0 {
+			out := messages[i]
+			paired[out] = true
+			lastToolOut = &functionCallOutputRequest{
 				Type:   "function_call_output",
 				CallID: callID,
 				Output: out.Content,
 				Status: string(message.StatusCompleted),
-			})
-			lastToolOut = len(items) - 1
+			}
+			items = append(items, lastToolOut)
 		}
 	}
 
@@ -580,19 +516,13 @@ func marshalMessagesToInput(messages []*message.Message, systemPrompt string, st
 			// ("No tool call found for function call output"). Drop it.
 
 		case message.RoleUser, message.RoleSystem:
-			appendJSON(marshalRoleContent(string(msg.Role), msg))
+			items = append(items, marshalRoleContent(string(msg.Role), msg))
 
 		case message.RoleDeveloper:
-			if stampBreakpoints && tacklr.IsPlanDocument(msg) {
-				appendJSON(multiInputRequest{
-					Role: string(message.RoleDeveloper),
-					Content: []any{inputTextPart{
-						Type: "input_text", Text: msg.Content,
-						PromptCacheBreakpoint: &promptCacheBreakpoint{Mode: "explicit"},
-					}},
-				})
+			if breakpoints && tacklr.IsPlanDocument(msg) {
+				items = append(items, multiInputRequest{Role: string(message.RoleDeveloper), Content: cached(msg.Content)})
 			} else {
-				appendJSON(marshalRoleContent(string(message.RoleDeveloper), msg))
+				items = append(items, marshalRoleContent(string(message.RoleDeveloper), msg))
 			}
 
 		case message.RoleReasoning:
@@ -618,11 +548,11 @@ func marshalMessagesToInput(messages []*message.Message, systemPrompt string, st
 					Text: text,
 				}}
 			}
-			appendJSON(item)
+			items = append(items, item)
 
 		case message.RoleAssistant:
 			if msg.Content != "" || len(msg.ContentParts) > 0 {
-				appendJSON(marshalRoleContent(string(msg.Role), msg))
+				items = append(items, marshalRoleContent(string(msg.Role), msg))
 			}
 			for _, tc := range msg.ToolCalls {
 				appendFunctionCall(tc)
@@ -630,19 +560,9 @@ func marshalMessagesToInput(messages []*message.Message, systemPrompt string, st
 		}
 	}
 
-	if stampBreakpoints && lastToolOut >= 0 {
-		var out functionCallOutputRequest
-		if err := json.Unmarshal(items[lastToolOut], &out); err == nil {
-			text, _ := out.Output.(string)
-			out.Output = []inputTextPart{{
-				Type: "input_text", Text: text,
-				PromptCacheBreakpoint: &promptCacheBreakpoint{Mode: "explicit"},
-			}}
-			b, err := json.Marshal(out)
-			if err == nil {
-				items[lastToolOut] = b
-			}
-		}
+	if breakpoints && lastToolOut != nil {
+		text, _ := lastToolOut.Output.(string)
+		lastToolOut.Output = cached(text)
 	}
 
 	return items
@@ -696,46 +616,6 @@ func marshalRoleContent(role string, msg *message.Message) any {
 	return multiInputRequest{Role: role, Content: parts}
 }
 
-// summarizeInputItems is a short, safe log line of request input shape (types,
-// call_ids) for diagnosing provider terminal failures.
-func summarizeInputItems(items []json.RawMessage) string {
-	parts := make([]string, 0, len(items))
-	for i, raw := range items {
-		var head struct {
-			Type   string `json:"type"`
-			Role   string `json:"role"`
-			CallID string `json:"call_id"`
-			Status string `json:"status"`
-			Name   string `json:"name"`
-			ID     string `json:"id"`
-		}
-		_ = json.Unmarshal(raw, &head)
-		kind := head.Type
-		if kind == "" {
-			kind = "message:" + head.Role
-		}
-		extra := ""
-		if head.CallID != "" {
-			extra += " call_id=" + head.CallID
-		}
-		if head.Name != "" {
-			extra += " name=" + head.Name
-		}
-		if head.Status != "" {
-			extra += " status=" + head.Status
-		}
-		if head.ID != "" {
-			extra += " id=" + head.ID
-		}
-		parts = append(parts, fmt.Sprintf("%d:%s%s", i, kind, extra))
-		if i >= 24 {
-			parts = append(parts, fmt.Sprintf("…+%d more", len(items)-i-1))
-			break
-		}
-	}
-	return strings.Join(parts, "; ")
-}
-
 // openRouterBaseURL is OpenRouter's OpenAI-compatible base URL. The strategy
 // appends the Responses API paths (/responses, /responses/input_tokens) to it.
 const openRouterBaseURL = "https://openrouter.ai/api/v1"
@@ -748,19 +628,9 @@ const openRouterBaseURL = "https://openrouter.ai/api/v1"
 // GPT-5.6 cache options and content-block breakpoints stay off the wire.
 func NewOpenRouter(client *http.Client) *Model {
 	s := New(client).WithURL(openRouterBaseURL)
-	s.promptCacheFor = func(_, _, key string) promptCache {
-		return openRouterCache{key: key}
-	}
+	s.keyOnlyCache = true
 	return s
 }
-
-// openRouterCache sends prompt_cache_key only. OpenRouter rejects the GPT-5.6
-// prompt_cache_options payload, and breakpoints are part of that same policy.
-type openRouterCache struct{ key string }
-
-func (c openRouterCache) apply(req *responsesRequest) { req.PromptCacheKey = c.key }
-func (openRouterCache) headers(http.Header)           {}
-func (openRouterCache) breakpoints() bool             { return false }
 
 // Model media capability is prefix match against the selected model id.
 // Unknown models accept text only (a safe default).

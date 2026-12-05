@@ -13,6 +13,7 @@ import (
 	"github.com/hugelgupf/p9/p9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/adapters"
 )
@@ -95,7 +96,7 @@ func TestWorkspaceReadsAFileAndListsADirectory(t *testing.T) {
 	require.Contains(t, document, "Title")
 	require.NoError(t, attrErr)
 	require.Equal(t, uint64(4), attr.Size)
-	require.Equal(t, uint32(guestUID), uint32(attr.UID))
+	require.Equal(t, uint32(wire.GuestUID), uint32(attr.UID))
 	require.NoError(t, openErr)
 	require.NoError(t, readdirErr)
 	var listed []string
@@ -110,7 +111,7 @@ func TestWorkspaceReadsAFileAndListsADirectory(t *testing.T) {
 
 func TestWorkspaceWritesBackAFileThatItsFidsShare(t *testing.T) {
 	dir, root := serve9P(t)
-	created, _, _, err := walk(t, root, "work").Create("new.txt", p9.WriteOnly, 0o644, guestUID, guestGID)
+	created, _, _, err := walk(t, root, "work").Create("new.txt", p9.WriteOnly, 0o644, wire.GuestUID, wire.GuestGID)
 	require.NoError(t, err)
 	_, err = created.WriteAt([]byte("hello world"), 0)
 	require.NoError(t, err)
@@ -145,7 +146,7 @@ func TestWorkspaceMakesMovesAndRemovesFiles(t *testing.T) {
 	dir, root := serve9P(t)
 	work := walk(t, root, "work")
 
-	_, mkdirErr := work.Mkdir("out", 0o755, guestUID, guestGID)
+	_, mkdirErr := work.Mkdir("out", 0o755, wire.GuestUID, wire.GuestGID)
 	renameErr := work.RenameAt("names.txt", walk(t, root, "work", "out"), "moved.txt")
 	removeErr := walk(t, root, "work").UnlinkAt("Spec.docx", 0)
 
@@ -166,11 +167,11 @@ func TestWorkspaceRefusesWhatTheTreeCannotDo(t *testing.T) {
 	_, _, missingErr := root.Walk([]string{"work", "missing.txt"})
 	_, _, documentErr := walk(t, root, "work", "Spec.docx").Open(p9.WriteOnly)
 	documentTruncateErr := walk(t, root, "work", "Spec.docx").SetAttr(p9.SetAttrMask{Size: true}, p9.SetAttr{})
-	rootFile, _, _, rootCreateErr := walk(t, root).Create("top.txt", p9.WriteOnly, 0o644, guestUID, guestGID)
-	_, rootMkdirErr := root.Mkdir("top", 0o755, guestUID, guestGID)
+	rootFile, _, _, rootCreateErr := walk(t, root).Create("top.txt", p9.WriteOnly, 0o644, wire.GuestUID, wire.GuestGID)
+	_, rootMkdirErr := root.Mkdir("top", 0o755, wire.GuestUID, wire.GuestGID)
 	renameErr := work.RenameAt("missing.txt", walk(t, root, "work"), "other.txt")
 	unlinkErr := work.UnlinkAt("missing.txt", 0)
-	_, symlinkErr := work.Symlink("names.txt", "link", guestUID, guestGID)
+	_, symlinkErr := work.Symlink("names.txt", "link", wire.GuestUID, wire.GuestGID)
 	reader := walk(t, root, "work", "names.txt")
 	_, _, err := reader.Open(p9.ReadOnly)
 	require.NoError(t, err)
@@ -185,8 +186,8 @@ func TestWorkspaceRefusesWhatTheTreeCannotDo(t *testing.T) {
 	require.ErrorIs(t, documentErr, linux.EROFS)
 	require.ErrorIs(t, documentTruncateErr, linux.EROFS)
 	require.Nil(t, rootFile)
-	require.ErrorIs(t, rootCreateErr, linux.ENOENT)
-	require.ErrorIs(t, rootMkdirErr, linux.ENOTSUP)
+	require.ErrorIs(t, rootCreateErr, linux.EACCES)
+	require.ErrorIs(t, rootMkdirErr, linux.EACCES)
 	require.ErrorIs(t, renameErr, linux.ENOENT)
 	require.ErrorIs(t, unlinkErr, linux.ENOENT)
 	require.ErrorIs(t, symlinkErr, linux.ENOSYS)

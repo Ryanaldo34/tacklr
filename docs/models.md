@@ -80,7 +80,7 @@ Both clients map provider failures to the same errors, so the runtime and your c
 | `session.ErrContextLength` | The request is larger than the context window | The turn collapses the window and asks again, once. |
 | `session.ErrModelRefused` | The model refused to answer | The turn ends with stop reason `refusal`. |
 | `session.ErrMaxTokens` | The response reached its token limit | The turn ends with stop reason `max_tokens`. |
-| `*anthropic.APIStatusError`, `*openai.APIStatusError` | Any other HTTP error, with its status and error code | The turn fails. |
+| any other error | Any other HTTP error; its message names the status and error code | The turn fails. |
 
 ## Write your own model
 
@@ -88,7 +88,7 @@ Implement `tacklr.Model`:
 
 ```go
 type Model interface {
-	Invoke(ctx context.Context, req tacklr.ModelRequest) (chan tacklr.LLMResponseChunk, error)
+	Invoke(ctx context.Context, req tacklr.ModelRequest) chan tacklr.LLMResponseChunk
 	CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, error)
 	MaxContextWindow() (int, error)
 	ModelTelemetryIdentity() telemetry.ModelIdentity
@@ -105,8 +105,8 @@ type Model interface {
 | Text or reasoning, as it streams | `Type` `EventMessage` or `EventReasoning`, `MessageId`, and the new `Content` |
 | A complete text or reasoning item | The same type and `MessageId` with `IsComplete`. Put the provider's replay data for a reasoning item in `EncryptedContent`; you get it back on the message in later requests. |
 | A tool call | `EventFunctionCall` with `IsComplete` and the call in `ToolCalls` |
-| The end | `EventComplete` with the token usage. `InputTokens` is everything the request sent, cached tokens included. |
-| A failure | `EventError` with `Error` and `IsComplete`, as the last chunk |
+| The end | `EventComplete` with the token usage in `Usage`. `Usage.Input` is everything the request sent, cached tokens included. |
+| A failure | `EventError` with `Error` and `IsComplete`, as the last chunk. A request the client cannot send is one too: `Invoke` returns only the channel. The stream closes when the context ends. |
 
 Send items in the order the model wrote them. The harness keeps that order in the window.
 

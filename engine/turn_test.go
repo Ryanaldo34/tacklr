@@ -25,13 +25,13 @@ func agent(model tacklr.Model, tools ...*tacklr.Tool) tacklr.AgentOptions {
 	return tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tools}
 }
 
-// engineOf is an engine over a memory ledger that runs a with jobs.
-func engineOf(t *testing.T, a tacklr.AgentOptions, jobs map[string]session.JobHandler) *engine.Engine {
+// engineOf is an engine over a memory ledger that runs a.
+func engineOf(t *testing.T, a tacklr.AgentOptions) *engine.Engine {
 	t.Helper()
-	return start(t, engine.Config{Agent: a, Jobs: jobs, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
+	return start(t, engine.Config{Agent: a, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
 }
 
-func create(t *testing.T, e *engine.Engine, req session.CreateSession) session.ID {
+func create(t *testing.T, e *engine.Engine, req engine.CreateSession) session.ID {
 	t.Helper()
 	id, err := e.CreateSession(t.Context(), req)
 	if err != nil {
@@ -41,7 +41,7 @@ func create(t *testing.T, e *engine.Engine, req session.CreateSession) session.I
 }
 
 // subscribe follows the session from its head.
-func subscribe(t *testing.T, e *engine.Engine, id session.ID) session.Subscription {
+func subscribe(t *testing.T, e *engine.Engine, id session.ID) *engine.Subscription {
 	t.Helper()
 	head, err := e.Head(t.Context(), id)
 	if err != nil {
@@ -69,12 +69,12 @@ func turn(t *testing.T, e *engine.Engine, id session.ID, wake func() error) []se
 // prompt is a turn of the prompt text.
 func prompt(t *testing.T, e *engine.Engine, id session.ID, text string) []session.Event {
 	t.Helper()
-	return turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{Text: text}) })
+	return turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{Text: text}) })
 }
 
 // untilEnd reads sub until the turn completes, parks or fails, and returns
 // every event it read.
-func untilEnd(t *testing.T, sub session.Subscription) []session.Event {
+func untilEnd(t *testing.T, sub *engine.Subscription) []session.Event {
 	t.Helper()
 	var got []session.Event
 	until(t, sub, func(ev session.Event) bool {
@@ -134,12 +134,12 @@ func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 			ch <- testkit.Calls(testkit.Call("b1", "block", `{}`))
 		}
 	})
-	e := engineOf(t, agent(model, block), nil)
+	e := engineOf(t, agent(model, block))
 	ctx := t.Context()
-	id := create(t, e, session.CreateSession{})
+	id := create(t, e, engine.CreateSession{})
 	cancelled := func(text string) session.Event {
 		return last(turn(t, e, id, func() error {
-			if err := e.Prompt(ctx, id, session.Prompt{Text: text}); err != nil {
+			if err := e.Prompt(ctx, id, engine.Prompt{Text: text}); err != nil {
 				return err
 			}
 			<-started
@@ -163,8 +163,8 @@ func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 }
 
 // TestEngine_theSessionsJobsAreListedWhileTheyRun: a session's running
-// specialist and worker are its jobs, with their kinds, and its finished
-// turn ends once they did.
+// model specialist and Run specialist are its jobs, and its finished turn
+// ends once they did.
 func TestEngine_theSessionsJobsAreListedWhileTheyRun(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -191,15 +191,15 @@ func TestEngine_theSessionsJobsAreListedWhileTheyRun(t *testing.T) {
 		}
 	})
 	a := agent(model, schedule("start", "ci", false))
-	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}}
-	e := engineOf(t, a, map[string]session.JobHandler{"ci": func(context.Context, string) (string, error) {
+	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}, {Name: "ci", Run: func(context.Context, string) (string, error) {
 		wait()
 		return "built", nil
-	}})
+	}}}
+	e := engineOf(t, a)
 	ctx := t.Context()
-	id := create(t, e, session.CreateSession{})
+	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-running
@@ -211,40 +211,45 @@ func TestEngine_theSessionsJobsAreListedWhileTheyRun(t *testing.T) {
 	end := last(untilEnd(t, sub))
 
 	// Assert
-	kinds := map[string]session.State{}
+	var names []string
 	for _, j := range jobs {
-		kinds[j.Kind] = j.State
+		names = append(names, j.Name)
 	}
-	if err != nil || len(jobs) != 2 || kinds[session.KindSpecialist] != session.Running || kinds[session.KindWorker] != session.Running {
-		t.Fatalf("jobs %+v %v; want the running specialist and worker", jobs, err)
+	if err != nil || !slices.Equal(names, []string{"researcher", "ci"}) {
+		t.Fatalf("jobs %+v %v; want the running specialist and the Run specialist", jobs, err)
 	}
 	if end.Type != session.EventComplete {
 		t.Fatalf("end %+v; want the turn to end once its jobs did", end)
 	}
 }
 
-// TestEngine_aWorkerSessionRunsItsTaskAsItsJob: a session of a worker runs
-// the worker on its prompt and ends its turn with the output. A worker no
-// one registered fails the turn, naming it.
-func TestEngine_aWorkerSessionRunsItsTaskAsItsJob(t *testing.T) {
+// TestEngine_aRunSpecialistsSessionRunsItOnEachPrompt: a session of a Run
+// specialist runs it on its prompt and ends its turn with the output, or
+// its failure.
+func TestEngine_aRunSpecialistsSessionRunsItOnEachPrompt(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	e := engineOf(t, agent(testkit.ScriptedModel(t, nil)), map[string]session.JobHandler{
-		"ci": func(_ context.Context, task string) (string, error) { return "built " + task, nil },
-	})
-	ci, nightly := create(t, e, session.CreateSession{Worker: "ci"}), create(t, e, session.CreateSession{Worker: "nightly"})
+	a := agent(testkit.ScriptedModel(t, nil))
+	a.Specialists = []*tacklr.Specialist{{Name: "ci", Run: func(_ context.Context, task string) (string, error) {
+		if task == "broken" {
+			return "", errors.New("the build broke")
+		}
+		return "built " + task, nil
+	}}}
+	e := engineOf(t, a)
+	ci := create(t, e, engine.CreateSession{Specialist: "ci"})
 
 	// Act
 	built := last(prompt(t, e, ci, "main"))
 	st, err := e.Status(t.Context(), ci)
-	failed := last(prompt(t, e, nightly, "main"))
+	failed := last(prompt(t, e, ci, "broken"))
 
 	// Assert
-	if built.Type != session.EventComplete || err != nil || st.Result != "built main" || st.Kind != session.KindWorker || st.Specialist != "ci" {
-		t.Fatalf("end %+v, status %+v %v; want the worker's output", built, st, err)
+	if built.Type != session.EventComplete || err != nil || st.Result != "built main" || st.Specialist != "ci" {
+		t.Fatalf("end %+v, status %+v %v; want the specialist's output", built, st, err)
 	}
-	if failed.Type != session.EventError || !strings.Contains(failed.Fail, "nightly") {
-		t.Fatalf("the unknown worker's turn %+v; want it failed naming it", failed)
+	if failed.Type != session.EventError || !strings.Contains(failed.Fail, "the build broke") {
+		t.Fatalf("the failing turn %+v; want it failed with the error", failed)
 	}
 }
 
@@ -261,17 +266,17 @@ func TestEngine_aSessionTheDeploymentCannotRunFailsItsTurn(t *testing.T) {
 		}
 		return brain.Scope{}, nil
 	}
-	e := engineOf(t, a, nil)
-	end := func(req session.CreateSession) session.Event {
+	e := engineOf(t, a)
+	end := func(req engine.CreateSession) session.Event {
 		t.Helper()
 		return last(prompt(t, e, create(t, e, req), "go"))
 	}
 
 	// Act
 	ends := map[string]session.Event{
-		"nobody":    end(session.CreateSession{Specialist: "nobody"}),
-		"no tenant": end(session.CreateSession{SessionID: session.ID("unscoped-" + uuid.NewString())}),
-		"MCP":       end(session.CreateSession{MCPServers: []session.MCPServer{{Name: "remote", Type: "http", URL: "http://127.0.0.1:1/mcp"}}}),
+		"nobody":    end(engine.CreateSession{Specialist: "nobody"}),
+		"no tenant": end(engine.CreateSession{SessionID: session.ID("unscoped-" + uuid.NewString())}),
+		"MCP":       end(engine.CreateSession{MCPServers: []session.MCPServer{{Name: "remote", Type: "http", URL: "http://127.0.0.1:1/mcp"}}}),
 	}
 
 	// Assert
@@ -294,12 +299,12 @@ func TestEngine_aToolSeesItsSessionAndThePromptsCredentials(t *testing.T) {
 		}
 		return cc.SessionID() + " " + strings.Join(got, ","), nil
 	}})
-	e := engineOf(t, agent(testkit.ScriptedModel(t, testkit.CallThenAnswer("creds", `{}`)), creds), nil)
-	id := create(t, e, session.CreateSession{})
+	e := engineOf(t, agent(testkit.ScriptedModel(t, testkit.CallThenAnswer("creds", `{}`)), creds))
+	id := create(t, e, engine.CreateSession{})
 	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}, Auth: mount.Credential{Token: "tok"}}}}
 
 	// Act
-	evs := turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{Text: "read", Auth: auth}) })
+	evs := turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{Text: "read", Auth: auth}) })
 
 	// Assert
 	if got := results(evs); !slices.Equal(got, []string{string(id) + " docs:tok"}) {
@@ -316,9 +321,9 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	var mu sync.Mutex
 	var forgot []string
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithAudit(func(_ context.Context, ev brain.AuditEvent) error {
-		if ev.Op == brain.AuditSessionDelete {
+		if ev.Op == brain.AuditErase {
 			mu.Lock()
-			forgot = append(forgot, ev.SessionID)
+			forgot = append(forgot, ev.Namespace.String())
 			mu.Unlock()
 		}
 		return nil
@@ -335,7 +340,7 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	cfg := engine.Config{Agent: a, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"}
 	e := start(t, cfg)
 	ctx := t.Context()
-	id := create(t, e, session.CreateSession{})
+	id := create(t, e, engine.CreateSession{})
 	prompt(t, e, id, "hello")
 
 	// Act
@@ -346,7 +351,7 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 		_, err := e.Status(ctx, id)
 		return len(forgot) > 0 && errors.Is(err, session.ErrNotFound)
 	})
-	promptErr := e.Prompt(ctx, id, session.Prompt{Text: "more"})
+	promptErr := e.Prompt(ctx, id, engine.Prompt{Text: "more"})
 	again := e.Close(ctx, id)
 	stopErr := e.Shutdown(ctx)
 	cfg.Addr = "other"
@@ -355,7 +360,7 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	// Assert
 	mu.Lock()
 	defer mu.Unlock()
-	if closeErr != nil || !gone || !slices.Equal(forgot, []string{string(id)}) {
+	if closeErr != nil || !gone || !slices.Equal(forgot, []string{ns.ForSession(string(id)).String()}) {
 		t.Fatalf("close %v, gone %v, brain deletes %v; want the session gone and its messages forgotten", closeErr, gone, forgot)
 	}
 	if !errors.Is(promptErr, session.ErrNotFound) || again != nil || stopErr != nil || !errors.Is(read, session.ErrNotFound) {
@@ -363,24 +368,21 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	}
 }
 
-// TestEngine_refusesABadRequest: a session that is a specialist and a
-// worker, and state JSON cannot hold, are invalid.
+// TestEngine_refusesABadRequest: state JSON cannot hold is invalid.
 func TestEngine_refusesABadRequest(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	e := engineOf(t, agent(testkit.ScriptedModel(t, nil)), nil)
+	e := engineOf(t, agent(testkit.ScriptedModel(t, nil)))
 	ctx := t.Context()
-	id := create(t, e, session.CreateSession{})
+	id := create(t, e, engine.CreateSession{})
 	bad := map[string]any{"f": func() {}}
 
 	// Act
-	_, both := e.CreateSession(ctx, session.CreateSession{Specialist: "a", Worker: "b"})
-	_, badState := e.CreateSession(ctx, session.CreateSession{State: bad})
+	_, badState := e.CreateSession(ctx, engine.CreateSession{State: bad})
 	invalid := map[string]error{
-		"a specialist that is also a worker": both,
-		"a create's bad state":               badState,
-		"a prompt's bad state":               e.Prompt(ctx, id, session.Prompt{Text: "x", State: bad}),
-		"a resume's bad state":               e.Resume(ctx, id, session.Resume{State: bad}),
+		"a create's bad state": badState,
+		"a prompt's bad state": e.Prompt(ctx, id, engine.Prompt{Text: "x", State: bad}),
+		"a resume's bad state": e.Resume(ctx, id, engine.Resume{State: bad}),
 	}
 
 	// Assert

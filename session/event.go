@@ -35,12 +35,10 @@ type Event struct {
 	// Delta marks a piece of a message or reasoning text as the model
 	// streams it. A delta goes live to the subscribers that listen now and
 	// is never stored: the message's complete event, which is stored,
-	// carries its full text. Offset is where the delta's Content starts in
-	// that text, in bytes, so a reader sees a gap or a repeat.
-	Delta  bool `json:"delta,omitempty"`
-	Offset int  `json:"offset,omitempty"`
-	// Error is in-process only. Workflow Streams cannot encode error values;
-	// Fail is the durable stand-in (the error's text) and FailKind names the
+	// carries its full text.
+	Delta bool `json:"delta,omitempty"`
+	// Error is in-process only. A log cannot encode error values; Fail is
+	// the durable stand-in (the error's text) and FailKind names the
 	// sentinel a client acts on: encoding the event writes them from Error,
 	// and decoding it rebuilds Error (MarshalJSON, UnmarshalJSON).
 	Error    error    `json:"-"`

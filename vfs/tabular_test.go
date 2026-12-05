@@ -1,12 +1,8 @@
 package vfs
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"errors"
-	"hash/crc32"
-	"os"
 	"strings"
 	"testing"
 
@@ -20,7 +16,7 @@ func twoSheetBudget() *IR {
 			ID: "1", Title: "Budget", Index: 0,
 			Cells: [][]Cell{
 				{{Input: "Date"}, {Input: "Amount"}, {Input: "Note"}, {Input: long}},
-				{{Input: "2026-01-01"}, {Input: "42"}, {Input: "ok\tline"}, {Input: "a\\b"}},
+				{{Input: "2026-01-01"}, {Input: "42"}, {Input: "ok\tline\nend"}, {Input: "a\\b"}},
 				{{Input: "=A1+1"}, {Value: "43"}},
 			},
 		},
@@ -42,8 +38,9 @@ func twoSheetBudget() *IR {
 }
 
 // TestGrid_projectsSheetsAsBlocksAndEscapedText: a grid has one block per
-// sheet (a long header preview is cut, a repeated title gets a suffix), and
-// its text escapes tabs and backslashes in cells.
+// sheet (a long header preview is cut, a repeated title gets a suffix)
+// that spans the sheet's lines of its text, and its text escapes tabs,
+// newlines and backslashes in cells.
 func TestGrid_projectsSheetsAsBlocksAndEscapedText(t *testing.T) {
 	t.Parallel()
 	d := twoSheetBudget()
@@ -57,7 +54,10 @@ func TestGrid_projectsSheetsAsBlocksAndEscapedText(t *testing.T) {
 	if !strings.Contains(blocks[0].Text, "…") {
 		t.Fatalf("preview must truncate long header: %q", blocks[0].Text)
 	}
-	if text := d.Text(); !strings.Contains(text, `ok\tline`) || !strings.Contains(text, `a\\b`) || !strings.Contains(text, "=A1+1") {
+	if span := blocks[1].Style.Span; d.Text()[span.Start:span.End] != "# Sheet: Q1 Budget\nHello\tWorld" || span.StartLine != 5 || span.EndLine != 7 {
+		t.Fatalf("span of Q1 Budget = %+v", span)
+	}
+	if text := d.Text(); !strings.Contains(text, `ok\tline\nend`) || !strings.Contains(text, `a\\b`) || !strings.Contains(text, "=A1+1") {
 		t.Fatalf("text = %q, want escaped cells and the formula", text)
 	}
 	if d.LineCount() != strings.Count(d.Text(), "\n")+1 {
@@ -94,84 +94,6 @@ func TestNewTabularDocument_trimsAndCopiesItsSheets(t *testing.T) {
 	}
 	if !errors.Is(hugeErr, ErrTooLarge) {
 		t.Fatalf("a sheet over the cell cap = %v, want ErrTooLarge", hugeErr)
-	}
-}
-
-// TestSheetsHTML_decodesZipAndTable: the Sheets codec reads a Drive zip
-// export, inline HTML tables (a <br> in a cell is a newline, a short row
-// is padded), a page with
-// no table, and a zip whose only HTML part is index.html.
-func TestSheetsHTML_decodesZipAndTable(t *testing.T) {
-	t.Parallel()
-	raw, err := os.ReadFile("testdata/drive_export_budget.zip")
-	if err != nil {
-		t.Fatal(err)
-	}
-	doc, err := (SheetsCodec{}).Decode(t.Context(), "/contracts/Budget", mimeGoogleSpreadsheet, raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	td, ok := AsGrid(doc)
-	if !ok || len(td.Sheets()) != 2 || td.Sheets()[0].Title != "Budget" {
-		t.Fatalf("zip = %+v ok=%v", doc, ok)
-	}
-	if td.Sheets()[0].Cells[1][1].Input != "42" {
-		t.Fatalf("zip B2 = %+v", td.Sheets()[0].Cells[1][1])
-	}
-
-	inline := []byte(`<html><head><title>Inline</title></head><body><table>
-<tr><td>Date</td><td>Amount</td></tr>
-<tr><td>2026-01-01</td><td>42</td></tr>
-<tr><td>=A1+1</td><td>a<br>b</td></tr>
-<tr><td>ragged</td></tr>
-</table><table><tr><td>Second</td></tr></table></body></html>`)
-	doc, err = (SheetsCodec{}).Decode(t.Context(), "/contracts/Budget", mimeGoogleSpreadsheet, inline)
-	if err != nil {
-		t.Fatal(err)
-	}
-	td, ok = AsGrid(doc)
-	if !ok || td.Sheets()[0].Cells[2][0].Input != "=A1+1" || td.Sheets()[0].Cells[2][1].Input != "a\nb" || td.Sheets()[0].Title != "Inline" ||
-		len(td.Sheets()) < 2 || td.Sheets()[1].Cells[0][0].Input != "Second" || len(td.Sheets()[0].Cells[3]) != 2 {
-		t.Fatalf("html = %+v ok=%v", doc, ok)
-	}
-
-	plain, err := (SheetsCodec{}).Decode(t.Context(), "/contracts/Empty", mimeGoogleSpreadsheet, []byte(`<html><head><title>Solo</title></head><body><p>no table</p></body></html>`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, ok := AsGrid(plain)
-	if !ok || len(g.Sheets()) != 1 || g.Sheets()[0].Title != "Solo" || g.Sheets()[0].Rows != 0 {
-		t.Fatalf("no table = %+v ok=%v", plain, ok)
-	}
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := (SheetsCodec{}).Decode(canceled, "/x", "", nil); err == nil {
-		t.Fatal("canceled decode")
-	}
-
-	var zbuf bytes.Buffer
-	zw := zip.NewWriter(&zbuf)
-	_, _ = zw.Create("folder/")
-	txt, err := zw.Create("notes.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = txt.Write([]byte("skip"))
-	idx, err := zw.Create("index.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = idx.Write([]byte(`<html><head><title>IndexOnly</title></head><body><table><tr><td>Only</td></tr></table></body></html>`))
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	indexed, err := (SheetsCodec{}).Decode(t.Context(), "/contracts/Index", mimeGoogleSpreadsheet, zbuf.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ig, ok := AsGrid(indexed)
-	if !ok || len(ig.Sheets()) != 1 || ig.Sheets()[0].Cells[0][0].Input != "Only" {
-		t.Fatalf("index zip = %+v ok=%v sheets=%+v", indexed, ok, ig.Sheets())
 	}
 }
 
@@ -267,100 +189,31 @@ func TestParseA1_readsCellsAndRangesAndRefusesBadAddresses(t *testing.T) {
 	}
 }
 
-// tabZipPart is one stored part of a zip that tabZip writes. A zero size or
-// crc is the true one.
-type tabZipPart struct {
-	name, body string
-	method     uint16
-	size       uint64
-	crc        uint32
-}
-
-func tabZip(t *testing.T, parts ...tabZipPart) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, p := range parts {
-		h := &zip.FileHeader{Name: p.name, Method: p.method, CRC32: p.crc, CompressedSize64: uint64(len(p.body)), UncompressedSize64: p.size}
-		if h.UncompressedSize64 == 0 {
-			h.UncompressedSize64 = uint64(len(p.body))
-		}
-		if h.CRC32 == 0 {
-			h.CRC32 = crc32.ChecksumIEEE([]byte(p.body))
-		}
-		w, err := zw.CreateRaw(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := w.Write([]byte(p.body)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-// TestSheetsCodec_decodeEdges: the Sheets codec refuses bytes that are not
-// UTF-8, a broken zip, a zip part that is not UTF-8, has an unknown method,
-// fails its checksum or is too large, a zip with no HTML, HTML nested past
-// the parser's limit, broken JSON, and JSON of a grid that starts before
-// its sheet or has more cells than MaxSheetCells. A page with no body or
-// title is one sheet "Sheet1", and an empty table is no table.
+// TestSheetsCodec_decodeEdges: the Sheets codec refuses broken JSON, an
+// ended context, and JSON of a grid that starts before its sheet or has
+// more cells than MaxSheetCells.
 func TestSheetsCodec_decodeEdges(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	page := "<table><tr><td>A</td></tr></table>"
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
 	wide := `{"sheets": [{"properties": {"sheetId": 1}, "data": [{"rowData": [{"values": [` + strings.Repeat(`{},`, MaxSheetCells) + `{}]}]}]}]}`
-	decode := func(data []byte) func() (string, error) {
-		return func() (string, error) {
-			doc, err := SheetsCodec{}.Decode(ctx, "/x", mimeGoogleSpreadsheet, data)
-			if err != nil {
-				return "", err
-			}
-			g, _ := AsGrid(doc)
-			return doc.MediaType() + ":" + g.Sheets()[0].Title, nil
-		}
-	}
-	cases := []struct {
-		name    string
-		run     func() (string, error)
-		want    string
-		wantErr error
-		errMsg  string
+	for name, c := range map[string]struct {
+		ctx  context.Context
+		data string
+		want error
 	}{
-		{name: "broken JSON", run: decode([]byte(`{"sheets": [}`)), errMsg: "invalid"},
-		{name: "deep HTML", run: decode([]byte(strings.Repeat("<div>", 600))), errMsg: "stack"},
-		{name: "a grid before its sheet", run: decode([]byte(`{"sheets": [{"properties": {"sheetId": 1}, "data": [{"startRow": -1}]}]}`)), wantErr: ErrTooLarge},
-		{name: "a grid over the cell cap", run: decode([]byte(wide)), wantErr: ErrTooLarge},
-		{name: "bytes that are not UTF-8", run: decode([]byte("\xff<table>")), wantErr: ErrInvalidUTF8},
-		{name: "a broken zip", run: decode([]byte("PK\x03\x04 broken")), errMsg: "zip"},
-		{name: "a zip part that is not UTF-8", run: decode(tabZip(t, tabZipPart{name: "a.html", body: "\xff"})), wantErr: ErrInvalidUTF8},
-		{name: "a zip part with an unknown method", run: decode(tabZip(t, tabZipPart{name: "a.html", body: page, method: 99})), wantErr: zip.ErrAlgorithm},
-		{name: "a zip part that fails its checksum", run: decode(tabZip(t, tabZipPart{name: "a.html", body: page, crc: 1})), wantErr: zip.ErrChecksum},
-		{name: "a zip part that is too large", run: decode(tabZip(t, tabZipPart{name: "a.html", body: page, size: MaxReadFileBytes + 1})), wantErr: ErrTooLarge},
-		{name: "a zip with no HTML", run: decode(tabZip(t, tabZipPart{name: "a.txt", body: "x"})), wantErr: ErrNotSupported},
-		{name: "a page with no body or title", run: decode([]byte("<frameset></frameset>")), want: mimeGoogleSpreadsheet + ":Sheet1"},
-		{name: "an empty table", run: decode([]byte("<title>T</title><table></table>")), want: mimeGoogleSpreadsheet + ":T"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		"broken JSON":              {t.Context(), `{"sheets": [}`, nil},
+		"an ended context":         {canceled, `{}`, context.Canceled},
+		"a grid before its sheet":  {t.Context(), `{"sheets": [{"properties": {"sheetId": 1}, "data": [{"startRow": -1}]}]}`, ErrTooLarge},
+		"a grid over the cell cap": {t.Context(), wide, ErrTooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := tc.run()
+			_, err := SheetsCodec{}.Decode(c.ctx, "/x", mimeGoogleSpreadsheet, []byte(c.data))
 
-			switch {
-			case tc.wantErr != nil:
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("err = %v, want %v", err, tc.wantErr)
-				}
-			case tc.errMsg != "":
-				if err == nil || !strings.Contains(err.Error(), tc.errMsg) {
-					t.Fatalf("err = %v, want %q", err, tc.errMsg)
-				}
-			case err != nil || got != tc.want:
-				t.Fatalf("got %q err=%v, want %q", got, err, tc.want)
+			if err == nil || c.want != nil && !errors.Is(err, c.want) {
+				t.Fatalf("err = %v, want %v", err, c.want)
 			}
 		})
 	}

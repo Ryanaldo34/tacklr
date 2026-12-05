@@ -27,19 +27,23 @@ func treeLocal(t *testing.T, members ...vfs.Member) *vfs.MountSession {
 // tinyChunks makes a few short lines span several chunks.
 var tinyChunks = vfsindex.ChunkSizes{Min: 8, Avg: 16, Max: 32}
 
-// TestNewMountIndexer_needsASessionAnEngineAndANamespace: an indexer
-// without a mount session, a brain engine or a scope namespace does not
-// build.
-func TestNewMountIndexer_needsASessionAnEngineAndANamespace(t *testing.T) {
+// TestNewMountIndexer_needsASessionAnEngineANamespaceAndOrderedChunkSizes:
+// an indexer without a mount session, a brain engine or a scope namespace,
+// or with chunk sizes out of order, does not build.
+func TestNewMountIndexer_needsASessionAnEngineANamespaceAndOrderedChunkSizes(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 
-	_, noSession := vfsindex.NewMountIndexer(nil, h.eng, h.idx.Scope)
-	_, noEngine := vfsindex.NewMountIndexer(h.ms, nil, h.idx.Scope)
-	_, noNamespace := vfsindex.NewMountIndexer(h.ms, h.eng, brain.Scope{})
+	_, noSession := vfsindex.NewMountIndexer(vfsindex.MountIndexer{Brain: h.eng, Scope: h.idx.Scope})
+	_, noEngine := vfsindex.NewMountIndexer(vfsindex.MountIndexer{VFS: h.ms, Scope: h.idx.Scope})
+	_, noNamespace := vfsindex.NewMountIndexer(vfsindex.MountIndexer{VFS: h.ms, Brain: h.eng})
+	_, unordered := vfsindex.NewMountIndexer(vfsindex.MountIndexer{VFS: h.ms, Brain: h.eng, Scope: h.idx.Scope, Chunking: vfsindex.ChunkSizes{Min: 64, Avg: 32}})
 
 	if noSession == nil || noEngine == nil || noNamespace == nil {
 		t.Fatalf("session = %v, engine = %v, namespace = %v, want each refused", noSession, noEngine, noNamespace)
+	}
+	if unordered == nil || !strings.Contains(unordered.Error(), "Min < Avg <= Max") {
+		t.Fatalf("chunk sizes out of order = %v", unordered)
 	}
 }
 
@@ -238,47 +242,12 @@ func TestMountIndexer_skipsWhatIsNotTextOrNotIndexed(t *testing.T) {
 	}
 }
 
-// TestMountIndexer_refusesARelativePathAndAnEndedContext: every call fails
-// for a path that is not absolute, and for a context that ended.
-func TestMountIndexer_refusesARelativePathAndAnEndedContext(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	h := newHarness(t)
-	h.write(t, "a.txt", "text\n")
-	st, err := h.ms.Route(ctx, "/workspace/work/a.txt").Stat(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := map[string]func(context.Context, string) error{
-		"IndexPath":   func(ctx context.Context, p string) error { _, err := h.idx.IndexPath(ctx, p); return err },
-		"IndexFile":   func(ctx context.Context, p string) error { _, err := h.idx.IndexFile(ctx, p, st); return err },
-		"UnindexPath": func(ctx context.Context, p string) error { _, err := h.idx.UnindexPath(ctx, p); return err },
-	}
-
-	for name, call := range calls {
-		relativeErr := call(ctx, "relative")
-		canceledErr := call(canceled, "/workspace/work/a.txt")
-
-		if relativeErr == nil || !errors.Is(canceledErr, context.Canceled) {
-			t.Errorf("%s: relative = %v, canceled = %v", name, relativeErr, canceledErr)
-		}
-	}
-}
-
-// TestMountIndexer_zeroSettingsTakeTheDefaultsAndALongFileIndexesItsPrefix:
-// an indexer with no chunk sizes, byte limit or kinds indexes with the
-// defaults, and a file over MaxIndexBytes indexes its first bytes.
-func TestMountIndexer_zeroSettingsTakeTheDefaultsAndALongFileIndexesItsPrefix(t *testing.T) {
+// TestMountIndexer_aLongFileIndexesItsPrefix: a file over MaxIndexBytes
+// indexes its first bytes.
+func TestMountIndexer_aLongFileIndexesItsPrefix(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	h := newHarness(t)
-	h.idx.Chunking, h.idx.MaxIndexBytes, h.idx.DocumentKind, h.idx.ChunkKind = vfsindex.ChunkSizes{}, 0, "", ""
-	h.write(t, "a.txt", "hello defaults\n")
-	if res, err := h.idx.IndexPath(ctx, "/workspace/work/a.txt"); err != nil || res != vfsindex.PathIndexed {
-		t.Fatalf("index with defaults = %q %v", res, err)
-	}
 	h.idx.MaxIndexBytes, h.idx.Chunking = 32, tinyChunks
 	h.write(t, "long.txt", "head-unique-token\n"+strings.Repeat("wordline\n", 40)+"tail-unique-token\n")
 

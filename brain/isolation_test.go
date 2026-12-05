@@ -27,22 +27,20 @@ func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
 	var none brain.Scope
 	id := uuid.New()
 	errs := map[string]error{
-		"soft delete":    eng.SoftDelete(ctx, none, id),
-		"link":           eng.Link(ctx, none, brain.LinkRequest{From: id, To: id, Relation: "rel"}),
-		"erase":          eng.Erase(ctx, none),
-		"delete session": eng.DeleteSessionMessages(ctx, nil, "s"),
+		"soft delete":  eng.SoftDelete(ctx, none, id),
+		"link":         eng.Link(ctx, none, brain.LinkRequest{From: id, To: id, Relation: "rel"}),
+		"erase":        eng.Erase(ctx, none),
+		"save session": eng.SaveSessionMessages(ctx, nil, "s", "k", []brain.SessionMessage{{Role: "user"}}),
 	}
 	_, errs["save"] = eng.Save(ctx, none, brain.Object{Kind: "Note"})
 	_, errs["put tree"] = eng.PutTree(ctx, none, brain.Object{Kind: "Note"}, nil)
 	_, errs["purge deleted"] = eng.PurgeDeleted(ctx, none, time.Now())
 	_, errs["get"] = eng.Get(ctx, none, id)
 	_, errs["open"] = eng.Open(ctx, none, id)
-	_, errs["resolve"] = eng.Resolve(ctx, none, brain.Ref{Path: "/x"})
+	_, errs["resolve"] = eng.Resolve(ctx, none, "/x")
 	_, errs["search"] = eng.Search(ctx, none, brain.SearchRequest{Query: "q"})
 	_, errs["next"] = eng.Next(ctx, none, brain.Rest{}, 1)
 	_, errs["related"] = eng.Related(ctx, none, brain.RelatedRequest{ID: id})
-	_, errs["save session"] = eng.SaveSessionMessages(ctx, nil, "s", "k", []brain.SessionMessage{{Role: "user"}})
-	_, errs["purge session"] = eng.PurgeSessionMessages(ctx, nil, time.Now())
 
 	for name, err := range errs {
 		if !errors.Is(err, brain.ErrInvalid) {
@@ -130,10 +128,8 @@ func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 		{brain.AuditRead, func() { _, _ = eng.Get(ctx, scope, doc.ID) }},
 		{brain.AuditRead, func() { _, _ = eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID}) }},
 		{brain.AuditSessionSave, func() {
-			_, _ = eng.SaveSessionMessages(ctx, scope.Namespace, "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "hi"}})
+			_ = eng.SaveSessionMessages(ctx, scope.Namespace, "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "hi"}})
 		}},
-		{brain.AuditSessionDelete, func() { _ = eng.DeleteSessionMessages(ctx, scope.Namespace, "s1") }},
-		{brain.AuditSessionPurge, func() { _, _ = eng.PurgeSessionMessages(ctx, scope.Namespace, time.Now()) }},
 		{brain.AuditDelete, func() { _ = eng.SoftDelete(ctx, scope, other.ID) }},
 		{brain.AuditPurge, func() { _, _ = eng.PurgeDeleted(ctx, scope, time.Now().Add(time.Minute)) }},
 		{brain.AuditErase, func() { _ = eng.Erase(ctx, scope) }},
@@ -155,8 +151,8 @@ func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 	}) {
 		t.Errorf("no read event lists the search result %v", slices.Collect(page.Results.Objects()))
 	}
-	if !slices.ContainsFunc(events, func(ev brain.AuditEvent) bool { return ev.Op == brain.AuditPurge && ev.Count == 1 }) {
-		t.Error("purge event does not count the purged object")
+	if !slices.ContainsFunc(events, func(ev brain.AuditEvent) bool { return ev.Op == brain.AuditPurge && ev.Count == 3 }) {
+		t.Error("purge event does not count the deleted object and the saved window with its message")
 	}
 }
 

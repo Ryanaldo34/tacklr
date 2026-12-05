@@ -53,24 +53,34 @@ type MountIndexer struct {
 // ReadersFunc resolves the principals that may read virtualPath at its source.
 type ReadersFunc func(ctx context.Context, virtualPath string, st vfs.FileInfo) ([]string, error)
 
-// NewMountIndexer validates required fields. Scope.Namespace must be set
-// (brain Put requires namespace attrs).
-func NewMountIndexer(ms *vfs.MountSession, eng *brain.Engine, scope brain.Scope) (*MountIndexer, error) {
-	if ms == nil {
+// NewMountIndexer returns x with its zero settings at their defaults. VFS,
+// Brain and Scope.Namespace (brain Put requires namespace attrs) are
+// required, and the chunk sizes must be in order.
+func NewMountIndexer(x MountIndexer) (*MountIndexer, error) {
+	if x.VFS == nil {
 		return nil, fmt.Errorf("vfsindex: MountSession required")
 	}
-	if eng == nil {
+	if x.Brain == nil {
 		return nil, fmt.Errorf("vfsindex: brain Engine required")
 	}
-	if err := scope.Namespace.Validate(); err != nil {
+	if err := x.Scope.Namespace.Validate(); err != nil {
 		return nil, fmt.Errorf("vfsindex: scope namespace: %w", err)
 	}
-	return &MountIndexer{VFS: ms, Brain: eng, Scope: scope}, nil
+	sizes, err := x.Chunking.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	x.Chunking = sizes
+	x.DocumentKind = cmp.Or(x.DocumentKind, DefaultDocumentKind)
+	x.ChunkKind = cmp.Or(x.ChunkKind, DefaultChunkKind)
+	x.MaxIndexBytes = cmp.Or(x.MaxIndexBytes, DefaultMaxIndexBytes)
+	return &x, nil
 }
 
-// DocumentID returns the stable brain id for a virtual path under this scope.
+// DocumentID returns the stable brain id for a virtual path (cleaned)
+// under this scope.
 func (x *MountIndexer) DocumentID(virtualPath string) uuid.UUID {
-	return uuid.NewSHA1(documentIDNS, []byte(x.Scope.Namespace.Key()+"\x00"+virtualPath))
+	return uuid.NewSHA1(documentIDNS, []byte(x.Scope.Namespace.Key()+"\x00"+path.Clean(virtualPath)))
 }
 
 // PathIndexResult is a compact outcome of indexing one path
@@ -91,31 +101,20 @@ const (
 // IndexFile indexes a path already known to exist (caller Stat'd).
 // It does not Stat again, so batch tools can validate once then index.
 func (x *MountIndexer) IndexFile(ctx context.Context, virtualPath string, st vfs.FileInfo) (PathIndexResult, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	cleaned, err := vfs.CleanPath(virtualPath)
-	if err != nil {
-		return "", err
-	}
-	if spec, err := x.VFS.SpecAt(cleaned); err == nil && spec.NotIndexed {
+	if spec, err := x.VFS.SpecAt(virtualPath); err == nil && spec.NotIndexed {
 		return PathSkipped, nil
 	}
 	if st.IsDir {
 		return PathDirectory, nil
 	}
-	return x.indexFile(ctx, cleaned, st)
+	return x.indexFile(ctx, path.Clean(virtualPath), st)
 }
 
 // UnindexPath soft-deletes the brain Document/Chunks for virtualPath without
 // touching the VFS file. Returns true when a mirror was present and removed,
 // false when nothing was indexed (idempotent noop).
 func (x *MountIndexer) UnindexPath(ctx context.Context, virtualPath string) (bool, error) {
-	cleaned, err := vfs.CleanPath(virtualPath)
-	if err != nil {
-		return false, err
-	}
-	err = x.Brain.SoftDelete(ctx, x.Scope, x.DocumentID(cleaned))
+	err := x.Brain.SoftDelete(ctx, x.Scope, x.DocumentID(virtualPath))
 	if errors.Is(err, brain.ErrNotFound) {
 		return false, nil
 	}
@@ -125,31 +124,23 @@ func (x *MountIndexer) UnindexPath(ctx context.Context, virtualPath string) (boo
 // IndexPath indexes one virtual file (Stat, then IndexFile), or removes
 // its mirror when the file is missing.
 func (x *MountIndexer) IndexPath(ctx context.Context, virtualPath string) (PathIndexResult, error) {
-	cleaned, err := vfs.CleanPath(virtualPath)
-	if err != nil {
-		return "", err
-	}
-	st, err := x.VFS.Route(ctx, cleaned).Stat(ctx)
+	st, err := x.VFS.Route(ctx, virtualPath).Stat(ctx)
 	switch {
 	case errors.Is(err, vfs.ErrNotExist):
-		if _, err := x.UnindexPath(ctx, cleaned); err != nil {
+		if _, err := x.UnindexPath(ctx, virtualPath); err != nil {
 			return "", err
 		}
 		return PathRemoved, nil
 	case err != nil:
 		return "", err
 	}
-	return x.IndexFile(ctx, cleaned, st)
+	return x.IndexFile(ctx, virtualPath, st)
 }
 
 func (x *MountIndexer) indexFile(ctx context.Context, vpath string, st vfs.FileInfo) (PathIndexResult, error) {
-	mt := cmp.Or(st.MediaType, "application/octet-stream")
+	mt := st.MediaType
 	if !vfs.IsTextLike(mt) && !x.VFS.Codecs().Projected(mt) {
 		return PathSkipped, nil
-	}
-	sizes, err := x.Chunking.withDefaults()
-	if err != nil {
-		return "", err
 	}
 	readers, err := x.readers(ctx, vpath, st)
 	if err != nil {
@@ -164,7 +155,7 @@ func (x *MountIndexer) indexFile(ctx context.Context, vpath string, st vfs.FileI
 		return PathSkipped, nil
 	}
 	for attempt := 1; ; attempt++ {
-		out, err := x.writeFile(ctx, vpath, doc, sizes)
+		out, err := x.writeFile(ctx, vpath, doc)
 		if !errors.Is(err, brain.ErrConflict) || attempt == maxConflictRetries {
 			return out, err
 		}
@@ -190,7 +181,7 @@ func (x *MountIndexer) readers(ctx context.Context, vpath string, st vfs.FileInf
 func (x *MountIndexer) document(vpath string, st vfs.FileInfo, mt string, readers []string) brain.Object {
 	doc := brain.Object{
 		ID:          x.DocumentID(vpath),
-		Kind:        cmp.Or(x.DocumentKind, DefaultDocumentKind),
+		Kind:        x.DocumentKind,
 		Title:       path.Base(vpath),
 		Summary:     vpath,
 		ContentType: mt,
@@ -231,8 +222,7 @@ func (x *MountIndexer) unchanged(ctx context.Context, id uuid.UUID, version stri
 // writeFile reads the file once and replaces doc's Chunks with one PutTree.
 // Chunks stream into PutTree, which embeds and writes only the ones whose
 // text changed; a failure leaves the previous version in place.
-func (x *MountIndexer) writeFile(ctx context.Context, vpath string, doc brain.Object, sizes ChunkSizes) (PathIndexResult, error) {
-	kind := cmp.Or(x.ChunkKind, DefaultChunkKind)
+func (x *MountIndexer) writeFile(ctx context.Context, vpath string, doc brain.Object) (PathIndexResult, error) {
 	structured, err := x.readStructured(ctx, vpath, doc.ContentType)
 	if err != nil {
 		return "", err
@@ -244,7 +234,7 @@ func (x *MountIndexer) writeFile(ctx context.Context, vpath string, doc brain.Ob
 		sample = []byte(text[:min(len(text), 512)])
 		doc.ContentType = cmp.Or(structured.MediaType(), doc.ContentType)
 		doc.Properties[PropMediaType] = doc.ContentType
-		parts = blockParts(ctx, doc.Title, kind, structured, sizes, x.VFS.Codecs().Projected(structured.MediaType()))
+		parts = blockParts(ctx, doc.Title, x.ChunkKind, structured, x.Chunking)
 	} else {
 		f, err := x.VFS.Route(ctx, vpath).Open(ctx)
 		if err != nil {
@@ -253,7 +243,7 @@ func (x *MountIndexer) writeFile(ctx context.Context, vpath string, doc brain.Ob
 		defer f.Close()
 		br := bufio.NewReaderSize(f, 64<<10)
 		sample, _ = br.Peek(512)
-		parts = streamParts(chunks(ctx, br, sizes, cmp.Or(x.MaxIndexBytes, DefaultMaxIndexBytes)), kind)
+		parts = streamParts(chunks(ctx, br, x.Chunking, x.MaxIndexBytes), x.ChunkKind)
 	}
 	if isBinarySample(sample) {
 		return PathSkipped, nil
@@ -297,11 +287,10 @@ func streamParts(src iter.Seq2[chunk, error], kind string) iter.Seq2[brain.Objec
 	}
 }
 
-// blockParts yields one Chunk per block of doc; a block over sizes.Max is
-// split into content-defined chunks. A document without blocks is chunked
-// like a plain-text file. projected says doc's codec is rich or grid: its
-// block spans are not line numbers.
-func blockParts(ctx context.Context, base, kind string, doc vfs.Textual, sizes ChunkSizes, projected bool) iter.Seq2[brain.Object, error] {
+// blockParts yields one Chunk per block of doc, the text of its span; a
+// block over sizes.Max is split into content-defined chunks. A document
+// without blocks is chunked like a plain-text file.
+func blockParts(ctx context.Context, base, kind string, doc vfs.Textual, sizes ChunkSizes) iter.Seq2[brain.Object, error] {
 	body := doc.Text()
 	var blocks []vfs.Block
 	if s, ok := doc.(vfs.Structured); ok {
@@ -310,20 +299,13 @@ func blockParts(ctx context.Context, base, kind string, doc vfs.Textual, sizes C
 	if len(blocks) == 0 {
 		return streamParts(chunks(ctx, strings.NewReader(body), sizes, 0), kind)
 	}
-	var starts []int
-	if !projected {
-		starts = lineStarts(body)
-	}
 	return func(yield func(brain.Object, error) bool) {
 		for _, b := range blocks {
-			start, end := b.Style.Span.StartLine, b.Style.Span.EndLine
-			seg, offset := b.Text, int64(0)
-			if !projected {
-				seg, offset = lineSpan(body, starts, start, end), int64(starts[start-1])
-			}
+			span := b.Style.Span
+			seg, offset := body[span.Start:span.End], int64(span.Start)
 			title := base + "#" + b.ID
 			if len(seg) <= sizes.Max {
-				ch := chunk{Text: seg, StartLine: start, EndLine: end, ByteStart: offset, ByteEnd: offset + int64(len(seg))}
+				ch := chunk{Text: seg, StartLine: span.StartLine, EndLine: span.EndLine, ByteStart: offset, ByteEnd: offset + int64(len(seg))}
 				if !yield(chunkPart(kind, title, b.ID, ch), nil) {
 					return
 				}
@@ -334,7 +316,7 @@ func blockParts(ctx context.Context, base, kind string, doc vfs.Textual, sizes C
 					yield(brain.Object{}, err)
 					return
 				}
-				ch.StartLine, ch.EndLine = ch.StartLine+start-1, ch.EndLine+start-1
+				ch.StartLine, ch.EndLine = ch.StartLine+span.StartLine-1, ch.EndLine+span.StartLine-1
 				ch.ByteStart, ch.ByteEnd = ch.ByteStart+offset, ch.ByteEnd+offset
 				if !yield(chunkPart(kind, title, b.ID, ch), nil) {
 					return
@@ -358,27 +340,4 @@ func chunkPart(kind, title, blockID string, ch chunk) brain.Object {
 		props[PropHeadingPath] = blockID
 	}
 	return brain.Object{Kind: kind, Title: title, Content: ch.Text, Properties: props}
-}
-
-// lineStarts returns byte offsets of each line start (matches strings.Split count).
-func lineStarts(text string) []int {
-	starts := make([]int, 1, strings.Count(text, "\n")+1)
-	starts[0] = 0
-	for i := range len(text) {
-		if text[i] == '\n' {
-			starts = append(starts, i+1)
-		}
-	}
-	return starts
-}
-
-// lineSpan returns body lines [start, end) as a substring of body (1-based
-// half-open). A Markdown section spans at least its heading line, and ends
-// at the line after the body at most.
-func lineSpan(body string, starts []int, start, end int) string {
-	if end > len(starts) {
-		return body[starts[start-1]:]
-	}
-	// Drop the '\n' that ends the last included line.
-	return body[starts[start-1] : starts[end-1]-1]
 }

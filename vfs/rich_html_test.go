@@ -7,19 +7,19 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
-// decodeDocsHTML is the blocks the Docs codec reads from html.
+// decodeDocsHTML is the blocks DecodeHTMLBlocks reads from html.
 func decodeDocsHTML(t *testing.T, html string) []vfs.Block {
 	t.Helper()
-	doc, err := (vfs.DocsCodec{}).Decode(t.Context(), "/Spec", googleDocMIME, []byte(html))
+	blocks, err := vfs.DecodeHTMLBlocks([]byte(html))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return doc.(vfs.Structured).Blocks()
+	return blocks
 }
 
 // A rich document projects its blocks as HTML: headings at levels 1 to 6,
 // inline marks, nested and ordered lists (a list item at level 0 is at
-// level 1), tables, images and escaped text. The Docs codec reads the
+// level 1), tables, images and escaped text. DecodeHTMLBlocks reads the
 // projection back with its marks.
 func TestProjectHTMLSpans_tabsListsTablesMarks(t *testing.T) {
 	t.Parallel()
@@ -54,11 +54,12 @@ func TestProjectHTMLSpans_tabsListsTablesMarks(t *testing.T) {
 	}
 }
 
-// The Docs codec reads bare body text as a paragraph. It skips empty
+// DecodeHTMLBlocks reads bare body text as a paragraph. It skips empty
 // elements, styles, scripts, images outside a figure and the tab headings
-// it projects. It keeps inline marks, the tab of each section, figures,
-// nested lists and table headers.
-func TestDocsCodec_decodesHTMLBlocksAndMarks(t *testing.T) {
+// it projects. It keeps inline marks, the tab of each section (a rich
+// document of one tab projects its blocks), figures, nested lists and
+// table headers.
+func TestDecodeHTMLBlocks_readsBlocksAndMarks(t *testing.T) {
 	t.Parallel()
 	bare := decodeDocsHTML(t, "<html><body>hello from CRE</body></html>")
 	empty := decodeDocsHTML(t, "<html><body><div></div></body></html>")
@@ -83,6 +84,9 @@ func TestDocsCodec_decodesHTMLBlocksAndMarks(t *testing.T) {
 	}
 	if len(tabs) != 2 || tabs[0].Style.Attributes["tab_id"] != "t.a" || tabs[1].Style.Attributes["tab_id"] != "" || tabs[1].Text != "no tab" {
 		t.Fatalf("tabs: %+v", tabs)
+	}
+	if text := vfs.NewRichDocument("/Spec", googleDocMIME, tabs).Text(); !strings.Contains(text, "<p>in a</p>\n<p>no tab</p>") {
+		t.Fatalf("one tab projected = %q, want its blocks", text)
 	}
 	var kinds []string
 	for _, b := range sink {

@@ -33,13 +33,12 @@ func (c *waitCtx) Done() <-chan struct{} {
 func TestTokenHolder_proactiveRefreshCoalescesConcurrentCallers(t *testing.T) {
 	t.Parallel()
 	// Arrange
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
 	holder := vfs.NewTokenHolder(mount.Credential{
 		Token:     "expiring",
 		ExpiresAt: time.Now().Add(10 * time.Second),
-	})
-	started, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	holder.SetRefresh(func(context.Context) (mount.Credential, error) {
+	}, func(context.Context) (mount.Credential, error) {
 		if calls.Add(1) == 1 {
 			close(started)
 		}
@@ -119,8 +118,7 @@ func TestTokenHolder_aTokenNearExpiryRefreshesBeforeItIsSent(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			holder := vfs.NewTokenHolder(c.cred)
-			holder.SetRefresh(c.refresh)
+			holder := vfs.NewTokenHolder(c.cred, c.refresh)
 
 			got, err := holder.Token(t.Context())
 
@@ -157,8 +155,7 @@ func TestTokenHolder_aRefreshInstallsAValidTokenOrIsExpired(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			holder := vfs.NewTokenHolder(mount.Credential{Token: "old"})
-			holder.SetRefresh(c.refresh)
+			holder := vfs.NewTokenHolder(mount.Credential{Token: "old"}, c.refresh)
 			ctx := cmp.Or(c.ctx, t.Context())
 
 			err := holder.Refresh(ctx, c.stale)

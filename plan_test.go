@@ -30,22 +30,22 @@ func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *test
 	h := newHarness(t, "create", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
 	prompt(t, h, "goal")
 	out := newStream(t)
-	r := tacklr.NewRound(reply(call("p2", "create_plan", `{"plan":"CoS: ship it","todos":[{"title":"done","status":"completed"},{"title":"next"},{"title":"later"}]}`)))
+	r := round(call("p2", "create_plan", `{"plan":"CoS: ship it","todos":[{"title":"done","status":"completed"},{"title":"next"},{"title":"later"}]}`))
 	var err error
-	if r.Calls[0], err = h.RunCall(t.Context(), r.Calls[0], out.out); err != nil {
+	if r.Calls[0].Out, err = h.RunCall(t.Context(), r.Calls[0].In, out.out); err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out.out)
+	err = h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out.out)
 
-	state := checkpoint(t, h)
+	window, todos := h.st.Window, h.st.Todos
 	var statuses []tacklr.TodoStatus
-	for _, td := range state.todos {
+	for _, td := range todos {
 		statuses = append(statuses, td.Status)
 	}
-	if err != nil || r.Calls[0].Body.Text() != "Plan created successfully" || len(state.window) != 2 || !tacklr.IsPlanDocument(state.window[1]) || !strings.HasSuffix(state.window[1].Content, "CoS: ship it") ||
+	if err != nil || r.Calls[0].Out.Text() != "Plan created successfully" || len(window) != 2 || !tacklr.IsPlanDocument(window[1]) || !strings.HasSuffix(window[1].Content, "CoS: ship it") ||
 		!slices.Equal(statuses, []tacklr.TodoStatus{tacklr.TodoStatusCompleted, tacklr.TodoStatusInProgress, tacklr.TodoStatusPending}) {
-		t.Fatalf("create = %v %q, window %q, todos %+v; want the plan after the goal and the first open todo started", err, r.Calls[0].Body.Text(), contents(state.window), state.todos)
+		t.Fatalf("create = %v %q, window %q, todos %+v; want the plan after the goal and the first open todo started", err, r.Calls[0].Out.Text(), contents(window), todos)
 	}
 	var streamed []tacklr.Todo
 	for _, ev := range out.events() {
@@ -53,13 +53,14 @@ func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *test
 			_ = json.Unmarshal(ev.Data, &streamed)
 		}
 	}
-	if !slices.Equal(streamed, state.todos) {
+	if !slices.Equal(streamed, todos) {
 		t.Fatalf("plan update = %+v, want the committed todos", streamed)
 	}
 }
 
 // TestCreatePlan_unlocksWriteToolsAndThePlanList: before a plan, write
-// tools are locked and list_plan has nothing to list; after it, both run.
+// tools are locked and list_plan has nothing to list; after it, both run,
+// and a second create_plan is the model's to correct.
 func TestCreatePlan_unlocksWriteToolsAndThePlanList(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
@@ -73,8 +74,9 @@ func TestCreatePlan_unlocksWriteToolsAndThePlanList(t *testing.T) {
 	if !strings.Contains(locked, "write tools are locked until create_plan") || !strings.Contains(unlisted, "no plan exists") {
 		t.Fatalf("before a plan = %q, %q; want the lock and nothing to list", locked, unlisted)
 	}
-	if listed := result(t, h, call("l1", "list_plan", "{}")); err != nil || result(t, h, call("w1", "mutate", "{}")) != "mutated" || !strings.HasPrefix(listed, "Active plan (1 todos):") {
-		t.Fatalf("after the plan = %v, list %q; want write tools unlocked and the plan listed", err, listed)
+	again := result(t, h, call("p2", "create_plan", `{"plan":"doc","todos":[{"title":"b"}]}`))
+	if listed := result(t, h, call("l1", "list_plan", "{}")); err != nil || result(t, h, call("w1", "mutate", "{}")) != "mutated" || !strings.HasPrefix(listed, "Active plan (1 todos):") || !strings.Contains(again, "active plan already exists") {
+		t.Fatalf("after the plan = %v, list %q, again %q; want write tools unlocked, the plan listed and a second plan refused", err, listed, again)
 	}
 }
 
@@ -87,8 +89,8 @@ func TestEditPlan_addsAndDeletesTodos(t *testing.T) {
 
 	edited, err := runRound(t, h, call("e2", "edit_plan", `{"toAdd":[{"todo":{"title":"c","status":"pending"},"order":1}],"toDelete":["a"]}`))
 
-	if state := checkpoint(t, h); err != nil || edited.Calls[0].Body.Text() != "Plan edited successfully" || !slices.Equal(titles(state.todos), []string{"c", "b"}) || state.plan != "ship" {
-		t.Fatalf("edit = %v %q with todos %v, want c added and a deleted", err, edited.Calls[0].Body.Text(), titles(state.todos))
+	if err != nil || edited.Calls[0].Out.Text() != "Plan edited successfully" || !slices.Equal(titles(h.st.Todos), []string{"c", "b"}) || h.st.Document != "ship" {
+		t.Fatalf("edit = %v %q with todos %v, want c added and a deleted", err, edited.Calls[0].Out.Text(), titles(h.st.Todos))
 	}
 }
 
@@ -101,7 +103,7 @@ func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 
 	revised, err := runRound(t, h, call("e3", "edit_plan", `{"plan":"new full plan"}`))
 
-	if window := checkpoint(t, h).window; err != nil || revised.Calls[0].Body.Text() != "Plan edited successfully" || len(window) != 4 || !strings.HasSuffix(window[1].Content, "new full plan") || window[2].Content != "the handoff" {
+	if window := h.st.Window; err != nil || revised.Calls[0].Out.Text() != "Plan edited successfully" || len(window) != 4 || !strings.HasSuffix(window[1].Content, "new full plan") || window[2].Content != "the handoff" {
 		t.Fatalf("revise = %v, window %q; want a handoff with the revised plan", err, contents(window))
 	}
 }
@@ -127,7 +129,7 @@ func TestPlanTools_changesOfCallsThatRanAtOnceAllLand(t *testing.T) {
 
 	_, err := runRound(t, h, tcs...)
 
-	for _, td := range checkpoint(t, h).todos {
+	for _, td := range h.st.Todos {
 		if err != nil || td.Status != tacklr.TodoStatusCompleted {
 			t.Errorf("todo %s is %s (commit %v), want every completion to land", td.Title, td.Status, err)
 		}

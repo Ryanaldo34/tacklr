@@ -40,8 +40,7 @@ type RelatedRequest struct {
 // graph's order. Next pages through all of them: the graph walk continues
 // from a cursor, so no neighbor is out of reach. Without a graph Related
 // returns the children only. When the graph fails, Related returns the
-// children unless FailOnGraphError is set or only graph relations were
-// asked for.
+// children, unless only graph relations were asked for.
 func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (Page, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return Page{}, err
@@ -66,13 +65,13 @@ func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (
 		counts = containmentCounts(rest.refs)
 	}
 	if e.graph != nil && (len(req.Relations) == 0 || len(walk.Relations) > 0) {
-		first, err := e.graph.Neighborhood(ctx, e.walkQuery(scope, walk, plan, limit, req.Count))
+		first, err := e.graph.Neighborhood(ctx, scope, e.walkQuery(walk, plan, limit, req.Count))
 		switch {
 		case err == nil:
 			rest.refs = append(rest.refs, neighborRefs(first.Neighbors)...)
 			rest.walk, rest.truncated = walk.after(first), first.Truncated
 			counts = counts.add(first.Counts)
-		case children && !e.cfg.FailOnGraphError:
+		case children:
 			slog.WarnContext(ctx, "graph walk failed; returning children only", "error", err)
 		default:
 			return Page{}, fmt.Errorf("brain: graph walk: %w", err)
@@ -184,18 +183,14 @@ func (w *walkRest) after(page NeighborPage) *walkRest {
 	return &next
 }
 
-// walk is w under scope.
-func (e *Engine) walk(scope Scope, w *walkRest) Walk {
-	return Walk{
-		Namespace: scope.Namespace, Principals: scope.Principals,
-		ObjectID: w.ID, Relations: w.Relations, Direction: w.Direction, MaxHops: w.Depth, Edges: w.Edges,
-		FrontierK: e.cfg.FrontierK,
-	}
+// walk is the graph walk w describes.
+func (e *Engine) walk(w *walkRest) Walk {
+	return Walk{ObjectID: w.ID, Relations: w.Relations, Direction: w.Direction, MaxHops: w.Depth, Edges: w.Edges, FrontierK: e.cfg.FrontierK}
 }
 
-// walkQuery is the page of w under scope after w.After.
-func (e *Engine) walkQuery(scope Scope, w *walkRest, filters FilterPlan, limit int, count bool) NeighborhoodQuery {
-	return NeighborhoodQuery{Walk: e.walk(scope, w), Filters: filters, After: w.After, Limit: limit, Count: count}
+// walkQuery is the page of w after w.After.
+func (e *Engine) walkQuery(w *walkRest, filters FilterPlan, limit int, count bool) NeighborhoodQuery {
+	return NeighborhoodQuery{Walk: e.walk(w), Filters: filters, After: w.After, Limit: limit, Count: count}
 }
 
 // neighborRefs are the refs of a walk's page. The stored row of each must

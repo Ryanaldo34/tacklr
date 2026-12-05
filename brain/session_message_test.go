@@ -20,7 +20,7 @@ func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 	ns := tenant(t)
 	scope := brain.Scope{Namespace: ns, SessionID: "s1"}
 	fact := save(t, eng, brain.Scope{Namespace: ns}, brain.Object{Kind: "Fact", Title: "fact", Content: "marker"})
-	if _, err := eng.SaveSessionMessages(t.Context(), ns, "s1", "k", []brain.SessionMessage{{Role: "tool", SearchText: "marker"}}); err != nil {
+	if err := eng.SaveSessionMessages(t.Context(), ns, "s1", "k", []brain.SessionMessage{{Role: "tool", SearchText: "marker"}}); err != nil {
 		t.Fatal(err)
 	}
 	kinds := func(req brain.SearchRequest) []string {
@@ -49,8 +49,8 @@ func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 }
 
 // TestEngine_sessionWritesNeedASessionAKeyAndAJSONWindow: a session save
-// without a session, a key or messages, or with a body that is not JSON, and
-// deleting a blank session, are invalid.
+// without a session, a key or messages, or with a body that is not JSON, is
+// invalid.
 func TestEngine_sessionWritesNeedASessionAKeyAndAJSONWindow(t *testing.T) {
 	t.Parallel()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
@@ -60,16 +60,14 @@ func TestEngine_sessionWritesNeedASessionAKeyAndAJSONWindow(t *testing.T) {
 	ns := tenant(t)
 	msg := []brain.SessionMessage{{Role: "user", Body: []byte(`{"role":"user"}`)}}
 	save := func(sessionID, key string, messages []brain.SessionMessage) error {
-		_, err := eng.SaveSessionMessages(t.Context(), ns, sessionID, key, messages)
-		return err
+		return eng.SaveSessionMessages(t.Context(), ns, sessionID, key, messages)
 	}
 
 	errs := map[string]error{
-		"no session":             save(" ", "k", msg),
-		"no key":                 save("s1", " ", msg),
-		"no messages":            save("s1", "k", nil),
-		"a malformed body":       save("s1", "k", append(msg, brain.SessionMessage{Role: "user", Body: []byte(`{not json`)})),
-		"delete a blank session": eng.DeleteSessionMessages(t.Context(), ns, " "),
+		"no session":       save(" ", "k", msg),
+		"no key":           save("s1", " ", msg),
+		"no messages":      save("s1", "k", nil),
+		"a malformed body": save("s1", "k", append(msg, brain.SessionMessage{Role: "user", Body: []byte(`{not json`)})),
 	}
 
 	for name, err := range errs {

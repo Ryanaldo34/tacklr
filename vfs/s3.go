@@ -1,7 +1,7 @@
 package vfs
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,7 +23,7 @@ type S3API interface {
 	// Get opens n bytes of the object from off. n < 0 opens the whole
 	// object (off is 0); n is never 0.
 	Get(ctx context.Context, bucket, key string, off, n int64) (io.ReadCloser, error)
-	Put(ctx context.Context, bucket, key string, body io.Reader, size int64) error
+	Put(ctx context.Context, bucket, key string, body []byte) error
 	Delete(ctx context.Context, bucket, key string) error
 	// List returns object keys and "directory" prefixes under prefix (delimiter "/").
 	// prefix should end with "/" when listing a directory, or be the full key prefix.
@@ -72,16 +72,12 @@ func dirPrefix(key string) string {
 // keys (a marker of its own, or children) are under it.
 func (p s3Provider) Stat(ctx context.Context, name string) (FileInfo, error) {
 	key := p.keyOf(name)
-	if key == p.prefix {
-		return FileInfo{Name: ".", Mode: fs.ModeDir | 0o755, IsDir: true}, nil
-	}
 	obj, err := p.api.Head(ctx, p.bucket, key)
 	if err == nil {
 		base := path.Base(key)
 		return FileInfo{
 			Name:      base,
 			Size:      obj.Size,
-			Mode:      0o644,
 			ModTime:   obj.ModTime,
 			MediaType: mediaTypeOf(obj.ContentType, base, nil),
 			Version:   obj.ETag,
@@ -97,12 +93,12 @@ func (p s3Provider) Stat(ctx context.Context, name string) (FileInfo, error) {
 	if len(keys) == 0 && len(dirs) == 0 {
 		return FileInfo{}, ErrNotExist
 	}
-	return FileInfo{Name: path.Base(key), Mode: fs.ModeDir | 0o755, IsDir: true}, nil
+	return FileInfo{Name: path.Base(key), IsDir: true}, nil
 }
 
 // Put implements Provider with one Put of the whole object.
 func (p s3Provider) Put(ctx context.Context, name string, data []byte) error {
-	return p.api.Put(ctx, p.bucket, p.keyOf(name), bytes.NewReader(data), int64(len(data)))
+	return p.api.Put(ctx, p.bucket, p.keyOf(name), data)
 }
 
 // Open implements Provider.
@@ -141,11 +137,7 @@ func (p s3Provider) ReadDir(ctx context.Context, name string) ([]DirEntry, error
 		if _, ok := seen[name]; ok || name == "" {
 			continue
 		}
-		e := DirEntry{Name: name, IsDir: dir}
-		if dir {
-			e.Type = fs.ModeDir
-		}
-		seen[name] = e
+		seen[name] = DirEntry{Name: name, IsDir: dir}
 	}
 	return slices.Collect(maps.Values(seen)), nil
 }
@@ -182,41 +174,40 @@ func (p s3Provider) MkdirAll(ctx context.Context, name string) error {
 		},
 		func(ctx context.Context, parent, name string) (string, error) {
 			rel := path.Join(parent, name)
-			return rel, p.api.Put(ctx, p.bucket, p.keyOf(rel)+"/", bytes.NewReader(nil), 0)
+			return rel, p.api.Put(ctx, p.bucket, p.keyOf(rel)+"/", nil)
 		})
 	return err
 }
 
-func validateS3Prefix(prefix string) error {
-	prefix = strings.TrimLeft(prefix, "/")
-	if prefix == "" {
-		return nil
-	}
-	padded := "/" + strings.TrimSuffix(prefix, "/") + "/"
-	if strings.Contains(padded, "/../") || strings.Contains(padded, "//") {
-		return fmt.Errorf("vfs: invalid s3 prefix")
-	}
-	return nil
+// S3 opens providers that share one S3API client (HTTP pool).
+// defaultBucket is used when the binding omits params["bucket"].
+func S3(client S3API, defaultBucket string) Open {
+	return bucket(client, "bucket", defaultBucket)
 }
 
-// S3 opens providers that share one S3API client (HTTP pool).
-// defaultBucket is used when the spec omits params["bucket"].
-func S3(client S3API, defaultBucket string) Open {
+// Blob opens Azure Blob providers that share one S3API client (HTTP pool).
+// The object model matches S3: a container is the bucket, blob names are
+// keys, and delimiter "/" listing gives virtual directories.
+// defaultContainer is used when the binding omits params["container"].
+func Blob(client S3API, defaultContainer string) Open {
+	return bucket(client, "container", defaultContainer)
+}
+
+// bucket opens the bucket the binding's param names, else def, under the
+// binding's "prefix", a slash-separated path.
+func bucket(client S3API, param, def string) Open {
 	return func(_ context.Context, _ string, b mount.Binding) (Provider, error) {
 		if client == nil {
-			return nil, fmt.Errorf("vfs: s3 client required")
+			return nil, fmt.Errorf("vfs: client required")
 		}
-		bucket := b.Params["bucket"]
-		if bucket == "" {
-			bucket = defaultBucket
-		}
-		if bucket == "" {
-			return nil, fmt.Errorf("vfs: s3 bucket required")
+		name := cmp.Or(b.Params[param], def)
+		if name == "" {
+			return nil, fmt.Errorf("vfs: %s required", param)
 		}
 		prefix := strings.Trim(b.Params["prefix"], "/")
-		if err := validateS3Prefix(prefix); err != nil {
-			return nil, err
+		if prefix != "" && !fs.ValidPath(prefix) {
+			return nil, fmt.Errorf("%w: prefix %q", ErrInvalidPath, prefix)
 		}
-		return s3Provider{api: client, bucket: bucket, prefix: prefix}, nil
+		return s3Provider{api: client, bucket: name, prefix: prefix}, nil
 	}
 }

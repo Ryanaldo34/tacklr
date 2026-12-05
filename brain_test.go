@@ -18,13 +18,13 @@ import (
 )
 
 // committedResult runs tc as a round of its own on h and returns its result.
-func committedResult(t *testing.T, h *tacklr.Harness, tc string, args string) string {
+func committedResult(t *testing.T, h *harness, tc string, args string) string {
 	t.Helper()
 	r, err := runRound(t, h, call("c-"+tc, tc, args))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r.Calls[0].Body.Text()
+	return r.Calls[0].Out.Text()
 }
 
 func page(t *testing.T, out string) brain.Page {
@@ -46,7 +46,7 @@ func titlesOfPage(p brain.Page) []string {
 
 // TestBrainTools_saveSearchOpenAndRelatedServeOneSession: save writes a
 // record of a writable kind; search pages its results with facets, and
-// its next page survives a checkpoint; search narrows by namespace and
+// its next page carries to another harness; search narrows by namespace and
 // lists a kind; open reads a record with its children and related its
 // parts; a search's rest carries to the next step through Commit. A bad
 // request, or one the Brain refuses, is the model's to correct.
@@ -86,9 +86,8 @@ func TestBrainTools_saveSearchOpenAndRelatedServeOneSession(t *testing.T) {
 	inWest := `"namespace":[{"name":"workspace","value":"west"}]`
 
 	first := page(t, committedResult(t, h, "search", `{"query":"knowledge","kind":"Fact"}`))
-	rows, _ := h.Checkpoint()
 	reloaded := newHarness(t, "brain-tools-1", opts)
-	restoreErr := reloaded.RestoreCheckpoint(rows)
+	reloaded.st = h.st
 	second := page(t, result(t, reloaded, call("s2", "search", `{"more":true}`)))
 	updated := committedResult(t, h, "save", `{"kind":"Fact","id":"`+saved[0].ID.String()+`","title":"knowledge one, revised"}`)
 	narrowed := page(t, committedResult(t, h, "search", `{"query":"knowledge",`+inWest+`}`))
@@ -105,8 +104,8 @@ func TestBrainTools_saveSearchOpenAndRelatedServeOneSession(t *testing.T) {
 	if got := slices.Collect(first.Results.Objects()); len(got) != 2 || !first.More || first.Facets.Kinds["Fact"] != 2 || first.Facets.Properties["topic"]["ops"] != 2 {
 		t.Errorf("first search = %+v, want 2 facts, more, and facets naming the kind and topic", first)
 	}
-	if got := slices.Collect(second.Results.Objects()); restoreErr != nil || len(got) != 1 || second.More || slices.Contains(titlesOfPage(first), got[0].Title) {
-		t.Errorf("more after a checkpoint = %+v %v, want the third fact", second, restoreErr)
+	if got := slices.Collect(second.Results.Objects()); len(got) != 1 || second.More || slices.Contains(titlesOfPage(first), got[0].Title) {
+		t.Errorf("more on another harness = %+v, want the third fact", second)
 	}
 	if !containsAll(updated, "revised", saved[0].ID.String()) {
 		t.Errorf("save with an id = %s, want the record updated", updated)
@@ -133,9 +132,9 @@ func TestBrainTools_saveSearchOpenAndRelatedServeOneSession(t *testing.T) {
 }
 
 // TestRunCall_aSearchCursorCarriesToTheNextStepThroughCommit: a search
-// leaves the rest of its results as the session's cursor; the Tool step
-// saves nothing, the round's Commit keeps the cursor, and the next step's
-// search with more continues it. A host interceptor that asks for each
+// leaves the rest of its results as the session's cursor; the round's
+// Commit keeps the cursor, and the next step's search with more continues
+// it. A host interceptor that asks for each
 // page in one call continues the call's own cursor.
 func TestRunCall_aSearchCursorCarriesToTheNextStepThroughCommit(t *testing.T) {
 	t.Parallel()
@@ -168,18 +167,14 @@ func TestRunCall_aSearchCursorCarriesToTheNextStepThroughCommit(t *testing.T) {
 	opts.ToolInterceptors = []tacklr.ToolInterceptor{pageAll}
 	paged := result(t, newHarness(t, "cursor-pages", opts), call("s4", "search", `{"query":"cursor"}`))
 	out := newStream(t).out
-	r := tacklr.NewRound(reply(call("s1", "search", `{"query":"cursor"}`)))
+	r := round(call("s1", "search", `{"query":"cursor"}`))
 
-	r.Calls[0], err = h.RunCall(t.Context(), r.Calls[0], out)
-	before := result(t, h, call("s2", "search", `{"more":true}`))
-	_, commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
+	r.Calls[0].Out, err = h.RunCall(t.Context(), r.Calls[0].In, out)
+	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
 	more := result(t, h, call("s3", "search", `{"more":true}`))
 
 	if err != nil || commitErr != nil || !strings.Contains(more, "cursor") || strings.Contains(more, "no more results") {
 		t.Fatalf("search %v, commit %v, more %q; want the next step to continue the committed cursor", err, commitErr, more)
-	}
-	if !strings.Contains(before, "no more results") {
-		t.Fatalf("more before the commit = %q, want no cursor yet: the Tool step saved nothing", before)
 	}
 	if !containsAll(paged, "cursor one", "cursor two") {
 		t.Fatalf("every page in one call = %q, want both facts", paged)
@@ -189,7 +184,7 @@ func TestRunCall_aSearchCursorCarriesToTheNextStepThroughCommit(t *testing.T) {
 // TestBrainTools_linkByIDOrIndexedPathAndFindItByItsNote: records link by
 // id, an indexed file by its path (an unindexed one cannot be an end), the
 // note makes the link searchable, and remove takes it away. related pages
-// its links, also after a checkpoint, counts them, and narrows by kind and
+// its links, also on another harness, counts them, and narrows by kind and
 // link status; search near a record finds only its linked records. A bad
 // request is the model's to correct.
 func TestBrainTools_linkByIDOrIndexedPathAndFindItByItsNote(t *testing.T) {
@@ -253,15 +248,17 @@ func TestBrainTools_linkByIDOrIndexedPathAndFindItByItsNote(t *testing.T) {
 	related := run("related", `{"ref":"`+deal.ID.String()+`","relations":["about"]}`)
 	dealRef := `"ref":"` + deal.ID.String() + `"`
 	firstContacts := page(t, committedResult(t, h, "related", `{`+dealRef+`,"relations":["has_contact"],"direction":"out","limit":2}`))
-	rows, _ := h.Checkpoint()
 	reloaded := newHarness(t, "link-graph", opts)
-	restoreErr := reloaded.RestoreCheckpoint(rows)
+	reloaded.st = h.st
 	moreContacts := page(t, result(t, reloaded, call("r2", "related", `{"more":true}`)))
 	active := page(t, run("related", `{`+dealRef+`,"kind":"Person","status":"active"}`))
 	near := page(t, run("search", `{"query":"account contact","limit":10,"near":{`+dealRef+`,"relations":["has_contact"]}}`))
 	nearBadRef := run("search", `{"query":"contact","near":{"ref":"not a path"}}`)
 	unindexed := link(docPath, deal.ID.String(), "")
-	indexer := &vfsindex.MountIndexer{VFS: ms, Brain: eng, Scope: scope}
+	indexer, err := vfsindex.NewMountIndexer(vfsindex.MountIndexer{VFS: ms, Brain: eng, Scope: scope})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := indexer.IndexPath(ctx, docPath); err != nil {
 		t.Fatal(err)
 	}
@@ -284,8 +281,8 @@ func TestBrainTools_linkByIDOrIndexedPathAndFindItByItsNote(t *testing.T) {
 	if c := firstContacts.Counts; c == nil || c.Total != 3 || c.ByRelation["has_contact"] != 3 || len(slices.Collect(firstContacts.Results.Objects())) != 2 || !firstContacts.More {
 		t.Errorf("related contacts = %d results, more %v, counts %+v, want 2 of 3 and more", len(slices.Collect(firstContacts.Results.Objects())), firstContacts.More, c)
 	}
-	if got := idsOfRich(allContacts); restoreErr != nil || moreContacts.More || !slices.Equal(slices.Sorted(slices.Values(uuidStrings(got))), slices.Sorted(slices.Values(uuidStrings(contacts)))) {
-		t.Errorf("related contacts over two pages and a checkpoint = %d (more %v, %v), want each of the 3 once", len(got), moreContacts.More, restoreErr)
+	if got := idsOfRich(allContacts); moreContacts.More || !slices.Equal(slices.Sorted(slices.Values(uuidStrings(got))), slices.Sorted(slices.Values(uuidStrings(contacts)))) {
+		t.Errorf("related contacts over two pages on two harnesses = %d (more %v), want each of the 3 once", len(got), moreContacts.More)
 	}
 	if c := active.Counts; c == nil || c.Total != 1 || len(active.Results) == 0 {
 		t.Errorf("related active contacts = %+v, want 1 counted", c)
@@ -300,10 +297,10 @@ func TestBrainTools_linkByIDOrIndexedPathAndFindItByItsNote(t *testing.T) {
 	}
 }
 
-// TestWithSpecialist_aWorkerSharesTheBrainAndSkipsThePlanLock: a worker
-// built for a nested specialist reads and searches the parent's Brain in
-// its namespace, and writes without a plan.
-func TestWithSpecialist_aWorkerSharesTheBrainAndSkipsThePlanLock(t *testing.T) {
+// TestNewHarness_aSpecialistSharesTheBrainAndSkipsThePlanLock: the turn of
+// a nested specialist reads and searches the agent's Brain in its
+// namespace, and writes without a plan.
+func TestNewHarness_aSpecialistSharesTheBrainAndSkipsThePlanLock(t *testing.T) {
 	t.Parallel()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
@@ -319,14 +316,13 @@ func TestWithSpecialist_aWorkerSharesTheBrainAndSkipsThePlanLock(t *testing.T) {
 		MaxWindowSize: 100000, Model: model, Brain: eng, SearchNamespace: ns, BrainWriteKinds: []string{"Note"},
 		Specialists: []*tacklr.Specialist{{Name: "lead", Model: model, Specialists: []*tacklr.Specialist{{Name: "researcher", Model: model}}}},
 	}
-	spec := tacklr.FindSpecialist(parent.Specialists, " researcher ")
-	worker := newHarness(t, tacklr.ChildID("parent", "researcher", "spawn_tc1", true), parent.WithSpecialist(spec))
+	worker := harnessFor(t, parent, tacklr.Turn{ID: tacklr.ChildID("parent", "researcher", "spawn_tc1"), Specialist: "researcher"})
 
 	opened := result(t, worker, call("o", "open", `{"ref":"`+doc.ID.String()+`"}`))
 	found := result(t, worker, call("s", "search", `{"query":"worker-visible"}`))
 	saved := result(t, worker, call("w", "save", `{"kind":"Note","title":"from the worker"}`))
 
-	if spec == nil || !strings.Contains(opened, "worker-visible") || !strings.Contains(found, doc.ID.String()) || !strings.Contains(saved, "from the worker") {
+	if !strings.Contains(opened, "worker-visible") || !strings.Contains(found, doc.ID.String()) || !strings.Contains(saved, "from the worker") {
 		t.Errorf("worker open = %s, search = %s, save = %s; want the parent's record and a write without a plan", opened, found, saved)
 	}
 }

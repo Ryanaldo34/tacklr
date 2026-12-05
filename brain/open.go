@@ -4,17 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/google/uuid"
 )
-
-// Ref names an object by id, or by the virtual path of an indexed file
-// (its PropVFSPath property). Path wins when both are set.
-type Ref struct {
-	ID   uuid.UUID
-	Path string
-}
 
 // Opened is an object read in full: its content, its kind's fields (which
 // ones a search can filter on), and its first children.
@@ -30,32 +24,33 @@ type Opened struct {
 // openChildren is how many children Open lists.
 const openChildren = 10
 
-// Resolve returns the id ref names under scope.
-func (e *Engine) Resolve(ctx context.Context, scope Scope, ref Ref) (uuid.UUID, error) {
+// Resolve returns the id ref names under scope: ref is a UUID, or the
+// virtual path of an indexed file (its PropVFSPath property).
+func (e *Engine) Resolve(ctx context.Context, scope Scope, ref string) (uuid.UUID, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return uuid.Nil, err
 	}
-	if p := strings.TrimSpace(ref.Path); p != "" {
-		obj, err := e.store.GetByProperty(ctx, scope, PropVFSPath, p)
-		if errors.Is(err, ErrNotFound) {
-			return uuid.Nil, fmt.Errorf("%w: path %s is not indexed (index_file it first)", ErrNotFound, p)
-		}
-		if err != nil {
-			return uuid.Nil, err
-		}
-		return obj.ID, nil
+	ref = strings.TrimSpace(ref)
+	if id, err := uuid.Parse(ref); err == nil {
+		return id, nil
 	}
-	if ref.ID == uuid.Nil {
-		return uuid.Nil, fmt.Errorf("%w: an id or a path is required", ErrInvalid)
+	if !path.IsAbs(ref) {
+		return uuid.Nil, fmt.Errorf("%w: %q is neither a UUID nor a path", ErrInvalid, ref)
 	}
-	return ref.ID, nil
+	obj, err := e.store.GetByProperty(ctx, scope, PropVFSPath, path.Clean(ref))
+	if errors.Is(err, ErrNotFound) {
+		return uuid.Nil, fmt.Errorf("%w: path %s is not indexed (index_file it first)", ErrNotFound, ref)
+	}
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return obj.ID, nil
 }
 
 // Open reads the object id names in full under scope, with its first
-// children, in one store read. The store returns a saved session message
-// when Scope.SessionID is set and id is one. Kind fields come from the
-// catalog; in open mode, from the store's kind registry, which the engine
-// reads once (kinds persisted later show after a restart).
+// children, in one store read. Kind fields come from the catalog; in open
+// mode, from the store's kind registry, which the engine reads once (kinds
+// persisted later show after a restart).
 func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (Opened, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return Opened{}, err

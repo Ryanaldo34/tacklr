@@ -1,69 +1,12 @@
 package vfs
 
 import (
-	"context"
 	"encoding/json"
-	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/google/docs"
-	"github.com/ryanaldo34/tacklr/internal/rest"
 )
-
-// NativeAPI reads a native Google file as the JSON of its own API: a Doc
-// from the Docs API, a Sheet from the Sheets API. DocsCodec and SheetsCodec
-// decode it.
-type NativeAPI interface {
-	Get(ctx context.Context, fileID string) ([]byte, error)
-}
-
-// googleNative implements NativeAPI with one GET of path plus the file ID.
-type googleNative struct {
-	c    rest.Client
-	path string
-	q    url.Values
-}
-
-// NewGoogleDocs returns the NativeAPI of Google Docs (documents.get with
-// every tab), which authenticates with holder (required). base is the API
-// root ("" for Google's); httpClient nil is http.DefaultClient.
-func NewGoogleDocs(holder *TokenHolder, base string, httpClient *http.Client) NativeAPI {
-	return googleNative{
-		c:    apiClient(holder, base, "https://docs.googleapis.com/", httpClient, replyErr),
-		path: "v1/documents/",
-		q:    url.Values{"includeTabsContent": {"true"}},
-	}
-}
-
-// NewGoogleSheets returns the NativeAPI of Google Sheets (spreadsheets.get
-// with grid data and named ranges), which authenticates with holder
-// (required). base is the API root ("" for Google's); httpClient nil is
-// http.DefaultClient.
-func NewGoogleSheets(holder *TokenHolder, base string, httpClient *http.Client) NativeAPI {
-	return googleNative{
-		c:    apiClient(holder, base, "https://sheets.googleapis.com/", httpClient, replyErr),
-		path: "v4/spreadsheets/",
-		q:    url.Values{"includeGridData": {"true"}, "fields": {"sheets.properties,sheets.data,namedRanges"}},
-	}
-}
-
-// Get implements NativeAPI.
-func (g googleNative) Get(ctx context.Context, fileID string) ([]byte, error) {
-	res, err := g.c.Media(ctx, g.path+url.PathEscape(fileID), g.q, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	return readAll(res.Body, res.ContentLength)
-}
-
-// looksLikeJSON reports whether data is a JSON object, as the Docs and
-// Sheets APIs answer, rather than an HTML export.
-func looksLikeJSON(data []byte) bool {
-	return strings.HasPrefix(strings.TrimSpace(string(data[:min(len(data), 64)])), "{")
-}
 
 // decodeDocsJSON is the rich document of a documents.get reply: every tab
 // and child tab in order, or the body of a document read without tabs.

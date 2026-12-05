@@ -75,19 +75,20 @@ func (n Namespace) Tenant() Namespace {
 
 // Bind merges a per-call namespace onto this host ceiling: the widest
 // namespace the host lets a caller reach. The ceiling is required. Call may
-// add attrs to narrow it. A call value that disagrees with a ceiling attr is
-// invalid.
+// add attrs to narrow it. A call value that disagrees with a ceiling attr,
+// or a call attr named SessionTailName, is invalid.
 func (ceiling Namespace) Bind(call Namespace) (Namespace, error) {
 	if err := ceiling.Validate(); err != nil {
 		return nil, fmt.Errorf("host ceiling: %w", err)
 	}
-	if len(call) > 0 {
-		if err := call.Validate(); err != nil {
-			return nil, err
-		}
-	}
 	if call.Empty() {
 		return ceiling.Clone(), nil
+	}
+	if err := call.Validate(); err != nil {
+		return nil, err
+	}
+	if _, ok := call.session(); ok {
+		return nil, fmt.Errorf("%w: namespace attr %q is reserved", ErrInvalid, SessionTailName)
 	}
 	have := make(map[string]string, len(ceiling))
 	for _, a := range ceiling {

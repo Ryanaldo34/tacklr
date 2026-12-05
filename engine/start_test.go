@@ -18,8 +18,8 @@ func TestStartChild_aChildThatExistsIsTakenOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = e.Shutdown(t.Context()) })
-	ident := session.Identity{Parent: "root", Task: true}
-	task := session.Wake{Kind: session.WakePrompt, Prompt: session.Prompt{Text: "go"}}
+	ident := Identity{Parent: "root", Task: true}
+	task := Wake{Kind: WakePrompt, Prompt: Prompt{Text: "go"}}
 	if err := e.startChild("root", "root/c", ident, task); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestWake_aSessionThatIsGoneIsNotAnError(t *testing.T) {
 	}
 
 	// Act
-	err = e.wake("gone", session.Wake{Kind: session.WakeCancel})
+	err = e.wake("gone", Wake{Kind: WakeCancel})
 
 	// Assert
 	if err != nil {

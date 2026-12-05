@@ -17,6 +17,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/google/drive"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -62,7 +63,7 @@ func newHarness(t *testing.T, opts ...brain.EngineOption) harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := vfsindex.NewMountIndexer(ms, eng, brain.Scope{Namespace: storetest.Namespace(t, "id", uuid.NewString())})
+	idx, err := vfsindex.NewMountIndexer(vfsindex.MountIndexer{VFS: ms, Brain: eng, Scope: brain.Scope{Namespace: storetest.Namespace(t, "id", uuid.NewString())}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +199,7 @@ func TestMountIndexer_aCollaboratorErrorFailsTheIndexAndKeepsThePreviousOne(t *t
 		"a body the server cuts in the middle": {file: "a.txt", op: func(t *testing.T, ctx context.Context, h harness, _ string) error {
 			body := strings.Repeat("a line of text to index\n", 1<<15)
 			fx := testdrive.Tree()
-			fx.Add("root-b", vfs.DriveMeta{ID: "log", Name: "log.txt", MimeType: "text/plain", Size: int64(len(body))}, []byte(body))
+			fx.Add("root-b", drive.File{ID: "log", Name: "log.txt", MimeType: "text/plain", Size: int64(len(body))}, []byte(body))
 			fx.Fail(testdrive.Fault{Call: "files.media", ID: "log", Cut: true})
 			ms, err := vfs.Tree(vfs.At("notes", testdrive.Open(t, fx, nil)))(ctx, t.Name(), vfs.Request{Bindings: []mount.Binding{{
 				Provider: "notes", Params: map[string]string{mount.ParamFolderID: "root-b"}, Auth: mount.Credential{Token: "t"},
@@ -210,9 +211,6 @@ func TestMountIndexer_aCollaboratorErrorFailsTheIndexAndKeepsThePreviousOne(t *t
 			_, err = h.idx.IndexPath(ctx, "/workspace/notes/log.txt")
 			return err
 		}, want: "unexpected EOF"},
-		"chunk sizes out of order": {file: "a.txt", arrange: func(_ *testing.T, _ context.CancelFunc, h harness) {
-			h.idx.Chunking = vfsindex.ChunkSizes{Min: 64, Avg: 32}
-		}, want: "Min < Avg <= Max"},
 		"a readers func that fails": {file: "a.txt", arrange: func(_ *testing.T, _ context.CancelFunc, h harness) {
 			h.idx.Readers = func(context.Context, string, vfs.FileInfo) ([]string, error) {
 				return nil, errors.New("sharing refused")
@@ -244,7 +242,7 @@ func TestMountIndexer_aCollaboratorErrorFailsTheIndexAndKeepsThePreviousOne(t *t
 			defer cancel()
 			h := newHarness(t, tc.opts...)
 			vpath := "/workspace/work/" + tc.file
-			if err := h.ms.Route(ctx, path.Dir(vpath)).MkdirAll(ctx); err != nil {
+			if err := os.MkdirAll(filepath.Join(h.dir, path.Dir(tc.file)), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			h.write(t, tc.file, numberedLines(100))

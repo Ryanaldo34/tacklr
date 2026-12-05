@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"slices"
 	"strings"
 
@@ -49,9 +48,6 @@ func Union(opens ...Open) Open {
 }
 
 func (p unionProvider) Stat(ctx context.Context, name string) (FileInfo, error) {
-	if name == "" {
-		return FileInfo{Name: ".", Mode: fs.ModeDir | 0o755, IsDir: true}, nil
-	}
 	m, err := p.owner(ctx, name)
 	if err != nil {
 		return FileInfo{}, err

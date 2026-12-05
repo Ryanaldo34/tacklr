@@ -79,13 +79,13 @@ The string the handler returns is the tool's result, which goes into the context
 | `EmitUpdate(text)` | Sends progress to the clients that listen. Progress is not stored. |
 | `Park(interrupt)` | Pauses the session to ask the user. See [Ask the user](#ask-the-user). |
 | `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. A call reads its own writes first. Values are stored as JSON, so `StateGet` returns what JSON decodes (a struct comes back as a `map[string]any`). The host sets initial values with `CreateSession.State`, and later with `Prompt.State` or `Resume.State`. |
-| `Schedule(ctx, JobRequest)` | Starts a job: a child session that runs a `session.JobHandler` that the worker registered in `Config.Jobs`. With `Wait`, the job's output is the call's result. |
+| `Schedule(ctx, JobRequest)` | Starts a job: a child session of one of the agent's `Specialists`. With `Wait`, the job's output is the call's result. |
 | `Jobs`, `CancelJob` | List and stop the session's running jobs. |
 | `CurrentToolCallID` | The call's id. Use it as the idempotency key for a side effect, because a step can run again after a crash. |
 
 ## Ask the user
 
-`Park` pauses the session with a question. It returns an error the first time; return that error from the handler. When the user answers, the runtime runs the tool again, and `Park` returns the answer:
+`Park` pauses the session with a question. It returns an error the first time; return that error from the handler. When the user answers, the runtime runs the tool again, and `Park` returns the answer. A tool may ask several questions: the n-th `Park` of a run gets the n-th answer.
 
 ```go
 answer, err := cc.Park(&tacklr.UserSelectionInterrupt{
@@ -98,7 +98,7 @@ if err != nil {
 env := answer.(*tacklr.UserSelectionInterrupt).ConfirmedChoice.Title
 ```
 
-Code before `Park` runs again when the tool runs again, so do side effects after it. A tool can define its own question type: implement `tacklr.Interrupt`, and register it with `tacklr.RegisterInterrupt` so that a paused session can read it back.
+Code before `Park` runs again when the tool runs again, so do side effects after it. Each run starts with no state writes: the writes of the call's last run are the ones that commit. A tool can define its own question type: implement `tacklr.Interrupt`.
 
 The model can also ask the user itself, with the built-in `ask_user_choice` tool.
 

@@ -24,6 +24,20 @@ import (
 // StreamPath is the URL path where a client opens a worker stream.
 const StreamPath = "/v1/worker"
 
+// The vsock ports that the guest connects to on the host: the control
+// frames, and the 9P2000.L server of /workspace.
+const (
+	ControlPort   = 1024
+	WorkspacePort = 564
+)
+
+// GuestUID and GuestGID are the agent user and group that scripts run as
+// in the guest, and that own every file of /workspace.
+const (
+	GuestUID = 1000
+	GuestGID = 1000
+)
+
 // MaxBody is the largest frame body.
 const MaxBody = 1 << 20
 

@@ -65,7 +65,7 @@ func (e *Engine) PutTree(ctx context.Context, scope Scope, parent Object, parts 
 	if err != nil {
 		return Object{}, err
 	}
-	if err := e.committed(ctx, scope, AuditEvent{Op: AuditPut, ObjectIDs: []uuid.UUID{stored.ID}, Count: n}, e.putIndexes(ctx, stored, in.Text)); err != nil {
+	if err := e.committed(ctx, scope, AuditEvent{Op: AuditPut, ObjectIDs: []uuid.UUID{stored.ID}, Count: n}, e.putGraph(ctx, stored, in.Text)); err != nil {
 		return Object{}, err
 	}
 	return stored, nil

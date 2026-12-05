@@ -74,9 +74,9 @@ func TestNewTool_runsAHandlerOfEachShape(t *testing.T) {
 		{ended, "waits", "", "context canceled"},
 	}
 	for _, tc := range cases {
-		c, err := h.RunCall(tc.ctx, tacklr.NewCall(call("c", tc.name, tc.args), 0), newStream(t).out)
-		if err != nil || !c.Done || !strings.Contains(c.Body.Text(), tc.want) {
-			t.Errorf("%s(%s) = %q %v, want %q", tc.name, tc.args, c.Body.Text(), err, tc.want)
+		c, err := h.RunCall(tc.ctx, tacklr.CallIn{Tool: call("c", tc.name, tc.args)}, newStream(t).out)
+		if err != nil || !c.Done() || !strings.Contains(c.Text(), tc.want) {
+			t.Errorf("%s(%s) = %q %v, want %q", tc.name, tc.args, c.Text(), err, tc.want)
 		}
 	}
 }
@@ -169,8 +169,7 @@ type schema struct {
 }
 
 // TestNewTool_panicsOnAnInvalidConfig: a tool without a name, a handler of
-// the wrong shape, or an OnCall that is nil or parks on an unregistered
-// type is a programming error.
+// the wrong shape, or a nil OnCall is a programming error.
 func TestNewTool_panicsOnAnInvalidConfig(t *testing.T) {
 	t.Parallel()
 	ok := func(context.Context) (string, error) { return "", nil }
@@ -186,7 +185,6 @@ func TestNewTool_panicsOnAnInvalidConfig(t *testing.T) {
 		"too many parameters":           {tacklr.ToolConfig{Name: "t", Handler: func(context.Context, basicArgs, basicArgs, basicArgs) (string, error) { return "", nil }}, "too many parameters"},
 		"a parameter not a CallContext": {tacklr.ToolConfig{Name: "t", Handler: func(context.Context, basicArgs, string) (string, error) { return "", nil }}, "want *CallContext"},
 		"a nil OnCall":                  {tacklr.ToolConfig{Name: "t", Handler: ok, OnCall: []tacklr.OnCallFunc{nil}}, "must not be nil"},
-		"an unregistered OnCall":        {tacklr.ToolConfig{Name: "t", Handler: ok, OnCall: []tacklr.OnCallFunc{func(tacklr.ToolInvocation) tacklr.Interrupt { return hostChoice{} }}}, "not registered"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -232,12 +230,11 @@ func TestCorrection_isTheModelsToCorrect(t *testing.T) {
 // TestRunCall_aToolsOutcomeIsItsCallsResult: a tool's failure, a tool that
 // is not registered, and an interceptor's change are each the call's
 // result in the window; a tool whose credentials expired parks the call on
-// auth_expired. A tool's progress updates name the call and never block it.
+// auth_expired. A tool's progress updates name the call.
 // An outcome that installs the plan document fails its round's Commit when
 // the session has no plan.
 func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 	t.Parallel()
-	emitted := make(chan struct{})
 	tools := []*tacklr.Tool{
 		tacklr.NewTool(tacklr.ToolConfig{Name: "boom", Handler: func(context.Context) (string, error) {
 			return "", fmt.Errorf("upstream: the search provider failed: %w", tacklr.ErrFailed)
@@ -252,8 +249,6 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 		}}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "progress", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("half way")
-			cc.EmitUpdate("dropped: the stream is full")
-			close(emitted)
 			return "done", nil
 		}}),
 	}
@@ -270,56 +265,31 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 	model, _ := scripted(t, []tacklr.LLMResponseChunk{text("the handoff")})
 	h := newHarness(t, "outcomes", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tools, ToolInterceptors: []tacklr.ToolInterceptor{capBig}})
 	prompt(t, h, "goal")
-	full := make(chan session.Event, 1)
-	progress := make(chan tacklr.Call)
-	go func() {
-		c, _ := h.RunCall(t.Context(), tacklr.NewCall(call("p1", "progress", "{}"), 0), full)
-		progress <- c
-	}()
-	<-emitted
-	update := <-full
-	resultEvent := <-full
+	updates := newStream(t)
 
+	progressed, progressErr := h.RunCall(t.Context(), tacklr.CallIn{Tool: call("p1", "progress", "{}")}, updates.out)
 	failed, failErr := runRound(t, h, call("b1", "boom", "{}"), call("x1", "missing", "{}"))
-	window := checkpoint(t, h).window
-	parked, parkErr := h.RunCall(t.Context(), tacklr.NewCall(call("e1", "expired", "{}"), 0), newStream(t).out)
+	window := h.st.Window
+	parked, parkErr := h.RunCall(t.Context(), tacklr.CallIn{Tool: call("e1", "expired", "{}")}, newStream(t).out)
 	stripped := result(t, h, call("n1", "needs_call", "{}"))
 	capped, cappedErr := runRound(t, h, call("c1", "big", "{}"))
-	after := checkpoint(t, h).window
+	after := h.st.Window
 	_, noPlanErr := runRound(t, h, call("i1", "install", "{}"))
 
-	if update.Type != session.EventToolUpdate || update.Content != "half way" || update.MessageID != "p1" || resultEvent.Type != session.EventToolResult || (<-progress).Body.Text() != "done" {
-		t.Fatalf("events = %+v then %+v, want the update named by the call, then the result", update, resultEvent)
+	if evs := updates.events(); progressErr != nil || len(evs) != 2 || evs[0].Type != session.EventToolUpdate || evs[0].Content != "half way" || evs[0].MessageID != "p1" || evs[1].Type != session.EventToolResult || progressed.Text() != "done" {
+		t.Fatalf("events = %+v (%v), want the update named by the call, then the result", evs, progressErr)
 	}
 	if got := contents(window[len(window)-2:]); failErr != nil || !strings.Contains(got[0], "search provider failed") || !strings.Contains(got[1], "missing: not found") ||
-		!strings.Contains(failed.Calls[1].Body.Text(), "not a registered tool") {
+		!strings.Contains(failed.Calls[1].Out.Text(), "not a registered tool") {
 		t.Fatalf("results %q %v, want the failure and the unknown tool in the window", got, failErr)
 	}
 	if parkErr != nil || parkType(t, parked) != tacklr.TypeAuthExpired || !strings.Contains(stripped, "requires a CallContext") {
 		t.Fatalf("expired = %+v %v, stripped = %q; want an auth_expired park and the missing CallContext named", parked, parkErr, stripped)
 	}
-	if cappedErr != nil || capped.Calls[0].Body.Text() != "very" || !slices.Equal(contents(after), []string{"goal", "the handoff"}) {
-		t.Fatalf("capped = %q %v, window %q; want the cut output and the interceptor's handoff", capped.Calls[0].Body.Text(), cappedErr, contents(after))
+	if cappedErr != nil || capped.Calls[0].Out.Text() != "very" || !slices.Equal(contents(after), []string{"goal", "the handoff"}) {
+		t.Fatalf("capped = %q %v, window %q; want the cut output and the interceptor's handoff", capped.Calls[0].Out.Text(), cappedErr, contents(after))
 	}
 	if noPlanErr == nil || !strings.Contains(noPlanErr.Error(), "no plan document") {
 		t.Fatalf("install without a plan = %v, want the commit to fail for want of a plan document", noPlanErr)
-	}
-}
-
-// TestLLMResponseChunk_anErrorChunkFails: an error chunk fails with its
-// error, or with its text when it has none; any other chunk does not fail.
-func TestLLMResponseChunk_anErrorChunkFails(t *testing.T) {
-	t.Parallel()
-	cause := errors.New("cause")
-
-	got := []error{
-		tacklr.LLMResponseChunk{Type: session.EventError, Error: cause}.Err(),
-		tacklr.LLMResponseChunk{Type: session.EventError, Content: "provider said no"}.Err(),
-		tacklr.LLMResponseChunk{Type: session.EventError}.Err(),
-		tacklr.LLMResponseChunk{Type: session.EventMessage, Content: "hi"}.Err(),
-	}
-
-	if !errors.Is(got[0], cause) || got[1].Error() != "provider said no" || got[2].Error() != "model stream failed" || got[3] != nil {
-		t.Fatalf("errors = %v", got)
 	}
 }

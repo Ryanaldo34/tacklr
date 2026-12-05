@@ -26,14 +26,23 @@ func Text(s string) tacklr.LLMResponseChunk {
 	return tacklr.LLMResponseChunk{Type: session.EventMessage, Content: s, IsComplete: true}
 }
 
-// Fail is a reply that fails the request with err.
-func Fail(err error) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventError, Error: err}
+// Failure is a provider's HTTP error answer: its status and its body.
+type Failure struct {
+	Status int
+	Body   string
+}
+
+func (f Failure) Error() string { return f.Body }
+
+// Fail is a reply that the provider answers with HTTP status and body,
+// which the client classifies as it would a real provider's.
+func Fail(status int, body string) tacklr.LLMResponseChunk {
+	return tacklr.LLMResponseChunk{Type: session.EventError, Error: Failure{Status: status, Body: body}}
 }
 
 // Call is a call of tool name with args, by id.
 func Call(id, name, args string) message.ToolCall {
-	return message.ToolCall{ID: id, CallID: id, Name: name, Arguments: args}
+	return message.ToolCall{ID: id, Name: name, Arguments: args}
 }
 
 // Calls is a reply that makes calls.

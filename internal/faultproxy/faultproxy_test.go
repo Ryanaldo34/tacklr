@@ -15,10 +15,11 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/faultproxy"
 )
 
-// TestProxy_appliesTheRuleToTheRequestsItMatches: with no rule the proxy
-// forwards; a rule answers, refuses, resets, cuts or hangs the requests it
-// matches and forwards the others; a Once rule applies to one request.
-func TestProxy_appliesTheRuleToTheRequestsItMatches(t *testing.T) {
+// TestProxy_appliesTheFirstRuleThatMatchesEachRequest: with no rule the
+// proxy forwards; ordered Once rules answer one request each, in order,
+// before the request forwards; a rule answers, refuses, resets, cuts or
+// hangs the requests it matches and forwards the others.
+func TestProxy_appliesTheFirstRuleThatMatchesEachRequest(t *testing.T) {
 	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(w, r.Body)
@@ -51,8 +52,12 @@ func TestProxy_appliesTheRuleToTheRequestsItMatches(t *testing.T) {
 	}
 
 	forwarded, forwardErr := post(t.Context(), "/", "plain")
-	p.Set(faultproxy.Rule{Match: onlyFault, Fault: faultproxy.Answer(http.StatusTeapot, "short"), Once: true})
+	p.Set(
+		faultproxy.Rule{Match: onlyFault, Fault: faultproxy.Answer(http.StatusTeapot, "first"), Once: true},
+		faultproxy.Rule{Match: onlyFault, Fault: faultproxy.Answer(http.StatusAccepted, "second"), Once: true},
+	)
 	answered, answerErr := post(t.Context(), "/", "fault")
+	second, secondErr := post(t.Context(), "/", "fault")
 	afterOnce, afterOnceErr := post(t.Context(), "/", "fault")
 	p.Set(faultproxy.Rule{Match: onlyFault, Fault: faultproxy.Refuse()})
 	unmatched, unmatchedErr := post(t.Context(), "/", "other")
@@ -72,12 +77,13 @@ func TestProxy_appliesTheRuleToTheRequestsItMatches(t *testing.T) {
 		got, want string
 		err       error
 	}{
-		"no rule":            {forwarded, "200 OK plain-backend", forwardErr},
-		"a matched answer":   {answered, "418 I'm a teapot short", answerErr},
-		"after a Once rule":  {afterOnce, "200 OK fault-backend", afterOnceErr},
-		"an unmatched rule":  {unmatched, "200 OK other-backend", unmatchedErr},
-		"a cleared rule":     {cleared, "200 OK back-backend", clearedErr},
-		"a cut body, so far": {cut, "200 OK abc", nil},
+		"no rule":              {forwarded, "200 OK plain-backend", forwardErr},
+		"the first Once rule":  {answered, "418 I'm a teapot first", answerErr},
+		"the second Once rule": {second, "202 Accepted second", secondErr},
+		"after the Once rules": {afterOnce, "200 OK fault-backend", afterOnceErr},
+		"an unmatched rule":    {unmatched, "200 OK other-backend", unmatchedErr},
+		"a cleared rule":       {cleared, "200 OK back-backend", clearedErr},
+		"a cut body, so far":   {cut, "200 OK abc", nil},
 	} {
 		if tc.got != tc.want || tc.err != nil {
 			t.Errorf("%s = %q %v, want %q", name, tc.got, tc.err, tc.want)

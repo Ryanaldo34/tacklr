@@ -10,6 +10,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // stream turns a Messages API event stream into response chunks: text
@@ -104,7 +105,8 @@ func (s *stream) handle(ev event) (bool, error) {
 	case "message_stop":
 		return true, s.finish()
 	case "error":
-		return true, classifyError(http.StatusOK, ev.Error)
+		e := cmp.Or(ev.Error, &apiError{})
+		return true, classifyError(cmp.Or(streamStatus[e.Type], http.StatusOK), e)
 	}
 	return false, nil
 }
@@ -164,15 +166,11 @@ func (s *stream) complete(index int, b *block) {
 			Data string `json:"data"`
 		}{"redacted_thinking", b.data}))
 	case "tool_use":
-		namespace, name, ok := strings.Cut(b.name, "__")
-		if !ok {
-			namespace, name = "", b.name
-		}
+		namespace, name := message.SplitQualified(b.name)
 		chunk.Type = session.EventFunctionCall
 		chunk.ToolCalls = []message.ToolCall{{
 			ID:        b.id,
 			Type:      "tool_use",
-			CallID:    b.id,
 			Name:      name,
 			Namespace: namespace,
 			Arguments: string(toolInput(b.input.String())),
@@ -201,10 +199,12 @@ func (s *stream) finish() error {
 			IsComplete: true,
 			// The input is what the request sent: the uncached tokens and
 			// those read from and written to the cache.
-			InputTokens:      u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens,
-			OutputTokens:     u.OutputTokens,
-			CachedTokens:     u.CacheReadInputTokens,
-			CacheWriteTokens: u.CacheCreationInputTokens,
+			Usage: telemetry.TokenUsage{
+				Input:      u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens,
+				Output:     u.OutputTokens,
+				Cached:     u.CacheReadInputTokens,
+				CacheWrite: u.CacheCreationInputTokens,
+			},
 		})
 		return nil
 	}

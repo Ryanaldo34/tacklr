@@ -22,7 +22,7 @@ Tacklr is a Linux-based, cloud-native operating and security system for AI agent
 - **Sandboxed code execution.** `run_command` runs bash scripts in a Firecracker microVM: its own kernel, a read-only root file system, no network device, and Firecracker in its own namespaces on the sandbox host. Documents read as their text and cannot be written.
 - **Security policies (planned).** Worker runtime monitoring and configurable policies, with risky calls sent to security teams to approve or deny.
 - **A knowledge store.** Hybrid search, an optional graph, and namespaces for multi-tenant data.
-- **Your own backend.** Drive sessions from your own API with `session.Client`: create, prompt, resume, cancel, and follow a session's events. Connect [MCP](https://modelcontextprotocol.io) servers, and trace every turn with OpenTelemetry.
+- **Your own backend.** Drive sessions from your own API with the engine (`engine.Engine`): create, prompt, resume, cancel, and follow a session's events. Connect [MCP](https://modelcontextprotocol.io) servers, and trace every turn with OpenTelemetry.
 - **Small binaries.** Cloud adapters use plain HTTP instead of vendor SDKs.
 
 ## Install
@@ -86,7 +86,7 @@ func main() {
 	}
 	defer sessions.Shutdown(ctx)
 
-	id, err := sessions.CreateSession(ctx, session.CreateSession{})
+	id, err := sessions.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func main() {
 	}
 	defer events.Close()
 
-	if err := sessions.Prompt(ctx, id, session.Prompt{Text: "What is the weather in Lisbon?"}); err != nil {
+	if err := sessions.Prompt(ctx, id, engine.Prompt{Text: "What is the weather in Lisbon?"}); err != nil {
 		log.Fatal(err)
 	}
 	for ev := range events.Events() {
@@ -124,14 +124,14 @@ Dashed parts are planned and not built yet.
 
 ```mermaid
 flowchart LR
-    client["Your users<br/>apps, bots, jobs"] <--> backend["Your backend<br/>stateless, session.Client"]
+    client["Your users<br/>apps, bots, jobs"] <--> backend["Your backend<br/>stateless, engine.Engine"]
     subgraph sessionworker["Runtime process"]
         runtime["Engine<br/>a goroutine per active session"]
         core["Agent core<br/>agent loop, tools,<br/>plans, specialists, context window"]
     end
     backend <--> runtime
     runtime <--> core
-    runtime <--> ledger["Ledger<br/>session logs, checkpoints<br/>Postgres"]
+    runtime <--> ledger["Ledger<br/>session logs and States<br/>Postgres"]
     core --> models["Model APIs<br/>Claude, OpenAI"]
     core <--> stores["Knowledge<br/>Postgres, Helix"]
     core --> otel["Observability<br/>OpenTelemetry"]
@@ -153,7 +153,7 @@ flowchart LR
     class scheduler,policy,proxy planned
 ```
 
-- **Your backend** drives sessions through `session.Client` and keeps no session state. The **engine** (package `engine`) runs each active session in a goroutine and logs every step in the **ledger** (package `ledger`), so every model request and tool call runs once, even across crashes: a session that stops goes on from its log.
+- **Your backend** drives sessions through `engine.Engine` and keeps no session state. The **engine** (package `engine`) runs each active session in a goroutine and logs every step in the **ledger** (package `ledger`), so every model request and tool call runs once, even across crashes: a session that stops goes on from its log.
 - Each session moves through explicit phases (idle, running, parked on a question, closed). The engine decides each step from the phase and the wake it takes, and logs it. A job's end and a close's cleanup are steps too: they run again until they are logged.
 - The **agent core** calls the model, runs tools, and saves sessions and knowledge. Each turn is one trace, from your backend's request through the runtime, the model, the tools and the Postgres statements of each step.
 - `run_command` goes to a **supervisor** on a separate sandbox host. The supervisor opens the session's tree with the turn's bindings, boots a **microVM**, and refreshes a binding's token through the session runtime when it nears expiry.
@@ -180,7 +180,7 @@ API reference: [pkg.go.dev/github.com/ryanaldo34/tacklr](https://pkg.go.dev/gith
 ## Examples
 
 - [examples/runtime](examples/runtime): a production layout: one program that runs the engine and serves its API, on Postgres, with a sandbox supervisor and an end-to-end test.
-- [examples/backend](examples/backend): the small HTTP and server-sent-events API the example serves over `session.Client`.
+- [examples/backend](examples/backend): the small HTTP and server-sent-events API the example serves over `engine.Engine`.
 
 ## Contributing
 

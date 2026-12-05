@@ -70,7 +70,7 @@ func blocksFromMarkdown(text string, starts []int) []Block {
 			Text: "",
 			Style: StyleMeta{
 				Level: 0,
-				Span:  Span{StartLine: 1, EndLine: preEnd},
+				Span:  spanOf(text, starts, 1, preEnd),
 				Attributes: map[string]string{
 					"heading_path": "preamble",
 				},
@@ -127,7 +127,7 @@ func blocksFromMarkdown(text string, starts []int) []Block {
 			Text: h.title,
 			Style: StyleMeta{
 				Level: h.level,
-				Span:  Span{StartLine: h.line, EndLine: end},
+				Span:  spanOf(text, starts, h.line, end),
 				Attributes: map[string]string{
 					"heading_path": id,
 				},

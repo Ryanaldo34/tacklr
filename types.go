@@ -3,10 +3,9 @@ package tacklr
 import (
 	"context"
 	"errors"
-	"fmt"
+	"slices"
 
 	"github.com/ryanaldo34/tacklr/message"
-
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -71,6 +70,10 @@ type ModelRequest struct {
 	// CacheKey is the session id. A strategy may send it so the provider
 	// keeps the session's prompt prefix cached.
 	CacheKey string
+	// ToolChoiceNone asks the provider to keep the tool definitions on the
+	// wire but not call them, so a handoff or a summary sends the same
+	// cached prefix as a normal turn.
+	ToolChoiceNone bool
 }
 
 // encodedSize is the size in bytes of what req sends: its system prompt,
@@ -87,7 +90,10 @@ func (req ModelRequest) encodedSize() int {
 // providers such as *openai.Model; everything per request
 // is in ModelRequest.
 type Model interface {
-	Invoke(ctx context.Context, req ModelRequest) (chan LLMResponseChunk, error)
+	// Invoke streams the reply to req. Every failure, a request the client
+	// cannot send included, is the stream's last chunk, with Error set. The
+	// stream closes when ctx ends.
+	Invoke(ctx context.Context, req ModelRequest) chan LLMResponseChunk
 	// CountTokens counts what Invoke would send for req, with the provider.
 	// A provider that cannot count returns an error that wraps
 	// ErrCannotCount. Invoke reports a request the provider refused as over
@@ -102,52 +108,27 @@ type Model interface {
 	SupportsMIME(mimeType string) bool
 }
 
-type toolChoiceNoneKey struct{}
-
-// ContextWithToolChoiceNone asks the provider to keep tool definitions on the
-// wire but not call them. Handoff and compress use this so the cached tools
-// prefix matches a normal turn.
-func ContextWithToolChoiceNone(ctx context.Context) context.Context {
-	return context.WithValue(ctx, toolChoiceNoneKey{}, true)
-}
-
-// ToolChoiceNone reports whether ctx was wrapped with ContextWithToolChoiceNone.
-func ToolChoiceNone(ctx context.Context) bool {
-	v, _ := ctx.Value(toolChoiceNoneKey{}).(bool)
-	return v
-}
-
 // UnsupportedMIMEs returns mimes for which s.SupportsMIME is false (first-seen order).
 func UnsupportedMIMEs(s Model, mimes []string) []string {
-	if s == nil || len(mimes) == 0 {
-		return nil
-	}
 	var bad []string
-	seen := make(map[string]struct{}, len(mimes))
 	for _, m := range mimes {
 		m = message.NormalizeMIME(m)
-		if _, ok := seen[m]; ok {
-			continue
-		}
-		seen[m] = struct{}{}
-		if !s.SupportsMIME(m) {
+		if !slices.Contains(bad, m) && !s.SupportsMIME(m) {
 			bad = append(bad, m)
 		}
 	}
 	return bad
 }
 
-// Job is one background job of the current session as tools may see it.
-// State is running, completed, or failed. A specialist child waiting for
-// input stays running. Name is the specialist or registered worker.
+// Job is one running job of the current session: a finished one leaves
+// the list when its result arrives, and a specialist child waiting for
+// input still runs. Name is its specialist.
 type Job struct {
-	ID     string
-	Name   string
-	State  string
-	Result string
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
-// JobRequest is Schedule input. Name is a Runtime job worker.
+// JobRequest is Schedule input. Name is a registered specialist.
 type JobRequest struct {
 	Name string
 	Task string
@@ -155,20 +136,4 @@ type JobRequest struct {
 	// result. Without it the call goes on, and the output arrives later as
 	// an inbox message.
 	Wait bool
-}
-
-// JobRunning is a listed job's state. Jobs lists only running jobs: a
-// finished one leaves the list when its result arrives. A specialist child
-// waiting for input stays running.
-const JobRunning = "running"
-
-// RegisterInterrupt registers a custom interrupt factory for session rehydrate.
-func RegisterInterrupt(factory func() Interrupt) {
-	name := factory().TypeName()
-	interrupts.Lock()
-	defer interrupts.Unlock()
-	if _, ok := interruptFactories[name]; ok {
-		panic(fmt.Sprintf("interrupt type %q registered twice", name))
-	}
-	interruptFactories[name] = factory
 }

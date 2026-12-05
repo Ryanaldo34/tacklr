@@ -94,7 +94,8 @@ func resetProviders(t *testing.T) {
 func emit(ctx context.Context) {
 	_, span := telemetry.Tracer().Start(ctx, "export-test")
 	span.End()
-	telemetry.Metrics().RecordCheckpointSave(ctx, telemetry.OutcomeOK)
+	saves, _ := telemetry.Meter().Int64Counter("tacklr.checkpoint.save.total")
+	saves.Add(ctx, 1)
 	slog.New(export.SlogHandler()).InfoContext(ctx, "exported")
 }
 
@@ -193,7 +194,8 @@ func TestPrometheusMeterProvider_recordsIntoTheHostRegistry(t *testing.T) {
 	mp := export.PrometheusMeterProvider(reg, "", "")
 	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
 
-	telemetry.MustInstruments(mp.Meter(telemetry.InstrumentationName)).RecordCheckpointSave(t.Context(), telemetry.OutcomeOK)
+	saves, _ := mp.Meter(telemetry.InstrumentationName).Int64Counter("tacklr.checkpoint.save.total")
+	saves.Add(t.Context(), 1)
 	families, err := reg.Gather()
 
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/ryanaldo34/tacklr/internal/google/drive"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
@@ -63,11 +64,11 @@ func TestRoute_refusesACallBeforeItReachesTheProvider(t *testing.T) {
 		{"a path no mount holds", ctx, "/elsewhere/f.txt", all, vfs.ErrNotMounted},
 		{"a change on a read-only mount", ctx, "/workspace/ro/f.txt", []string{"write", "remove"}, vfs.ErrReadOnly},
 		{"a directory on a read-only mount", ctx, "/workspace/ro/new", []string{"mkdir"}, vfs.ErrReadOnly},
-		{"a removal of the mount root", ctx, "/workspace/work", []string{"remove"}, vfs.ErrInvalidPath},
-		{"a file call on the mount root", ctx, "/workspace/work", []string{"open", "read", "document", "text", "write"}, vfs.ErrIsDir},
-		{"a file call on the workspace", ctx, "/workspace", []string{"open", "write"}, vfs.ErrIsDir},
+		{"a change of the mount root", ctx, "/workspace/work", []string{"write", "remove", "mkdir"}, vfs.ErrPermission},
+		{"a change of the workspace", ctx, "/workspace", []string{"write", "remove", "mkdir"}, vfs.ErrPermission},
+		{"a file call on the mount root", ctx, "/workspace/work", []string{"open", "read", "document", "text"}, vfs.ErrIsDir},
+		{"a file call on the workspace", ctx, "/workspace", []string{"open"}, vfs.ErrIsDir},
 		{"a write over the cap", ctx, "/workspace/work/big", []string{"write big"}, vfs.ErrTooLarge},
-		{"making the mount root", ctx, "/workspace/work", []string{"mkdir"}, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -116,12 +117,12 @@ func TestRoute_aFileOverTheCapDoesNotRead(t *testing.T) {
 	}
 	route := func(name string) vfs.Route { return ms.Route(ctx, "/workspace/w/"+name) }
 	fx := testdrive.Tree()
-	fx.Add("root-a", vfs.DriveMeta{ID: "grown", Name: "grown.txt", MimeType: "text/plain", Size: 1}, make([]byte, vfs.MaxReadFileBytes+1))
-	drive := mountDrive(t, fx, false)
+	fx.Add("root-a", drive.File{ID: "grown", Name: "grown.txt", MimeType: "text/plain", Size: 1}, make([]byte, vfs.MaxReadFileBytes+1))
+	driveMS := mountDrive(t, fx, false)
 
 	_, readErr := route("big.txt").ReadFile(ctx)
 	_, textErr := route("big.txt").ReadText(ctx)
-	_, grownErr := drive.Route(ctx, "/workspace/contracts/grown.txt").ReadFile(ctx)
+	_, grownErr := driveMS.Route(ctx, "/workspace/contracts/grown.txt").ReadFile(ctx)
 	_, binErr := route("big.bin").OpenDocument(ctx)
 
 	if !errors.Is(readErr, vfs.ErrTooLarge) || !errors.Is(textErr, vfs.ErrTooLarge) || !errors.Is(grownErr, vfs.ErrTooLarge) {

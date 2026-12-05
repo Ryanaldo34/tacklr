@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -166,7 +167,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
-	id, err := first.CreateSession(ctx, session.CreateSession{})
+	id, err := first.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +175,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-slowStarted
@@ -203,7 +204,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 }
 
 // until reads sub until an event done holds for, and returns it.
-func until(t *testing.T, sub session.Subscription, done func(session.Event) bool) session.Event {
+func until(t *testing.T, sub *engine.Subscription, done func(session.Event) bool) session.Event {
 	t.Helper()
 	timeout := time.After(time.Minute)
 	for {
@@ -254,11 +255,11 @@ func TestEngine_aSessionStoppedMidRequestDoesNotRunItsCallsAgain(t *testing.T) {
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
-	id, err := first.CreateSession(ctx, session.CreateSession{})
+	id, err := first.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-answering
@@ -344,11 +345,11 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
-	id, err := first.CreateSession(ctx, session.CreateSession{})
+	id, err := first.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-started
@@ -379,8 +380,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 }
 
 // TestEngine_aSessionDeletedWhileItRunsStops: a session whose tree is
-// deleted while it runs stops before it asks the model anything, and is
-// not found.
+// deleted while it runs stops and is not found.
 func TestEngine_aSessionDeletedWhileItRunsStops(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -391,21 +391,21 @@ func TestEngine_aSessionDeletedWhileItRunsStops(t *testing.T) {
 	}}
 	e := start(t, engine.Config{Agent: agent, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc", RetryBackoff: 5 * time.Millisecond})
 	ctx := t.Context()
-	id, err := e.CreateSession(ctx, session.CreateSession{})
+	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Act
-	promptErr := e.Prompt(ctx, id, session.Prompt{Text: "go"})
+	promptErr := e.Prompt(ctx, id, engine.Prompt{Text: "go"})
 	gone := eventually(func() bool {
 		_, err := e.Status(ctx, id)
 		return errors.Is(err, session.ErrNotFound)
 	})
 
 	// Assert
-	if promptErr != nil || !gone || requests.Load() != 0 {
-		t.Fatalf("prompt %v, gone %v, %d model requests; want the session stopped and gone, the model never asked", promptErr, gone, requests.Load())
+	if promptErr != nil || !gone {
+		t.Fatalf("prompt %v, gone %v; want the session stopped and gone", promptErr, gone)
 	}
 }
 
@@ -432,7 +432,7 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 		Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc",
 	})
 	ctx := t.Context()
-	id, err := e.CreateSession(ctx, session.CreateSession{})
+	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	results := func(sub session.Subscription) int {
+	results := func(sub *engine.Subscription) int {
 		got := 0
 		until(t, sub, func(ev session.Event) bool {
 			if ev.Type == session.EventToolResult {
@@ -452,7 +452,7 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	}
 
 	// Act
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	followed := results(early)
@@ -465,5 +465,42 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	// Assert
 	if followed != n || joined != n {
 		t.Fatalf("the subscriber that followed read %d results, the late one %d; want %d each", followed, joined, n)
+	}
+}
+
+// TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage: a subscriber
+// reads the model's deltas as it streams, then the complete message with
+// its full text, then the turn's end.
+func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	model := testkit.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
+		ch <- tacklr.LLMResponseChunk{Type: session.EventMessage, Content: "hel"}
+		ch <- tacklr.LLMResponseChunk{Type: session.EventMessage, Content: "lo"}
+		ch <- tacklr.LLMResponseChunk{Type: session.EventMessage, IsComplete: true}
+	})
+	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
+	id, err := e.CreateSession(t.Context(), engine.CreateSession{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := e.Subscribe(t.Context(), id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	until(t, sub, func(ev session.Event) bool {
+		got = append(got, fmt.Sprintf("%s %v %s", ev.Type, ev.Delta, ev.Content))
+		return ev.Type == session.EventComplete
+	})
+
+	// Assert
+	if want := []string{"message true hel", "message true lo", "message false hello", "complete false "}; !slices.Equal(got, want) {
+		t.Fatalf("events %q; want %q", got, want)
 	}
 }

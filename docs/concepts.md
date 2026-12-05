@@ -4,11 +4,11 @@ This page explains the words the rest of the documentation uses.
 
 ## Session
 
-A **session** is one long-lived conversation with an agent. You create it with `session.Client.CreateSession`, send it prompts, and close it with `Close`. Between prompts it waits and uses no compute.
+A **session** is one long-lived conversation with an agent. You create it with `Engine.CreateSession`, send it prompts, and close it with `Close`. Between prompts it waits and uses no compute.
 
 A session is durable. Its runtime records the result of each step, so after a crash or a deploy the session continues from the last finished step on any machine. A step that finished never runs again.
 
-`session.Client` is the only API your backend needs:
+`*engine.Engine` is the only API your backend needs:
 
 | Method | Does |
 |---|---|
@@ -38,11 +38,13 @@ The engine runs a session as three kinds of step:
 
 | Step | Does |
 |---|---|
-| `Infer` | Sends one model request on the current context window. |
+| `Infer` | Sends one model request on the session's context window. |
 | `Tool` | Runs one tool call. |
-| `Commit` | Saves a complete round to the context window and the session's checkpoint. |
+| `Commit` | Adds a complete round to the context window, with what its calls wrote. |
 
-The **harness** (`tacklr.Harness`) does the work of each step. You do not create it: the engine builds it from your `AgentOptions` and keeps one for each session while it runs.
+The session's **State** (`tacklr.State`) is a value: its context window, plan, user state, permission answers and search cursors. Each step takes it; `Commit` and `Infer` return the next one. The engine holds it for each session, and the step's log entry keeps only the rows the step changed, so a round adds only its new messages. The State as of any entry of the log can be loaded again (`ledger.Store.State` and `tacklr.LoadState`), so a step can run again on it, for example with a changed prompt or tool.
+
+The **harness** (`tacklr.Harness`) does the work of each step. It holds only the agent's configuration: its model, tools, MCP clients, specialists, skills and search scope, never a session's State. You do not create it: the engine builds it from your `AgentOptions` for each session's credentials and MCP servers.
 
 The engine decides which step comes next, from the session's phase (idle, running, parked on a question, or closed) and the wake it takes. It logs each step's result in the session's log, so a session that runs again replays the steps it has and runs only the rest. Ending, telling the parent how the session ended, and cleaning up after a close are steps too. A step that cannot log its result, or cannot reach another session or store, stops the run, which goes on from the log after a backoff.
 
@@ -78,9 +80,9 @@ A turn's error is an `EventError` whose `Error` you check with `errors.Is`: `ses
 
 | Part | Runs | State |
 |---|---|---|
-| **Backend** | Your API. It calls `session.Client`. | None |
-| **Engine** | The sessions, a goroutine for each that has work, in your backend's process. | The harnesses of the sessions it runs |
-| **Ledger** | Postgres, or memory for tests. | Each session's log and checkpoint |
+| **Backend** | Your API. It calls the `*engine.Engine`. | None |
+| **Engine** | The sessions, a goroutine for each that has work, in your backend's process. | The State and harness of each session it runs |
+| **Ledger** | Postgres, or memory for tests. | Each session's log, with the State rows each step changed |
 | **Stores** | Postgres, or in-memory stores for tests. | Sealed credentials, knowledge |
 
 A program links only the adapters it imports.

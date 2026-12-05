@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -30,33 +29,24 @@ type namespaceArg struct {
 }
 
 func (b brainTools) scope(call []brain.Attr) (brain.Scope, error) {
-	for _, attr := range call {
-		if strings.TrimSpace(attr.Name) == brain.SessionTailName {
-			return brain.Scope{}, fmt.Errorf("%w: namespace attr %q is reserved", brain.ErrInvalid, brain.SessionTailName)
-		}
-	}
-	scope := brain.Scope{Namespace: b.host.Namespace.Clone(), Principals: b.host.Principals}
-	ns, err := scope.Namespace.Bind(call)
+	ns, err := b.host.Namespace.Bind(call)
 	if err != nil {
 		return brain.Scope{}, err
 	}
-	scope.Namespace, scope.SessionID = ns, b.sessionID
-	return scope, nil
+	return brain.Scope{Namespace: ns, Principals: b.host.Principals, SessionID: b.sessionID}, nil
 }
 
-// ref names an object by UUID or by an indexed file's virtual path.
-func (b brainTools) ref(ctx context.Context, scope brain.Scope, idOrPath, field string) (uuid.UUID, error) {
-	s := strings.TrimSpace(idOrPath)
-	if s == "" {
+// ref names the argument field's object by UUID or by an indexed file's
+// virtual path.
+func (b brainTools) ref(ctx context.Context, scope brain.Scope, ref, field string) (uuid.UUID, error) {
+	if strings.TrimSpace(ref) == "" {
 		return uuid.Nil, fmt.Errorf("%s is required (a UUID or an indexed file path)", field)
 	}
-	if id, err := uuid.Parse(s); err == nil {
-		return id, nil
+	id, err := b.engine.Resolve(ctx, scope, ref)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("%s: %w", field, err)
 	}
-	if !path.IsAbs(s) {
-		return uuid.Nil, fmt.Errorf("%s is neither a UUID nor a path: %q", field, s)
-	}
-	return b.engine.Resolve(ctx, scope, brain.Ref{Path: path.Clean(s)})
+	return id, nil
 }
 
 // page returns the next page of the tool's previous call when more is set,
@@ -305,7 +295,8 @@ type linkResult struct {
 	Role     string `json:"role,omitempty"`
 }
 
-func (b brainTools) newLinkTool(relations []brain.RelationSpec) *Tool {
+func (b brainTools) newLinkTool() *Tool {
+	relations := b.engine.Relations()
 	t := NewTool(ToolConfig{
 		Name:        "link",
 		DisplayName: "Link {from} → {to}",
@@ -330,11 +321,6 @@ Linking the same pair again updates the note and role. Removing a link that is a
 				return "", fmt.Errorf("link: %w", err)
 			}
 			relation := strings.TrimSpace(args.Relation)
-			if !args.Remove {
-				if err := b.checkEnds(ctx, scope, relations, relation, from, to); err != nil {
-					return "", fmt.Errorf("link: %w", err)
-				}
-			}
 			meta := brain.EdgeMeta{Note: strings.TrimSpace(args.Note), Role: strings.TrimSpace(args.Role)}
 			req := brain.LinkRequest{From: from, To: to, Relation: relation, Meta: meta, Remove: args.Remove}
 			if err := b.engine.Link(ctx, scope, req); err != nil {
@@ -349,36 +335,6 @@ Linking the same pair again updates the note and role. Removing a link that is a
 	}
 	setEnum(t, "relation", names)
 	return t
-}
-
-// checkEnds checks that relation may join from and to: with no relations
-// any link goes; otherwise relation must be one of them, between records of
-// the kinds it names.
-func (b brainTools) checkEnds(ctx context.Context, scope brain.Scope, relations []brain.RelationSpec, relation string, from, to uuid.UUID) error {
-	if len(relations) == 0 {
-		return nil
-	}
-	i := slices.IndexFunc(relations, func(r brain.RelationSpec) bool { return r.Relation == relation })
-	if i < 0 {
-		names := make([]string, 0, len(relations))
-		for _, r := range relations {
-			names = append(names, r.Relation)
-		}
-		return fmt.Errorf("%w: relation %q; relations: %s", brain.ErrInvalid, relation, strings.Join(names, ", "))
-	}
-	spec := relations[i]
-	if len(spec.From) == 0 && len(spec.To) == 0 {
-		return nil
-	}
-	fromObj, err := b.engine.Get(ctx, scope, from)
-	if err != nil {
-		return fmt.Errorf("from %s: %w", from, err)
-	}
-	toObj, err := b.engine.Get(ctx, scope, to)
-	if err != nil {
-		return fmt.Errorf("to %s: %w", to, err)
-	}
-	return spec.Ends(fromObj.Kind, toObj.Kind)
 }
 
 // kindGuide describes each kind the save tool writes: what a record of it
@@ -466,9 +422,9 @@ func formatBrainJSON(v any) (string, error) {
 }
 
 // newBrainTools builds the knowledge tools: search, open and related; save
-// when writeKinds is not empty; link when the engine has a graph. Caller
-// must pass a non-nil engine.
-func newBrainTools(engine *brain.Engine, host brain.Scope, sessionID string, writeKinds []string, relations []brain.RelationSpec) []*Tool {
+// when writeKinds is not empty; link, over the engine's relations, when the
+// engine has a graph. Caller must pass a non-nil engine.
+func newBrainTools(engine *brain.Engine, host brain.Scope, sessionID string, writeKinds []string) []*Tool {
 	b := brainTools{engine: engine, host: host, sessionID: sessionID}
 	tools := []*Tool{b.newSearchTool(), b.newOpenTool(), b.newRelatedTool()}
 	var kinds []string
@@ -481,7 +437,7 @@ func newBrainTools(engine *brain.Engine, host brain.Scope, sessionID string, wri
 		tools = append(tools, b.newSaveTool(kinds))
 	}
 	if engine.HasGraph() {
-		tools = append(tools, b.newLinkTool(relations))
+		tools = append(tools, b.newLinkTool())
 	}
 	return tools
 }

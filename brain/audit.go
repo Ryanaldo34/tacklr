@@ -13,16 +13,14 @@ type AuditOp string
 
 // Audit operations recorded by Engine.
 const (
-	AuditRead          AuditOp = "read"
-	AuditPut           AuditOp = "put"
-	AuditDelete        AuditOp = "delete"
-	AuditLink          AuditOp = "link"
-	AuditUnlink        AuditOp = "unlink"
-	AuditPurge         AuditOp = "purge"
-	AuditErase         AuditOp = "erase"
-	AuditSessionSave   AuditOp = "session_save"
-	AuditSessionDelete AuditOp = "session_delete"
-	AuditSessionPurge  AuditOp = "session_purge"
+	AuditRead        AuditOp = "read"
+	AuditPut         AuditOp = "put"
+	AuditDelete      AuditOp = "delete"
+	AuditLink        AuditOp = "link"
+	AuditUnlink      AuditOp = "unlink"
+	AuditPurge       AuditOp = "purge"
+	AuditErase       AuditOp = "erase"
+	AuditSessionSave AuditOp = "session_save"
 )
 
 // AuditEvent is one brain operation: who (namespace, principals, session),

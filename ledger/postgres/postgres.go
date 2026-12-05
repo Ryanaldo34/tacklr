@@ -84,11 +84,6 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_sessions (
 	id         text PRIMARY KEY,
 	root       text NOT NULL,
 	parent     text NOT NULL,
-	specialist text NOT NULL,
-	worker     text NOT NULL,
-	task       boolean NOT NULL,
-	mounts     jsonb,
-	agent      bytea NOT NULL,
 	created_at timestamptz NOT NULL,
 	tail       bigint NOT NULL DEFAULT 0,
 	owner      text NOT NULL DEFAULT '',
@@ -103,7 +98,6 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_entries (
 	seq        bigint NOT NULL,
 	kind       text NOT NULL,
 	value      bytea,
-	agent      bytea NOT NULL,
 	at         timestamptz NOT NULL,
 	PRIMARY KEY (session_id, seq)
 );
@@ -134,9 +128,9 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_secrets (
 func (s *Store) Create(ctx context.Context, sess ledger.Session, entries []ledger.Entry) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, s.sql(`
-			INSERT INTO {s}.ledger_sessions (id, root, parent, specialist, worker, task, mounts, agent, created_at, owner, token)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)`),
-			sess.ID, sess.Root, sess.Parent, sess.Specialist, sess.Worker, sess.Task, sess.Mounts, sess.Agent[:], sess.Created, sess.Owner.Addr)
+			INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner, token)
+			VALUES ($1, $2, $3, $4, $5, 1)`),
+			sess.ID, sess.Root, sess.Parent, sess.Created, sess.Owner.Addr)
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" {
 			return session.ErrExists
 		}
@@ -149,19 +143,17 @@ func (s *Store) Create(ctx context.Context, sess ledger.Session, entries []ledge
 
 func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, error) {
 	sess := ledger.Session{ID: id}
-	var agent []byte
 	var tail, token uint64
 	err := s.pool.QueryRow(ctx, s.sql(`
-		SELECT root, parent, specialist, worker, task, mounts, agent, created_at, tail, owner, token
+		SELECT root, parent, created_at, tail, owner, token
 		FROM {s}.ledger_sessions WHERE id = $1`), id).
-		Scan(&sess.Root, &sess.Parent, &sess.Specialist, &sess.Worker, &sess.Task, &sess.Mounts, &agent, &sess.Created, &tail, &sess.Owner.Addr, &token)
+		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner.Addr, &token)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ledger.Session{}, session.ErrNotFound
 	}
 	if err != nil {
 		return ledger.Session{}, err
 	}
-	sess.Agent = ledger.Hash(agent)
 	sess.Tail, sess.Owner.Token = session.Seq(tail), ledger.Token(token)
 	return sess, nil
 }
@@ -179,13 +171,12 @@ type querier interface {
 func (s *Store) append(ctx context.Context, q querier, id session.ID, tok ledger.Token, tail session.Seq, entries []ledger.Entry) error {
 	kinds := make([]string, len(entries))
 	values := make([][]byte, len(entries))
-	agents := make([][]byte, len(entries))
 	ats := make([]time.Time, len(entries))
 	var rowAt []int64
 	var rowKinds, rowKeys []string
 	var rowHashes, hashes, data [][]byte
 	for i, e := range entries {
-		kinds[i], values[i], agents[i], ats[i] = string(e.Kind), e.Value, e.Agent[:], e.At
+		kinds[i], values[i], ats[i] = string(e.Kind), e.Value, e.At
 		for _, c := range e.Changes {
 			var hash []byte
 			if !c.Delete {
@@ -204,24 +195,24 @@ func (s *Store) append(ctx context.Context, q querier, id session.ID, tok ledger
 			WHERE id = $1 AND token = $2 AND tail = $3
 			RETURNING root
 		), added AS (
-			INSERT INTO {s}.ledger_entries (session_id, seq, kind, value, agent, at)
-			SELECT $1, $3 + e.n, e.kind, e.value, e.agent, e.at
-			FROM unnest($4::text[], $5::bytea[], $6::bytea[], $7::timestamptz[]) WITH ORDINALITY AS e (kind, value, agent, at, n)
+			INSERT INTO {s}.ledger_entries (session_id, seq, kind, value, at)
+			SELECT $1, $3 + e.n, e.kind, e.value, e.at
+			FROM unnest($4::text[], $5::bytea[], $6::timestamptz[]) WITH ORDINALITY AS e (kind, value, at, n)
 			WHERE EXISTS (SELECT 1 FROM moved)
 		), rows AS (
 			INSERT INTO {s}.ledger_rows (session_id, kind, key, seq, hash)
 			SELECT $1, r.kind, r.key, $3 + r.n, r.hash
-			FROM unnest($8::bigint[], $9::text[], $10::text[], $11::bytea[]) AS r (n, kind, key, hash)
+			FROM unnest($7::bigint[], $8::text[], $9::text[], $10::bytea[]) AS r (n, kind, key, hash)
 			WHERE EXISTS (SELECT 1 FROM moved)
 		), stored AS (
 			INSERT INTO {s}.ledger_values (root, hash, data)
 			SELECT (SELECT root FROM moved), v.hash, v.data
-			FROM unnest($12::bytea[], $13::bytea[]) AS v (hash, data)
+			FROM unnest($11::bytea[], $12::bytea[]) AS v (hash, data)
 			WHERE EXISTS (SELECT 1 FROM moved)
 			ON CONFLICT DO NOTHING
 		)
 		SELECT EXISTS (SELECT 1 FROM moved), (SELECT token FROM {s}.ledger_sessions WHERE id = $1)`),
-		id, bigint(uint64(tok)), bigint(uint64(tail)), kinds, values, agents, ats,
+		id, bigint(uint64(tok)), bigint(uint64(tail)), kinds, values, ats,
 		rowAt, rowKinds, rowKeys, rowHashes, hashes, data).Scan(&moved, &token)
 	switch {
 	case err != nil || moved:
@@ -240,7 +231,7 @@ func (s *Store) Read(ctx context.Context, id session.ID, from, to session.Seq, k
 		only = append(only, string(k))
 	}
 	rows, err := s.pool.Query(ctx, s.sql(`
-		SELECT e.seq, e.kind, e.value, e.agent, e.at
+		SELECT e.seq, e.kind, e.value, e.at
 		FROM {s}.ledger_sessions s
 		LEFT JOIN {s}.ledger_entries e ON e.session_id = s.id AND e.seq BETWEEN $2 AND $3
 			AND ($4::text[] IS NULL OR e.kind = ANY($4))
@@ -275,7 +266,7 @@ func (s *Store) entries(rows pgx.Rows) ([]ledger.Entry, error) {
 func (s *Store) Last(ctx context.Context, id session.ID, kind ledger.Kind) (ledger.Entry, error) {
 	var e nullableEntry
 	err := s.pool.QueryRow(ctx, s.sql(`
-		SELECT e.seq, e.kind, e.value, e.agent, e.at
+		SELECT e.seq, e.kind, e.value, e.at
 		FROM {s}.ledger_sessions s
 		LEFT JOIN LATERAL (
 			SELECT * FROM {s}.ledger_entries WHERE session_id = s.id AND kind = $2 ORDER BY seq DESC LIMIT 1
@@ -292,7 +283,7 @@ func (s *Store) Last(ctx context.Context, id session.ID, kind ledger.Kind) (ledg
 
 func (s *Store) From(ctx context.Context, id session.ID, kind ledger.Kind) ([]ledger.Entry, error) {
 	rows, err := s.pool.Query(ctx, s.sql(`
-		SELECT e.seq, e.kind, e.value, e.agent, e.at
+		SELECT e.seq, e.kind, e.value, e.at
 		FROM {s}.ledger_sessions s
 		LEFT JOIN {s}.ledger_entries e ON e.session_id = s.id AND e.seq >= coalesce(
 			(SELECT max(seq) FROM {s}.ledger_entries WHERE session_id = s.id AND kind = $2), 1)
@@ -303,7 +294,7 @@ func (s *Store) From(ctx context.Context, id session.ID, kind ledger.Kind) ([]le
 	return s.entries(rows)
 }
 
-func (s *Store) Checkpoint(ctx context.Context, id session.ID, at session.Seq) ([]session.CheckpointEntry, error) {
+func (s *Store) State(ctx context.Context, id session.ID, at session.Seq) ([]ledger.Row, error) {
 	rows, err := s.pool.Query(ctx, s.sql(`
 		SELECT r.kind, r.key, r.hash IS NOT NULL, v.data
 		FROM {s}.ledger_sessions s
@@ -317,7 +308,7 @@ func (s *Store) Checkpoint(ctx context.Context, id session.ID, at session.Seq) (
 	if err != nil {
 		return nil, err
 	}
-	var out []session.CheckpointEntry
+	var out []ledger.Row
 	found := false
 	var kind, key *string
 	var live bool
@@ -325,7 +316,7 @@ func (s *Store) Checkpoint(ctx context.Context, id session.ID, at session.Seq) (
 	_, err = pgx.ForEachRow(rows, []any{&kind, &key, &live, &data}, func() error {
 		found = true
 		if live {
-			out = append(out, session.CheckpointEntry{Kind: *kind, Key: *key, Value: data})
+			out = append(out, ledger.Row{Kind: *kind, Key: *key, Value: data})
 		}
 		return nil
 	})
@@ -406,16 +397,16 @@ func (s *Store) DeleteSealed(ctx context.Context, id session.ID) error {
 // nullableEntry scans an entry of an outer join, whose columns are all NULL
 // when the session has no entry.
 type nullableEntry struct {
-	seq          *uint64
-	kind         *string
-	value, agent []byte
-	at           *time.Time
+	seq   *uint64
+	kind  *string
+	value []byte
+	at    *time.Time
 }
 
-func (e *nullableEntry) targets() []any { return []any{&e.seq, &e.kind, &e.value, &e.agent, &e.at} }
+func (e *nullableEntry) targets() []any { return []any{&e.seq, &e.kind, &e.value, &e.at} }
 
 func (e *nullableEntry) entry() ledger.Entry {
-	return ledger.Entry{Seq: session.Seq(*e.seq), Kind: ledger.Kind(*e.kind), Value: e.value, Agent: ledger.Hash(e.agent), At: *e.at}
+	return ledger.Entry{Seq: session.Seq(*e.seq), Kind: ledger.Kind(*e.kind), Value: e.value, At: *e.at}
 }
 
 // bigint is n as a Postgres bigint; a value past its range is its largest.

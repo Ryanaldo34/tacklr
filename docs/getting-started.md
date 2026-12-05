@@ -14,7 +14,7 @@ You need:
 The quick start program has three parts:
 
 1. **An agent.** `tacklr.AgentOptions` holds the model, the system prompt, and the tools. Every session runs this agent.
-2. **An engine.** `engine.New` runs sessions, and is the `session.Client` that creates them, sends prompts, and streams their events. Each model request and each tool call is an entry in the session's log, so a step that ended never runs again after a crash.
+2. **An engine.** `engine.New` runs sessions, and its `*engine.Engine` creates them, sends prompts, and streams their events. Each model request and each tool call is an entry in the session's log, so a step that ended never runs again after a crash.
 3. **A ledger.** The engine keeps each session's log in it. The quick start's memory ledger lasts as long as the process; [Go to production](#go-to-production) keeps the logs in Postgres.
 
 ## Describe tool arguments
@@ -67,8 +67,8 @@ func deleteTool() *tacklr.Tool {
 The client gets an `EventInterrupt` event. Answer it with `Resume`, keyed by the event's `MessageID`:
 
 ```go
-func confirm(ctx context.Context, sessions session.Client, id session.ID, ev session.Event) error {
-	return sessions.Resume(ctx, id, session.Resume{
+func confirm(ctx context.Context, sessions *engine.Engine, id session.ID, ev session.Event) error {
+	return sessions.Resume(ctx, id, engine.Resume{
 		Responses: map[string][]byte{ev.MessageID: []byte(`{"selectionIdx":0}`)},
 	})
 }
@@ -154,7 +154,7 @@ Each specialist runs as its own child session. See [Sessions in production](sess
 
 In production the engine keeps its logs in Postgres, and your backend serves your users from the same process:
 
-- **Your backend** drives sessions through the engine, which is a `session.Client`, behind your own API and users. `examples/backend` is a small one: HTTP and server-sent events.
+- **Your backend** drives sessions through the `*engine.Engine` behind your own API and users. `examples/backend` is a small one: HTTP and server-sent events.
 - **The engine** runs each session that has work in a goroutine, and logs its steps in the ledger. A runtime that restarts calls `Recover` and goes on with the sessions it owned from their logs.
 
 ```go

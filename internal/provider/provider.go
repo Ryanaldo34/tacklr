@@ -15,9 +15,6 @@ import (
 	"net/http"
 	"strings"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/log"
-
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -67,10 +64,10 @@ func (e *APIStatusError) ErrorClass() string {
 	return telemetry.ErrorClassOther
 }
 
-// Retryable reports a status the durable runtime retries: a timeout, a
-// rate limit, or a server failure.
-func Retryable(status int) bool {
-	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
+// Is reports a status the durable runtime retries as tacklr.ErrNetwork: a
+// timeout, a rate limit, or a server failure.
+func (e *APIStatusError) Is(target error) bool {
+	return target == tacklr.ErrNetwork && (e.Status == http.StatusRequestTimeout || e.Status == http.StatusTooManyRequests || e.Status >= 500)
 }
 
 // Request is one POST of a model API: Body goes as JSON to URL with
@@ -82,6 +79,24 @@ type Request struct {
 	Header   http.Header
 	Body     []byte
 	Classify func(status int, body []byte) error
+}
+
+// NewClient is client with its requests carrying their trace context (W3C
+// traceparent), so a gateway before the provider continues the turn's
+// trace. A nil client is http.DefaultClient's settings.
+func NewClient(client *http.Client) *http.Client {
+	c := http.Client{}
+	if client != nil {
+		c = *client
+	}
+	c.Transport = telemetry.Transport(c.Transport)
+	return &c
+}
+
+// UnknownModel is the MaxContextWindow error of a model id whose window
+// the client does not know.
+func UnknownModel(model string) error {
+	return fmt.Errorf("max context window: unknown model %q: %w", model, tacklr.ErrUnknownModel)
 }
 
 // Ready is the error of a model client that has no API key or no model.
@@ -152,19 +167,17 @@ func Count(ctx context.Context, r Request) (int, error) {
 // server-sent event stream that answers it, decoded from JSON as E, then
 // closes chunks. handle is true when its event ended the stream, and its
 // error ends the stream. Every failure is the stream's last chunk and a
-// provider.failed log with summary, a short form of the request's input:
-// the request's error, an event that is not JSON (ErrMalformedStream), or
-// a stream that ends, cut off or with [DONE], before handle ended it
-// (ErrIncompleteStream, a tacklr.ErrNetwork the runtime retries). A stream
-// whose context ended stops without a failure.
-func Stream[E any](ctx context.Context, chunks Chunks, r Request, summary string, handle func(E) (bool, error)) {
+// provider.failed log: the request's error, an event that is not JSON
+// (ErrMalformedStream), or a stream that ends, cut off or with [DONE],
+// before handle ended it (ErrIncompleteStream, a tacklr.ErrNetwork the
+// runtime retries). A stream whose context ended stops without a failure.
+func Stream[E any](ctx context.Context, chunks Chunks, r Request, handle func(E) (bool, error)) {
 	go func() {
 		defer close(chunks.C)
 		err := read(ctx, r, handle)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
-		emitFailed(ctx, err, summary)
 		chunks.Fail(err)
 	}()
 }
@@ -225,20 +238,4 @@ func (c Chunks) Send(chunk tacklr.LLMResponseChunk) bool {
 // Fail ends the stream with err.
 func (c Chunks) Fail(err error) {
 	c.Send(tacklr.LLMResponseChunk{Type: session.EventError, Content: err.Error(), Error: err, IsComplete: true})
-}
-
-// emitFailed records a failed model request as a span-correlated log
-// event. summary is a short form of the request's input for diagnosis.
-func emitFailed(ctx context.Context, err error, summary string) {
-	attrs := []attribute.KeyValue{
-		attribute.String(telemetry.EventAttrInputItems, summary),
-		attribute.String(telemetry.AttrErrorType, telemetry.ErrorType(err)),
-	}
-	if api, ok := errors.AsType[*APIStatusError](err); ok {
-		attrs = append(attrs, attribute.Int(telemetry.AttrHTTPStatus, api.Status))
-		if api.Code != "" {
-			attrs = append(attrs, attribute.String(telemetry.AttrErrorCode, api.Code))
-		}
-	}
-	telemetry.EmitEventSeverity(ctx, telemetry.EventProviderFailed, log.SeverityError, attrs...)
 }

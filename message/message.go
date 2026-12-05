@@ -92,7 +92,6 @@ type URLAnnotation struct {
 type ToolCall struct {
 	ID        string       `json:"id,omitempty"`
 	Type      string       `json:"type,omitempty"`
-	CallID    string       `json:"call_id"`
 	Name      string       `json:"name,omitempty"`  // programmatic tool id (model-facing)
 	Title     string       `json:"title,omitempty"` // human-readable invocation label for UIs/protocols
 	Category  ToolCategory `json:"category,omitempty"`
@@ -101,20 +100,21 @@ type ToolCall struct {
 	Status    string       `json:"status,omitempty"`
 }
 
-// Key is the client/lifecycle id: provider item id, else call_id.
-func (tc ToolCall) Key() string {
-	if tc.ID != "" {
-		return tc.ID
+// QualifiedName is the name a model calls a tool by: namespace__name for a
+// namespaced tool, else name. Model APIs reject '.' in a tool name.
+func QualifiedName(namespace, name string) string {
+	if namespace == "" {
+		return name
 	}
-	return tc.CallID
+	return namespace + "__" + name
 }
 
-// WireID is the Responses API call_id field: CallID, else ID.
-func (tc ToolCall) WireID() string {
-	if tc.CallID != "" {
-		return tc.CallID
+// SplitQualified is the namespace and name of a QualifiedName.
+func SplitQualified(qualified string) (namespace, name string) {
+	if ns, n, ok := strings.Cut(qualified, "__"); ok {
+		return ns, n
 	}
-	return tc.ID
+	return "", qualified
 }
 
 // Message is the primary conversation unit in the context window.

@@ -1,8 +1,6 @@
 package vfs_test
 
 import (
-	"archive/zip"
-	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -14,75 +12,34 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
-// docsZip is a zip of these entries; a name that ends in "/" is a folder.
-// Method 99 is a compression that zip does not know.
-func docsZip(t *testing.T, method uint16, entries ...string) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, name := range entries {
-		h := &zip.FileHeader{Name: name, Method: method}
-		create := zw.CreateHeader
-		if method == 99 {
-			create = zw.CreateRaw
-		}
-		w, err := create(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.HasSuffix(name, "/") {
-			_, _ = w.Write([]byte("<p>" + name + "</p>"))
-		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-// The Docs codec reads the blocks of Google Docs HTML: a frameset page
+// DecodeHTMLBlocks reads the blocks of Google Docs HTML: a frameset page
 // with no body, scripts and styles it skips, a list item with no list,
 // images outside a paragraph and in an empty or nested figure, comments
 // in a paragraph, and tables that are empty, have short rows or cells with
-// tabs and newlines. A zip export gives its index.html, else its HTML at
-// the root before nested HTML, past folders. It reads the Docs API's JSON
-// of a document without tabs, or with nothing. HTML nested deeper than the
-// parser allows or not UTF-8, a zip that is cut, has no HTML or an entry
-// that does not open, broken JSON and an ended context do not decode.
-func TestDocsCodec_decodesGoogleDocsHTML(t *testing.T) {
+// tabs and newlines. HTML nested deeper than the parser allows does not
+// decode.
+func TestDecodeHTMLBlocks_readsGoogleDocsHTML(t *testing.T) {
 	t.Parallel()
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
 	for name, c := range map[string]struct {
-		data []byte
+		data string
 		want []string // kind:text:object_id per block; nil: an error
-		ctx  context.Context
 	}{
-		"a frameset page":       {[]byte("<html><frameset></frameset></html>"), []string{}, nil},
-		"script and style":      {[]byte("<body><script>s()</script><style>p{}</style><p>kept</p></body>"), []string{"paragraph:kept:"}, nil},
-		"a bare list item":      {[]byte("<li>one</li>"), []string{"list_item:one:"}, nil},
-		"a block image":         {[]byte(`<body><img src="https://img" alt="Pic"></body>`), []string{"image:Pic:img-html-1"}, nil},
-		"figures":               {[]byte(`<figure><img data-object-id="kix.f" alt="Fig"></figure><figure></figure>`), []string{"image:Fig:kix.f", "image::img-html-1"}, nil},
-		"inline comment":        {[]byte("<p>a<!-- note -->b<script>x</script></p>"), []string{"paragraph:ab:"}, nil},
-		"tables":                {[]byte("<table></table><table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>"), []string{"table:a\tb\nc\t:"}, nil},
-		"a zip":                 {docsZip(t, zip.Deflate, "images/", "images/nested.html", "Doc.html"), []string{"paragraph:Doc.html:"}, nil},
-		"deep HTML":             {[]byte(strings.Repeat("<div>", 600)), nil, nil},
-		"an unknown zip method": {docsZip(t, 99, "index.html"), nil, nil},
-		"cells with tabs":       {[]byte("<table><tr><td>A\tB</td><td>C\nD</td></tr></table>"), []string{"table:A B\tC D:"}, nil},
-		"a zip with an index":   {docsZip(t, zip.Deflate, "a.html", "index.html"), []string{"paragraph:index.html:"}, nil},
-		"a zip of nested HTML":  {docsZip(t, zip.Deflate, "nested/foo.html"), []string{"paragraph:nested/foo.html:"}, nil},
-		"a zip with no HTML":    {docsZip(t, zip.Deflate, "readme.txt"), nil, nil},
-		"a cut zip":             {[]byte("PK"), nil, nil},
-		"bytes not UTF-8":       {[]byte("\xff\xfe not utf8"), nil, nil},
-		"JSON without tabs":     {[]byte(`{"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Old\n"}}]}}]}}`), []string{"paragraph:Old:"}, nil},
-		"empty JSON":            {[]byte(`{}`), []string{}, nil},
-		"broken JSON":           {[]byte(`{"body": [}`), nil, nil},
-		"an ended context":      {[]byte("<p>a</p>"), nil, canceled},
-		"images in text":        {[]byte(`<p>a<br><img src="https://i" alt="In">b</p>`), []string{"paragraph:a\nb:", "image:In:img-html-1"}, nil},
+		"a frameset page":  {"<html><frameset></frameset></html>", []string{}},
+		"script and style": {"<body><script>s()</script><style>p{}</style><p>kept</p></body>", []string{"paragraph:kept:"}},
+		"a bare list item": {"<li>one</li>", []string{"list_item:one:"}},
+		"a block image":    {`<body><img src="https://img" alt="Pic"></body>`, []string{"image:Pic:img-html-1"}},
+		"figures":          {`<figure><img data-object-id="kix.f" alt="Fig"></figure><figure></figure>`, []string{"image:Fig:kix.f", "image::img-html-1"}},
+		"inline comment":   {"<p>a<!-- note -->b<script>x</script></p>", []string{"paragraph:ab:"}},
+		"tables":           {"<table></table><table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>", []string{"table:a\tb\nc\t:"}},
+		"deep HTML":        {strings.Repeat("<div>", 600), nil},
+		"cells with tabs":  {"<table><tr><td>A\tB</td><td>C\nD</td></tr></table>", []string{"table:A B\tC D:"}},
+		"images in text":   {`<p>a<br><img src="https://i" alt="In">b</p>`, []string{"paragraph:a\nb:", "image:In:img-html-1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			doc, err := vfs.DocsCodec{}.Decode(cmp.Or(c.ctx, t.Context()), "/x", "", c.data)
+
+			blocks, err := vfs.DecodeHTMLBlocks([]byte(c.data))
+
 			if c.want == nil {
 				if err == nil {
 					t.Fatal("want an error")
@@ -93,11 +50,50 @@ func TestDocsCodec_decodesGoogleDocsHTML(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := []string{}
-			for _, b := range doc.(vfs.Structured).Blocks() {
+			for _, b := range blocks {
 				got = append(got, b.Kind+":"+b.PlainText()+":"+b.Style.Attributes["object_id"])
 			}
 			if strings.Join(got, "|") != strings.Join(c.want, "|") {
 				t.Fatalf("blocks = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestDocsCodec_readsTheBodyOfADocumentWithoutTabs: the Docs codec reads
+// the Docs API's JSON of a document without tabs, or with nothing. Broken
+// JSON and an ended context do not decode.
+func TestDocsCodec_readsTheBodyOfADocumentWithoutTabs(t *testing.T) {
+	t.Parallel()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for name, c := range map[string]struct {
+		data string
+		ctx  context.Context
+		want []string // block texts; nil: an error
+	}{
+		"a body":           {`{"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Old\n"}}]}}]}}`, nil, []string{"Old"}},
+		"nothing":          {`{}`, nil, []string{}},
+		"broken JSON":      {`{"body": [}`, nil, nil},
+		"an ended context": {`{}`, canceled, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			doc, err := vfs.DocsCodec{}.Decode(cmp.Or(c.ctx, t.Context()), "/x", "", []byte(c.data))
+
+			if c.want == nil {
+				if err == nil {
+					t.Fatal("want an error")
+				}
+				return
+			}
+			got := []string{}
+			for _, b := range doc.(vfs.Structured).Blocks() {
+				got = append(got, b.PlainText())
+			}
+			if err != nil || strings.Join(got, "|") != strings.Join(c.want, "|") {
+				t.Fatalf("blocks = %q %v, want %q", got, err, c.want)
 			}
 		})
 	}

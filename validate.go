@@ -7,7 +7,7 @@ import (
 )
 
 // ValidateMessages validates structural invariants shared by live context and
-// durable checkpoints. Open assistant tool calls are valid while interrupted;
+// a State loaded from the log. Open assistant tool calls are valid while interrupted;
 // pairing is repaired by the harness before the next model invocation.
 func ValidateMessages(messages []*message.Message) error {
 	for i, m := range messages {

@@ -116,36 +116,10 @@ func TestObject_entityIndexTextListsTheIndexedFieldsInKeyOrder(t *testing.T) {
 	}
 }
 
-// TestSave_indexesTheHostsRewriteOfTheIndexText: WithIndexText rewrites the
-// text a record is indexed by, and the record is saved unchanged.
-func TestSave_indexesTheHostsRewriteOfTheIndexText(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	g := memoryGraph()
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithIndex(g),
-		brain.WithIndexText(func(_ brain.Object, defaultText string) string {
-			return "related: neighbor record\n" + defaultText
-		}),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := brain.Scope{Namespace: tenant(t)}
-
-	deal, err := eng.Save(ctx, scope, brain.Object{Kind: "Deal", Title: "Acme renewal", Content: "the renewal terms", Properties: map[string]any{"message_id": "msg-1"}})
-	hits, findErr := g.FindObjects(ctx, brain.ObjectSearch{Namespace: scope.Namespace, Query: "neighbor record", Limit: 5})
-
-	if err != nil || deal.Content != "the renewal terms" || deal.Properties["message_id"] != "msg-1" {
-		t.Errorf("saved = %+v %v, want the content and every property kept", deal, err)
-	}
-	if findErr != nil || len(hits) != 1 || hits[0].ID != deal.ID {
-		t.Errorf("graph search for the host's text = %+v %v, want the deal", hits, findErr)
-	}
-}
-
 // TestLink_needsTwoVisibleRecordsARelationAndAGraph: a link needs two visible
-// records, a relation that is not containment, a live context and a graph; a
-// soft-deleted object cannot be saved, and another tenant cannot soft delete.
+// records, a relation that is not containment and takes their kinds, a live
+// context and a graph; a soft-deleted object cannot be saved, and another
+// tenant cannot soft delete.
 func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -155,6 +129,10 @@ func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 		t.Fatal(err)
 	}
 	storeOnly, err := brain.NewEngine(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()), brain.WithRelations(brain.RelationSpec{Relation: "about", To: []string{"Document"}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,12 +153,13 @@ func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err, want error
 	}{
-		"a part as an end":          {try(eng, ctx, brain.LinkRequest{From: parts[0].ID, To: b.ID, Relation: "about"}), brain.ErrInvalid},
-		"a missing end":             {try(eng, ctx, brain.LinkRequest{From: doc.ID, To: uuid.New(), Relation: "about"}), brain.ErrNotFound},
-		"no relation":               {try(eng, ctx, brain.LinkRequest{From: doc.ID, To: b.ID}), brain.ErrInvalid},
-		"containment":               {try(eng, ctx, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "contains"}), brain.ErrInvalid},
-		"a cancelled call":          {try(eng, cancelled, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), context.Canceled},
-		"an engine without a graph": {try(storeOnly, ctx, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), brain.ErrUnsupported},
+		"a part as an end":                  {try(eng, ctx, brain.LinkRequest{From: parts[0].ID, To: b.ID, Relation: "about"}), brain.ErrInvalid},
+		"a missing end":                     {try(eng, ctx, brain.LinkRequest{From: doc.ID, To: uuid.New(), Relation: "about"}), brain.ErrNotFound},
+		"no relation":                       {try(eng, ctx, brain.LinkRequest{From: doc.ID, To: b.ID}), brain.ErrInvalid},
+		"containment":                       {try(eng, ctx, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "contains"}), brain.ErrInvalid},
+		"a cancelled call":                  {try(eng, cancelled, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), context.Canceled},
+		"an engine without a graph":         {try(storeOnly, ctx, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), brain.ErrUnsupported},
+		"an end the relation does not take": {try(typed, ctx, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), brain.ErrInvalid},
 	} {
 		if !errors.Is(tc.err, tc.want) {
 			t.Errorf("link with %s = %v, want %v", name, tc.err, tc.want)

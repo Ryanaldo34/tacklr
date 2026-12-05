@@ -28,7 +28,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 		Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc", RetryBackoff: 5 * time.Millisecond,
 	})
 	ctx := t.Context()
-	id, err := e.CreateSession(ctx, session.CreateSession{})
+	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-w.started
@@ -45,13 +45,13 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	// Act
 	close(w.release)
 	ranAgain := eventually(func() bool { return w.runs.Load() >= 3 })
-	steer := e.Prompt(ctx, id, session.Prompt{Text: "steer"})
-	_, refused := e.CreateSession(ctx, session.CreateSession{SessionID: "late"})
+	steer := e.Prompt(ctx, id, engine.Prompt{Text: "steer"})
+	_, refused := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
 	restore()
 	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete })
 	st, stErr := e.Status(ctx, id)
-	late, lateErr := e.CreateSession(ctx, session.CreateSession{SessionID: "late"})
-	_, again := e.CreateSession(ctx, session.CreateSession{SessionID: "late"})
+	late, lateErr := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
+	_, again := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
 
 	// Assert
 	if !ranAgain || steer == nil || refused == nil {
@@ -80,11 +80,11 @@ func TestEngine_anotherOwnerTakesTheSessionOver(t *testing.T) {
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
-	id, err := first.CreateSession(ctx, session.CreateSession{})
+	id, err := first.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-w.started

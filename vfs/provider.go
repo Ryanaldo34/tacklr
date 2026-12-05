@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"strings"
 	"time"
 )
@@ -18,8 +17,8 @@ import (
 // A MountSession Route is the only caller, and it checks each call first,
 // so a provider does not check again: a name is clean, slash-separated and
 // relative ("" is the root; no segment is "." or ".."), the context had not
-// ended at Route, a Put, Remove or MkdirAll never names the root, and it
-// reaches only a writable mount.
+// ended at Route, Stat, Put, Remove and MkdirAll never name the root, and a
+// change reaches only a writable mount.
 //
 // Treat provider values as immutable after Tree mounts them.
 type Provider interface {
@@ -46,12 +45,12 @@ type File interface {
 //
 // MediaType is the provider's classification of a file (never a host path).
 // Empty on directories. On files, providers must set it: a concrete type
-// (text/markdown, image/png, …) or application/octet-stream when unknown.
+// (text/markdown, image/png, …) or application/octet-stream when unknown,
+// lowercase and without parameters (mediaTypeOf).
 // OpenDocument does not sniff; it only looks up a codec for this value.
 type FileInfo struct {
 	Name      string
 	Size      int64
-	Mode      fs.FileMode
 	ModTime   time.Time
 	IsDir     bool
 	MediaType string
@@ -65,8 +64,6 @@ type FileInfo struct {
 type DirEntry struct {
 	Name  string
 	IsDir bool
-	// Type is the file mode bits (same as fs.DirEntry.Type).
-	Type fs.FileMode
 }
 
 // memFile is a File over bytes already read.

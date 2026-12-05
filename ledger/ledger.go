@@ -1,10 +1,10 @@
 // Package ledger is the durable record of sessions. Each session has a log:
 // the result of every nondeterministic step it ran and every change to its
-// checkpoint (its context window and committed state), in the order its one
+// State (its context window and committed state), in the order its one
 // writer appended them. A replay of the log gets each step's recorded result
 // instead of running it again, so a session that crashed goes on from its
-// last entry, and the checkpoint at any entry is the one the session had
-// then. A Store keeps the record; several backends implement it.
+// last entry, and the State at any entry is the one the session had then:
+// a fork runs the next step on it. A Store keeps the record; several backends implement it.
 package ledger
 
 import (
@@ -31,36 +31,30 @@ type Token uint64
 // Kind says what an entry records.
 type Kind string
 
-// KindCommit is the entry of a commit: its Changes are the checkpoint rows
-// the commit put and deleted.
-const KindCommit Kind = "commit"
-
 // Entry is one record in a session's log. Seq numbers a session's entries
 // from 1 with no gaps; the Store assigns it on Append.
 type Entry struct {
 	Seq   session.Seq
 	Kind  Kind
 	Value json.RawMessage
-	// Changes are the checkpoint rows the entry commits. The Store keeps
-	// them as the checkpoint's rows from this entry on, and Checkpoint reads
-	// them back; Read and Last return entries without them.
-	Changes []session.CheckpointChange
-	// Agent is the digest of the agent configuration (system prompt, model,
-	// tools) whose step produced the entry.
-	Agent Hash
-	At    time.Time
+	// Changes are the State rows the entry's step changed. The Store keeps
+	// them as the State's rows from this entry on, and State reads them
+	// back; Read and Last return entries without them.
+	Changes []RowChange
+	At      time.Time
 }
 
-// Session is a session's record. Create stores ID, Root, Identity, Agent,
-// Created and Owner.Addr; Tail and Owner.Token are the Store's.
+// Session is a session's record. Create stores ID, Root, Parent, Created
+// and Owner.Addr; Tail and Owner.Token are the Store's.
 type Session struct {
 	ID session.ID
 	// Root is the session at the top of its tree: itself for a session a
 	// host created, its parent's Root for a child. Sessions of one tree
 	// share stored row values, and Delete removes a tree. It is required.
 	Root session.ID
-	session.Identity
-	Agent   Hash
+	// Parent is the session that started this one; empty for a session a
+	// host created without one.
+	Parent  session.ID
 	Created time.Time
 	// Tail is the Seq of the session's last entry; zero for an empty log.
 	Tail  session.Seq
@@ -92,7 +86,7 @@ type Store interface {
 	// Session is id's record. It fails with session.ErrNotFound.
 	Session(ctx context.Context, id session.ID) (Session, error)
 	// Append adds entries after tail, numbering them from tail+1, with the
-	// checkpoint changes they carry, all of them or none. A row value is
+	// State changes they carry, all of them or none. A row value is
 	// stored once per session tree, however many rows and commits hold it.
 	// It fails with session.ErrNotFound, with ErrFenced when tok is not the
 	// session's token, and with ErrConflict when tail is not the log's tail.
@@ -108,10 +102,10 @@ type Store interface {
 	// order; all of them when it has none of kind. It fails with
 	// session.ErrNotFound.
 	From(ctx context.Context, id session.ID, kind Kind) ([]Entry, error)
-	// Checkpoint is id's checkpoint as of entry at: the newest value of each
-	// row the entries through at put and did not delete, in kind and key
-	// order. It fails with session.ErrNotFound.
-	Checkpoint(ctx context.Context, id session.ID, at session.Seq) ([]session.CheckpointEntry, error)
+	// State is id's State as of entry at: the newest value of each row the
+	// entries through at put and did not delete, in kind and key order. It
+	// fails with session.ErrNotFound.
+	State(ctx context.Context, id session.ID, at session.Seq) ([]Row, error)
 	// Acquire makes addr id's owner when the session's token is expect, and
 	// returns its new token. It fails with session.ErrNotFound, and with
 	// ErrFenced when another process acquired the session first.
@@ -122,6 +116,6 @@ type Store interface {
 	// none for a session that has none or does not exist.
 	Children(ctx context.Context, id session.ID) ([]session.ID, error)
 	// Delete removes every session of root's tree, their logs and their
-	// checkpoints. Deleting a tree that is gone is not an error.
+	// States. Deleting a tree that is gone is not an error.
 	Delete(ctx context.Context, root session.ID) error
 }

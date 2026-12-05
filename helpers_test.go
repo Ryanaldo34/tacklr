@@ -97,137 +97,138 @@ func calls(tcs ...message.ToolCall) tacklr.LLMResponseChunk {
 	return tacklr.LLMResponseChunk{Type: session.EventFunctionCall, ToolCalls: tcs, IsComplete: true}
 }
 
-// failure is a provider that fails the request with err.
-func failure(err error) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventError, Error: err}
-}
-
 func call(id, name, args string) message.ToolCall {
-	return message.ToolCall{ID: id, CallID: id, Name: name, Arguments: args}
+	return message.ToolCall{ID: id, Name: name, Arguments: args}
 }
 
 func userMsg(content string) *message.Message {
 	return &message.Message{Role: message.RoleUser, Content: content}
 }
 
-// newHarness builds the harness of session id from opts.
-func newHarness(t *testing.T, id string, opts tacklr.AgentOptions) *tacklr.Harness {
+// harness is the harness of one session and the session's State, which
+// it threads from step to step as the engine does: Commit and Infer
+// replace it, and RunCall reads it.
+type harness struct {
+	*tacklr.Harness
+	st tacklr.State
+}
+
+// newHarness builds the harness of session id from opts, on an empty State.
+func newHarness(t *testing.T, id string, opts tacklr.AgentOptions) *harness {
 	t.Helper()
-	h, err := tacklr.NewHarness(t.Context(), tacklr.BindTurn(opts, id, nil, nil))
+	return harnessFor(t, opts, tacklr.Turn{ID: id})
+}
+
+// harnessFor builds the harness of turn's session from opts, on an empty
+// State.
+func harnessFor(t *testing.T, opts tacklr.AgentOptions, turn tacklr.Turn) *harness {
+	t.Helper()
+	h, err := tacklr.NewHarness(t.Context(), opts, turn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(h.Close)
-	return h
+	return &harness{Harness: h}
 }
 
-// stream is a step's event channel; events are what went through it.
+// Commit commits in to the session's State.
+func (h *harness) Commit(ctx context.Context, in tacklr.CommitIn, emit func(session.Event)) error {
+	var err error
+	h.st, err = h.Harness.Commit(ctx, h.st, in, emit)
+	return err
+}
+
+// Infer asks the model for a reply on the session's State.
+func (h *harness) Infer(ctx context.Context, emit func(session.Event)) (*tacklr.Round, error) {
+	r, st, err := h.Harness.Infer(ctx, h.st, emit)
+	h.st = st
+	return r, err
+}
+
+// RunCall runs in on the session's State.
+func (h *harness) RunCall(ctx context.Context, in tacklr.CallIn, emit func(session.Event)) (tacklr.CallOut, error) {
+	in.State = h.st
+	return h.Harness.RunCall(ctx, in, emit)
+}
+
+// stream records a step's events.
 type stream struct {
-	out  chan session.Event
-	mu   sync.Mutex
-	evs  []session.Event
-	stop func()
+	mu  sync.Mutex
+	evs []session.Event
 }
 
-func newStream(t *testing.T) *stream {
-	s := &stream{}
-	out, stop := tacklr.PipeEvents(func(ev session.Event) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.evs = append(s.evs, ev)
-	})
-	s.out, s.stop = out, sync.OnceFunc(stop)
-	t.Cleanup(s.stop)
-	return s
+func newStream(*testing.T) *stream { return &stream{} }
+
+// out is the stream's emit func.
+func (s *stream) out(ev session.Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.evs = append(s.evs, ev)
 }
 
-// events closes the stream and returns every event it carried.
+// events are the events the stream got.
 func (s *stream) events() []session.Event {
-	s.stop()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.evs)
 }
 
 // prompt commits a user message.
-func prompt(t *testing.T, h *tacklr.Harness, content string) {
+func prompt(t *testing.T, h *harness, content string) {
 	t.Helper()
-	if _, err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(content)}}, newStream(t).out); err != nil {
+	if err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(content)}}, newStream(t).out); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// reply is the reply of a model that asked for tcs.
-func reply(tcs ...message.ToolCall) tacklr.Reply {
-	return tacklr.Reply{Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: tcs}}, Calls: tcs}
+// round is the round of a model reply that asked for tcs.
+func round(tcs ...message.ToolCall) *tacklr.Round {
+	r := &tacklr.Round{Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: tcs}}}
+	for _, tc := range tcs {
+		r.Calls = append(r.Calls, tacklr.Call{In: tacklr.CallIn{Tool: tc}})
+	}
+	return r
 }
 
 // runRound runs tcs as the round of one reply on h, as a runtime does:
 // each call's Tool step, then the round's Commit. It returns the round and
 // the Commit's error.
-func runRound(t *testing.T, h *tacklr.Harness, tcs ...message.ToolCall) (*tacklr.Round, error) {
+func runRound(t *testing.T, h *harness, tcs ...message.ToolCall) (*tacklr.Round, error) {
 	t.Helper()
 	out := newStream(t).out
-	r := tacklr.NewRound(reply(tcs...))
-	for i, tc := range tcs {
-		c, err := h.RunCall(t.Context(), tacklr.NewCall(tc, 0), out)
+	r := round(tcs...)
+	for i := range r.Calls {
+		c, err := h.RunCall(t.Context(), r.Calls[i].In, out)
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.Calls[i] = c
+		r.Calls[i].Out = c
 	}
-	_, err := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
-	return r, err
+	return r, h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
 }
 
 // result is the result text of one run of tc on h. Nothing commits.
-func result(t *testing.T, h *tacklr.Harness, tc message.ToolCall) string {
+func result(t *testing.T, h *harness, tc message.ToolCall) string {
 	t.Helper()
-	c, err := h.RunCall(t.Context(), tacklr.NewCall(tc, 0), newStream(t).out)
+	c, err := h.RunCall(t.Context(), tacklr.CallIn{Tool: tc}, newStream(t).out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c.Body.Text()
+	return c.Text()
 }
 
-// committed is the session's committed state, as its checkpoint holds it.
-type committed struct {
-	window []*message.Message
-	todos  []tacklr.Todo
-	plan   string
-	state  map[string]any
-}
-
-func checkpoint(t *testing.T, h *tacklr.Harness) committed {
+// values is the session's user state, as JSON gives it back.
+func values(t *testing.T, h *harness) map[string]any {
 	t.Helper()
-	rows, err := h.Checkpoint()
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := committed{state: map[string]any{}}
-	for _, r := range rows {
-		var err error
-		switch r.Kind {
-		case "message":
-			m := new(message.Message)
-			err = json.Unmarshal(r.Value, m)
-			c.window = append(c.window, m)
-		case "todo":
-			var td tacklr.Todo
-			err = json.Unmarshal(r.Value, &td)
-			c.todos = append(c.todos, td)
-		case "plan":
-			c.plan = string(r.Value)
-		case "state":
-			var v any
-			err = json.Unmarshal(r.Value, &v)
-			c.state[r.Key] = v
-		}
-		if err != nil {
+	out := map[string]any{}
+	for k, raw := range h.st.Values {
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
 			t.Fatal(err)
 		}
+		out[k] = v
 	}
-	return c
+	return out
 }
 
 // contents are the messages' contents, in order.

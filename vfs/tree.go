@@ -22,13 +22,12 @@ type Request struct {
 
 // Holder returns a TokenHolder with b's token that refreshes through
 // Refresh, or that cannot refresh when Refresh is nil. Pass it to the API
-// clients of b's source (NewGoogleDrive, NewMicrosoftGraph).
+// opens of b's source (Drive, Graph).
 func (r Request) Holder(b mount.Binding) *TokenHolder {
-	h := NewTokenHolder(b.Auth)
-	if r.Refresh != nil {
-		h.SetRefresh(func(ctx context.Context) (mount.Credential, error) { return r.Refresh(ctx, b) })
+	if r.Refresh == nil {
+		return NewTokenHolder(b.Auth, nil)
 	}
-	return h
+	return NewTokenHolder(b.Auth, func(ctx context.Context) (mount.Credential, error) { return r.Refresh(ctx, b) })
 }
 
 // OpenVFS builds a turn-scoped MountSession. Nil OpenVFS means no VFS.
@@ -73,8 +72,8 @@ func At(name string, open Open) Member {
 	return Member{name: strings.TrimSpace(name), open: open}
 }
 
-// ReadOnly marks a host-owned member read-only. User-owned members use
-// Binding.Writable instead.
+// ReadOnly marks a member with no binding in the Request read-only. A bound
+// member takes writes only when its Binding is Writable.
 func (m Member) ReadOnly() Member {
 	m.readOnly = true
 	return m
@@ -99,17 +98,26 @@ func Tree(members ...Member) OpenVFS {
 		}
 		seen := make(map[string]struct{}, len(members))
 		for _, m := range members {
-			if m.name == "" || m.open == nil {
-				return nil, fmt.Errorf("vfs: At name and open are required")
+			if m.open == nil {
+				return nil, fmt.Errorf("vfs: At open is required")
 			}
-			if err := validMemberName(m.name); err != nil {
+			if err := validSegment(m.name); err != nil {
 				return nil, err
 			}
 			if _, ok := seen[m.name]; ok {
 				return nil, ErrAmbiguous
 			}
 			seen[m.name] = struct{}{}
-			b := bindNamed(req.Bindings, m.name)
+			b, bound := BindingByName(req.Bindings, m.name)
+			writable := !m.readOnly
+			if bound {
+				writable = b.Writable
+			}
+			b.Params = maps.Clone(b.Params)
+			if b.Params == nil {
+				b.Params = map[string]string{}
+			}
+			b.Params[mount.ParamName] = m.name
 			if strings.TrimSpace(b.Point) == "" {
 				b.Point = mount.WorkspacePoint + "/" + m.name
 			}
@@ -123,15 +131,9 @@ func Tree(members ...Member) OpenVFS {
 			if cs, ok := p.(codecSource); ok {
 				ms.codecs = ms.codecs.adding(cs.codecs())
 			}
-			writable := memberWritable(m, b, p)
-			params := maps.Clone(b.Params)
-			if params == nil {
-				params = map[string]string{}
-			}
-			params[mount.ParamName] = m.name
 			spec := MountSpec{
 				Point:      mount.WorkspacePoint + "/" + m.name,
-				Params:     params,
+				Params:     b.Params,
 				ReadOnly:   !writable,
 				Profile:    m.name,
 				NotIndexed: m.notIndexed,
@@ -142,20 +144,6 @@ func Tree(members ...Member) OpenVFS {
 	}
 }
 
-// userOwned is a provider of a user's own cloud folder (Drive, Graph),
-// whose mount takes writes only when its binding is Writable.
-type userOwned interface{ userOwned() }
-
-// memberWritable reports whether m's mount takes writes: a user's folder
-// (a user-owned provider, or a binding with a token) when its binding is
-// Writable, and a host member unless it is ReadOnly.
-func memberWritable(m Member, b mount.Binding, p Provider) bool {
-	if _, ok := p.(userOwned); ok || strings.TrimSpace(b.Auth.Token) != "" {
-		return b.Writable
-	}
-	return !m.readOnly
-}
-
 // BindingByName returns the bind whose alias or provider matches name.
 func BindingByName(binds []mount.Binding, name string) (mount.Binding, bool) {
 	for _, b := range binds {
@@ -164,11 +152,4 @@ func BindingByName(binds []mount.Binding, name string) (mount.Binding, bool) {
 		}
 	}
 	return mount.Binding{}, false
-}
-
-func bindNamed(binds []mount.Binding, name string) mount.Binding {
-	if b, ok := BindingByName(binds, name); ok {
-		return b
-	}
-	return mount.Binding{Params: map[string]string{mount.ParamName: name}}
 }

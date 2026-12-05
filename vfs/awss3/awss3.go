@@ -4,14 +4,13 @@
 package awss3
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
-	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/internal/httprange"
@@ -58,16 +57,13 @@ func (a API) Get(ctx context.Context, bucket, key string, off, n int64) (io.Read
 }
 
 // Put implements vfs.S3API.
-func (a API) Put(ctx context.Context, bucket, key string, body io.Reader, size int64) error {
-	in := &s3.PutObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-		Body:   body,
-	}
-	if size >= 0 {
-		in.ContentLength = aws.Int64(size)
-	}
-	_, err := a.Client.PutObject(ctx, in)
+func (a API) Put(ctx context.Context, bucket, key string, body []byte) error {
+	_, err := a.Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(bucket),
+		Key:           aws.String(key),
+		Body:          bytes.NewReader(body),
+		ContentLength: aws.Int64(int64(len(body))),
+	})
 	return mapS3Error(err)
 }
 
@@ -106,20 +102,13 @@ func (a API) List(ctx context.Context, bucket, prefix string) (keys []string, di
 	return keys, dirs, nil
 }
 
+// mapS3Error is the vfs.StatusErr of the HTTP reply err carries, or err.
 func mapS3Error(err error) error {
-	if err == nil {
-		return nil
-	}
-	if _, ok := errors.AsType[*types.NoSuchKey](err); ok {
-		return vfs.ErrNotExist
-	}
-	if _, ok := errors.AsType[*types.NotFound](err); ok {
-		return vfs.ErrNotExist
-	}
-	// HeadObject 404 / NoSuchKey often wrap as generic API errors.
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "notfound") || strings.Contains(msg, "no such key") || strings.Contains(msg, "status code: 404") {
-		return vfs.ErrNotExist
+	if re, ok := errors.AsType[interface {
+		error
+		HTTPStatusCode() int
+	}](err); ok {
+		return vfs.StatusErr(re.HTTPStatusCode(), err)
 	}
 	return err
 }

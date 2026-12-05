@@ -18,7 +18,7 @@ import (
 var stagingCols = []string{
 	"run", "id", "reused", "parent_id", "position", "properties",
 	"kind", "title", "summary", "content", "content_type",
-	"embedding", "embedding_model", "namespace", "created_at", "updated_at",
+	"embedding", "embedding_model", "namespace", "readers", "created_at", "updated_at",
 }
 
 // PutTree implements brain.Store. It reads the tree's revision and the parts
@@ -58,11 +58,10 @@ func (s *Store) treeState(ctx context.Context, scope brain.Scope, parentID uuid.
 	var ids []uuid.UUID
 	err := s.db.QueryRow(ctx, `
 		SELECT tree_rev, ARRAY(SELECT c.id FROM objects c
-			WHERE c.parent_id = p.id AND c.deleted_at IS NULL AND coalesce(c.embedding_model, '') = $4)
+			WHERE c.parent_id = p.id AND c.deleted_at IS NULL AND coalesce(c.embedding_model, '') = $2)
 		FROM objects p
-		WHERE p.id = $1
-		  AND p.tenant = ($2::jsonb)->0 AND p.namespace @> $2::jsonb AND (cardinality(p.readers) = 0 OR p.readers && $3::text[])`,
-		parentID, scope.Namespace, scope.Principals, s.embedding.Model()).Scan(&rev, &ids)
+		WHERE p.id = $1 AND `+readable("p.", 3),
+		append([]any{parentID, s.embedding.Model()}, scopeArgs(scope)...)...).Scan(&rev, &ids)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil, fmt.Errorf("postgres: tree state: %w", err)
 	}
@@ -88,10 +87,14 @@ func (s *Store) stage(ctx context.Context, run uuid.UUID, parts []brain.TreePart
 		if len(p.Embedding) > 0 {
 			emb, model = p.Embedding, &p.EmbeddingModel
 		}
+		readers := p.Readers
+		if readers == nil {
+			readers = []string{}
+		}
 		return []any{
 			run, p.ID, parts[i].Reused, p.ParentID, p.Position, props,
 			p.Kind, p.Title, p.Summary, p.Content, p.ContentType,
-			emb, model, p.Namespace, cmp.Or(p.CreatedAt, now), cmp.Or(p.UpdatedAt, now),
+			emb, model, p.Namespace, readers, cmp.Or(p.CreatedAt, now), cmp.Or(p.UpdatedAt, now),
 		}, nil
 	})
 	if _, err := s.db.CopyFrom(ctx, pgx.Identifier{"objects_staging"}, stagingCols, src); err != nil {
@@ -128,10 +131,10 @@ func (s *Store) commitTree(ctx context.Context, run uuid.UUID, rev int64, parent
 				namespace, readers, created_at, updated_at, deleted_at
 			)
 			SELECT s.id, s.kind, s.title, s.summary, s.properties, s.content, s.content_type,
-			       p.id, s.position, s.embedding::vector, s.embedding_model,
+			       s.parent_id, s.position, s.embedding::vector, s.embedding_model,
 			       CASE WHEN s.embedding IS NULL THEN NULL ELSE s.updated_at END,
-			       p.namespace, p.readers, s.created_at, s.updated_at, NULL
-			FROM objects_staging s JOIN objects p ON p.id = $2
+			       s.namespace, s.readers, s.created_at, s.updated_at, NULL
+			FROM objects_staging s
 			WHERE s.run = $1 AND NOT s.reused
 			ON CONFLICT (id) DO UPDATE SET
 				kind = EXCLUDED.kind,
@@ -148,15 +151,15 @@ func (s *Store) commitTree(ctx context.Context, run uuid.UUID, rev int64, parent
 				readers = EXCLUDED.readers,
 				updated_at = EXCLUDED.updated_at,
 				deleted_at = NULL
-			WHERE objects.parent_id = EXCLUDED.parent_id`, run, parentID)
+			WHERE objects.parent_id = EXCLUDED.parent_id`, run)
 		b.Queue(`
 			UPDATE objects o SET
 				position = s.position, properties = s.properties,
-				namespace = p.namespace, readers = p.readers, deleted_at = NULL
-			FROM objects_staging s, objects p
-			WHERE s.run = $1 AND s.reused AND o.id = s.id AND o.parent_id = $2 AND p.id = $2
+				namespace = s.namespace, readers = s.readers, deleted_at = NULL
+			FROM objects_staging s
+			WHERE s.run = $1 AND s.reused AND o.id = s.id AND o.parent_id = $2
 			  AND (o.position IS DISTINCT FROM s.position OR o.properties IS DISTINCT FROM s.properties
-			       OR o.namespace IS DISTINCT FROM p.namespace OR o.readers IS DISTINCT FROM p.readers
+			       OR o.namespace IS DISTINCT FROM s.namespace OR o.readers IS DISTINCT FROM s.readers
 			       OR o.deleted_at IS NOT NULL)`, run, parentID)
 		b.Queue(`DELETE FROM objects_staging WHERE run = $1`, run)
 		br := tx.SendBatch(ctx, b)

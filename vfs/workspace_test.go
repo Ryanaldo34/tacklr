@@ -11,8 +11,8 @@ import (
 )
 
 // TestWorkspace_listsAndReadsEachDriveFolderAtItsName: two Drive folders
-// mount under /workspace by their names, their files read there and not
-// at the old top-level path, and a shortcut to a folder walks by the
+// mount under /workspace by their names, their files read there, and a
+// shortcut to a folder walks by the
 // shortcut's name.
 func TestWorkspace_listsAndReadsEachDriveFolderAtItsName(t *testing.T) {
 	t.Parallel()
@@ -31,14 +31,13 @@ func TestWorkspace_listsAndReadsEachDriveFolderAtItsName(t *testing.T) {
 
 	ents, listErr := ms.Route(ctx, mount.WorkspacePoint).ReadDir(ctx)
 	nda, ndaErr := ms.Route(ctx, "/workspace/contracts/nda.pdf").ReadFile(ctx)
-	_, oldErr := ms.Route(ctx, "/contracts/nda.pdf").ReadFile(ctx)
 	note, noteErr := ms.Route(ctx, "/workspace/notes/alias/note.md").ReadFile(ctx)
 
 	if listErr != nil || len(ents) != 2 || ents[0].Name != "contracts" || ents[1].Name != "notes" || !ents[0].IsDir {
 		t.Fatalf("ReadDir /workspace = %+v %v", ents, listErr)
 	}
-	if ndaErr != nil || string(nda) != "%PDF" || !errors.Is(oldErr, vfs.ErrNotMounted) {
-		t.Fatalf("nda.pdf = %q %v, at the old path = %v", nda, ndaErr, oldErr)
+	if ndaErr != nil || string(nda) != "%PDF" {
+		t.Fatalf("nda.pdf = %q %v", nda, ndaErr)
 	}
 	if noteErr != nil || string(note) != "# hi\n\n" {
 		t.Fatalf("read through the shortcut = %q %v", note, noteErr)
@@ -46,9 +45,9 @@ func TestWorkspace_listsAndReadsEachDriveFolderAtItsName(t *testing.T) {
 }
 
 // TestWorkspace_aMemberThatIsNotMountedIsNotFoundAndTheRootListsTheWorkspace:
-// every call on a path of a member that is not mounted fails, as not found
-// or, for a new directory, as not supported, / lists the workspace, and
-// /workspace is a directory.
+// every call on a path of a member that is not mounted fails, a read as
+// not found and a change as denied, / lists the workspace, and /workspace
+// is a directory.
 func TestWorkspace_aMemberThatIsNotMountedIsNotFoundAndTheRootListsTheWorkspace(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -72,8 +71,8 @@ func TestWorkspace_aMemberThatIsNotMountedIsNotFoundAndTheRootListsTheWorkspace(
 	}
 	for name, err := range failed {
 		want := vfs.ErrNotExist
-		if name == "mkdir" {
-			want = vfs.ErrNotSupported
+		if name == "mkdir" || name == "write" || name == "remove" {
+			want = vfs.ErrPermission
 		}
 		if !errors.Is(err, want) {
 			t.Errorf("%s = %v, want %v", name, err, want)

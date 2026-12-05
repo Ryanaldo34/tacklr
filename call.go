@@ -15,53 +15,50 @@ import (
 	"github.com/ryanaldo34/tacklr/brain"
 )
 
-// CallContext is what a tool call's tool gets: the session's id and plan,
-// the turn's credentials, progress events, the session's user state, Park,
-// and the session's Runtime jobs. Each call of
-// a reply gets its own, so calls run at once without sharing state. A call
-// reads its own writes first, then the committed state; it writes only
-// here, and Commit applies its writes in call order. A tool may use it from
-// goroutines. Only the harness makes one.
+// CallContext is what a tool call's tool gets for one run: the session's id
+// and plan, the turn's credentials, progress events, the session's user
+// state, Park, and the session's jobs. Each run of a call gets its own, so
+// calls run at once without sharing state. A run reads its own writes
+// first, then the session's State; it writes only here, and Commit applies
+// the writes of the call's last run once the call is done. A tool may use
+// it from goroutines.
 type CallContext struct {
-	out     chan session.Event
-	turn    *Harness
-	session *sessionManager
-	// running are the session's running jobs, and maxChildren how many it
-	// may run at once (zero: no limit).
-	running     []string
-	maxChildren int
-	mu          sync.Mutex
-	// call is the call the run changes: its body (park, layers, writes),
-	// the jobs it starts and cancels, and the job it waits on.
-	call Call
+	in          CallIn
+	emit        func(session.Event)
+	sessionID   string
+	specialists map[string]*Specialist
+	maxJobs     int
+
+	mu  sync.Mutex
+	out CallOut
+	// asked is how many parks the run reached; answerErr is an answer one
+	// of them refused.
+	asked     int
+	answerErr error
+	// ended is the end of the waited job the run took as its result.
+	ended *JobEnd
 }
 
-// newCallContext opens a run of c on turn, with what c's earlier runs
-// wrote (before a park).
-func newCallContext(out chan session.Event, turn *Harness, c Call, running []string, maxChildren int) *CallContext {
-	return &CallContext{out: out, turn: turn, session: turn.session, running: running, maxChildren: maxChildren, call: c}
-}
-
-// view is the session's committed state as the call sees it: its own
-// writes on top, as Commit will apply them.
-func (cc *CallContext) view() committed {
+// view is the session's State as the run sees it: its own writes on top,
+// as Commit will apply them.
+func (cc *CallContext) view() State {
 	cc.mu.Lock()
-	w := cc.call.Body.writes
+	w := cc.out.Writes
 	cc.mu.Unlock()
-	return cc.session.get().apply(w)
+	return cc.in.State.apply(w)
 }
 
-// CurrentToolCallID is this call's id. A runtime may run a call's step
-// again when it did not record the step's result (a worker died), so a
-// tool with external side effects (a write, a send, a charge) passes the
-// id as its idempotency key.
+// CurrentToolCallID is this call's id. A call runs again after each answer
+// and job end, and a runtime may run a call again when it did not record
+// its run (a worker died), so a tool with external side effects (a write,
+// a send, a charge) passes the id as its idempotency key.
 func (cc *CallContext) CurrentToolCallID() string {
-	return cc.call.Key()
+	return cc.in.Tool.ID
 }
 
 // SessionID is the id of the session the call runs in.
 func (cc *CallContext) SessionID() string {
-	return cc.turn.sessionId
+	return cc.sessionID
 }
 
 // Bindings are the turn's mounts with their credentials: the ones the
@@ -69,8 +66,8 @@ func (cc *CallContext) SessionID() string {
 // connected source itself takes the source's token from here. Each call gets
 // its own copy.
 func (cc *CallContext) Bindings() []mount.Binding {
-	out := make([]mount.Binding, len(cc.turn.bindings))
-	for i, b := range cc.turn.bindings {
+	out := make([]mount.Binding, len(cc.in.Bindings))
+	for i, b := range cc.in.Bindings {
 		b.Params = maps.Clone(b.Params)
 		out[i] = b
 	}
@@ -78,27 +75,27 @@ func (cc *CallContext) Bindings() []mount.Binding {
 }
 
 // Plan is the session's plan as the call sees it: the committed todos with
-// this call's own plan changes on top.
+// this run's own plan changes on top.
 func (cc *CallContext) Plan() []Todo {
 	return cc.view().Todos
 }
 
-// EmitUpdate sends a non-blocking progress update for the call.
+// EmitUpdate sends a progress update for the call to the subscribers that
+// listen now.
 func (cc *CallContext) EmitUpdate(message string) {
-	select {
-	case cc.out <- session.Event{Type: session.EventToolUpdate, Content: message, MessageID: cc.CurrentToolCallID()}:
-	default:
-	}
+	cc.emit(session.Event{Type: session.EventToolUpdate, Content: message, MessageID: cc.CurrentToolCallID()})
 }
 
 // StateGet reads key as the call sees it: its own write, else the
 // committed value, as JSON gives it back.
 func (cc *CallContext) StateGet(key string) (any, bool) {
-	v, ok := cc.view().State[key]
+	raw, ok := cc.view().Values[key]
+	var v any
+	_ = json.Unmarshal(raw, &v)
 	return v, ok
 }
 
-// StateSet records a write of key on the call; Commit applies it.
+// StateSet records a write of key on the run; Commit applies it.
 func (cc *CallContext) StateSet(key string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -106,92 +103,51 @@ func (cc *CallContext) StateSet(key string, value any) error {
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Body.writes.State = append(cc.call.Body.writes.State, stateWrite{Key: key, Value: raw})
+	cc.out.Writes.State = append(cc.out.Writes.State, stateWrite{Key: key, Value: raw})
 	return nil
 }
 
-// StateDelete records a delete of key on the call; Commit applies it.
+// StateDelete records a delete of key on the run; Commit applies it.
 func (cc *CallContext) StateDelete(key string) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Body.writes.State = append(cc.call.Body.writes.State, stateWrite{Key: key, Deleted: true})
+	cc.out.Writes.State = append(cc.out.Writes.State, stateWrite{Key: key, Deleted: true})
 }
 
-// Park parks the call on intr and returns it as the error the tool
-// propagates. The call's run after resume gets the answered interrupt of
-// intr's type and a nil error. intr's type must be registered
-// (RegisterInterrupt), so a parked call can be read back.
+// Park asks the user intr. The call parks on it: Park returns intr as the
+// error the tool propagates, and the call runs again once the user
+// answered. In that run, and every later one, the same Park returns intr
+// with the answer (Interrupt.Return) and a nil error: a run's n-th Park
+// takes the call's n-th answer, so a tool may ask several questions in
+// turn.
 func (cc *CallContext) Park(intr Interrupt) (Interrupt, error) {
-	if answered, ok := cc.takeAnswer(intr.TypeName()); ok {
-		return answered, nil
+	if err := cc.ask(intr); err != nil {
+		return nil, err
 	}
-	if _, ok := NewInterrupt(intr.TypeName()); !ok {
-		return nil, fmt.Errorf("interrupt type %q is not registered: %w", intr.TypeName(), ErrInvalid)
-	}
-	return nil, cc.park(intr)
+	return intr, nil
 }
 
-// park makes intr the call's park and returns it as the error tools
-// propagate.
-func (cc *CallContext) park(intr Interrupt) error {
+// ask gives the run's next park the call's next answer, or parks the call
+// on intr when it has none: the error is then intr. An answer intr refuses
+// fails the run.
+func (cc *CallContext) ask(intr Interrupt) error {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Body.park = &callPark{Interrupt: intr}
-	return intr
-}
-
-// resume answers the call's park through Interrupt.Return. An invalid
-// payload leaves it unanswered.
-func (cc *CallContext) resume(payload []byte) error {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	p := cc.call.Body.park
-	if p == nil || p.Answered {
-		return fmt.Errorf("interrupt %q: %w", cc.call.Key(), ErrInterruptNotFound)
+	n := cc.asked
+	cc.asked++
+	if n >= len(cc.in.Answers) {
+		return intr
 	}
-	if err := p.Interrupt.Return(payload); err != nil {
-		return err
+	if err := intr.Return(cc.in.Answers[n]); err != nil {
+		cc.answerErr = fmt.Errorf("answer %d to tool call %s: %w", n, cc.in.Tool.ID, err)
+		return cc.answerErr
 	}
-	p.Answered = true
 	return nil
 }
 
-// takeAnswer removes and returns the call's answered park of typeName.
-func (cc *CallContext) takeAnswer(typeName string) (Interrupt, bool) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	p := cc.call.Body.park
-	if p == nil || !p.Answered || p.Interrupt.TypeName() != typeName {
-		return nil, false
-	}
-	cc.call.Body.park = nil
-	return p.Interrupt, true
-}
-
-// layer is the call's completed OnCall layer of typeName.
-func (cc *CallContext) layer(typeName string) (onCallLayer, bool) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	return cc.call.Body.layer(typeName)
-}
-
-// recordLayer keeps a completed OnCall layer, so the call's run after a
-// later park skips it.
-func (cc *CallContext) recordLayer(l onCallLayer) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	cc.call.Body.layers = append(cc.call.Body.layers, l)
-}
-
-// decision is the permission answer for the tool qualified-named name, as
-// the call sees it.
-func (cc *CallContext) decision(name string) permissionDecision {
-	return cc.session.decision(cc.view(), name)
-}
-
-// rememberAnswer keeps the always-answer a resolved permission prompt
-// carries; a once-answer is not remembered.
-func (cc *CallContext) rememberAnswer(perm *ToolPermissionInterrupt) {
+// remember keeps the always-answer a permission prompt got; a once-answer
+// is not remembered.
+func (cc *CallContext) remember(perm *ToolPermissionInterrupt) {
 	var d permissionDecision
 	switch perm.SelectedKind {
 	case PermissionAllowAlways:
@@ -203,110 +159,97 @@ func (cc *CallContext) rememberAnswer(perm *ToolPermissionInterrupt) {
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Body.writes.Permissions = append(cc.call.Body.writes.Permissions, permissionWrite{Tool: perm.ToolName, Decision: d})
+	cc.out.Writes.Permissions = append(cc.out.Writes.Permissions, permissionWrite{Tool: perm.ToolName, Decision: d})
 }
 
 // rest is the ranked remainder of the last call of tool, as the call
 // sees it.
 func (cc *CallContext) rest(tool string) brain.Rest {
-	return cc.view().Rests[tool]
+	return cc.view().rests[tool]
 }
 
 func (cc *CallContext) setRest(tool string, rest brain.Rest) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Body.writes.Rests = append(cc.call.Body.writes.Rests, restWrite{Key: tool, Rest: rest})
+	cc.out.Writes.Rests = append(cc.out.Writes.Rests, restWrite{Key: tool, Rest: rest})
 }
 
 // changePlan applies a plan tool's change to the plan the call sees and
 // keeps it for Commit, which replays it on the committed plan.
 func (cc *CallContext) changePlan(op planOp) (ToolOutcome, error) {
 	v := cc.view()
-	_, _, out, err := op.change()(v.Todos, v.Document)
+	_, _, out, err := op.change()(slices.Clone(v.Todos), v.Document)
 	if err != nil {
 		return ToolOutcome{}, err
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Body.writes.Plan = append(cc.call.Body.writes.Plan, op)
+	cc.out.Writes.Plan = append(cc.out.Writes.Plan, op)
 	return out, nil
 }
 
-// Schedule starts a job of this session: a Runtime job worker (a shell
-// pipeline, a long data job). Specialists are not scheduled by tools: the
-// model starts them with spawn_specialist. With JobRequest.Wait the call
-// waits and the job's output is its result; otherwise the output arrives
-// later as an inbox message. Pass the id to Jobs or CancelJob.
+// Schedule starts a child session of this session that runs the
+// registered specialist job.Name on job.Task: a model specialist or one
+// with a Run func. A call that runs again names the same child, so the child
+// starts once. With JobRequest.Wait the call waits and the child's output
+// is its result; otherwise the output arrives later as an inbox message.
+// Pass the id to Jobs or CancelJob. A request the model can fix fails with
+// a correction.
 func (cc *CallContext) Schedule(_ context.Context, job JobRequest) (Job, error) {
-	return cc.startJob(job, false)
-}
-
-// startJob starts the child job names, once: a call that runs again names
-// the same child. specialist says which kind job must name; only
-// spawn_specialist starts specialists. With Wait the call waits for it and
-// the child's output is the call's result.
-func (cc *CallContext) startJob(job JobRequest, specialist bool) (Job, error) {
 	name, task := strings.TrimSpace(job.Name), strings.TrimSpace(job.Task)
-	if err := validateJob(name, task, specialist, cc.turn.specialists[name] != nil, slices.Contains(cc.turn.jobs, name)); err != nil {
-		return Job{}, err
-	}
-	s := JobStart{ID: ChildID(cc.turn.sessionId, name, cc.CurrentToolCallID(), specialist), Name: name, Task: task, Specialist: specialist}
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	if !slices.Contains(cc.running, s.ID) && !slices.ContainsFunc(cc.call.Starts, func(o JobStart) bool { return o.ID == s.ID }) {
-		if n := len(cc.running) + len(cc.call.Starts); cc.maxChildren > 0 && n >= cc.maxChildren {
-			return Job{}, Correctionf(ErrInvalid, "%s: this session already runs %d jobs, the most it may run at once. Wait for one to finish, or stop one with cancel_child", name, n)
-		}
-		cc.call.Starts = append(cc.call.Starts, s)
-	}
-	if job.Wait {
-		cc.call.Await = s.ID
-	}
-	return Job{ID: s.ID, Name: s.Name, State: JobRunning}, nil
-}
-
-// validateJob is why a job of name and task cannot start, or nil.
-// specialist says which kind it must name; isSpecialist and registered say
-// whether name is a registered specialist and a registered job.
-func validateJob(name, task string, specialist, isSpecialist, registered bool) error {
 	switch {
 	case name == "":
-		return fmt.Errorf("job name is required: %w", ErrInvalid)
-	case isSpecialist && !specialist:
-		return fmt.Errorf("%w: %s is a specialist; the model starts specialists with spawn_specialist", ErrInvalid, name)
-	case !isSpecialist && specialist:
-		return fmt.Errorf("%w: %s is not a specialist", ErrNotFound, name)
-	case !specialist && !registered:
-		return fmt.Errorf("%w: %s is not a registered job", ErrNotFound, name)
+		return Job{}, Correctionf(ErrInvalid, "a job name is required. Pass a name from the available specialists")
+	case cc.specialists[name] == nil:
+		return Job{}, Correctionf(ErrNotFound, "%s is not a registered specialist. Pass a name from the available specialists", name)
 	case task == "":
-		return fmt.Errorf("task is required: %w", ErrInvalid)
+		return Job{}, Correctionf(ErrInvalid, "a task is required. Describe the job's goal and constraints")
 	}
-	return nil
-}
-
-// Jobs is the session's running children and the ones this call started
-// (a call records a start only for a child that is not running yet).
-// Waiting specialist children appear as running.
-func (cc *CallContext) Jobs() []Job {
-	out := make([]Job, 0, len(cc.running))
-	for _, id := range cc.running {
-		out = append(out, Job{ID: id, State: JobRunning})
-	}
+	j := Job{ID: ChildID(cc.sessionID, name, cc.CurrentToolCallID()), Name: name}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	for _, s := range cc.call.Starts {
-		out = append(out, Job{ID: s.ID, Name: s.Name, State: JobRunning})
+	if end := cc.in.JobEnd; job.Wait && end != nil && end.ID == j.ID {
+		cc.ended = end
+		return j, nil
+	}
+	if jobs := cc.jobs(); !slices.ContainsFunc(jobs, func(o Job) bool { return o.ID == j.ID }) {
+		if n := len(jobs); cc.maxJobs > 0 && n >= cc.maxJobs {
+			return Job{}, Correctionf(ErrInvalid, "%s: this session already runs %d jobs, the most it may run at once. Wait for one to finish, or stop one with cancel_child", name, n)
+		}
+		cc.out.Starts = append(cc.out.Starts, JobStart{ID: j.ID, Name: name, Task: task})
+	}
+	if job.Wait {
+		cc.out.Await = j.ID
+	}
+	return j, nil
+}
+
+// jobs are the session's running jobs and the ones this run started. Call
+// it with cc.mu held.
+func (cc *CallContext) jobs() []Job {
+	out := slices.Clone(cc.in.Running)
+	for _, s := range cc.out.Starts {
+		out = append(out, Job{ID: s.ID, Name: s.Name})
 	}
 	return out
 }
 
-// CancelJob stops one job of this session and drops it from Jobs.
-func (cc *CallContext) CancelJob(_ context.Context, id string) error {
-	if !slices.ContainsFunc(cc.Jobs(), func(j Job) bool { return j.ID == id }) {
-		return fmt.Errorf("job %q is unknown: %w", id, ErrNotFound)
-	}
+// Jobs is the session's running jobs and the ones this run started. A
+// specialist child waiting for input still runs.
+func (cc *CallContext) Jobs() []Job {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Cancels = append(cc.call.Cancels, id)
+	return cc.jobs()
+}
+
+// CancelJob stops one job of this session and drops it from Jobs. An id
+// that names no job fails with a correction.
+func (cc *CallContext) CancelJob(_ context.Context, id string) error {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if !slices.ContainsFunc(cc.jobs(), func(j Job) bool { return j.ID == id }) {
+		return Correctionf(ErrNotFound, "job %q is unknown. Call list_children and pass an id from that list", id)
+	}
+	cc.out.Cancels = append(cc.out.Cancels, id)
 	return nil
 }

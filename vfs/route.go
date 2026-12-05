@@ -2,30 +2,30 @@ package vfs
 
 import (
 	"context"
-	"io/fs"
+	"path"
 )
 
+// Stat returns the file or directory at the route. The root, /workspace
+// and every mount point are directories named by their last segment.
 func (r Route) Stat(ctx context.Context) (FileInfo, error) {
-	if r.err != nil {
+	switch {
+	case r.err != nil:
 		return FileInfo{}, r.err
-	}
-	if r.Provider == nil {
-		if r.Rel == "" {
-			return FileInfo{Name: ".", Mode: fs.ModeDir | 0o755, IsDir: true}, nil
-		}
+	case r.Rel == "":
+		return FileInfo{Name: path.Base(r.Point), IsDir: true}, nil
+	case r.Provider == nil:
 		return FileInfo{}, ErrNotExist
 	}
 	return r.Provider.Stat(ctx, r.Rel)
 }
 
 func (r Route) Open(ctx context.Context) (File, error) {
-	if r.err != nil {
+	switch {
+	case r.err != nil:
 		return nil, r.err
-	}
-	if r.Rel == "" {
+	case r.Rel == "":
 		return nil, ErrIsDir
-	}
-	if r.Provider == nil {
+	case r.Provider == nil:
 		return nil, ErrNotExist
 	}
 	return r.Provider.Open(ctx, r.Rel)
@@ -41,18 +41,25 @@ func (r Route) ReadFile(ctx context.Context) ([]byte, error) {
 	return readAll(f, f.Stat().Size)
 }
 
-func (r Route) WriteFile(ctx context.Context, data []byte) error {
-	if r.err != nil {
+// changeable refuses a change of anything but an entry inside a mount
+// that takes writes: the root, /workspace and the mount points hold the
+// mounts, not files, and are ErrPermission.
+func (r Route) changeable() error {
+	switch {
+	case r.err != nil:
 		return r.err
-	}
-	if r.Rel == "" {
-		return ErrIsDir
-	}
-	if r.Provider == nil {
-		return ErrNotExist
-	}
-	if r.Spec.ReadOnly {
+	case r.Provider == nil || r.Rel == "":
+		return ErrPermission
+	case r.Spec.ReadOnly:
 		return ErrReadOnly
+	}
+	return nil
+}
+
+// WriteFile writes data as the whole file, up to MaxReadFileBytes.
+func (r Route) WriteFile(ctx context.Context, data []byte) error {
+	if err := r.changeable(); err != nil {
+		return err
 	}
 	if len(data) > MaxReadFileBytes {
 		return errFileExceeds(MaxReadFileBytes)
@@ -61,52 +68,31 @@ func (r Route) WriteFile(ctx context.Context, data []byte) error {
 }
 
 func (r Route) ReadDir(ctx context.Context) ([]DirEntry, error) {
-	if r.err != nil {
+	switch {
+	case r.err != nil:
 		return nil, r.err
+	case r.Provider != nil:
+		return r.Provider.ReadDir(ctx, r.Rel)
+	case r.Rel != "":
+		return nil, ErrNotExist
+	case r.Point == "/" && len(r.sess.memberEntries()) > 0:
+		return []DirEntry{{Name: "workspace", IsDir: true}}, nil
+	case r.Point == "/":
+		return []DirEntry{}, nil
 	}
-	if r.Provider == nil {
-		if r.Rel != "" {
-			return nil, ErrNotExist
-		}
-		if r.Point == "/" {
-			if len(r.sess.memberEntries()) > 0 {
-				return []DirEntry{{Name: "workspace", IsDir: true, Type: fs.ModeDir}}, nil
-			}
-			return []DirEntry{}, nil
-		}
-		return r.sess.memberEntries(), nil
-	}
-	return r.Provider.ReadDir(ctx, r.Rel)
+	return r.sess.memberEntries(), nil
 }
 
 func (r Route) Remove(ctx context.Context) error {
-	if r.err != nil {
-		return r.err
-	}
-	if r.Rel == "" {
-		return ErrInvalidPath
-	}
-	if r.Provider == nil {
-		return ErrNotExist
-	}
-	if r.Spec.ReadOnly {
-		return ErrReadOnly
+	if err := r.changeable(); err != nil {
+		return err
 	}
 	return r.Provider.Remove(ctx, r.Rel)
 }
 
 func (r Route) MkdirAll(ctx context.Context) error {
-	if r.err != nil {
-		return r.err
-	}
-	if r.Rel == "" {
-		return nil
-	}
-	if r.Provider == nil {
-		return ErrNotSupported
-	}
-	if r.Spec.ReadOnly {
-		return ErrReadOnly
+	if err := r.changeable(); err != nil {
+		return err
 	}
 	return r.Provider.MkdirAll(ctx, r.Rel)
 }
@@ -128,7 +114,7 @@ func (r Route) OpenDocument(ctx context.Context) (Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.Decode(ctx, r.virtual(), normalizeMediaType(st.MediaType), data)
+	return c.Decode(ctx, r.virtual(), st.MediaType, data)
 }
 
 func (r Route) ReadText(ctx context.Context) (Textual, error) {

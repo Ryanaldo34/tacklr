@@ -21,11 +21,10 @@ var (
 	// ErrConflict is returned when another write changed the object first.
 	// Nothing was written; retry from a fresh read.
 	ErrConflict = errors.New("brain: conflict")
-	// ErrIndexPut and ErrIndexRemove are index write failures (a graph is an
-	// index). The store row is the source of truth: re-Put after fixing the
-	// index.
-	ErrIndexPut    = errors.New("brain: index put")
-	ErrIndexRemove = errors.New("brain: index remove")
+	// ErrGraphPut and ErrGraphRemove are graph write failures. The store row
+	// is the source of truth: save again after fixing the graph.
+	ErrGraphPut    = errors.New("brain: graph put")
+	ErrGraphRemove = errors.New("brain: graph remove")
 )
 
 // Scope is the isolation every Engine and store call runs under. Namespace is
@@ -39,9 +38,8 @@ var (
 // shares at least one principal with it. An object without Readers is visible
 // to every scope that covers its namespace.
 //
-// SessionID is harness-owned. When set, search and get also read this
-// session's rows in session_messages (Namespace plus the session attribute).
-// The model cannot set it.
+// SessionID is harness-owned and names the session whose saved windows
+// (Engine.SaveSessionMessages) the scope reads. The model cannot set it.
 type Scope struct {
 	Namespace  Namespace
 	Principals []string
@@ -49,9 +47,14 @@ type Scope struct {
 }
 
 // CanRead reports whether obj is visible under s: s covers its namespace,
-// and obj has no Readers or shares a principal with s.
+// obj has no Readers or shares a principal with s, and an object saved under
+// a session (a namespace with the SessionTailName attr) only when
+// s.SessionID names that session.
 func (s Scope) CanRead(obj Object) bool {
 	if !s.Namespace.Covers(obj.Namespace) {
+		return false
+	}
+	if sid, ok := obj.Namespace.session(); ok && sid != s.SessionID {
 		return false
 	}
 	if len(obj.Readers) == 0 {
@@ -103,12 +106,11 @@ type ObjectKind struct {
 
 // Evidence is a part that justified a parent hit during search.
 type Evidence struct {
-	PartID     uuid.UUID      `json:"part_id"`
-	Title      string         `json:"title,omitempty"`
-	Snippet    string         `json:"snippet,omitempty"`
-	Score      float64        `json:"score,omitempty"`
-	Position   *int           `json:"position,omitempty"`
-	Properties map[string]any `json:"properties,omitempty"`
+	PartID   uuid.UUID `json:"part_id"`
+	Title    string    `json:"title,omitempty"`
+	Snippet  string    `json:"snippet,omitempty"`
+	Score    float64   `json:"score,omitempty"`
+	Position *int      `json:"position,omitempty"`
 }
 
 // RichObject is the agent-facing object reference (never a bare id).
@@ -218,12 +220,11 @@ func (f Filter) unbounded() bool {
 
 // ScoredID is a candidate from a retrieval channel before fusion.
 type ScoredID struct {
-	ID         uuid.UUID
-	Score      float64
-	UpdatedAt  time.Time
-	ParentID   *uuid.UUID
-	Title      string
-	Content    string
-	Position   *int
-	Properties map[string]any // part props (e.g. start_line) when the channel provides them
+	ID        uuid.UUID
+	Score     float64
+	UpdatedAt time.Time
+	ParentID  *uuid.UUID
+	Title     string
+	Content   string
+	Position  *int
 }

@@ -255,7 +255,7 @@ func TestWebSearch_mapsProviderFailuresToToolErrors(t *testing.T) {
 		"a query exa rejects":             {answering(http.StatusBadRequest, `{"error":"bad query filters"}`), tacklr.ErrCorrection, "Simplify filters"},
 		"a domain filter on publications": {answering(http.StatusBadRequest, "not supported for category=publication"), tacklr.ErrCorrection, "category=publication cannot filter by domain"},
 		"an expired key":                  {answering(http.StatusUnauthorized, "no"), tacklr.ErrAuthExpired, "credentials expired"},
-		"a rate limit":                    {answering(http.StatusTooManyRequests, `{"error":"rate limited"}`), ErrService, "search provider failed"},
+		"a rate limit":                    {answering(http.StatusTooManyRequests, `{"error":"rate limited"}`), tacklr.ErrFailed, "search provider failed"},
 		"a provider that does not answer": {down, tacklr.ErrFailed, "connection refused"},
 		"a response that is not json":     {answering(http.StatusOK, "not-json"), tacklr.ErrFailed, "search provider failed"},
 		"a failure with no body":          {answering(http.StatusInternalServerError, ""), tacklr.ErrFailed, "status 500: Internal Server Error"},
@@ -402,9 +402,9 @@ func TestWebTools_runInAHarnessAndReportProgress(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"results":[{"title":"Paris","url":"https://example.com/paris","text":"Paris is the capital of France."}]}`))
 	})
-	h, err := tacklr.NewHarness(t.Context(), tacklr.BindTurn(tacklr.AgentOptions{
+	h, err := tacklr.NewHarness(t.Context(), tacklr.AgentOptions{
 		Model: testkit.HTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{WebSearch(client), WebFetch(client)},
-	}, "web", nil, nil))
+	}, tacklr.Turn{ID: "web"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,19 +412,17 @@ func TestWebTools_runInAHarnessAndReportProgress(t *testing.T) {
 	run := func(name, args string) (string, []string) {
 		var mu sync.Mutex
 		var updates []string
-		out, stop := tacklr.PipeEvents(func(ev session.Event) {
+		c, err := h.RunCall(t.Context(), tacklr.CallIn{Tool: message.ToolCall{ID: name, Name: name, Arguments: args}}, func(ev session.Event) {
 			if ev.Type == session.EventToolUpdate {
 				mu.Lock()
 				defer mu.Unlock()
 				updates = append(updates, ev.Content)
 			}
 		})
-		c, err := h.RunCall(t.Context(), tacklr.NewCall(message.ToolCall{ID: name, CallID: name, Name: name, Arguments: args}, 0), out)
-		stop()
 		if err != nil {
 			t.Fatal(err)
 		}
-		return c.Body.Text(), updates
+		return c.Text(), updates
 	}
 
 	searched, searchUpdates := run("web_search", `{"query":"capital of France"}`)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"path"
 	"sync"
 )
 
@@ -66,17 +65,11 @@ func (f Files) ReadDir(ctx context.Context, p string) ([]DirEntry, error) {
 
 // Mkdir makes the directory at p and its parents.
 func (f Files) Mkdir(ctx context.Context, p string) error {
-	if err := f.belowRoot(p); err != nil {
-		return err
-	}
 	return f.ms.Route(ctx, p).MkdirAll(ctx)
 }
 
 // Remove removes the file or empty directory at p.
 func (f Files) Remove(ctx context.Context, p string) error {
-	if err := f.belowRoot(p); err != nil {
-		return err
-	}
 	return f.ms.Route(ctx, p).Remove(ctx)
 }
 
@@ -84,15 +77,12 @@ func (f Files) Remove(ctx context.Context, p string) error {
 // moves a file from one mount to another. A document moves nowhere, and
 // nothing moves to a document's name.
 func (f Files) Rename(ctx context.Context, from, to string) error {
-	if err := errors.Join(f.belowRoot(from), f.belowRoot(to)); err != nil {
-		return ErrPermission
-	}
 	src, err := f.ms.Route(ctx, from).Open(ctx)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	if f.ms.Codecs().Projected(src.Stat().MediaType) || f.ms.Codecs().Projected(DetectMediaType(path.Base(to), nil)) {
+	if f.ms.Codecs().Projected(src.Stat().MediaType) || f.ms.Codecs().Projected(mediaTypeOf("", to, nil)) {
 		return ErrReadOnly
 	}
 	data, err := readAll(src, src.Stat().Size)
@@ -111,7 +101,7 @@ func (f Files) Open(ctx context.Context, p string, mode OpenMode) (*OpenFile, er
 	st, body, err := f.stat(ctx, p)
 	switch {
 	case errors.Is(err, ErrNotExist) && mode.Create:
-		if f.ms.Codecs().Projected(DetectMediaType(path.Base(p), nil)) {
+		if f.ms.Codecs().Projected(mediaTypeOf("", p, nil)) {
 			return nil, ErrReadOnly
 		}
 		if err := f.ms.Route(ctx, p).WriteFile(ctx, nil); err != nil {
@@ -134,15 +124,6 @@ func (f Files) Open(ctx context.Context, p string, mode OpenMode) (*OpenFile, er
 		return nil, err
 	}
 	return &OpenFile{ms: f.ms, path: p, bin: bin}, nil
-}
-
-// belowRoot refuses p when it is the root or an entry of the root: the
-// root holds the mounts, not files.
-func (f Files) belowRoot(p string) error {
-	if path.Dir(path.Clean("/"+p)) == "/" {
-		return ErrPermission
-	}
-	return nil
 }
 
 // OpenFile is one open file of Files. Text is a snapshot of the file's

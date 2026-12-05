@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,45 +59,43 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 				testkit.Call("sp1", "spawn_specialist", `{"specialist":"quick","task_description_and_context":"quick","block":false}`),
 				testkit.Call("c1", "start", `{}`))
 		}
-		return testkit.Fail(errors.New("model down"))
+		return testkit.Fail(http.StatusBadRequest, "model down")
 	})
 	agent := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{startBuild}}
-	agent.Specialists = []*tacklr.Specialist{{Name: "quick", Model: model}}
+	agent.Specialists = []*tacklr.Specialist{{Name: "quick", Model: model}, {Name: "build", Run: func(ctx context.Context, _ string) (string, error) {
+		close(buildStarted)
+		<-ctx.Done()
+		close(buildStopped)
+		return "", ctx.Err()
+	}}}
 	L := memory.New()
-	e := start(t, engine.Config{Agent: agent, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc", Jobs: map[string]session.JobHandler{
-		"build": func(ctx context.Context, _ string) (string, error) {
-			close(buildStarted)
-			<-ctx.Done()
-			close(buildStopped)
-			return "", ctx.Err()
-		},
-	}})
+	e := start(t, engine.Config{Agent: agent, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
 	ctx := t.Context()
-	id, err := e.CreateSession(ctx, session.CreateSession{})
+	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	quick := session.ID(tacklr.ChildID(string(id), "quick", "sp1", true))
-	build := session.ID(tacklr.ChildID(string(id), "build", "c1", false))
+	quick := session.ID(tacklr.ChildID(string(id), "quick", "sp1"))
+	build := session.ID(tacklr.ChildID(string(id), "build", "c1"))
 	sub, err := e.Subscribe(ctx, id, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	failed := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventError })
 	<-buildStarted
 	quickEnded := eventually(func() bool {
 		st, err := e.Status(ctx, quick)
-		return err == nil && st.State == session.Complete
+		return err == nil && st.State == engine.Complete
 	})
 	delivered := eventually(func() bool {
 		last, err := L.Last(ctx, quick, "deliver")
 		return err == nil && last.Seq > 0
 	})
 	read, readErr := start(t, engine.Config{Agent: agent, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "reader"}).Status(ctx, quick)
-	promptEnded := e.Prompt(ctx, quick, session.Prompt{Text: "more"})
+	promptEnded := e.Prompt(ctx, quick, engine.Prompt{Text: "more"})
 	closeEnded := e.Close(ctx, quick)
 	_, quickGone := e.Status(ctx, quick)
 
@@ -113,7 +113,7 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 	_, gone := e.Status(ctx, id)
 
 	// Assert
-	if !delivered || readErr != nil || read.State != session.Complete {
+	if !delivered || readErr != nil || read.State != engine.Complete {
 		t.Fatalf("its end delivered %v, read by another engine %+v %v; want it delivered and complete", delivered, read, readErr)
 	}
 	if !strings.Contains(failed.Fail, "model down") || !quickEnded {
@@ -139,18 +139,22 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unscoped := func(context.Context, string) (brain.Scope, error) { return brain.Scope{}, errors.New("no scope") }
+	var forgets sync.Map
+	unscoped := func(_ context.Context, id string) (brain.Scope, error) {
+		forgets.Store(id, true)
+		return brain.Scope{}, errors.New("no scope")
+	}
 	cfg := engine.Config{
 		Agent:  tacklr.AgentOptions{Model: testkit.ScriptedModel(t, func([]*message.Message) tacklr.LLMResponseChunk { return testkit.Text("hi") }), MaxWindowSize: 8192, Brain: knowledge, SessionScope: unscoped},
 		Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc-a",
 	}
 	e := start(t, cfg)
 	ctx := t.Context()
-	root, err := e.CreateSession(ctx, session.CreateSession{})
+	root, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	child, err := e.CreateSession(ctx, session.CreateSession{Parent: root})
+	child, err := e.CreateSession(ctx, engine.CreateSession{Parent: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,13 +176,13 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	}) {
 		t.Fatal("the child did not close")
 	}
-	running, runningErr := e.Jobs(ctx, root)
 	if err := e.Close(ctx, root); err != nil {
 		t.Fatal(err)
 	}
 	closed := eventually(func() bool {
 		_, err := e.Status(ctx, root)
-		return errors.Is(err, session.ErrNotFound)
+		_, forgot := forgets.Load(string(root))
+		return errors.Is(err, session.ErrNotFound) && forgot
 	})
 	cfg.Addr = "proc-b"
 	other := start(t, cfg)
@@ -187,21 +191,18 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	// Act
 	deleteErr := e.Delete(ctx, root)
 	_, childErr := other.Status(ctx, child)
-	_, orphan := e.CreateSession(ctx, session.CreateSession{Parent: "nope"})
+	_, orphan := e.CreateSession(ctx, engine.CreateSession{Parent: "nope"})
 	_, head := e.Head(ctx, "nope")
 	_, subscribe := e.Subscribe(ctx, "nope", 0)
 	_, jobs := e.Jobs(ctx, "nope")
 	_, status := e.Status(ctx, "nope")
 	unknown := map[string]error{
-		"a close": e.Close(ctx, "nope"), "a resume": e.Resume(ctx, "nope", session.Resume{}), "a cancel": e.Cancel(ctx, "nope"),
-		"a prompt": e.Prompt(ctx, "nope", session.Prompt{Text: "hi"}), "a status": status,
+		"a close": e.Close(ctx, "nope"), "a resume": e.Resume(ctx, "nope", engine.Resume{}), "a cancel": e.Cancel(ctx, "nope"),
+		"a prompt": e.Prompt(ctx, "nope", engine.Prompt{Text: "hi"}), "a status": status,
 		"a head": head, "a subscribe": subscribe, "its jobs": jobs, "a child of it": orphan,
 	}
 
 	// Assert
-	if runningErr != nil || len(running) != 0 {
-		t.Fatalf("jobs %v %v; want the closed child not among them", running, runningErr)
-	}
 	if sub.Err() != nil || !closed || !errors.Is(read, session.ErrNotFound) {
 		t.Fatalf("closed subscription %v, the session closed %v, read by another engine %v; want no error, closed, not found", sub.Err(), closed, read)
 	}
@@ -291,12 +292,12 @@ func TestEngine_aStepThatFailsOnTheNetworkRunsAgain(t *testing.T) {
 		switch testkit.LastMessage(msgs).Content {
 		case "blip":
 			if blips.Add(1) == 1 {
-				return testkit.Fail(session.ErrModelRefused)
+				return testkit.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)
 			}
 			return testkit.Text("back")
 		}
 		downs.Add(1)
-		return testkit.Fail(session.ErrModelRefused)
+		return testkit.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)
 	})
 	cfg := engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc", RetryBackoff: time.Millisecond}
 	quick := start(t, cfg)
@@ -305,7 +306,7 @@ func TestEngine_aStepThatFailsOnTheNetworkRunsAgain(t *testing.T) {
 	ctx := t.Context()
 	turn := func(e *engine.Engine, text string, then func(id session.ID)) session.Event {
 		t.Helper()
-		id, err := e.CreateSession(ctx, session.CreateSession{})
+		id, err := e.CreateSession(ctx, engine.CreateSession{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -313,7 +314,7 @@ func TestEngine_aStepThatFailsOnTheNetworkRunsAgain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := e.Prompt(ctx, id, session.Prompt{Text: text}); err != nil {
+		if err := e.Prompt(ctx, id, engine.Prompt{Text: text}); err != nil {
 			t.Fatal(err)
 		}
 		then(id)
@@ -367,7 +368,7 @@ func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 		Ledger: L, Secrets: &session.SealedSecrets{Store: db, Sealer: sealer}, Addr: "proc", RetryBackoff: 5 * time.Millisecond,
 	})
 	ctx := t.Context()
-	id, err := e.CreateSession(ctx, session.CreateSession{})
+	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +376,7 @@ func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-inferring
@@ -383,8 +384,8 @@ func TestEngine_aSessionGoesOnOnceItsCredentialsCanBeReadAgain(t *testing.T) {
 
 	// Act
 	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}, Auth: mount.Credential{Token: "tok"}}}}
-	prompt := e.Prompt(ctx, id, session.Prompt{Text: "steer", Auth: auth})
-	answer := e.Resume(ctx, id, session.Resume{Auth: auth})
+	prompt := e.Prompt(ctx, id, engine.Prompt{Text: "steer", Auth: auth})
+	answer := e.Resume(ctx, id, engine.Resume{Auth: auth})
 	close(release)
 	stopped := eventually(func() bool {
 		now, err := L.Session(ctx, id)
@@ -424,10 +425,10 @@ func TestEngine_reportsALedgerItCannotUse(t *testing.T) {
 	cfg := engine.Config{Agent: tacklr.AgentOptions{MaxWindowSize: 8192}, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"}
 	ctx := t.Context()
 	first := start(t, cfg)
-	id, err := first.CreateSession(ctx, session.CreateSession{})
+	id, err := first.CreateSession(ctx, engine.CreateSession{})
 	var child session.ID
 	if err == nil {
-		child, err = first.CreateSession(ctx, session.CreateSession{Parent: id})
+		child, err = first.CreateSession(ctx, engine.CreateSession{Parent: id})
 	}
 	if err == nil {
 		err = first.Cancel(ctx, id)
@@ -442,7 +443,7 @@ func TestEngine_reportsALedgerItCannotUse(t *testing.T) {
 		t.Fatal("the session did not suspend")
 	}
 	exec(t, pool, "ALTER TABLE "+schema+".ledger_entries RENAME TO gone")
-	_, childUnread := first.Jobs(ctx, id)
+	_, childUnread := first.Status(ctx, child)
 	sub, err := first.Subscribe(ctx, id, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -462,9 +463,9 @@ func TestEngine_reportsALedgerItCannotUse(t *testing.T) {
 	refused := start(t, cfg)
 
 	// Act
-	_, createRefused := refused.CreateSession(ctx, session.CreateSession{})
-	takeRefused := refused.Prompt(ctx, id, session.Prompt{Text: "hi"})
-	spare, err := first.CreateSession(ctx, session.CreateSession{})
+	_, createRefused := refused.CreateSession(ctx, engine.CreateSession{})
+	takeRefused := refused.Prompt(ctx, id, engine.Prompt{Text: "hi"})
+	spare, err := first.CreateSession(ctx, engine.CreateSession{})
 	if err == nil {
 		err = first.Cancel(ctx, spare)
 	}
@@ -478,15 +479,14 @@ func TestEngine_reportsALedgerItCannotUse(t *testing.T) {
 		t.Fatal("the spare session did not suspend")
 	}
 	pool.Close()
-	_, childrenGone := first.Jobs(ctx, spare)
 	cfg.Addr = "proc"
 	gone := start(t, cfg)
 	errs := map[string]error{
-		"jobs of an unreadable child": childUnread, "follow an unreadable log": sub.Err(), "jobs without sessions": childrenGone,
+		"the status of an unreadable child": childUnread, "follow an unreadable log": sub.Err(),
 		"create as a refused owner": createRefused, "take as a refused owner": takeRefused,
 		"recover": gone.Recover(ctx), "delete": gone.Delete(ctx, id),
 	}
-	_, errs["create"] = gone.CreateSession(ctx, session.CreateSession{})
+	_, errs["create"] = gone.CreateSession(ctx, engine.CreateSession{})
 
 	// Assert
 	if closeErr != nil || !closed {
@@ -515,11 +515,11 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsDeadline(t *testing.T) {
 		Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc",
 	})
 	ctx := t.Context()
-	id, err := e.CreateSession(ctx, session.CreateSession{})
+	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-started
@@ -536,16 +536,16 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsDeadline(t *testing.T) {
 	}
 }
 
-// TestEngine_aSessionWhoseCheckpointItCannotRestoreFailsItsTurn: a session
-// whose checkpoint has a row no harness knows fails its turn.
-func TestEngine_aSessionWhoseCheckpointItCannotRestoreFailsItsTurn(t *testing.T) {
+// TestEngine_aSessionWhoseStateItCannotLoadFailsItsTurn: a session whose
+// State has a row no harness knows fails its turn.
+func TestEngine_aSessionWhoseStateItCannotLoadFailsItsTurn(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	L := memory.New()
 	ctx := t.Context()
-	rows := []session.CheckpointChange{{CheckpointEntry: session.CheckpointEntry{Kind: "unknown", Key: "k", Value: []byte(`1`)}}}
+	rows := []ledger.RowChange{{Row: ledger.Row{Kind: "unknown", Key: "k", Value: []byte(`1`)}}}
 	err := L.Create(ctx, ledger.Session{ID: "s", Root: "s", Owner: ledger.Owner{Addr: "proc"}}, []ledger.Entry{
-		{Kind: ledger.KindCommit, Value: json.RawMessage(`{}`), Changes: rows},
+		{Kind: "commit", Value: json.RawMessage(`{}`), Changes: rows},
 		{Kind: "suspend", Value: json.RawMessage(`{"state":{"SessionID":"s"}}`)},
 	})
 	if err != nil {
@@ -561,7 +561,7 @@ func TestEngine_aSessionWhoseCheckpointItCannotRestoreFailsItsTurn(t *testing.T)
 	}
 
 	// Act
-	err = e.Prompt(ctx, "s", session.Prompt{Text: "go"})
+	err = e.Prompt(ctx, "s", engine.Prompt{Text: "go"})
 	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
 
 	// Assert

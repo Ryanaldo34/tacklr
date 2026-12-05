@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -26,7 +25,7 @@ func Run(t *testing.T, open func(t *testing.T) ledger.Store) {
 		"a newer owner fences the older one":                                     aNewerOwnerFencesTheOlderOne,
 		"concurrent appends at one tail have one winner":                         concurrentAppendsAtOneTailHaveOneWinner,
 		"last is the newest entry of a kind, and from reads on from it":          lastIsTheNewestEntryOfAKind,
-		"a checkpoint is the newest value of each row as of an entry":            aCheckpointIsTheNewestValueOfEachRowAsOfAnEntry,
+		"a state is the newest value of each row as of an entry":                 aStateIsTheNewestValueOfEachRowAsOfAnEntry,
 		"owned lists the sessions of an address":                                 ownedListsTheSessionsOfAnAddress,
 		"delete removes the whole tree":                                          deleteRemovesTheWholeTree,
 		"an unknown session is not found":                                        anUnknownSessionIsNotFound,
@@ -53,24 +52,24 @@ func create(t *testing.T, s ledger.Store, id, root session.ID) ledger.Token {
 }
 
 func entry(kind ledger.Kind, value string) ledger.Entry {
-	return ledger.Entry{Kind: kind, Value: json.RawMessage(value), Agent: ledger.HashOf([]byte("agent")), At: created}
+	return ledger.Entry{Kind: kind, Value: json.RawMessage(value), At: created}
 }
 
-func put(kind, key, value string) session.CheckpointChange {
-	return session.CheckpointChange{CheckpointEntry: session.CheckpointEntry{Kind: kind, Key: key, Value: []byte(value)}}
+func put(kind, key, value string) ledger.RowChange {
+	return ledger.RowChange{Row: ledger.Row{Kind: kind, Key: key, Value: []byte(value)}}
 }
 
-func del(kind, key string) session.CheckpointChange {
-	return session.CheckpointChange{CheckpointEntry: session.CheckpointEntry{Kind: kind, Key: key}, Delete: true}
+func del(kind, key string) ledger.RowChange {
+	return ledger.RowChange{Row: ledger.Row{Kind: kind, Key: key}, Delete: true}
 }
 
-func commit(changes ...session.CheckpointChange) ledger.Entry {
-	e := entry(ledger.KindCommit, `{}`)
+func commit(changes ...ledger.RowChange) ledger.Entry {
+	e := entry("commit", `{}`)
 	e.Changes = changes
 	return e
 }
 
-func rows(entries []session.CheckpointEntry) []string {
+func rows(entries []ledger.Row) []string {
 	out := make([]string, len(entries))
 	for i, e := range entries {
 		out[i] = e.Kind + "/" + e.Key + "=" + string(e.Value)
@@ -80,31 +79,28 @@ func rows(entries []session.CheckpointEntry) []string {
 
 func aCreatedSessionHoldsItsOwnerAndItsFirstEntries(t *testing.T, s ledger.Store) {
 	ctx := t.Context()
-	want := ledger.Session{ID: "child", Root: "root", Agent: ledger.HashOf([]byte("agent")), Created: created, Owner: ledger.Owner{Addr: "proc-a"}, Identity: session.Identity{
-		Specialist: "researcher", Worker: "indexer", Parent: "root", Task: true,
-		Mounts: []session.MountRecipe{{Provider: "github", Alias: "repo", Params: map[string]string{"repo": "tacklr"}, SourceIDs: []string{"src-1"}, Writable: true}},
-	}}
+	want := ledger.Session{ID: "child", Root: "root", Parent: "root", Created: created, Owner: ledger.Owner{Addr: "proc-a"}}
 
 	err := s.Create(ctx, want, []ledger.Entry{entry("suspend", `1`), commit(put("state", "k", "v"))})
 	again := s.Create(ctx, want, []ledger.Entry{entry("wake", `2`)})
 	got, getErr := s.Session(ctx, "child")
 	log, readErr := s.Read(ctx, "child", 1, 9)
-	rowsAt, checkpointErr := s.Checkpoint(ctx, "child", 2)
+	rowsAt, stateErr := s.State(ctx, "child", 2)
 
-	if err != nil || getErr != nil || readErr != nil || checkpointErr != nil {
-		t.Fatalf("create %v, session %v, read %v, checkpoint %v", err, getErr, readErr, checkpointErr)
+	if err != nil || getErr != nil || readErr != nil || stateErr != nil {
+		t.Fatalf("create %v, session %v, read %v, state %v", err, getErr, readErr, stateErr)
 	}
 	if !errors.Is(again, session.ErrExists) {
 		t.Fatalf("second create %v; want ErrExists", again)
 	}
-	if got.ID != want.ID || got.Root != want.Root || got.Agent != want.Agent || !got.Created.Equal(created) || !reflect.DeepEqual(got.Identity, want.Identity) {
+	if got.ID != want.ID || got.Root != want.Root || got.Parent != want.Parent || !got.Created.Equal(created) {
 		t.Fatalf("session %+v; want %+v", got, want)
 	}
 	if got.Tail != 2 || got.Owner != (ledger.Owner{Addr: "proc-a", Token: 1}) || len(log) != 2 || log[0].Kind != "suspend" {
 		t.Fatalf("tail %d, owner %+v, log %+v; want its two entries, owned by proc-a with token 1", got.Tail, got.Owner, log)
 	}
 	if !slices.Equal(rows(rowsAt), []string{"state/k=v"}) {
-		t.Fatalf("checkpoint %q; want the first commit's row", rows(rowsAt))
+		t.Fatalf("state %q; want the first commit's row", rows(rowsAt))
 	}
 }
 
@@ -112,9 +108,9 @@ func childrenAreTheSessionsUnderAParent(t *testing.T, s ledger.Store) {
 	ctx := t.Context()
 	create(t, s, "root", "root")
 	for _, c := range []ledger.Session{
-		{ID: "root/b", Identity: session.Identity{Parent: "root"}},
-		{ID: "root/a", Identity: session.Identity{Parent: "root"}},
-		{ID: "root/a/x", Identity: session.Identity{Parent: "root/a"}},
+		{ID: "root/b", Parent: "root"},
+		{ID: "root/a", Parent: "root"},
+		{ID: "root/a/x", Parent: "root/a"},
 	} {
 		c.Root, c.Created = "root", created
 		if err := s.Create(ctx, c, nil); err != nil {
@@ -141,7 +137,7 @@ func appendsNumberEntriesFromTheTail(t *testing.T, s ledger.Store) {
 	all, readErr := s.Read(ctx, "s", 0, 99)
 	one, _ := s.Read(ctx, "s", 2, 2)
 	past, _ := s.Read(ctx, "s", 4, 9)
-	kinds, _ := s.Read(ctx, "s", 1, 99, "wake", ledger.KindCommit)
+	kinds, _ := s.Read(ctx, "s", 1, 99, "wake", "commit")
 	sess, _ := s.Session(ctx, "s")
 
 	if first != nil || second != nil || readErr != nil {
@@ -149,7 +145,7 @@ func appendsNumberEntriesFromTheTail(t *testing.T, s ledger.Store) {
 	}
 	want := []ledger.Entry{entry("wake", `{"n":1}`), entry("reply", `{"n":2}`), entry("commit", `{"n":3}`)}
 	for i, e := range all {
-		if e.Seq != session.Seq(i+1) || e.Kind != want[i].Kind || e.Agent != want[i].Agent || !e.At.Equal(created) || !jsonEqual(e.Value, want[i].Value) || e.Changes != nil {
+		if e.Seq != session.Seq(i+1) || e.Kind != want[i].Kind || !e.At.Equal(created) || !jsonEqual(e.Value, want[i].Value) || e.Changes != nil {
 			t.Fatalf("entry %d is %+v; want %+v", i+1, e, want[i])
 		}
 	}
@@ -170,13 +166,13 @@ func anAppendAtAStaleTailConflictsAndWritesNothing(t *testing.T, s ledger.Store)
 
 	err := s.Append(ctx, "s", tok, 0, []ledger.Entry{commit(put("message", "0", "late"))})
 	entries, _ := s.Read(ctx, "s", 1, 99)
-	checkpoint, _ := s.Checkpoint(ctx, "s", 99)
+	state, _ := s.State(ctx, "s", 99)
 
 	if !errors.Is(err, ledger.ErrConflict) {
 		t.Fatalf("append at a stale tail %v; want ErrConflict", err)
 	}
-	if len(entries) != 1 || len(checkpoint) != 0 {
-		t.Fatalf("%d entries and checkpoint %q after the conflict; want the one entry and no rows", len(entries), rows(checkpoint))
+	if len(entries) != 1 || len(state) != 0 {
+		t.Fatalf("%d entries and state %q after the conflict; want the one entry and no rows", len(entries), rows(state))
 	}
 }
 
@@ -252,7 +248,7 @@ func lastIsTheNewestEntryOfAKind(t *testing.T, s ledger.Store) {
 	}
 }
 
-func aCheckpointIsTheNewestValueOfEachRowAsOfAnEntry(t *testing.T, s ledger.Store) {
+func aStateIsTheNewestValueOfEachRowAsOfAnEntry(t *testing.T, s ledger.Store) {
 	ctx := t.Context()
 	tok := create(t, s, "s", "s")
 	log := []ledger.Entry{
@@ -276,10 +272,10 @@ func aCheckpointIsTheNewestValueOfEachRowAsOfAnEntry(t *testing.T, s ledger.Stor
 	}
 
 	for at, rowsAt := range want {
-		got, err := s.Checkpoint(ctx, "s", at)
+		got, err := s.State(ctx, "s", at)
 
 		if err != nil || !slices.Equal(rows(got), rowsAt) {
-			t.Errorf("checkpoint as of entry %d is %q (%v); want %q", at, rows(got), err, rowsAt)
+			t.Errorf("state as of entry %d is %q (%v); want %q", at, rows(got), err, rowsAt)
 		}
 	}
 }
@@ -319,8 +315,8 @@ func deleteRemovesTheWholeTree(t *testing.T, s ledger.Store) {
 	err := s.Delete(ctx, "root")
 	again := s.Delete(ctx, "root")
 	_, rootErr := s.Session(ctx, "root")
-	_, childErr := s.Checkpoint(ctx, "child", 99)
-	kept, keptErr := s.Checkpoint(ctx, "other", 99)
+	_, childErr := s.State(ctx, "child", 99)
+	kept, keptErr := s.State(ctx, "other", 99)
 
 	if err != nil || again != nil {
 		t.Fatalf("delete %v, again %v", err, again)
@@ -329,7 +325,7 @@ func deleteRemovesTheWholeTree(t *testing.T, s ledger.Store) {
 		t.Fatalf("root %v, child %v; want the tree gone", rootErr, childErr)
 	}
 	if keptErr != nil || !slices.Equal(rows(kept), []string{"message/0=shared"}) {
-		t.Fatalf("the other tree's checkpoint %q (%v); want it untouched", rows(kept), keptErr)
+		t.Fatalf("the other tree's state %q (%v); want it untouched", rows(kept), keptErr)
 	}
 }
 
@@ -342,9 +338,9 @@ func anUnknownSessionIsNotFound(t *testing.T, s ledger.Store) {
 	_, lastErr := s.Last(ctx, "nope", "wake")
 	_, fromErr := s.From(ctx, "nope", "wake")
 	_, acquireErr := s.Acquire(ctx, "nope", "proc-a", 0)
-	_, checkpointErr := s.Checkpoint(ctx, "nope", 9)
+	_, stateErr := s.State(ctx, "nope", 9)
 
-	for name, err := range map[string]error{"session": getErr, "append": appendErr, "read": readErr, "last": lastErr, "from": fromErr, "acquire": acquireErr, "checkpoint": checkpointErr} {
+	for name, err := range map[string]error{"session": getErr, "append": appendErr, "read": readErr, "last": lastErr, "from": fromErr, "acquire": acquireErr, "state": stateErr} {
 		if !errors.Is(err, session.ErrNotFound) {
 			t.Errorf("%s of an unknown session %v; want ErrNotFound", name, err)
 		}

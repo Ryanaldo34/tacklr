@@ -89,15 +89,13 @@ func objectsOfParts(parts []brain.Object) []brain.RichObject {
 
 // TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs:
 // a graph hit whose stored row no longer passes the filter is dropped, a
-// reranked page of links alone keeps its links, and a graph that indexes no
-// relation still serves objects.
+// page of links alone keeps its links, and a graph that indexes no relation
+// still serves objects.
 func TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store := brain.NewMemoryStore()
-	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()), brain.WithReranker(func(_ context.Context, _ string, objs []brain.RichObject) ([]brain.RichObject, error) {
-		return objs, nil
-	}))
+	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
 	if err != nil {
 		t.Fatal(err)
 	}

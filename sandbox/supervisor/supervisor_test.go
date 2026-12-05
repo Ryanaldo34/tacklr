@@ -173,6 +173,21 @@ func TestARunEndsWhenItsVMDiesWhileARefreshWaitsForTheClient(t *testing.T) {
 	require.NoError(t, host.Stop())
 }
 
+func TestAGuestReadsItsWorkspaceWithATokenTheClientRefreshed(t *testing.T) {
+	client, _ := fake(t, supervisor.Config{Workspace: gatedWorkspace(t)}, append(ready, "cat drive/readme.txt hello")...)
+	client.Refresh = func(context.Context, string, mount.Binding) (mount.Credential, error) {
+		return mount.Credential{Token: "fresh", ExpiresAt: time.Now().Add(30 * time.Second)}, nil
+	}
+	worker, err := client.Start(t.Context(), "s", []mount.Binding{gatedBinding})
+	require.NoError(t, err)
+	defer worker.Close()
+
+	exit, err := worker.Stop(t.Context())
+
+	require.NoError(t, err)
+	require.Equal(t, sandbox.Exit{Code: 0}, exit)
+}
+
 func TestARequestEndsWithItsContext(t *testing.T) {
 	client, _ := fake(t, supervisor.Config{}, append(ready, "hang")...)
 	worker, err := client.Start(t.Context(), "s", nil)
@@ -515,15 +530,12 @@ func workspace(t *testing.T) (string, vfs.OpenVFS) {
 func toolCaller(t *testing.T, tool *tacklr.Tool) func(arguments string) (string, error) {
 	t.Helper()
 	opts := tacklr.AgentOptions{Model: testkit.HTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{tool}, AllowTools: []string{tool.Name()}}
-	h, err := tacklr.NewHarness(t.Context(), tacklr.BindTurn(opts, "sandbox", nil, nil))
+	h, err := tacklr.NewHarness(t.Context(), opts, tacklr.Turn{ID: "sandbox"})
 	require.NoError(t, err)
 	t.Cleanup(h.Close)
-	out, stop := tacklr.PipeEvents(func(session.Event) {})
-	t.Cleanup(stop)
 	return func(arguments string) (string, error) {
-		call := tacklr.NewCall(message.ToolCall{ID: "c1", CallID: "c1", Name: tool.Name(), Arguments: arguments}, 0)
-		c, err := h.RunCall(t.Context(), call, out)
-		return c.Body.Text(), err
+		c, err := h.RunCall(t.Context(), tacklr.CallIn{Tool: message.ToolCall{ID: "c1", Name: tool.Name(), Arguments: arguments}}, func(session.Event) {})
+		return c.Text(), err
 	}
 }
 

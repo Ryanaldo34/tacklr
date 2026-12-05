@@ -39,7 +39,7 @@ type Options struct {
 	// torn-down worker). Zero means DefaultStatementTimeout; negative turns
 	// it off.
 	StatementTimeout time.Duration
-	// Embedding embeds objects, parts, session messages and queries; its
+	// Embedding embeds objects, parts and queries; its
 	// vectors must have EmbeddingDim values. No Embedder means search ranks
 	// by the words alone.
 	Embedding brain.Embedding
@@ -201,37 +201,12 @@ CREATE UNLOGGED TABLE IF NOT EXISTS objects_staging (
 	embedding_model text,
 	namespace       jsonb NOT NULL,
 	tenant          jsonb GENERATED ALWAYS AS (namespace->0) STORED,
+	readers         text[] NOT NULL DEFAULT '{}',
 	created_at      timestamptz,
 	updated_at      timestamptz,
 	staged_at       timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (run, id)
 );
-
-CREATE TABLE IF NOT EXISTS session_messages (
-	id              uuid PRIMARY KEY,
-	session_id      text NOT NULL,
-	namespace       jsonb NOT NULL,
-	tenant          jsonb GENERATED ALWAYS AS (namespace->0) STORED,
-	generation      integer NOT NULL,
-	generation_key  text NOT NULL,
-	position        integer NOT NULL,
-	role            text NOT NULL,
-	body            jsonb NOT NULL,
-	search_text     text NOT NULL DEFAULT '',
-	search_tsv      tsvector GENERATED ALWAYS AS (
-		setweight(to_tsvector('english', coalesce(search_text, '')), 'C')
-	) STORED,
-	embedding       vector(%[3]d),
-	embedding_model text,
-	created_at      timestamptz NOT NULL DEFAULT now(),
-	updated_at      timestamptz NOT NULL DEFAULT now(),
-	UNIQUE (session_id, generation, position)
-);
--- A generation key is unique per host and session, not per session id alone.
-CREATE UNIQUE INDEX IF NOT EXISTS ux_session_messages_key ON session_messages (session_id, namespace, generation_key, position);
-CREATE INDEX IF NOT EXISTS idx_session_messages_tenant ON session_messages (tenant);
-CREATE INDEX IF NOT EXISTS idx_session_messages_namespace ON session_messages USING GIN (namespace jsonb_path_ops);
-CREATE INDEX IF NOT EXISTS idx_session_messages_created ON session_messages (created_at);
 
 CREATE TABLE IF NOT EXISTS audit_events (
 	id         bigserial PRIMARY KEY,

@@ -12,23 +12,15 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/sandbox/worker"
 )
 
-// The host's vsock address and ports: the control frames, and the 9P2000.L
-// server of /workspace.
-const (
-	hostCID       = 2
-	controlPort   = 1024
-	workspacePort = 564
-)
+// hostCID is the host's vsock address.
+const hostCID = 2
 
-// The agent user and group that scripts run as, and its home (a tmpfs).
-const (
-	agentUID = 1000
-	agentGID = 1000
-	home     = "/home/agent"
-)
+// home is the agent user's home (a tmpfs).
+const home = "/home/agent"
 
 // msize is the largest 9P message: one read or write of up to about 512 KiB.
 const msize = 512 << 10
@@ -46,7 +38,7 @@ func boot() error {
 	if err := mountSystem(); err != nil {
 		return err
 	}
-	workspace, err := connect(workspacePort)
+	workspace, err := connect(wire.WorkspacePort)
 	if err != nil {
 		return fmt.Errorf("connect the workspace: %w", err)
 	}
@@ -55,7 +47,7 @@ func boot() error {
 	if err := mount("tacklr", "/workspace", "9p", unix.MS_NOSUID|unix.MS_NODEV, options); err != nil {
 		return err
 	}
-	control, err := connect(controlPort)
+	control, err := connect(wire.ControlPort)
 	if err != nil {
 		return fmt.Errorf("connect the control port: %w", err)
 	}
@@ -63,7 +55,7 @@ func boot() error {
 	return worker.Serve(control, worker.Runner{
 		Bash:       "/bin/bash",
 		Dir:        "/workspace",
-		Credential: &syscall.Credential{Uid: agentUID, Gid: agentGID, Groups: []uint32{}},
+		Credential: &syscall.Credential{Uid: wire.GuestUID, Gid: wire.GuestGID, Groups: []uint32{}},
 		Env:        []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home, "USER=agent", "LANG=C.UTF-8"},
 	})
 }
@@ -85,7 +77,7 @@ func mountSystem() error {
 		{"tmpfs", "/tmp", "mode=1777", flags},
 		{"tmpfs", "/run", "mode=0755", flags},
 		{"tmpfs", "/dev/shm", "mode=1777", flags},
-		{"tmpfs", home, fmt.Sprintf("mode=0755,uid=%d,gid=%d", agentUID, agentGID), flags},
+		{"tmpfs", home, fmt.Sprintf("mode=0755,uid=%d,gid=%d", wire.GuestUID, wire.GuestGID), flags},
 	} {
 		if err := mount(m.kind, m.target, m.kind, m.flags, m.options); err != nil {
 			return err

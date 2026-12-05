@@ -23,7 +23,7 @@ sup, err := supervisor.New(supervisor.Config{
 
 Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. Each `run_command` sends the session ID and the turn's bindings, and the supervisor opens the tree with them. The runtime example builds its supervisor this way (`examples/runtime/cmd/supervisor`).
 
-A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its files out of the knowledge store.
+A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its files out of the knowledge store. A member with a binding in the turn takes writes only when its binding is `Writable`. The root, `/workspace` and each member's own directory hold the members: a change to them is `ErrPermission`.
 
 ## Sources
 
@@ -33,8 +33,8 @@ A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its 
 | `vfs.SessionLocal(dir)` | `vfs` | A directory for each session (and each specialist) under `dir`. |
 | `vfs.S3(api, bucket)` | `vfs/awss3` for `api` | An S3 bucket, or a prefix of it. |
 | `vfs.Blob(api, container)` | `vfs/azureblob` for `api` | An Azure Blob container. |
-| `vfs.Drive(api, holder)` | `vfs` | A user's Google Drive, with native Docs and Sheets. |
-| `vfs.Graph(api, holder, account)` | `vfs` | A user's OneDrive or a SharePoint library. |
+| `vfs.Drive(holder, base, client)` | `vfs` | A user's Google Drive, with native Docs and Sheets. |
+| `vfs.Graph(holder, base, client, account)` | `vfs` | A user's OneDrive or a SharePoint library. |
 | `vfs.Union(opens...)` | `vfs` | A read-only merge of several sources, for example skill packs. |
 
 `vfs.Local` and `vfs.SessionLocal` are directories on the sandbox host, so a session's files there stay on that host. The S3 and Azure Blob adapters are in their own packages, so a supervisor links a cloud SDK only when it uses it. The Google and Microsoft adapters use the REST APIs over `net/http` and link no vendor SDK.
@@ -43,10 +43,10 @@ A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its 
 
 Google Drive and Microsoft 365 folders belong to the user, so your backend sends the user's credentials: it runs OAuth (or takes the user's delegated token from your identity provider) and sends a short-lived access token with a prompt. Tacklr is not an OAuth client.
 
-A binding names the folder and carries its token. Send bindings in `session.Prompt.Auth` (or `session.Resume.Auth`):
+A binding names the folder and carries its token. Send bindings in `engine.Prompt.Auth` (or `engine.Resume.Auth`):
 
 ```go
-err := sessions.Prompt(ctx, id, session.Prompt{
+err := sessions.Prompt(ctx, id, engine.Prompt{
 	Text: "Summarize the spec",
 	Auth: session.AuthContext{Bindings: []mount.Binding{{
 		Provider: mount.ProviderGoogleDrive,
@@ -65,19 +65,19 @@ func open(ctx context.Context, id string, req vfs.Request) (*vfs.MountSession, e
 	members := []vfs.Member{vfs.At("work", vfs.SessionLocal("/srv/tacklr/work"))}
 	if b, ok := vfs.BindingByName(req.Bindings, "drive"); ok && b.Auth.Token != "" {
 		h := req.Holder(b) // refreshes through the session runtime
-		members = append(members, vfs.At("drive", vfs.Drive(vfs.NewGoogleDrive(h, "", nil), h)))
+		members = append(members, vfs.At("drive", vfs.Drive(h, "", nil)))
 	}
 	return vfs.Tree(members...)(ctx, id, req)
 }
 ```
 
-The token goes to `session.SealedSecrets`, sealed. It is never in the session's log or its checkpoint. It reaches the supervisor only for the length of a `run_command`, and never the VM. See [Sessions in production](session.md#credentials).
+The token goes to `session.SealedSecrets`, sealed. It is never in the session's log or its State. It reaches the supervisor only for the length of a `run_command`, and never the VM. See [Sessions in production](session.md#credentials).
 
 When a token is near expiry, or Drive or Microsoft 365 refuses it, the supervisor asks the session runtime for a new one on the `run_command` stream. Set `sandbox.Client.Refresh` to answer: it gets the session ID and the binding (without its token) and returns a new `mount.Credential`, for example from your identity provider. Without `Refresh`, a source with an expired token fails, and a workspace that cannot open refuses the worker.
 
 | Provider | Read-only scopes | Writable scopes | Parameters |
 |---|---|---|---|
-| Google Drive | `drive.readonly` | `drive`, `documents`, `spreadsheets` | `folderId` (empty: My Drive) |
+| Google Drive | `drive.readonly`, `documents.readonly`, `spreadsheets.readonly` | `drive`, `documents`, `spreadsheets` | `folderId` (empty: My Drive) |
 | Microsoft Graph | `Files.Read` | `Files.ReadWrite` | `account` (`organization` or `personal`), `driveId`, `siteId`, `itemId` |
 
 An `organization` account needs a `siteId` or a `driveId`, and a SharePoint library also needs `Sites.Read.All` or `Sites.ReadWrite.All`.
@@ -150,4 +150,4 @@ type Provider interface {
 }
 ```
 
-A `File` is an `io.ReadCloser` and an `io.ReaderAt` with a `Stat() FileInfo`. `Stat` must set `FileInfo.MediaType` on files, and should set `Version`. Your `Open` checks that the root is a directory it can reach. Keep your clients and credentials in the `Open` closure, not in the mount, so they never reach a checkpoint.
+A `File` is an `io.ReadCloser` and an `io.ReaderAt` with a `Stat() FileInfo`. `Stat` must set `FileInfo.MediaType` on files, and should set `Version`. Your `Open` checks that the root is a directory it can reach. Keep your clients and credentials in the `Open` closure, not in the mount, so they never reach the session's log.

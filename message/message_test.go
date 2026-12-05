@@ -7,21 +7,6 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 )
 
-// TestToolCall_KeyAndWireID: Key prefers the provider item id and WireID
-// prefers the call id; each falls back to the other id.
-func TestToolCall_KeyAndWireID(t *testing.T) {
-	t.Parallel()
-	both := message.ToolCall{ID: "i", CallID: "c"}
-	idOnly := message.ToolCall{ID: "i"}
-	callOnly := message.ToolCall{CallID: "c"}
-
-	got := []string{both.Key(), callOnly.Key(), both.WireID(), idOnly.WireID()}
-
-	if want := []string{"i", "c", "c", "i"}; !slices.Equal(got, want) {
-		t.Fatalf("Key, Key, WireID, WireID = %q, want %q", got, want)
-	}
-}
-
 // TestMessage_MIMETypesListsEachBinaryTypeOnce: a message lists the
 // normalized MIME type of each image and file part once, in first-seen
 // order, from the file data or else the image's data URL. Text parts, text
@@ -50,5 +35,18 @@ func TestMessage_MIMETypesListsEachBinaryTypeOnce(t *testing.T) {
 	}
 	if none.MIMETypes() != nil || (&message.Message{Content: "text"}).MIMETypes() != nil {
 		t.Fatal("a nil message or one without parts listed MIME types")
+	}
+}
+
+// TestQualifiedName_splitsBackIntoItsNamespaceAndName: a namespaced name
+// is namespace__name and splits back; a bare name has no namespace.
+func TestQualifiedName_splitsBackIntoItsNamespaceAndName(t *testing.T) {
+	t.Parallel()
+
+	ns, name := message.SplitQualified(message.QualifiedName("ado", "greet"))
+	bareNS, bare := message.SplitQualified(message.QualifiedName("", "greet"))
+
+	if ns != "ado" || name != "greet" || bareNS != "" || bare != "greet" {
+		t.Fatalf("split = %q %q, bare %q %q; want ado greet, then greet alone", ns, name, bareNS, bare)
 	}
 }

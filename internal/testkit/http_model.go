@@ -21,9 +21,8 @@ import (
 
 // Respond is a provider's script for one request: msgs is the request as
 // the provider got it (the system prompt is its first message), tools the
-// names of the tools it offers, and ch the chunks of the answer. An error
-// chunk first becomes the HTTP error the client classifies; anything else
-// is SSE.
+// names of the tools it offers, and ch the chunks of the answer, sent as
+// SSE. A Fail chunk before any other is the provider's HTTP error answer.
 type Respond func(ctx context.Context, msgs []*message.Message, tools []string, ch chan<- tacklr.LLMResponseChunk)
 
 // HTTPModel is the real OpenAI-compatible client pointed at a local
@@ -102,39 +101,20 @@ func newHTTPModel(tb testing.TB, model string, respond Respond, count func(msgs 
 				f.Flush()
 			}
 		}
-		started := false
-		begin := func() {
-			if started {
+		sse := &events{w: w}
+		for c := range ch {
+			if f, ok := errors.AsType[Failure](c.Error); ok && !sse.started {
+				w.WriteHeader(f.Status)
+				_, _ = io.WriteString(w, f.Body)
+				cancelReq()
+				for range ch {
+				}
 				return
 			}
-			started = true
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-		}
-		emit := func(c tacklr.LLMResponseChunk) {
-			begin()
-			writeChunk(w, c)
+			sse.write(c)
 			flush()
 		}
-		c, ok := <-ch
-		if !ok {
-			begin()
-			_, _ = io.WriteString(w, completedSSE(inputTokens(body)))
-			flush()
-			return
-		}
-		if c.Error != nil {
-			writeProviderError(w, c.Error)
-			cancelReq()
-			for range ch {
-			}
-			return
-		}
-		emit(c)
-		for c := range ch {
-			emit(c)
-		}
-		begin()
+		sse.begin()
 		_, _ = io.WriteString(w, completedSSE(inputTokens(body)))
 		flush()
 	}))
@@ -151,66 +131,62 @@ func completedSSE(inputTokens int) string {
 	return fmt.Sprintf("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":%d,\"output_tokens\":1}}}\n\n", inputTokens)
 }
 
-func writeProviderError(w http.ResponseWriter, err error) {
-	status := http.StatusBadRequest
-	code := "invalid_request"
-	switch {
-	case errors.Is(err, session.ErrModelRefused):
-		code = "content_filter"
-	case errors.Is(err, session.ErrContextLength):
-		code = "context_length_exceeded"
-	case errors.Is(err, session.ErrMaxTokens):
-		code = "max_tokens"
-	case errors.Is(err, tacklr.ErrNetwork):
-		status = http.StatusBadGateway
-		code = "upstream"
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]string{"message": err.Error(), "code": code},
-	})
+// events writes chunks as a Responses API event stream. A completed
+// message or reasoning item carries the text its deltas streamed.
+type events struct {
+	w             http.ResponseWriter
+	started       bool
+	text, thought strings.Builder
 }
 
-func writeChunk(w http.ResponseWriter, c tacklr.LLMResponseChunk) {
+func (e *events) begin() {
+	if e.started {
+		return
+	}
+	e.started = true
+	e.w.Header().Set("Content-Type", "text/event-stream")
+	e.w.WriteHeader(http.StatusOK)
+}
+
+func (e *events) send(event map[string]any) {
+	data, _ := json.Marshal(event)
+	_, _ = io.WriteString(e.w, "data: "+string(data)+"\n\n")
+}
+
+func (e *events) write(c tacklr.LLMResponseChunk) {
+	e.begin()
 	switch c.Type {
 	case session.EventFunctionCall:
 		for _, tc := range c.ToolCalls {
-			name := tc.Name
-			if tc.Namespace != "" {
-				name = tc.Namespace + "__" + tc.Name
-			}
-			item, _ := json.Marshal(map[string]any{
-				"type": "function_call", "id": tc.ID, "call_id": tc.CallID,
-				"name": name, "arguments": tc.Arguments, "status": "completed",
-			})
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":"+string(item)+"}\n\n")
+			e.send(map[string]any{"type": "response.output_item.done", "item": map[string]any{
+				"type": "function_call", "call_id": tc.ID,
+				"name": message.QualifiedName(tc.Namespace, tc.Name), "arguments": tc.Arguments, "status": "completed",
+			}})
 		}
 	case session.EventReasoning:
 		if c.Content != "" {
-			delta, _ := json.Marshal(c.Content)
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"delta\":"+string(delta)+"}\n\n")
+			e.thought.WriteString(c.Content)
+			e.send(map[string]any{"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": c.Content})
 		}
 		if c.IsComplete {
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n")
+			e.send(map[string]any{"type": "response.output_item.done", "item": map[string]any{
+				"id": "rs_1", "type": "reasoning", "summary": []map[string]string{{"type": "summary_text", "text": e.thought.String()}},
+			}})
 		}
 	case session.EventMessage:
 		if c.Content != "" {
-			delta, _ := json.Marshal(c.Content)
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":"+string(delta)+"}\n\n")
+			e.text.WriteString(c.Content)
+			e.send(map[string]any{"type": "response.output_text.delta", "item_id": "msg_1", "delta": c.Content})
 		}
 		if c.IsComplete {
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]}}\n\n")
+			e.send(map[string]any{"type": "response.output_item.done", "item": map[string]any{
+				"id": "msg_1", "type": "message", "status": "completed", "content": []map[string]string{{"type": "output_text", "text": e.text.String()}},
+			}})
 		}
 	case session.EventError:
-		payload, _ := json.Marshal(map[string]any{
-			"type": "response.failed",
-			"response": map[string]any{
-				"status": "failed",
-				"error":  map[string]string{"message": c.Content, "code": "server_error"},
-			},
-		})
-		_, _ = io.WriteString(w, "data: "+string(payload)+"\n\n")
+		e.send(map[string]any{"type": "response.failed", "response": map[string]any{
+			"status": "failed", "error": map[string]string{"message": c.Error.Error(), "code": "server_error"},
+		}})
 	}
 }
 
@@ -244,8 +220,8 @@ func messagesFromResponses(body []byte) ([]*message.Message, []string) {
 		_ = json.Unmarshal(raw, &item)
 		switch {
 		case item.Type == "function_call":
-			ns, name := splitToolName(item.Name)
-			calls = append(calls, message.ToolCall{ID: item.CallID, CallID: item.CallID, Name: name, Namespace: ns, Arguments: item.Arguments})
+			ns, name := message.SplitQualified(item.Name)
+			calls = append(calls, message.ToolCall{ID: item.CallID, Name: name, Namespace: ns, Arguments: item.Arguments})
 		case item.Type == "function_call_output":
 			flush()
 			msgs = append(msgs, &message.Message{Role: message.RoleTool, Content: textContent(item.Output), ToolCallID: item.CallID})
@@ -270,14 +246,6 @@ func toolNames(raw json.RawMessage) []string {
 		names[i] = d.Name
 	}
 	return names
-}
-
-func splitToolName(name string) (namespace, short string) {
-	ns, short, ok := strings.Cut(name, "__")
-	if !ok || ns == "" || short == "" {
-		return "", name
-	}
-	return ns, short
 }
 
 func messageContent(raw json.RawMessage) (string, []message.ContentPart) {
@@ -313,20 +281,12 @@ func messageContent(raw json.RawMessage) (string, []message.ContentPart) {
 					Data:     p.FileData,
 					Filename: p.Filename,
 					FileID:   p.FileID,
-					MIMEType: mimeFromDataURL(p.FileData),
+					MIMEType: message.MIMEFromDataURL(p.FileData),
 				},
 			})
 		}
 	}
 	return b.String(), out
-}
-
-// mimeFromDataURL is the MIME type of a data URL the client sent:
-// data:<mime>[;base64],<data>.
-func mimeFromDataURL(s string) string {
-	mime, _, _ := strings.Cut(strings.TrimPrefix(s, "data:"), ",")
-	mime, _, _ = strings.Cut(mime, ";")
-	return mime
 }
 
 func textContent(raw json.RawMessage) string {

@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,54 +35,42 @@ const objectSelectCols = `
 	namespace, readers, coalesce(embedding_model, ''), created_at, updated_at, deleted_at
 `
 
+// readable is the SQL condition that the objects row alias (with its dot,
+// or empty) is one the scope can read, as brain.Scope.CanRead decides. It
+// takes the scope's namespace, principals and session id, the args of
+// scopeArgs, as $n, $n+1 and $n+2.
+func readable(alias string, n int) string {
+	return fmt.Sprintf(`%[1]stenant = ($%[2]d::jsonb)->0 AND %[1]snamespace @> $%[2]d::jsonb
+		AND (cardinality(%[1]sreaders) = 0 OR %[1]sreaders && $%[3]d::text[])
+		AND (NOT %[1]snamespace @> '[{"name": %[5]q}]' OR %[1]snamespace @> jsonb_build_array(jsonb_build_object('name', '%[5]s', 'value', $%[4]d::text)))`,
+		alias, n, n+1, n+2, brain.SessionTailName)
+}
+
+// scopeArgs are the args of readable.
+func scopeArgs(scope brain.Scope) []any {
+	return []any{scope.Namespace, scope.Principals, scope.SessionID}
+}
+
 // Get implements brain.Store.
 func (s *Store) Get(ctx context.Context, scope brain.Scope, id uuid.UUID) (brain.Object, error) {
-	obj, err := scanObject(s.db.QueryRow(ctx, `SELECT `+objectSelectCols+` FROM objects
-		WHERE id = $1 AND deleted_at IS NULL
-		  AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb AND (cardinality(readers) = 0 OR readers && $3::text[])`,
-		id, scope.Namespace, scope.Principals))
-	if !errors.Is(err, brain.ErrNotFound) || strings.TrimSpace(scope.SessionID) == "" {
-		return obj, err
-	}
-	saved, err := s.readSessionMessages(ctx, scope, []uuid.UUID{id})
-	if err != nil {
-		return brain.Object{}, err
-	}
-	if len(saved) == 0 {
+	obj, err := scanObject(s.db.QueryRow(ctx, `SELECT `+objectSelectCols+` FROM objects WHERE id = $1 AND deleted_at IS NULL AND `+readable("", 2),
+		append([]any{id}, scopeArgs(scope)...)...))
+	if errors.Is(err, brain.ErrNotFound) {
 		return brain.Object{}, fmt.Errorf("%w: %s", brain.ErrNotFound, id)
 	}
-	return saved[0], nil
+	return obj, err
 }
 
 // GetMany implements brain.Store.
 func (s *Store) GetMany(ctx context.Context, scope brain.Scope, ids []uuid.UUID) ([]brain.Object, error) {
-	found, err := s.queryObjects(ctx, `SELECT `+objectSelectCols+` FROM objects
-		WHERE id = ANY($1) AND deleted_at IS NULL
-		  AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb AND (cardinality(readers) = 0 OR readers && $3::text[])`,
-		ids, scope.Namespace, scope.Principals)
+	found, err := s.queryObjects(ctx, `SELECT `+objectSelectCols+` FROM objects WHERE id = ANY($1) AND deleted_at IS NULL AND `+readable("", 2),
+		append([]any{ids}, scopeArgs(scope)...)...)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: get many: %w", err)
 	}
 	byID := make(map[uuid.UUID]brain.Object, len(found))
 	for _, obj := range found {
 		byID[obj.ID] = obj
-	}
-	if sid := strings.TrimSpace(scope.SessionID); sid != "" && len(byID) < len(ids) {
-		missing := make([]uuid.UUID, 0, len(ids)-len(byID))
-		for _, id := range ids {
-			if _, ok := byID[id]; !ok && id != uuid.Nil {
-				missing = append(missing, id)
-			}
-		}
-		if len(missing) > 0 {
-			extra, err := s.readSessionMessages(ctx, scope, missing)
-			if err != nil {
-				return nil, err
-			}
-			for _, obj := range extra {
-				byID[obj.ID] = obj
-			}
-		}
 	}
 	out := make([]brain.Object, 0, len(byID))
 	for _, id := range ids {
@@ -94,28 +82,21 @@ func (s *Store) GetMany(ctx context.Context, scope brain.Scope, ids []uuid.UUID)
 }
 
 // GetTree implements brain.Store in one query: the object, a part's
-// record, and the record's parts. A saved session message (Scope.SessionID
-// set) is read when no object has the id.
+// record, and the record's parts.
 func (s *Store) GetTree(ctx context.Context, scope brain.Scope, id uuid.UUID, limit int) (brain.Tree, error) {
 	var lim *int // LIMIT NULL is no limit
 	if limit > 0 {
 		lim = &limit
 	}
-	rows, err := s.queryObjects(ctx, treeSQL, id, scope.Namespace, scope.Principals, lim)
+	rows, err := s.queryObjects(ctx, treeSQL, append([]any{id, lim}, scopeArgs(scope)...)...)
 	if err != nil {
 		return brain.Tree{}, fmt.Errorf("postgres: get tree: %w", err)
 	}
-	if len(rows) == 0 {
-		obj, err := s.Get(ctx, scope, id)
-		return brain.Tree{Object: obj}, err
+	i := slices.IndexFunc(rows, func(o brain.Object) bool { return o.ID == id })
+	if i < 0 {
+		return brain.Tree{}, fmt.Errorf("%w: %s", brain.ErrNotFound, id)
 	}
-	var t brain.Tree
-	for _, row := range rows {
-		if row.ID == id {
-			t.Object = row
-		}
-	}
-	// The object is one row; a part is also one of its record's parts.
+	t := brain.Tree{Object: rows[i]}
 	self := false
 	for _, row := range rows {
 		switch {
@@ -130,25 +111,22 @@ func (s *Store) GetTree(ctx context.Context, scope brain.Scope, id uuid.UUID, li
 	return t, nil
 }
 
-// treeSQL selects the object, a part's record, and the record's first $4
+// treeSQL selects the object, a part's record, and the record's first $2
 // parts, ordered by position, so the parts come back in order.
-const treeSQL = `
+var treeSQL = `
 	WITH t AS (
 		SELECT id AS tid, parent_id AS tparent FROM objects
-		WHERE id = $1 AND deleted_at IS NULL
-		  AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb AND (cardinality(readers) = 0 OR readers && $3::text[])
+		WHERE id = $1 AND deleted_at IS NULL AND ` + readable("", 3) + `
 	)
 	(SELECT ` + objectSelectCols + ` FROM objects JOIN t ON id = tid)
 	UNION ALL
 	(SELECT ` + objectSelectCols + ` FROM objects JOIN t ON id = tparent
-	 WHERE deleted_at IS NULL
-	   AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb AND (cardinality(readers) = 0 OR readers && $3::text[]))
+	 WHERE deleted_at IS NULL AND ` + readable("", 3) + `)
 	UNION ALL
 	(SELECT ` + objectSelectCols + ` FROM objects JOIN t ON parent_id = coalesce(tparent, tid)
-	 WHERE deleted_at IS NULL
-	   AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb AND (cardinality(readers) = 0 OR readers && $3::text[])
+	 WHERE deleted_at IS NULL AND ` + readable("", 3) + `
 	 ORDER BY position ASC NULLS LAST, id ASC
-	 LIMIT $4)
+	 LIMIT $2)
 	ORDER BY position ASC NULLS LAST, id ASC`
 
 // Put implements brain.Store: it embeds in.Text, then runs a full-column
@@ -203,21 +181,19 @@ func upsertObject(scope brain.Scope, obj brain.Object) (string, []any) {
 			readers = EXCLUDED.readers,
 			updated_at = EXCLUDED.updated_at,
 			deleted_at = NULL
-		WHERE objects.tenant = ($16::jsonb)->0 AND objects.namespace @> $16::jsonb
-		  AND (cardinality(objects.readers) = 0 OR objects.readers && $17::text[])
-		RETURNING ` + objectSelectCols, []any{
-		obj.ID, obj.Kind, obj.Title, obj.Summary, obj.Properties, obj.Content, obj.ContentType,
-		obj.ParentID, obj.Position, obj.Embedding, model, obj.Namespace, obj.Readers,
-		cmp.Or(obj.CreatedAt, now), cmp.Or(obj.UpdatedAt, now), scope.Namespace, scope.Principals,
-	}
+		WHERE ` + readable("objects.", 16) + `
+		RETURNING ` + objectSelectCols, append([]any{
+			obj.ID, obj.Kind, obj.Title, obj.Summary, obj.Properties, obj.Content, obj.ContentType,
+			obj.ParentID, obj.Position, obj.Embedding, model, obj.Namespace, obj.Readers,
+			cmp.Or(obj.CreatedAt, now), cmp.Or(obj.UpdatedAt, now),
+		}, scopeArgs(scope)...)
 }
 
 // SoftDelete implements brain.Store: id and its parts.
 func (s *Store) SoftDelete(ctx context.Context, scope brain.Scope, id uuid.UUID) error {
 	tag, err := s.db.Exec(ctx, `UPDATE objects SET deleted_at = $1, updated_at = $1
-		WHERE (id = $2 OR parent_id = $2) AND deleted_at IS NULL
-		  AND tenant = ($3::jsonb)->0 AND namespace @> $3::jsonb AND (cardinality(readers) = 0 OR readers && $4::text[])`,
-		time.Now().UTC(), id, scope.Namespace, scope.Principals)
+		WHERE (id = $2 OR parent_id = $2) AND deleted_at IS NULL AND `+readable("", 3),
+		append([]any{time.Now().UTC(), id}, scopeArgs(scope)...)...)
 	if err != nil {
 		return fmt.Errorf("postgres: soft delete: %w", err)
 	}
@@ -230,9 +206,10 @@ func (s *Store) SoftDelete(ctx context.Context, scope brain.Scope, id uuid.UUID)
 // PurgeDeleted implements brain.Store. It also drops parts staged by tree writes
 // that never committed.
 func (s *Store) PurgeDeleted(ctx context.Context, scope brain.Scope, before time.Time) (int, error) {
-	tag, err := s.db.Exec(ctx, `
+	tag, err := s.db.Exec(ctx, fmt.Sprintf(`
 		WITH staged AS (DELETE FROM objects_staging WHERE staged_at < $1 AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb)
-		DELETE FROM objects WHERE deleted_at < $1 AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb`, before, scope.Namespace)
+		DELETE FROM objects WHERE (deleted_at < $1 OR (namespace @> '[{"name": %q}]' AND updated_at < $1))
+		  AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb`, brain.SessionTailName), before, scope.Namespace)
 	if err != nil {
 		return 0, fmt.Errorf("postgres: purge deleted: %w", err)
 	}
@@ -243,7 +220,6 @@ func (s *Store) PurgeDeleted(ctx context.Context, scope brain.Scope, before time
 func (s *Store) Erase(ctx context.Context, scope brain.Scope) ([]uuid.UUID, error) {
 	rows, _ := s.db.Query(ctx, `
 		WITH gone AS (DELETE FROM objects WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb RETURNING id, parent_id),
-		     sessions AS (DELETE FROM session_messages WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb),
 		     staged AS (DELETE FROM objects_staging WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb)
 		SELECT id FROM gone WHERE parent_id IS NULL`, scope.Namespace)
 	parents, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
@@ -297,10 +273,8 @@ func (s *Store) ListKinds(ctx context.Context) ([]brain.ObjectKind, error) {
 // GetByProperty implements brain.Store.
 func (s *Store) GetByProperty(ctx context.Context, scope brain.Scope, key, value string) (brain.Object, error) {
 	return scanObject(s.db.QueryRow(ctx, `SELECT `+objectSelectCols+` FROM objects
-		WHERE deleted_at IS NULL AND properties->>$1 = $2
-		  AND tenant = ($3::jsonb)->0 AND namespace @> $3::jsonb AND (cardinality(readers) = 0 OR readers && $4::text[])
-		LIMIT 1`,
-		key, value, scope.Namespace, scope.Principals))
+		WHERE deleted_at IS NULL AND properties->>$1 = $2 AND `+readable("", 3)+` LIMIT 1`,
+		append([]any{key, value}, scopeArgs(scope)...)...))
 }
 
 // queryObjects runs a query that selects objectSelectCols.

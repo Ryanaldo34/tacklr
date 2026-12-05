@@ -2,7 +2,6 @@ package anthropic
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr"
@@ -29,26 +28,6 @@ type request struct {
 func (r request) counted() request {
 	r.MaxTokens, r.Stream, r.OutputConfig, r.CacheControl = 0, false, nil, nil
 	return r
-}
-
-// summary is a short line of the request's shape for a failure's log
-// event: its number of turns, and the role and block types of the last
-// turns, which the request added.
-func (r request) summary() string {
-	from := max(0, len(r.Messages)-25)
-	parts := make([]string, 0, len(r.Messages)-from)
-	for i, t := range r.Messages[from:] {
-		types := make([]string, len(t.Content))
-		for j, b := range t.Content {
-			var head struct {
-				Type string `json:"type"`
-			}
-			_ = json.Unmarshal(b, &head)
-			types[j] = head.Type
-		}
-		parts = append(parts, fmt.Sprintf("%d:%s[%s]", from+i, t.Role, strings.Join(types, ",")))
-	}
-	return fmt.Sprintf("%d turns: %s", len(r.Messages), strings.Join(parts, "; "))
 }
 
 type cacheControl struct {
@@ -199,8 +178,8 @@ func turns(msgs []*message.Message) []turn {
 				add("assistant", encode(textBlock{Type: "text", Text: m.Content}))
 			}
 			for _, tc := range m.ToolCalls {
-				add("assistant", encode(toolUseBlock{Type: "tool_use", ID: tc.WireID(), Name: qualifiedName(tc), Input: toolInput(tc.Arguments)}))
-				calls[tc.WireID()] = true
+				add("assistant", encode(toolUseBlock{Type: "tool_use", ID: tc.ID, Name: message.QualifiedName(tc.Namespace, tc.Name), Input: toolInput(tc.Arguments)}))
+				calls[tc.ID] = true
 			}
 		case message.RoleTool:
 			if len(out) > 0 && (out[len(out)-1].Role == "assistant" || results > 0) && calls[m.ToolCallID] {
@@ -221,13 +200,6 @@ func thinkingBlock(raw string) (json.RawMessage, bool) {
 		return nil, false
 	}
 	return json.RawMessage(raw), true
-}
-
-func qualifiedName(tc message.ToolCall) string {
-	if tc.Namespace == "" {
-		return tc.Name
-	}
-	return tc.Namespace + "__" + tc.Name
 }
 
 // toolInput is a call's arguments as the API takes them: a JSON object.

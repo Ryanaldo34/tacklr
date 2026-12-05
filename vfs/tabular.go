@@ -295,13 +295,16 @@ func projectTabularTSV(sheets []Sheet) string {
 func (d *gridBody) blocks(string) []Block {
 	used := make(map[string]int, len(d.sheets))
 	out := make([]Block, len(d.sheets))
+	line := 1
 	for i, sh := range d.sheets {
+		next := line + 1 + len(sh.Cells)
 		out[i] = Block{
 			ID:   sheetBlockID(sh.Title, used),
 			Kind: BlockKindSheet,
 			Text: sheetPreview(sh),
 			Style: StyleMeta{
 				Level: i,
+				Span:  spanOf(d.proj, d.starts, line, next),
 				Attributes: map[string]string{
 					"sheet_id": sh.ID,
 					"title":    sh.Title,
@@ -310,6 +313,7 @@ func (d *gridBody) blocks(string) []Block {
 				},
 			},
 		}
+		line = next
 	}
 	return out
 }
@@ -508,17 +512,6 @@ func cloneCellFormat(f CellFormat) CellFormat {
 	return f
 }
 
-func cellsFromStrings(grid [][]string) [][]Cell {
-	out := make([][]Cell, len(grid))
-	for i, row := range grid {
-		out[i] = make([]Cell, len(row))
-		for j, s := range row {
-			out[i][j] = Cell{Input: s, Value: s}
-		}
-	}
-	return out
-}
-
 func writeEscapedToolCell(b *strings.Builder, s string) {
 	if !strings.ContainsAny(s, "\t\n\r\\") {
 		b.WriteString(s)
@@ -547,24 +540,6 @@ func writeToolRow(b *strings.Builder, row []Cell) {
 		}
 		writeEscapedToolCell(b, c.Display())
 	}
-}
-
-func padStringGrid(rows [][]string) [][]string {
-	cols := 0
-	for _, row := range rows {
-		if len(row) > cols {
-			cols = len(row)
-		}
-	}
-	for i := range rows {
-		if n := cols - len(rows[i]); n > 0 {
-			rows[i] = slices.Grow(rows[i], n)
-			old := len(rows[i])
-			rows[i] = rows[i][:old+n]
-			clear(rows[i][old:])
-		}
-	}
-	return rows
 }
 
 // HexColor normalizes a CSS/Office color to #rrggbb. Empty if not hex.

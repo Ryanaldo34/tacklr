@@ -18,14 +18,16 @@ import (
 	"github.com/ryanaldo34/tacklr/brain/storetest"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/mcp"
+	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 )
 
 // TestNewHarness_refusesAnInvalidConfiguration: each broken option fails
-// construction with an error that names it, and a valid configuration
-// without a window takes the model's window.
+// construction with an error that names it, a turn of an unknown
+// specialist is not found, and a valid configuration without a window
+// takes the model's window.
 func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 	t.Parallel()
 	model := testkit.HTTPModel(t, nil)
@@ -59,7 +61,7 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 		"a credential ref without a resolver": {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{vaulted}}, "credential resolver is required"},
 		"a nil specialist":                    {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{nil}}, "must not be nil"},
 		"a specialist without a name":         {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Model: model}}}, "Name is required"},
-		"a specialist without a model":        {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w"}}}, "Model is required"},
+		"a specialist without a model or run": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w"}}}, "exactly one of Model and Run"},
 		"a duplicate specialist":              {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model}, {Name: "w", Model: model}}}, "duplicate Specialist"},
 		"a nil nested specialist": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{
 			{Name: "lead", Model: model, Specialists: []*tacklr.Specialist{nil}},
@@ -73,12 +75,15 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 				tc.opts.MaxWindowSize = 8192
 			}
 
-			_, err := tacklr.NewHarness(t.Context(), tc.opts)
+			_, err := tacklr.NewHarness(t.Context(), tc.opts, tacklr.Turn{})
 
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("construct = %v, want an error naming %q", err, tc.want)
 			}
 		})
+	}
+	if _, err := tacklr.NewHarness(t.Context(), tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Turn{Specialist: "gone"}); !errors.Is(err, tacklr.ErrNotFound) {
+		t.Fatalf("a turn of an unknown specialist = %v, want not found", err)
 	}
 	valid := tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")}
 	if err := valid.Validate(); err != nil || valid.MaxWindowSize != 200000 {
@@ -115,14 +120,14 @@ func skillPack(t *testing.T, name, description, instructions string) skills.Dir 
 // in name order (a server whose credentials do not resolve is skipped),
 // and the prompt carries the skills catalog, the specialists in name order,
 // the knowledge store and the host's instructions. read_skill reads a
-// skill's body.
+// skill's body, and an MCP tool runs on its server.
 func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	t.Parallel()
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "svc", Version: "v0.0.1"}, nil)
 	for _, name := range []string{"zeta", "alpha"} {
 		mcpsdk.AddTool(srv, &mcpsdk.Tool{Name: name, Description: name},
 			func(context.Context, *mcpsdk.CallToolRequest, struct{}) (*mcpsdk.CallToolResult, struct{}, error) {
-				return &mcpsdk.CallToolResult{}, struct{}{}, nil
+				return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: name + " ran"}}}, struct{}{}, nil
 			})
 	}
 	hs := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil))
@@ -145,13 +150,15 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 		Specialists: []*tacklr.Specialist{{Name: "writer", Description: "Writes.", Model: model}, {Name: "analyst", Model: model}},
 	}
 	var skill []string
+	var ran string
 	for range 2 {
 		h := newHarness(t, "prefix", opts)
 		prompt(t, h, "go")
-		if _, _, err := h.Infer(t.Context(), newStream(t).out); err != nil {
+		if _, err := h.Infer(t.Context(), newStream(t).out); err != nil {
 			t.Fatal(err)
 		}
 		skill = append(skill, result(t, h, call("s1", "read_skill", `{"name":"research"}`)), result(t, h, call("s2", "read_skill", `{"name":"missing"}`)))
+		ran = result(t, h, message.ToolCall{ID: "m1", Name: "alpha", Namespace: "svc", Arguments: "{}"})
 	}
 
 	sent := provider.sent()
@@ -170,5 +177,8 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	}
 	if !strings.Contains(skill[0], "Verify claims.") || !strings.Contains(skill[1], `unknown skill "missing"`) {
 		t.Fatalf("read_skill = %q, want the body, then the unknown name", skill[:2])
+	}
+	if !strings.Contains(ran, "alpha ran") {
+		t.Fatalf("MCP tool = %q, want its server's answer", ran)
 	}
 }

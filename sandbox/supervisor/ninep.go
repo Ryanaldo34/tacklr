@@ -12,19 +12,13 @@ import (
 	"github.com/hugelgupf/p9/linux"
 	"github.com/hugelgupf/p9/p9"
 
+	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
 // workspaceRoot is where the guest's /workspace starts in the vfs: the
 // guest's /workspace/work/a.txt is /workspace/work/a.txt of the tree.
 const workspaceRoot = "/workspace"
-
-// guestUID and guestGID own every file of /workspace in the guest: the
-// agent user that runs scripts.
-const (
-	guestUID = 1000
-	guestGID = 1000
-)
 
 // v9fsMagic is the file system type that statfs reports for a 9P mount.
 const v9fsMagic = 0x01021997
@@ -107,12 +101,8 @@ func (w *workspace) qid(p string, dir bool) p9.QID {
 }
 
 // stat is the vfs stat of the guest path p, with the size of its writer
-// when one is open. The root is a directory, also in a tree with no
-// mounts.
+// when one is open.
 func (w *workspace) stat(p string) (vfs.FileInfo, error) {
-	if p == "/" {
-		return vfs.FileInfo{Name: "/", IsDir: true}, nil
-	}
 	st, err := w.files.Stat(w.ctx, path.Join(workspaceRoot, p))
 	if err != nil {
 		return vfs.FileInfo{}, err
@@ -201,8 +191,8 @@ func (n *node) GetAttr(req p9.AttrMask) (p9.QID, p9.AttrMask, p9.Attr, error) {
 	}
 	attr := p9.Attr{
 		Mode:      p9.ModeRegular | 0o644,
-		UID:       guestUID,
-		GID:       guestGID,
+		UID:       wire.GuestUID,
+		GID:       wire.GuestGID,
 		NLink:     1,
 		Size:      uint64(max(st.Size, 0)),
 		BlockSize: 4096,
@@ -244,9 +234,6 @@ func (n *node) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	switch {
 	case st.IsDir:
 		n.entries, err = n.w.files.ReadDir(n.w.ctx, path.Join(workspaceRoot, n.path))
-		if n.path == "/" && errors.Is(err, vfs.ErrNotMounted) {
-			n.entries, err = nil, nil
-		}
 	case mode.Mode() == p9.ReadOnly:
 		n.read, err = n.w.files.Open(n.w.ctx, path.Join(workspaceRoot, n.path), vfs.OpenMode{})
 	default:

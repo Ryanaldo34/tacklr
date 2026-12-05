@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
+	"slices"
 )
 
 var (
@@ -17,9 +17,8 @@ var (
 // satisfy the error interface so they can be returned from tool handlers
 // and detected via errors.As.
 type Interrupt interface {
-	// TypeName returns a stable, unique name for this interrupt type. It is
-	// used as the JSON discriminator when persisting interrupts to session
-	// storage and as the lookup key in the interrupt registry.
+	// TypeName returns a stable, unique name for this interrupt type: the
+	// type the client reads its park as.
 	TypeName() string
 	// Serialize the interrupt to a byte slice for transmission.
 	Serialize() ([]byte, error)
@@ -36,11 +35,6 @@ type UserChoice struct {
 	IsRecommended bool   `json:"isRecommended"`
 }
 
-type UserSelectionPayload struct {
-	InterruptId  string `json:"interruptId"`
-	SelectionIdx int    `json:"selectionIdx"`
-}
-
 type UserSelectionInterrupt struct {
 	Question        string       `json:"question,omitempty"`
 	Options         []UserChoice `json:"options"`
@@ -55,31 +49,24 @@ func (c *UserSelectionInterrupt) Serialize() ([]byte, error) {
 	return json.Marshal(c)
 }
 
-func (c *UserSelectionInterrupt) validatePayload(payload []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &raw); err != nil {
-		return fmt.Errorf("%w: invalid JSON: %w", ErrInvalidPayload, err)
-	}
-	if _, ok := raw["selectionIdx"]; !ok {
-		return fmt.Errorf("%w: missing required field: selectionIdx", ErrInvalidPayload)
-	}
-	var selection UserSelectionPayload
-	if err := json.Unmarshal(payload, &selection); err != nil {
-		return fmt.Errorf("%w: invalid payload shape: %w", ErrInvalidPayload, err)
-	}
-	if selection.SelectionIdx < 0 || selection.SelectionIdx >= len(c.Options) {
-		return fmt.Errorf("selectionIdx %d out of range [0, %d)", selection.SelectionIdx, len(c.Options))
-	}
-	return nil
-}
-
+// Return confirms the option the payload's selectionIdx picks. A payload
+// that is not JSON, has no selectionIdx, or picks no option fails with
+// ErrInvalidPayload.
 func (c *UserSelectionInterrupt) Return(payload []byte) error {
-	if err := c.validatePayload(payload); err != nil {
-		return err
+	var selection struct {
+		SelectionIdx *int `json:"selectionIdx"`
 	}
-	var selection UserSelectionPayload
-	_ = json.Unmarshal(payload, &selection)
-	c.ConfirmedChoice = &c.Options[selection.SelectionIdx]
+	if err := json.Unmarshal(payload, &selection); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidPayload, err)
+	}
+	switch i := selection.SelectionIdx; {
+	case i == nil:
+		return fmt.Errorf("%w: missing required field: selectionIdx", ErrInvalidPayload)
+	case *i < 0 || *i >= len(c.Options):
+		return fmt.Errorf("%w: selectionIdx %d out of range [0, %d)", ErrInvalidPayload, *i, len(c.Options))
+	default:
+		c.ConfirmedChoice = &c.Options[*i]
+	}
 	return nil
 }
 
@@ -139,22 +126,14 @@ func DefaultPermissionOptions() []PermissionOption {
 	}
 }
 
-// ToolPermissionPayload is the consumer resolution for a tool permission interrupt.
-type ToolPermissionPayload struct {
-	InterruptId string `json:"interruptId,omitempty"`
-	OptionID    string `json:"optionId"`
-}
-
 // ToolPermissionInterrupt asks the user to approve or reject a tool call.
 type ToolPermissionInterrupt struct {
 	ToolName string             `json:"toolName,omitempty"`
 	Title    string             `json:"title,omitempty"` // human-readable invocation label
 	Options  []PermissionOption `json:"options"`
 
-	// Set by Return after the consumer selects an option. The checkpoint
-	// keeps them on the call's park, so the call's run after resume sees the
-	// decision. Serialize omits them so the client park payload stays
-	// unanswered.
+	// Set by Return after the consumer selects an option. Serialize omits
+	// them so the client park payload stays unanswered.
 	SelectedOptionID string `json:"selectedOptionId,omitempty"`
 	SelectedKind     string `json:"selectedKind,omitempty"`
 	Allowed          bool   `json:"allowed,omitempty"`
@@ -170,86 +149,30 @@ func (p *ToolPermissionInterrupt) Serialize() ([]byte, error) {
 	}{ToolName: p.ToolName, Title: p.Title, Options: p.Options})
 }
 
-func (p *ToolPermissionInterrupt) validatePayload(payload []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &raw); err != nil {
-		return fmt.Errorf("%w: invalid JSON: %w", ErrInvalidPayload, err)
+// Return records the option the payload's optionId names. A payload that
+// is not JSON, has no optionId, or names no offered option fails with
+// ErrInvalidPayload.
+func (p *ToolPermissionInterrupt) Return(payload []byte) error {
+	var res struct {
+		OptionID *string `json:"optionId"`
 	}
-	if _, ok := raw["optionId"]; !ok {
+	if err := json.Unmarshal(payload, &res); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidPayload, err)
+	}
+	if res.OptionID == nil {
 		return fmt.Errorf("%w: missing required field: optionId", ErrInvalidPayload)
 	}
-	var res ToolPermissionPayload
-	if err := json.Unmarshal(payload, &res); err != nil {
-		return fmt.Errorf("%w: invalid payload shape: %w", ErrInvalidPayload, err)
+	i := slices.IndexFunc(p.Options, func(o PermissionOption) bool { return o.OptionID == *res.OptionID })
+	if i < 0 {
+		return fmt.Errorf("%w: unknown optionId %q", ErrInvalidPayload, *res.OptionID)
 	}
-	for i := range p.Options {
-		if p.Options[i].OptionID == res.OptionID {
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: unknown optionId %q", ErrInvalidPayload, res.OptionID)
-}
-
-func (p *ToolPermissionInterrupt) Return(payload []byte) error {
-	if err := p.validatePayload(payload); err != nil {
-		return err
-	}
-	var res ToolPermissionPayload
-	_ = json.Unmarshal(payload, &res)
-	var opt PermissionOption
-	for i := range p.Options {
-		if p.Options[i].OptionID == res.OptionID {
-			opt = p.Options[i]
-			break
-		}
-	}
-	p.SelectedOptionID = opt.OptionID
-	p.SelectedKind = opt.Kind
-	switch opt.Kind {
-	case PermissionAllowOnce, PermissionAllowAlways:
-		p.Allowed = true
-	case PermissionRejectOnce, PermissionRejectAlways:
-		p.Allowed = false
-	default:
-		return fmt.Errorf("unknown permission kind %q", opt.Kind)
-	}
+	opt := p.Options[i]
+	p.SelectedOptionID, p.SelectedKind = opt.OptionID, opt.Kind
+	p.Allowed = opt.Kind == PermissionAllowOnce || opt.Kind == PermissionAllowAlways
 	return nil
 }
 
 func (p *ToolPermissionInterrupt) Error() string {
 	b, _ := json.Marshal(p) // value type always marshals
 	return string(b)
-}
-
-// --- Interrupt registry ---
-
-var (
-	// interrupts guards interruptFactories: a host may register a type
-	// while sessions read checkpoints.
-	interrupts         sync.RWMutex
-	interruptFactories = map[string]func() Interrupt{}
-	defaultsOnce       sync.Once
-)
-
-// RegisterDefaults registers the built-in interrupt types. Safe to call
-// more than once. init calls this. NewInterrupt also ensures defaults so
-// a checkpoint can rehydrate before any tool runs.
-func RegisterDefaults() {
-	defaultsOnce.Do(func() {
-		RegisterInterrupt(func() Interrupt { return &UserSelectionInterrupt{} })
-		RegisterInterrupt(func() Interrupt { return &ToolPermissionInterrupt{} })
-		RegisterInterrupt(func() Interrupt { return &AuthExpired{} })
-	})
-}
-
-// NewInterrupt returns a fresh Interrupt for a registered type name.
-func NewInterrupt(typeName string) (Interrupt, bool) {
-	RegisterDefaults()
-	interrupts.RLock()
-	f, ok := interruptFactories[typeName]
-	interrupts.RUnlock()
-	if !ok {
-		return nil, false
-	}
-	return f(), true
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -62,16 +63,10 @@ type Tool struct {
 // Name is the programmatic tool name presented to the model.
 func (t *Tool) Name() string { return t.name }
 
-// Namespace is the optional tool namespace (MCP server name, host grouping).
-func (t *Tool) Namespace() string { return t.namespace }
-
 // QualifiedName is the name the model calls the tool by: namespace__name
 // for a namespaced tool, else its name.
 func (t *Tool) QualifiedName() string {
-	if t.namespace == "" {
-		return t.name
-	}
-	return t.namespace + "__" + t.name
+	return message.QualifiedName(t.namespace, t.name)
 }
 
 type ToolConfig struct {
@@ -83,7 +78,7 @@ type ToolConfig struct {
 	Access      ToolAccess
 	Timeout     time.Duration
 	// OnCall is the pre-invoke middleware stack. Each constructor may park.
-	// Return nil from a constructor to skip that layer. Types must be registered.
+	// Return nil from a constructor to skip that layer.
 	OnCall []OnCallFunc
 
 	// Handler is a Go function. Close over clients in the constructor that calls NewTool.
@@ -178,15 +173,8 @@ func NewTool(cfg ToolConfig) *Tool {
 		onCall:      cfg.OnCall,
 		strict:      true,
 	}
-	for _, ctor := range cfg.OnCall {
-		if ctor == nil {
-			panic(fmt.Sprintf("tool %q: OnCall entries must not be nil", cfg.Name))
-		}
-		if sample := ctor(ToolInvocation{Tool: t}); sample != nil {
-			if _, ok := NewInterrupt(sample.TypeName()); !ok {
-				panic(fmt.Sprintf("tool %q: OnCall type %q is not registered", cfg.Name, sample.TypeName()))
-			}
-		}
+	if slices.ContainsFunc(cfg.OnCall, func(f OnCallFunc) bool { return f == nil }) {
+		panic(fmt.Sprintf("tool %q: OnCall entries must not be nil", cfg.Name))
 	}
 	if argsType != nil {
 		// A strict schema lists every property as required.
@@ -251,14 +239,6 @@ func NewTool(cfg ToolConfig) *Tool {
 }
 
 func newMCPTool(cfg mcpToolConfig) *Tool {
-	params := cfg.Schema
-	if params == nil {
-		params = map[string]any{
-			"type":                 "object",
-			"properties":           map[string]any{},
-			"additionalProperties": false,
-		}
-	}
 	return &Tool{
 		name:        cfg.Name,
 		displayName: cfg.DisplayName,
@@ -266,7 +246,7 @@ func newMCPTool(cfg mcpToolConfig) *Tool {
 		namespace:   cfg.Namespace,
 		timeout:     cfg.Timeout,
 		strict:      false,
-		parameters:  params,
+		parameters:  cfg.Schema,
 		handlerFunc: func(ctx context.Context, args map[string]any, cc *CallContext) (ToolOutcome, error) {
 			out, err := cfg.Handler(ctx, args, cc)
 			return ToolOutcome{Output: out}, err
@@ -278,18 +258,14 @@ func newMCPTool(cfg mcpToolConfig) *Tool {
 var titleParamRE = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // ResolveToolTitle fills {param} in DisplayName from top-level string args.
-// Empty displayName → toolName. Missing/non-string args → empty slot.
+// Empty displayName → toolName. Missing/non-string args, or args that are
+// not JSON, leave an empty slot.
 func ResolveToolTitle(displayName, toolName, argsJSON string) string {
 	if displayName == "" {
 		return toolName
 	}
-	if !strings.Contains(displayName, "{") {
-		return displayName
-	}
 	var args map[string]any
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return displayName
-	}
+	_ = json.Unmarshal([]byte(argsJSON), &args)
 	return titleParamRE.ReplaceAllStringFunc(displayName, func(m string) string {
 		key := m[1 : len(m)-1]
 		s, _ := args[key].(string)
@@ -349,7 +325,8 @@ func (t *Tool) invokeRaw(ctx context.Context, argsJson string, cc *CallContext) 
 // Description tells the model what the tool does.
 func (t *Tool) Description() string { return t.description }
 
-// Parameters is the JSON Schema of the tool's arguments. It is never nil.
+// Parameters is the JSON Schema of the tool's arguments; an MCP tool's is
+// its server's input schema.
 func (t *Tool) Parameters() map[string]any { return t.parameters }
 
 // Strict reports whether Parameters lists every property as required, with

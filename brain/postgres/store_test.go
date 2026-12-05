@@ -43,8 +43,7 @@ func TestConfigureAndOpen_rejectABadSchema(t *testing.T) {
 }
 
 // TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer: the server
-// cancels a write, an engine soft delete, or a get of a session row, that
-// waits past StatementTimeout; with the timeout off, only the caller's
+// cancels a write or an engine soft delete that waits past StatementTimeout; with the timeout off, only the caller's
 // deadline ends it.
 func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T) {
 	t.Parallel()
@@ -90,22 +89,9 @@ func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T)
 				return err
 			})
 			deleteErr := blocked(func(ctx context.Context) error { return eng.SoftDelete(ctx, scope, doc.ID) })
-			// The holder also takes the session table; a read of a session row waits behind it.
-			if _, err := holder.Exec(t.Context(), `LOCK TABLE session_messages IN ACCESS EXCLUSIVE MODE`); err != nil {
-				t.Fatal(err)
-			}
-			session := brain.Scope{Namespace: scope.Namespace, SessionID: "s1"}
-			getErr := blocked(func(ctx context.Context) error {
-				_, err := store.Get(ctx, session, uuid.New())
-				return err
-			})
-			getManyErr := blocked(func(ctx context.Context) error {
-				_, err := store.GetMany(ctx, session, []uuid.UUID{uuid.New()})
-				return err
-			})
 
-			if !tc.want(putErr) || !tc.want(deleteErr) || !tc.want(getErr) || !tc.want(getManyErr) {
-				t.Fatalf("blocked write = %v, engine soft delete = %v, session get = %v, session get many = %v", putErr, deleteErr, getErr, getManyErr)
+			if !tc.want(putErr) || !tc.want(deleteErr) {
+				t.Fatalf("blocked write = %v, engine soft delete = %v", putErr, deleteErr)
 			}
 		})
 	}
@@ -291,15 +277,14 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	pool.Close()
 
 	errs := map[string]error{
-		"soft delete":           store.SoftDelete(ctx, scope, id),
-		"put kind":              store.PutKind(ctx, brain.ObjectKind{Kind: "Document"}),
-		"record":                store.Record(ctx, brain.AuditEvent{Op: brain.AuditRead, Namespace: ns}),
-		"delete session":        store.DeleteSessionMessages(ctx, ns, "s1"),
-		"setup":                 store.Setup(ctx),
-		"apply kinds":           eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Document", IsParent: true}),
-		"load kinds":            fresh.LoadKindsFromStore(ctx),
-		"engine erase":          fresh.Erase(ctx, scope),
-		"engine delete session": eng.DeleteSessionMessages(ctx, ns, "s1"),
+		"soft delete":         store.SoftDelete(ctx, scope, id),
+		"put kind":            store.PutKind(ctx, brain.ObjectKind{Kind: "Document"}),
+		"record":              store.Record(ctx, brain.AuditEvent{Op: brain.AuditRead, Namespace: ns}),
+		"setup":               store.Setup(ctx),
+		"apply kinds":         eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Document", IsParent: true}),
+		"load kinds":          fresh.LoadKindsFromStore(ctx),
+		"engine erase":        fresh.Erase(ctx, scope),
+		"engine save session": eng.SaveSessionMessages(ctx, ns, "s1", "k", []brain.SessionMessage{{Role: "user"}}),
 	}
 	_, errs["put"] = store.Put(ctx, scope, doc)
 	_, errs["put tree"] = store.PutTree(ctx, scope, doc, nil)
@@ -311,18 +296,15 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	_, errs["list kinds"] = store.ListKinds(ctx)
 	_, errs["get by property"] = store.GetByProperty(ctx, scope, "path", "/a")
 	_, errs["search"] = store.Search(ctx, scope, brain.RecordSearch{Query: "q", Limit: 5})
-	_, errs["save session"] = store.SaveSessionMessages(ctx, ns, "s1", "k", []brain.SessionMessage{{Role: "user"}})
-	_, errs["purge session"] = store.PurgeSessionMessages(ctx, ns, time.Now())
 	_, errs["open's kind registry"] = fresh.Open(ctx, scope, id)
 	_, errs["next page"] = eng.Next(ctx, scope, first.Rest, 1)
-	_, errs["engine search"] = eng.Search(ctx, scope, brain.SearchRequest{Query: "shared"})
+	_, errs["engine search"] = eng.Search(ctx, session, brain.SearchRequest{Query: "shared"})
 	_, errs["related"] = eng.Related(ctx, scope, brain.RelatedRequest{ID: id})
 	_, errs["open"] = eng.Open(ctx, scope, id)
 	_, errs["list records"] = eng.Search(ctx, scope, brain.SearchRequest{Kind: "Document"})
 	_, errs["search within"] = eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Within: id})
-	_, errs["resolve a path"] = eng.Resolve(ctx, scope, brain.Ref{Path: "/workspace/work/doc.md"})
+	_, errs["resolve a path"] = eng.Resolve(ctx, scope, "/workspace/work/doc.md")
 	_, errs["engine purge deleted"] = eng.PurgeDeleted(ctx, scope, time.Now())
-	_, errs["engine purge session"] = eng.PurgeSessionMessages(ctx, ns, time.Now())
 	_, errs["engine save"] = eng.Save(ctx, scope, brain.Object{Kind: "Document"})
 
 	for name, err := range errs {

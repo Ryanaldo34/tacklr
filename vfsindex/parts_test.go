@@ -110,7 +110,7 @@ func TestBlockParts_chunkMarkdownBySection(t *testing.T) {
 	} {
 		doc := vfs.NewTextDocument("/w/guide.md", "text/markdown", "utf-8", c.body)
 
-		got := collect(t, blockParts(t.Context(), "guide.md", DefaultChunkKind, doc, c.sizes, false))
+		got := collect(t, blockParts(t.Context(), "guide.md", DefaultChunkKind, doc, c.sizes))
 
 		if len(got) != len(c.want) {
 			t.Errorf("%s: parts = %+v, want %+v", name, got, c.want)
@@ -131,7 +131,7 @@ func TestBlockParts_aSectionOverMaxSplitsIntoChunksOfItsBlock(t *testing.T) {
 	t.Parallel()
 	doc := vfs.NewTextDocument("/w/big.md", "text/markdown", "utf-8", "# Big\n\n"+strings.Repeat("section body words\n", 20))
 
-	got := collect(t, blockParts(t.Context(), "big.md", DefaultChunkKind, doc, tinyChunks, false))
+	got := collect(t, blockParts(t.Context(), "big.md", DefaultChunkKind, doc, tinyChunks))
 
 	if len(got) < 2 || got[len(got)-1].endLine != 22 {
 		t.Fatalf("parts = %+v, want several ending on line 22", got)

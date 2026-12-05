@@ -299,7 +299,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		}
 	})
 
-	t.Run("an embedding failure fails a write, but not a session save or a search", func(t *testing.T) {
+	t.Run("an embedding failure fails a write, but not a search", func(t *testing.T) {
 		t.Parallel()
 		ctx, s, f := arrange(t, newStore, &Embedder{})
 		poisoned := newDoc(f.a, "poison")
@@ -309,8 +309,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		_, treeErr := s.PutTree(ctx, f.scopeA, indexed(tree), parts(newChunk(tree, "poison part", 0)))
 		_, parentErr := s.PutTree(ctx, f.scopeA, indexed(newDoc(f.a, "poison parent")), parts())
 		_, getErr := s.Get(ctx, f.scopeA, poisoned.ID)
-		_, saveErr := s.SaveSessionMessages(ctx, f.a, "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "poison transcript"}})
-		hits, _ := s.Search(ctx, brain.Scope{Namespace: f.a, SessionID: "s1"}, brain.RecordSearch{Query: "transcript", Exact: true, Limit: 10})
 		byWords, searchErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "poison roadmap", Limit: 10})
 
 		if searchErr != nil || !slices.Equal(scoredIDs(byWords), []uuid.UUID{f.chunkA}) {
@@ -318,9 +316,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		}
 		if putErr == nil || treeErr == nil || parentErr == nil || !errors.Is(getErr, brain.ErrNotFound) {
 			t.Errorf("writes with a failing embedder = %v, %v, %v, then get %v, want them to fail and store nothing", putErr, treeErr, parentErr, getErr)
-		}
-		if saveErr != nil || len(hits) != 1 {
-			t.Errorf("session save with a failing embedder = %v, then %d hits, want it saved and found", saveErr, len(hits))
 		}
 	})
 
@@ -331,10 +326,10 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		// fields and the hits are their parts.
 		openDoc := newDoc(f.a, "open deal")
 		openDoc.ID = f.docA
-		openDoc.Properties = map[string]any{"stage": "open", "amount": 10.0, "urgent": true}
+		openDoc.Properties = map[string]any{"stage": "open", "amount": 10.0, "urgent": true, "label": "true"}
 		closedDoc := newDoc(f.a, "closed deal")
 		closedDoc.Kind = "Note"
-		closedDoc.Properties = map[string]any{"stage": "closed", "amount": 20.0, "urgent": false, "owner": nil, "meta": map[string]any{"a": 1.0}}
+		closedDoc.Properties = map[string]any{"stage": "closed", "amount": 20.0, "urgent": false, "label": true, "owner": nil, "meta": map[string]any{"a": 1.0}}
 		open, closed := newChunk(openDoc, "roadmap open item", 0), newChunk(closedDoc, "roadmap closed item", 0)
 		for _, tree := range []struct {
 			doc  brain.Object
@@ -357,6 +352,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			{map[string]any{"amount": json.Number("20")}, []uuid.UUID{closed.ID}},
 			{map[string]any{"amount": []any{int32(10), 20.0}}, both},
 			{map[string]any{"urgent": false}, []uuid.UUID{closed.ID}},
+			{map[string]any{"label": "true"}, []uuid.UUID{open.ID}},
 			{map[string]any{"kind": []any{"Note"}}, []uuid.UUID{closed.ID}},
 			{map[string]any{"title": "open deal"}, []uuid.UUID{open.ID}},
 			{map[string]any{"updated_after": "2000-01-01"}, both},
@@ -390,17 +386,13 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			_, err := s.Put(ctx, f.scopeA, indexed(doc))
 			must(t, err)
 		}
-		_, err = s.SaveSessionMessages(ctx, f.a, "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "shared roadmap text"}})
-		must(t, err)
-		session := brain.Scope{Namespace: f.a, SessionID: "s1"}
 		open, all := plan(t, map[string]any{"stage": "open"}), plan(t, map[string]any{"updated_after": "2000-01-01"})
 
-		within, withinErr := s.Search(ctx, session, brain.RecordSearch{Query: "roadmap", Within: f.docA, Limit: 10})
-		exactWithin, exactErr := s.Search(ctx, session, brain.RecordSearch{Query: "roadmap", Exact: true, Within: f.docA, Limit: 10})
-		byPart, byPartErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Within: f.chunkA, Limit: 10})
+		within, withinErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Within: f.docA, Limit: 10})
+		exactWithin, exactErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Exact: true, Within: f.docA, Limit: 10})
 		listed, listErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Filters: open, Limit: 10})
 		newest, newestErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Filters: all, Limit: 2})
-		among, amongErr := s.Search(ctx, session, brain.RecordSearch{Query: "roadmap", IDs: []uuid.UUID{older.ID}, Limit: 10})
+		among, amongErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", IDs: []uuid.UUID{older.ID}, Limit: 10})
 		listedAmong, listedAmongErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Filters: open, IDs: []uuid.UUID{older.ID, closed.ID}, Limit: 10})
 
 		for name, tc := range map[string]struct {
@@ -408,13 +400,12 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			err  error
 			want []uuid.UUID
 		}{
-			"search within doc a":           {within, withinErr, []uuid.UUID{f.chunkA}},
-			"exact search within doc a":     {exactWithin, exactErr, []uuid.UUID{f.chunkA}},
-			"search within a part of doc a": {byPart, byPartErr, []uuid.UUID{f.chunkA}},
-			"list the open records":         {listed, listErr, []uuid.UUID{newer.ID, older.ID}},
-			"list the newest two records":   {newest, newestErr, []uuid.UUID{f.docA, closed.ID}},
-			"search among ids":              {among, amongErr, []uuid.UUID{olderChunk.ID}},
-			"list the open records of ids":  {listedAmong, listedAmongErr, []uuid.UUID{older.ID}},
+			"search within doc a":          {within, withinErr, []uuid.UUID{f.chunkA}},
+			"exact search within doc a":    {exactWithin, exactErr, []uuid.UUID{f.chunkA}},
+			"list the open records":        {listed, listErr, []uuid.UUID{newer.ID, older.ID}},
+			"list the newest two records":  {newest, newestErr, []uuid.UUID{f.docA, closed.ID}},
+			"search among ids":             {among, amongErr, []uuid.UUID{olderChunk.ID}},
+			"list the open records of ids": {listedAmong, listedAmongErr, []uuid.UUID{older.ID}},
 		} {
 			if tc.err != nil || !slices.Equal(scoredIDs(tc.got), tc.want) {
 				t.Errorf("%s = %v %v, want %v", name, scoredIDs(tc.got), tc.err, tc.want)
@@ -437,113 +428,48 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		}
 	})
 
-	t.Run("purge and erase remove only the scope's rows", func(t *testing.T) {
+	t.Run("purge and erase remove only the scope's rows, and purge ages out what is saved under a session", func(t *testing.T) {
 		t.Parallel()
 		ctx, s, f := arrange(t, newStore, nil)
-		_, err := s.SaveSessionMessages(ctx, f.a, "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "transcript"}})
-		must(t, err)
-		_, err = s.SaveSessionMessages(ctx, f.b, "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "transcript"}})
-		must(t, err)
+		saved := map[string]uuid.UUID{}
+		for name, ns := range map[string]brain.Namespace{"a": f.a, "b": f.b} {
+			window := newDoc(ns.ForSession("s1"), "window")
+			_, err := s.Put(ctx, brain.Scope{Namespace: window.Namespace, SessionID: "s1"}, indexed(window))
+			must(t, err)
+			saved[name] = window.ID
+		}
 		must(t, s.SoftDelete(ctx, f.scopeB, f.chunkB))
 
 		purgedB, purgeErr := s.PurgeDeleted(ctx, f.scopeB, time.Now().Add(time.Minute))
 		erased, eraseErr := s.Erase(ctx, f.scopeA)
 		_, goneErr := s.Get(ctx, f.scopeA, f.docA)
-		sessionA, _ := s.Search(ctx, brain.Scope{Namespace: f.a, SessionID: "s1"}, brain.RecordSearch{Query: "transcript", Limit: 10})
 		keptB, keptErr := s.Get(ctx, f.scopeB, f.docB)
-		sessionB, _ := s.Search(ctx, brain.Scope{Namespace: f.b, SessionID: "s1"}, brain.RecordSearch{Query: "transcript", Limit: 10})
-		purgedSessions, sessErr := s.PurgeSessionMessages(ctx, f.b, time.Now().Add(time.Minute))
 
-		if purgeErr != nil || purgedB != 1 {
-			t.Errorf("purge deleted = %d %v, want 1", purgedB, purgeErr)
+		if purgeErr != nil || purgedB != 2 {
+			t.Errorf("purge deleted = %d %v, want B's deleted part and its saved window", purgedB, purgeErr)
 		}
-		if eraseErr != nil || !slices.Equal(erased, []uuid.UUID{f.docA}) || !errors.Is(goneErr, brain.ErrNotFound) || len(sessionA) != 0 {
-			t.Errorf("erase = %v %v, then get %v, session hits %v", erased, eraseErr, goneErr, sessionA)
+		if eraseErr != nil || !slices.Equal(sortedIDs(erased), sortedIDs([]uuid.UUID{f.docA, saved["a"]})) || !errors.Is(goneErr, brain.ErrNotFound) {
+			t.Errorf("erase = %v %v, then get %v, want A's record and saved window", erased, eraseErr, goneErr)
 		}
-		if keptErr != nil || keptB.ID != f.docB || len(sessionB) != 1 {
-			t.Errorf("tenant B after A's erase = %v %v, session hits %v", keptB.ID, keptErr, sessionB)
-		}
-		if sessErr != nil || purgedSessions != 1 {
-			t.Errorf("purge session messages = %d %v, want 1", purgedSessions, sessErr)
+		if keptErr != nil || keptB.ID != f.docB {
+			t.Errorf("tenant B after A's erase = %v %v", keptB.ID, keptErr)
 		}
 	})
 
-	t.Run("a session's window joins its session's searches until deleted, and a retried save keeps its generation", func(t *testing.T) {
+	t.Run("what is saved under a session is read only by a scope that names the session", func(t *testing.T) {
 		t.Parallel()
 		ctx, s, f := arrange(t, newStore, nil)
-		const sid = "sess.with/dots"
-		session := brain.Scope{Namespace: f.a, SessionID: sid}
-		fact := newDoc(f.a, "zebra fact")
-		fact.Kind = "Fact"
-		_, err := s.Put(ctx, f.scopeA, indexed(fact))
-		must(t, err)
-		msg := []brain.SessionMessage{{Role: "tool", Body: []byte(`{"role":"tool","content":"zebra"}`), SearchText: "zebra onlyinsession"}}
-		search := func(scope brain.Scope, q brain.RecordSearch) []uuid.UUID {
-			q.Limit = 10
-			hits, err := s.Search(ctx, scope, q)
-			must(t, err)
-			return scoredIDs(hits)
-		}
-		only := func(ids []uuid.UUID, not uuid.UUID) uuid.UUID {
-			for _, id := range ids {
-				if id != not {
-					return id
-				}
-			}
-			return uuid.Nil
-		}
-
-		blankGen, blankErr := s.SaveSessionMessages(ctx, f.a, sid, "blank", []brain.SessionMessage{{Role: "user", SearchText: "blankbody"}})
-		gen, genErr := s.SaveSessionMessages(ctx, f.a, sid, "key-1", msg)
-		again, againErr := s.SaveSessionMessages(ctx, f.a, sid, "key-1", msg)
-		merged := search(session, brain.RecordSearch{Query: "zebra"})
-		message, openErr := s.Get(ctx, session, only(merged, fact.ID))
-		both, manyErr := s.GetMany(ctx, session, merged)
-		_, missingErr := s.Get(ctx, session, uuid.New())
-		exact := search(session, brain.RecordSearch{Query: "onlyinsession", Exact: true})
-		blank := search(session, brain.RecordSearch{Query: "blankbody"})
-		blankMessage, blankOpenErr := s.Get(ctx, session, only(blank, uuid.Nil))
-		other := search(brain.Scope{Namespace: f.a, SessionID: "other"}, brain.RecordSearch{Query: "zebra"})
-		deleteErr := s.DeleteSessionMessages(ctx, f.a, sid)
-		afterDelete := search(session, brain.RecordSearch{Query: "zebra"})
-		restart, restartErr := s.SaveSessionMessages(ctx, f.a, sid, "key-3", msg)
-
-		if blankErr != nil || blankGen != 1 || genErr != nil || gen != 2 || againErr != nil || again != gen {
-			t.Errorf("generations = %d %v, then %d %v, retry %d %v, want 1, 2 and 2", blankGen, blankErr, gen, genErr, again, againErr)
-		}
-		if len(merged) != 2 || !slices.Contains(merged, fact.ID) || openErr != nil || message.Kind != brain.KindSessionMessage || !strings.Contains(message.Content, "zebra") {
-			t.Errorf("search the session = %v, its message = %+v %v, want the fact and the message with its body", merged, message, openErr)
-		}
-		if manyErr != nil || len(both) != 2 || !errors.Is(missingErr, brain.ErrNotFound) {
-			t.Errorf("get the fact and the message = %d %v, an unknown id = %v, want both and ErrNotFound", len(both), manyErr, missingErr)
-		}
-		if len(exact) != 1 || len(blank) != 1 || blankOpenErr != nil || blankMessage.Title != "user" {
-			t.Errorf("exact token = %v, blank body = %v (%+v %v), want one message each", exact, blank, blankMessage, blankOpenErr)
-		}
-		for name, got := range map[string][]uuid.UUID{"another session": other, "the session after delete": afterDelete} {
-			if !slices.Equal(got, []uuid.UUID{fact.ID}) {
-				t.Errorf("search %s = %v, want the fact alone", name, got)
-			}
-		}
-		if deleteErr != nil || restartErr != nil || restart != 1 {
-			t.Errorf("delete = %v, next generation %d %v, want 1", deleteErr, restart, restartErr)
-		}
-	})
-
-	t.Run("deleting a session's messages leaves the same session id under another host", func(t *testing.T) {
-		t.Parallel()
-		ctx, s, f := arrange(t, newStore, &Embedder{})
-		msg := []brain.SessionMessage{{Role: "user", SearchText: "transcript about a car"}}
-		_, err := s.SaveSessionMessages(ctx, f.a, "s1", "k", msg)
-		must(t, err)
-		_, err = s.SaveSessionMessages(ctx, f.b, "s1", "k", msg)
+		session := brain.Scope{Namespace: f.a, SessionID: "s1"}
+		window := newDoc(f.a.ForSession("s1"), "window")
+		message := newChunk(window, "zebra transcript", 0)
+		_, err := s.PutTree(ctx, brain.Scope{Namespace: window.Namespace, SessionID: "s1"}, indexed(window), parts(message))
 		must(t, err)
 
-		must(t, s.DeleteSessionMessages(ctx, f.a, "s1"))
-		left, _ := s.Search(ctx, brain.Scope{Namespace: f.b, SessionID: "s1"}, brain.RecordSearch{Query: "automobile", Limit: 10})
+		named, namedErr := s.Search(ctx, session, brain.RecordSearch{Query: "zebra", Limit: 10})
+		_, hostErr := s.Get(ctx, f.scopeA, message.ID)
 
-		if len(left) != 1 {
-			t.Errorf("host B session hits after host A delete = %v, want 1", left)
+		if namedErr != nil || !slices.Equal(scoredIDs(named), []uuid.UUID{message.ID}) || !errors.Is(hostErr, brain.ErrNotFound) {
+			t.Errorf("search naming the session = %v %v, get without it = %v, want the message, then ErrNotFound", scoredIDs(named), namedErr, hostErr)
 		}
 	})
 }

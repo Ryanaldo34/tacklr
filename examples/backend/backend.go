@@ -1,7 +1,7 @@
-// Package backend is the examples' backend: a small HTTP API over a
-// session.Client, behind one bearer token. It is how a program drives
-// Tacklr sessions: yours has its own routes, users and clients, over the
-// same session.Client.
+// Package backend is the examples' backend: a small HTTP API over an
+// engine, behind one bearer token. It is how a program drives Tacklr
+// sessions: yours has its own routes, users and clients, over the same
+// engine.
 //
 //	POST /sessions                  creates a session: {"id"}
 //	POST /sessions/{id}/prompt      sends {"text"}: 202
@@ -26,6 +26,7 @@ import (
 
 	"go.opentelemetry.io/otel/propagation"
 
+	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -34,7 +35,7 @@ const maxBody = 1 << 20
 
 // New serves sessions behind token, which each request must carry as its
 // bearer.
-func New(sessions session.Client, token string) http.Handler {
+func New(sessions *engine.Engine, token string) http.Handler {
 	b := backend{sessions: sessions}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /sessions", b.create)
@@ -54,11 +55,11 @@ func New(sessions session.Client, token string) http.Handler {
 }
 
 type backend struct {
-	sessions session.Client
+	sessions *engine.Engine
 }
 
 func (b backend) create(w http.ResponseWriter, r *http.Request) {
-	id, err := b.sessions.CreateSession(r.Context(), session.CreateSession{})
+	id, err := b.sessions.CreateSession(r.Context(), engine.CreateSession{})
 	answer(w, http.StatusCreated, map[string]session.ID{"id": id}, err)
 }
 
@@ -69,7 +70,7 @@ func (b backend) prompt(w http.ResponseWriter, r *http.Request) {
 	if !read(w, r, &body) {
 		return
 	}
-	answer(w, http.StatusAccepted, nil, b.sessions.Prompt(r.Context(), session.ID(r.PathValue("id")), session.Prompt{Text: body.Text}))
+	answer(w, http.StatusAccepted, nil, b.sessions.Prompt(r.Context(), session.ID(r.PathValue("id")), engine.Prompt{Text: body.Text}))
 }
 
 func (b backend) resume(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +84,7 @@ func (b backend) resume(w http.ResponseWriter, r *http.Request) {
 	for id, answer := range body.Responses {
 		responses[id] = answer
 	}
-	answer(w, http.StatusAccepted, nil, b.sessions.Resume(r.Context(), session.ID(r.PathValue("id")), session.Resume{Responses: responses}))
+	answer(w, http.StatusAccepted, nil, b.sessions.Resume(r.Context(), session.ID(r.PathValue("id")), engine.Resume{Responses: responses}))
 }
 
 func (b backend) cancel(w http.ResponseWriter, r *http.Request) {

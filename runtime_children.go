@@ -6,75 +6,54 @@ import (
 	"strings"
 )
 
-// ChildID is the id of the child a tool call starts: a specialist session
-// or a named Runtime job. It comes from the call, so a call that runs again
-// names the same child. The harness and every runtime use it.
-func ChildID(parent, name, callID string, specialist bool) string {
-	kind := "j"
-	if specialist {
-		kind = "w"
-	}
-	return fmt.Sprintf("%s/%s/%s/%s", parent, kind, strings.TrimSpace(name), strings.TrimSpace(callID))
+// ChildID is the id of the child session a tool call starts. It comes from
+// the call, so a call that runs again names the same child.
+func ChildID(parent, name, callID string) string {
+	return fmt.Sprintf("%s/j/%s/%s", parent, name, callID)
 }
 
-// JobStart is a child a tool call asks the runtime to start. The runtime
-// starts and cancels children from the call's outcome.
+// JobStart is a child a tool call asks the runtime to start: the
+// specialist Name on Task. The runtime starts and cancels children from the
+// call's outcome.
 type JobStart struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Task string `json:"task"`
-	// Specialist is a nested session; otherwise a named worker.
-	Specialist bool `json:"specialist,omitempty"`
 }
 
-func formatJobs(rows []Job) string {
-	if len(rows) == 0 {
-		return "No jobs."
-	}
-	var b strings.Builder
-	b.Grow(80 + 64*len(rows))
-	b.WriteString("Jobs:\n")
-	for _, j := range rows {
-		fmt.Fprintf(&b, "- id=%s name=%s status=%s\n", j.ID, j.Name, j.State)
-	}
-	b.WriteString("Results arrive as later messages. Use cancel_child to stop a job.")
-	return b.String()
+// JobEnd is how a job ended: its output, or with Failed, why it failed.
+type JobEnd struct {
+	Job
+	Output string `json:"output"`
+	Failed bool   `json:"failed,omitempty"`
 }
 
 func spawnSpecialist(ctx context.Context, args spawnSpecialistArgs, cc *CallContext) (string, error) {
-	spec := strings.TrimSpace(args.Specialist)
-	task := strings.TrimSpace(args.TaskDescriptionAndContext)
-	if task == "" {
-		return "", Correctionf(ErrInvalid, "spawn_specialist: task_description_and_context is required. Describe the worker's goal and constraints")
-	}
-	if spec == "" {
-		return "", Correctionf(ErrInvalid, "spawn_specialist: specialist is required. Pass a name from the available specialists")
-	}
 	wait := args.Block == nil || *args.Block
-	job, err := cc.startJob(JobRequest{Name: spec, Task: task, Wait: wait}, true)
-	if err != nil {
-		// The name and task are checked above, so the only failure is an
-		// unknown specialist.
-		return "", Correctionf(ErrNotFound, "spawn_specialist: that specialist is not registered. Pass a name from the available specialists")
-	}
-	if wait {
-		// The child's output becomes this call's result once it finishes.
-		return "", nil
+	job, err := cc.Schedule(ctx, JobRequest{Name: args.Specialist, Task: args.TaskDescriptionAndContext, Wait: wait})
+	if err != nil || wait {
+		return "", err
 	}
 	return fmt.Sprintf("Job %s scheduled (name=%s). The result arrives as a later message. Use list_children to inspect, or cancel_child to stop it.", job.ID, job.Name), nil
 }
 
 func listChildren(_ context.Context, _ listChildrenArgs, cc *CallContext) (string, error) {
-	return formatJobs(cc.Jobs()), nil
+	jobs := cc.Jobs()
+	if len(jobs) == 0 {
+		return "No jobs.", nil
+	}
+	var b strings.Builder
+	b.WriteString("Running jobs:\n")
+	for _, j := range jobs {
+		fmt.Fprintf(&b, "- id=%s name=%s\n", j.ID, j.Name)
+	}
+	b.WriteString("Results arrive as later messages. Use cancel_child to stop a job.")
+	return b.String(), nil
 }
 
 func cancelChild(ctx context.Context, args cancelChildArgs, cc *CallContext) (string, error) {
-	id := strings.TrimSpace(args.ChildID)
-	if id == "" {
-		return "", Correctionf(ErrInvalid, "cancel_child: child_id is required. Call list_children and pass a child_id from that list")
+	if err := cc.CancelJob(ctx, args.ChildID); err != nil {
+		return "", err
 	}
-	if err := cc.CancelJob(ctx, id); err != nil {
-		return "", Correctionf(ErrNotFound, "cancel_child: that job is unknown. Call list_children, then cancel_child with an id from that list")
-	}
-	return fmt.Sprintf("Job %s cancelled and removed.", id), nil
+	return fmt.Sprintf("Job %s cancelled and removed.", args.ChildID), nil
 }

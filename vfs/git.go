@@ -24,7 +24,7 @@ type GitRepo struct {
 	// Depth limits clone history (0 = full history).
 	Depth int
 	// Dir is the host directory that holds checkouts on worker disk. Each
-	// session gets Dir/<sessionID>/<member name>.
+	// session gets Dir/<session id, slashes escaped>/<member name>.
 	Dir string
 }
 
@@ -44,11 +44,11 @@ func Git(repo GitRepo) Open {
 		if strings.TrimSpace(repo.URL) == "" || strings.TrimSpace(repo.Dir) == "" {
 			return nil, errors.New("vfs: git URL and Dir are required")
 		}
-		name := b.Params[mount.ParamName]
-		if err := errors.Join(safeSegment(sessionID), safeSegment(name)); err != nil {
+		session, err := sessionDir(sessionID)
+		if err != nil {
 			return nil, err
 		}
-		dir := filepath.Join(repo.Dir, sessionID, name)
+		dir := filepath.Join(repo.Dir, session, b.Params[mount.ParamName])
 		// Never run git with a credential inside an existing checkout: the agent
 		// controls its .git/config (core.fsmonitor, core.sshCommand, hooks), so
 		// git would run agent-chosen commands outside the jail.

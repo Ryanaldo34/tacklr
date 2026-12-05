@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -109,7 +108,7 @@ func (p localProvider) ReadDir(_ context.Context, name string) (out []DirEntry, 
 		}
 		out = make([]DirEntry, len(entries))
 		for i, e := range entries {
-			out[i] = DirEntry{Name: e.Name(), IsDir: e.IsDir(), Type: e.Type()}
+			out[i] = DirEntry{Name: e.Name(), IsDir: e.IsDir()}
 		}
 		return nil
 	})
@@ -124,15 +123,6 @@ func (p localProvider) Remove(_ context.Context, name string) error {
 // MkdirAll implements Provider.
 func (p localProvider) MkdirAll(_ context.Context, name string) error {
 	return p.in(name, func(r *os.Root, rel string) error { return r.MkdirAll(rel, 0o755) })
-}
-
-// safeSegment rejects a session id or member name that would leave its
-// parent directory when used as one host path segment.
-func safeSegment(seg string) error {
-	if seg == "" || strings.ContainsAny(seg, `/\`) || seg == ".." || seg == "." {
-		return fmt.Errorf("vfs: unsafe path segment %q", seg)
-	}
-	return nil
 }
 
 func canonicalizeDir(dir string) (string, error) {
@@ -168,20 +158,20 @@ func localVersion(info os.FileInfo) string {
 // sniffed from its first bytes, which open gives, so README (no suffix) can
 // still be text.
 func localFileInfo(info os.FileInfo, open func() (io.ReaderAt, error)) FileInfo {
-	fi := FileInfo{Name: info.Name(), Size: info.Size(), Mode: info.Mode(), ModTime: info.ModTime(), IsDir: info.IsDir()}
+	fi := FileInfo{Name: info.Name(), Size: info.Size(), ModTime: info.ModTime(), IsDir: info.IsDir()}
 	if fi.IsDir {
 		return fi
 	}
 	fi.Version = localVersion(info)
-	fi.MediaType = DetectMediaType(info.Name(), nil)
-	if fi.MediaType != "application/octet-stream" {
-		return fi
-	}
-	if at, err := open(); err == nil {
+	fi.MediaType = mediaTypeOf("", info.Name(), func() []byte {
+		at, err := open()
+		if err != nil {
+			return nil
+		}
 		var buf [512]byte
 		n, _ := at.ReadAt(buf[:], 0)
-		fi.MediaType = DetectMediaType(info.Name(), buf[:n])
-	}
+		return buf[:n]
+	})
 	return fi
 }
 
@@ -238,28 +228,18 @@ func local(base string, perSession bool) Open {
 		if err != nil {
 			return nil, err
 		}
-		var rel string
-		if sub := b.Params["subpath"]; sub != "" {
-			if filepath.IsAbs(sub) {
-				return nil, fmt.Errorf("vfs: subpath must be relative")
-			}
-			cleaned := filepath.Clean(sub)
-			if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-				return nil, fmt.Errorf("vfs: subpath escapes base")
-			}
-			rel = cleaned
+		rel := b.Params["subpath"]
+		if rel != "" && !fs.ValidPath(rel) {
+			return nil, fmt.Errorf("%w: subpath %q", ErrInvalidPath, rel)
 		}
 		if (perSession || b.Params["session_scoped"] == "true") && sessionID != "" {
-			// One directory name: a child's id has slashes, which escape.
-			dir := url.PathEscape(sessionID)
-			if err := safeSegment(dir); err != nil {
+			dir, err := sessionDir(sessionID)
+			if err != nil {
 				return nil, err
 			}
 			rel = filepath.Join(rel, dir)
 		}
 		if rel != "" {
-			// Made through the base's os.Root, so a symlink under the base
-			// cannot move the mount's root outside it.
 			br, err := os.OpenRoot(root)
 			if err != nil {
 				return nil, fmt.Errorf("vfs: open %q: %w", root, err)

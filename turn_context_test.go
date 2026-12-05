@@ -44,11 +44,7 @@ func TestCallContext_givesAToolItsSessionCredentialsAndPlan(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
 	bindings := []mount.Binding{{Provider: "google", Auth: mount.Credential{Token: "at-1"}, Params: map[string]string{mount.ParamName: "mail"}}}
-	h, err := tacklr.NewHarness(t.Context(), tacklr.BindTurn(tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{probe()}}, "sess-7", nil, bindings))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(h.Close)
+	h := harnessFor(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{probe()}}, tacklr.Turn{ID: "sess-7"})
 	prompt(t, h, "goal")
 	if _, err := runRound(t, h, call("plan", "create_plan", `{"plan":"ship","todos":[{"title":"read mail","status":"in_progress","description":"find the deal"}]}`)); err != nil {
 		t.Fatal(err)
@@ -56,7 +52,7 @@ func TestCallContext_givesAToolItsSessionCredentialsAndPlan(t *testing.T) {
 
 	var first, second turnView
 	for _, v := range []*turnView{&first, &second} {
-		if err := json.Unmarshal([]byte(result(t, h, call("p", "probe", `{}`))), v); err != nil {
+		if err := json.Unmarshal([]byte(run(t, h, tacklr.CallIn{Tool: call("p", "probe", `{}`), Bindings: bindings}).Text()), v); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -81,7 +77,10 @@ func TestCallContext_givesAToolItsSessionCredentialsAndPlan(t *testing.T) {
 func TestBrainTools_linkFollowsTheHostSchema(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})))
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})), brain.WithRelations(
+		brain.RelationSpec{Relation: "stakeholder", Description: "a person on the deal", From: []string{"Deal"}, To: []string{"Person"}},
+		brain.RelationSpec{Relation: "mentions"},
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,10 +97,6 @@ func TestBrainTools_linkFollowsTheHostSchema(t *testing.T) {
 	h := planned(t, "schema", tacklr.AgentOptions{
 		Model: model, MaxWindowSize: 100000, Brain: eng, SearchNamespace: ns,
 		BrainWriteKinds: []string{"Deal", "Person", "Memory"},
-		BrainRelations: []brain.RelationSpec{
-			{Relation: "stakeholder", Description: "a person on the deal", From: []string{"Deal"}, To: []string{"Person"}},
-			{Relation: "mentions"},
-		},
 	}, tacklr.Todo{Title: "record"})
 	run := func(name, args string) string { return result(t, h, call("s", name, args)) }
 	id := func(out string) string {
@@ -138,7 +133,7 @@ func TestBrainTools_linkFollowsTheHostSchema(t *testing.T) {
 	if !strings.Contains(anyEnds, `"linked": true`) || !strings.Contains(removeBackwards, `"linked": false`) {
 		t.Errorf("a relation with any ends = %q, a remove = %q; want both to go", anyEnds, removeBackwards)
 	}
-	if !strings.Contains(missingTo, "link: to ") || !strings.Contains(missingFrom, "link: from ") {
+	if !strings.Contains(missingTo, "link to: ") || !strings.Contains(missingFrom, "link from: ") {
 		t.Errorf("a link to a missing record = %q, from one = %q; want both refused", missingTo, missingFrom)
 	}
 }

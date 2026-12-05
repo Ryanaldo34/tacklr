@@ -30,7 +30,7 @@ func TestContentRegistry_builtinsOwnTextTypes(t *testing.T) {
 	}
 	for _, mt := range []string{
 		"text/plain", "text/markdown", "text/x-go", "application/json",
-		"application/yaml", "text/plain; charset=utf-8",
+		"application/yaml",
 	} {
 		if !r.Identity(mt) {
 			t.Fatalf("Identity(%q) = false, want plaintext writable", mt)
@@ -44,14 +44,8 @@ func TestContentRegistry_builtinsOwnTextTypes(t *testing.T) {
 			t.Fatalf("Identity or Projected(%q) = true, want neither", mt)
 		}
 	}
-	if c, ok := r.Lookup("text/x-go; charset=utf-8"); !ok || c != (vfs.TextCodec{}) {
-		t.Fatal("no text codec for text/x-go with a charset")
-	}
-	for _, mt := range []string{"", "application/octet-stream"} {
-		doc, err := (vfs.TextCodec{}).Decode(t.Context(), "/x", mt, []byte("hi"))
-		if err != nil || doc.MediaType() != "text/plain" {
-			t.Fatalf("decode of %q = %+v err=%v, want text/plain", mt, doc, err)
-		}
+	if c, ok := r.Lookup("text/x-go"); !ok || c != (vfs.TextCodec{}) {
+		t.Fatal("no text codec for text/x-go")
 	}
 	if !r.HasStructure("text/markdown") || r.HasStructure("text/plain") {
 		t.Fatal("HasStructure: want Markdown only")

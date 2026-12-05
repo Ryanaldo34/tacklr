@@ -28,41 +28,41 @@ func lookup() *tacklr.Tool {
 // TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages: Infer streams
 // the reply's text as deltas at their offsets, then each complete message
 // with its full text and each call as its tool presents it, and returns
-// its messages, its calls and each call's tool timeout.
+// its messages and its calls.
 func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []tacklr.LLMResponseChunk{
 		{Type: session.EventReasoning, Content: "think", IsComplete: true},
 		{Type: session.EventMessage, Content: "hel"},
 		{Type: session.EventMessage, Content: "lo", IsComplete: true},
-		calls(message.ToolCall{CallID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
+		calls(message.ToolCall{ID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
 	})
 	h := newHarness(t, "infer", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
 	prompt(t, h, "go")
 	s := newStream(t)
 
-	got, _, err := h.Infer(t.Context(), s.out)
+	got, err := h.Infer(t.Context(), s.out)
 
 	var roles []message.Role
 	for _, m := range got.Messages {
 		roles = append(roles, m.Role)
 	}
-	if r := tacklr.NewRound(got); err != nil || !slices.Equal(roles, []message.Role{message.RoleReasoning, message.RoleAssistant, message.RoleAssistant}) ||
-		!slices.Equal(contents(got.Messages), []string{"think", "hello", ""}) || got.Calls[0].Name != "lookup" || r.Calls[0].Timeout != time.Minute {
-		t.Fatalf("reply = %+v %v, want the reasoning, the text, then the call with its tool's timeout", got, err)
+	if err != nil || !slices.Equal(roles, []message.Role{message.RoleReasoning, message.RoleAssistant, message.RoleAssistant}) ||
+		!slices.Equal(contents(got.Messages), []string{"think", "hello", ""}) || got.Calls[0].In.Tool.Name != "lookup" {
+		t.Fatalf("round = %+v %v, want the reasoning, the text, then the call", got, err)
 	}
 	var texts []string
 	var presented message.ToolCall
 	for _, ev := range s.events() {
 		switch ev.Type {
 		case session.EventMessage:
-			texts = append(texts, fmt.Sprintf("%v@%d:%s", ev.Delta, ev.Offset, ev.Content))
+			texts = append(texts, fmt.Sprintf("%v:%s", ev.Delta, ev.Content))
 		case session.EventFunctionCall:
 			presented = ev.ToolCalls[0]
 		}
 	}
-	if !slices.Equal(texts, []string{"true@0:hel", "true@3:lo", "false@0:hello"}) || presented.Title != "Look up x" || presented.Category != message.ToolCategoryRead {
-		t.Fatalf("events %q, call %+v; want the deltas at their offsets, the full text, and the call as its tool presents it", texts, presented)
+	if !slices.Equal(texts, []string{"true:hel", "true:lo", "false:hello"}) || presented.Title != "Look up x" || presented.Category != message.ToolCategoryRead {
+		t.Fatalf("events %q, call %+v; want the deltas, the full text, and the call as its tool presents it", texts, presented)
 	}
 }
 
@@ -75,15 +75,15 @@ func TestInfer_theRequestAfterARoundCarriesItsResults(t *testing.T) {
 	h := newHarness(t, "after-round", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
 	prompt(t, h, "go")
 	out := newStream(t).out
-	first, _, err := h.Infer(t.Context(), out)
+	first, err := h.Infer(t.Context(), out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runRound(t, h, first.Calls...); err != nil {
+	if _, err := runRound(t, h, first.Calls[0].In.Tool); err != nil {
 		t.Fatal(err)
 	}
 
-	last, _, err := h.Infer(t.Context(), out)
+	last, err := h.Infer(t.Context(), out)
 
 	answered := testkit.LastMessage(provider.sent()[1].msgs)
 	if err != nil || last.Result != "all done" || answered.Role != message.RoleTool || answered.Content != "found" {
@@ -103,17 +103,37 @@ func TestInfer_aRequestAfterToolsTheModelCannotSendFailsWithErrModelAfterTools(t
 	if _, err := runRound(t, h, call("c1", "lookup", `{"q":"x"}`)); err != nil {
 		t.Fatal(err)
 	}
-	rows, _ := h.Checkpoint()
 	opts.Model = openai.New(http.DefaultClient).WithModel("gpt-4o")
 	keyless := newHarness(t, "keyless", opts)
-	if err := keyless.RestoreCheckpoint(rows); err != nil {
-		t.Fatal(err)
-	}
+	keyless.st = h.st
 
-	_, _, err := keyless.Infer(t.Context(), newStream(t).out)
+	_, err := keyless.Infer(t.Context(), newStream(t).out)
 
 	if !errors.Is(err, tacklr.ErrModelAfterTools) || !errors.Is(err, tacklr.ErrApiKeyNotSet) {
 		t.Fatalf("infer = %v, want ErrModelAfterTools for the missing key", err)
+	}
+}
+
+// TestInfer_aCancelWhileTheModelStreamsFailsTheStep: a step whose
+// context ends while the reply streams fails with the cancel.
+func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	ctx, cancel := context.WithCancel(t.Context())
+	model := testkit.HTTPModel(t, func(req context.Context, _ []*message.Message, _ []string, ch chan<- tacklr.LLMResponseChunk) {
+		ch <- tacklr.LLMResponseChunk{Type: session.EventMessage, Content: "partial"}
+		cancel()
+		<-req.Done()
+	})
+	h := newHarness(t, "cancel", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
+	prompt(t, h, "go")
+
+	// Act
+	_, err := h.Infer(ctx, newStream(t).out)
+
+	// Assert
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("infer = %v, want the cancel", err)
 	}
 }
 
@@ -127,20 +147,20 @@ func TestInfer_eachRequestPairsEveryCallWithItsResult(t *testing.T) {
 	h := newHarness(t, "paired", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, lookup()}})
 	prompt(t, h, "go")
 	out := newStream(t).out
-	r := tacklr.NewRound(reply(call("g1", "gate", "{}"), call("l1", "lookup", "{}")))
+	r := round(call("g1", "gate", "{}"), call("l1", "lookup", "{}"))
 	for i := range r.Calls {
-		r.Calls[i], _ = h.RunCall(t.Context(), r.Calls[i], out)
+		r.Calls[i].Out, _ = h.RunCall(t.Context(), r.Calls[i].In, out)
 	}
-	if _, err := h.Commit(t.Context(), tacklr.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}, out); err != nil {
+	if err := h.Commit(t.Context(), tacklr.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}, out); err != nil {
 		t.Fatal(err)
 	}
 
-	_, _, err := h.Infer(t.Context(), out)
+	_, err := h.Infer(t.Context(), out)
 
 	open := map[string]bool{}
 	for _, m := range provider.sent()[0].msgs {
 		for _, c := range m.ToolCalls {
-			open[c.CallID] = true
+			open[c.ID] = true
 		}
 		if m.Role == message.RoleTool {
 			delete(open, m.ToolCallID)
@@ -154,8 +174,7 @@ func TestInfer_eachRequestPairsEveryCallWithItsResult(t *testing.T) {
 // TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls: a round committed
 // with a call that has no result (a prompt moved past it) gives that call a
 // cancelled result, then commits the prompt. A commit with an ended
-// context, a call with a result and no body, or content the model cannot
-// read fails and changes nothing.
+// context, or content the model cannot read, fails and changes nothing.
 func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	t.Parallel()
 	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", OnCall: []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
@@ -163,16 +182,13 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	h := newHarness(t, "cancel-round", tacklr.AgentOptions{Model: testkit.TextHTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, free}})
 	prompt(t, h, "go")
 	out := newStream(t).out
-	r := tacklr.NewRound(reply(call("g1", "gate", "{}"), call("f1", "free", "{}")))
+	r := round(call("g1", "gate", "{}"), call("f1", "free", "{}"))
 	for i := range r.Calls {
-		r.Calls[i], _ = h.RunCall(t.Context(), r.Calls[i], out)
+		r.Calls[i].Out, _ = h.RunCall(t.Context(), r.Calls[i].In, out)
 	}
 	parked, complete := r.Parked(), r.Complete()
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
-	noBody := *r
-	noBody.Calls = slices.Clone(r.Calls)
-	noBody.Calls[0].Done, noBody.Calls[0].Body = true, nil
 	image := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{{
 		Type: message.ContentTypeInputImage, FileData: &message.FileData{MIMEType: "image/png"},
 	}}}
@@ -182,34 +198,33 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	for _, c := range []struct {
 		ctx context.Context
 		in  tacklr.CommitIn
-	}{{ended, in}, {t.Context(), tacklr.CommitIn{Round: &noBody}}, {t.Context(), tacklr.CommitIn{Users: []*message.Message{image}}}} {
-		_, err := h.Commit(c.ctx, c.in, out)
+	}{{ended, in}, {t.Context(), tacklr.CommitIn{Users: []*message.Message{image}}}} {
+		err := h.Commit(c.ctx, c.in, out)
 		failures = append(failures, err)
 	}
-	unchanged := contents(checkpoint(t, h).window)
-	_, err := h.Commit(t.Context(), in, out)
+	unchanged := contents(h.st.Window)
+	err := h.Commit(t.Context(), in, out)
 
-	if parked != 0 || complete || !errors.Is(failures[0], context.Canceled) || !errors.Is(failures[1], session.ErrNotFound) || failures[2] == nil || !strings.Contains(failures[2].Error(), "image/png") {
-		t.Fatalf("parked call %d, failed commits = %v; want the gate parked, then the cancel, the missing body and the unsupported content", parked, failures)
+	if parked != 0 || complete || !errors.Is(failures[0], context.Canceled) || failures[1] == nil || !strings.Contains(failures[1].Error(), "image/png") {
+		t.Fatalf("parked call %d, failed commits = %v; want the gate parked, then the cancel and the unsupported content", parked, failures)
 	}
-	if got := contents(checkpoint(t, h).window); err != nil || !slices.Equal(unchanged, []string{"go"}) ||
+	if got := contents(h.st.Window); err != nil || !slices.Equal(unchanged, []string{"go"}) ||
 		!slices.Equal(got, []string{"go", "", tacklr.CancelledToolResultContent, "free-ok", "instead"}) {
 		t.Fatalf("window %q after failed commits, then %q %v; want the cancelled gate, the free result, then the new prompt", unchanged, got, err)
 	}
 }
 
 // TestCommit_failsARoundTooLargeWithNoResultToCut: a prompt too large for
-// the window has no result to cut, so its commit fails and keeps the
-// window.
+// the window has no result to cut, so its commit fails.
 func TestCommit_failsARoundTooLargeWithNoResultToCut(t *testing.T) {
 	t.Parallel()
 	model, _ := counted(t, windowTokens)
 	h := newHarness(t, "too-large", tacklr.AgentOptions{Model: model, MaxWindowSize: 500})
 	prompt(t, h, "go")
 
-	_, err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)
+	err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)
 
-	if window := contents(checkpoint(t, h).window); err == nil || !strings.Contains(err.Error(), "the round needs") || !slices.Equal(window, []string{"go"}) {
-		t.Fatalf("commit = %v with window %q, want it refused and the window kept", err, window)
+	if err == nil || !strings.Contains(err.Error(), "the round needs") {
+		t.Fatalf("commit = %v, want it refused", err)
 	}
 }

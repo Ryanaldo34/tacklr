@@ -1,6 +1,6 @@
 # Telemetry
 
-Each turn is one OpenTelemetry trace, from your backend's request to the answer. The trace goes through every system the turn touches: your backend's call on `session.Client`, the engine's steps, the model provider, the MCP servers, Postgres, and each specialist's session.
+Each turn is one OpenTelemetry trace, from your backend's request to the answer. The trace goes through every system the turn touches: your backend's call on the engine, the engine's steps, the model provider, the MCP servers, Postgres, and each specialist's session.
 
 Tacklr follows the OpenTelemetry conventions: GenAI for the agent, model, and tool spans, and the database conventions for Postgres. Span attributes are identifiers and closed enums. Values that change (lengths, counts, error text) go on logs that are linked to the span. Metric labels never include a session id.
 
@@ -45,7 +45,7 @@ There are no other spans besides Postgres's. A step has no span of its own: its 
 
 | Hop | What carries the trace |
 |-----|------------------------|
-| Your backend → session | `session.Wake.Trace`: the engine writes the context of each call into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it as `examples/backend` does |
+| Your backend → session | `engine.Wake.Trace`: the engine writes the context of each call into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it as `examples/backend` does |
 | Turn → its steps | The engine keeps the turn's trace in the session's state, across a park and a crash. It starts the turn's span once and logs its context, so a replay reuses it and starts no span. Each step runs in it |
 | Turn → specialist or job | The child's first wake, its task, carries the turn's context, and starts the child's turn in it |
 | Step → model provider, MCP server | `telemetry.Transport` writes the `traceparent` header on each request (both model clients and MCP over HTTP use it), so a gateway or an MCP server continues the trace. It starts no span: `chat` and `execute_tool` are the client spans |
@@ -100,7 +100,7 @@ Tacklr's own diagnostics are `slog` records with their context (`slog.WarnContex
 | `tacklr.tool.calls`, `tacklr.tool.duration` | counter, histogram (s) | `gen_ai.agent.name`, `gen_ai.tool.name`, `tacklr.tool.namespace`, `status` |
 | `tacklr.interrupt.total` | counter | `gen_ai.agent.name`, `kind` |
 | `tacklr.context.handoff.total`, `tacklr.context.compress.total` | counter | `gen_ai.agent.name`, `outcome` |
-| `tacklr.checkpoint.save.total` | counter | `outcome` |
+| `tacklr.commit.total` | counter | `outcome` |
 
 The engine counts a turn once: the turn's metrics are recorded with its span, which a replay does not start again.
 

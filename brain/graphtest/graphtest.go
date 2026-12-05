@@ -119,7 +119,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		// Pages of 2 put a cursor inside the second depth.
 		deeper := []brain.GraphNeighbor{out(d2, "references", 2, linked[0]), out(d1, "references", 2, linked[0])}
 		query := func(rels []string, dir string, hops int) brain.NeighborhoodQuery {
-			return brain.NeighborhoodQuery{Walk: brain.Walk{Namespace: ns, ObjectID: a, Relations: rels, Direction: dir, MaxHops: hops, FrontierK: 100}, Limit: 2}
+			return brain.NeighborhoodQuery{Walk: brain.Walk{ObjectID: a, Relations: rels, Direction: dir, MaxHops: hops, FrontierK: 100}, Limit: 2}
 		}
 		refs := []string{"references"}
 		active, picky, noteKind := query(refs, brain.DirectionOut, 1), query(refs, brain.DirectionOut, 1), query(refs, brain.DirectionOut, 1)
@@ -131,15 +131,15 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		firstRelation[len(firstRelation)-1].RelationType = "depends_on"
 
 		cases := map[string]struct{ got, want []brain.GraphNeighbor }{
-			"one hop out, in pages of 2":    {walkAll(t, g, query(refs, brain.DirectionOut, 1)), every},
-			"one hop, both ways":            {walkAll(t, g, query(refs, brain.DirectionBoth, 1)), append(slices.Clone(every), cIn)},
-			"two hops out":                  {walkAll(t, g, query(refs, brain.DirectionOut, 2)), append(slices.Clone(every), deeper...)},
-			"two hops in":                   {walkAll(t, g, query(refs, brain.DirectionIn, 2)), []brain.GraphNeighbor{cIn}},
-			"an edge status, pages of 1":    {walkAll(t, g, active), notes},
-			"role, confidence and recency":  {walkAll(t, g, picky), notes},
-			"a record filter, pages of 1":   {walkAll(t, g, noteKind), notes},
-			"two relations, the first wins": {walkAll(t, g, both), append(firstRelation, cIn)},
-			"an unknown object":             {walkAll(t, g, brain.NeighborhoodQuery{Walk: brain.Walk{Namespace: ns, ObjectID: uuid.New(), MaxHops: 1, FrontierK: 100}, Limit: 2}), nil},
+			"one hop out, in pages of 2":    {walkAll(t, g, brain.Scope{Namespace: ns}, query(refs, brain.DirectionOut, 1)), every},
+			"one hop, both ways":            {walkAll(t, g, brain.Scope{Namespace: ns}, query(refs, brain.DirectionBoth, 1)), append(slices.Clone(every), cIn)},
+			"two hops out":                  {walkAll(t, g, brain.Scope{Namespace: ns}, query(refs, brain.DirectionOut, 2)), append(slices.Clone(every), deeper...)},
+			"two hops in":                   {walkAll(t, g, brain.Scope{Namespace: ns}, query(refs, brain.DirectionIn, 2)), []brain.GraphNeighbor{cIn}},
+			"an edge status, pages of 1":    {walkAll(t, g, brain.Scope{Namespace: ns}, active), notes},
+			"role, confidence and recency":  {walkAll(t, g, brain.Scope{Namespace: ns}, picky), notes},
+			"a record filter, pages of 1":   {walkAll(t, g, brain.Scope{Namespace: ns}, noteKind), notes},
+			"two relations, the first wins": {walkAll(t, g, brain.Scope{Namespace: ns}, both), append(firstRelation, cIn)},
+			"an unknown object":             {walkAll(t, g, brain.Scope{Namespace: ns}, brain.NeighborhoodQuery{Walk: brain.Walk{ObjectID: uuid.New(), MaxHops: 1, FrontierK: 100}, Limit: 2}), nil},
 		}
 		for name, tc := range cases {
 			if got := shape(tc.got); !slices.Equal(got, tc.want) {
@@ -149,18 +149,18 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 
 		// A record linked between two pages shows only when its key falls
 		// after the first page: here the oldest does, and the newest does not.
-		first, err := g.Neighborhood(ctx, query(refs, brain.DirectionOut, 1))
+		first, err := g.Neighborhood(ctx, brain.Scope{Namespace: ns}, query(refs, brain.DirectionOut, 1))
 		must(t, err)
 		newest, oldest := at(60, "Document"), at(-60, "Document")
 		link(t, g, ns, a, newest, "references", brain.EdgeMeta{})
 		link(t, g, ns, a, oldest, "references", brain.EdgeMeta{})
 		rest := query(refs, brain.DirectionOut, 1)
 		rest.After = first.Next
-		got := append(shape(first.Neighbors), shape(walkAll(t, g, rest))...)
+		got := append(shape(first.Neighbors), shape(walkAll(t, g, brain.Scope{Namespace: ns}, rest))...)
 		if want := append(slices.Clone(every), out(oldest, "references", 1, a)); !slices.Equal(got, want) {
 			t.Errorf("pages around two new links = %v, want %v", got, want)
 		}
-		if _, err := g.Neighborhood(ctx, brain.NeighborhoodQuery{Walk: rest.Walk, After: "not a cursor", Limit: 2}); !errors.Is(err, brain.ErrInvalid) {
+		if _, err := g.Neighborhood(ctx, brain.Scope{Namespace: ns}, brain.NeighborhoodQuery{Walk: rest.Walk, After: "not a cursor", Limit: 2}); !errors.Is(err, brain.ErrInvalid) {
 			t.Errorf("a walk after a bad cursor = %v, want ErrInvalid", err)
 		}
 	})
@@ -178,14 +178,14 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		link(t, g, ns, a, b1, "depends_on", brain.EdgeMeta{})
 		link(t, g, ns, b1, d1, "references", brain.EdgeMeta{})
 		link(t, g, ns, b2, d2, "references", brain.EdgeMeta{})
-		walk := brain.Walk{Namespace: ns, ObjectID: a, MaxHops: 2, FrontierK: 10}
+		walk := brain.Walk{ObjectID: a, MaxHops: 2, FrontierK: 10}
 		counts := func(w brain.Walk, filters brain.Filter) brain.NeighborPage {
-			page, err := g.Neighborhood(ctx, brain.NeighborhoodQuery{Walk: w, Filters: plan(filters), Limit: 1, Count: true})
+			page, err := g.Neighborhood(ctx, brain.Scope{Namespace: ns}, brain.NeighborhoodQuery{Walk: w, Filters: plan(filters), Limit: 1, Count: true})
 			must(t, err)
 			return page
 		}
 		reach := func(w brain.Walk) brain.Reached {
-			got, err := g.Reach(ctx, w)
+			got, err := g.Reach(ctx, brain.Scope{Namespace: ns}, w)
 			must(t, err)
 			got.IDs = sortedIDs(got.IDs)
 			return got
@@ -197,7 +197,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 
 		all, notes, byName, cut := counts(walk, brain.Filter{}), counts(walk, brain.Filter{Kind: brain.StringMatch{Eq: "Note"}}), counts(named, brain.Filter{}), counts(narrow, brain.Filter{})
 		whole, part := reach(walk), reach(narrow)
-		near := ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Query: word, IDs: []uuid.UUID{b1, d2}, Limit: 10}))
+		near := ids(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, IDs: []uuid.UUID{b1, d2}, Limit: 10}))
 
 		wantAll := brain.Counts{Total: 4, ByRelation: map[string]int{"references": 4, "depends_on": 1}}
 		for name, page := range map[string]brain.NeighborPage{"every relation": all, "named relations": byName} {
@@ -232,7 +232,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		link(t, g, teamX, a, mid, "references", brain.EdgeMeta{})
 		link(t, g, teamX, mid, leaf, "references", brain.EdgeMeta{})
 		walk := func(ns brain.Namespace) []uuid.UUID {
-			return sortedIDs(neighborIDs(walkAll(t, g, brain.NeighborhoodQuery{Walk: brain.Walk{Namespace: ns, ObjectID: a, Relations: []string{"references"}, Direction: brain.DirectionBoth, MaxHops: 2, FrontierK: 10}, Limit: 10})))
+			return sortedIDs(neighborIDs(walkAll(t, g, brain.Scope{Namespace: ns}, brain.NeighborhoodQuery{Walk: brain.Walk{ObjectID: a, Relations: []string{"references"}, Direction: brain.DirectionBoth, MaxHops: 2, FrontierK: 10}, Limit: 10})))
 		}
 
 		if got, want := walk(teamX), sortedIDs([]uuid.UUID{mid, leaf}); !slices.Equal(got, want) {
@@ -280,7 +280,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		must(t, g.Remove(ctx, a))
 		fromB := neighbors(t, g, ns, b, "references", "depends_on")
 		fromC := neighbors(t, g, ns, c, "references")
-		found := findObjects(t, g, brain.ObjectSearch{Namespace: ns, Query: word, Limit: 10})
+		found := findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, Limit: 10})
 
 		if got := shape(kept); len(got) != 1 || got[0].ObjectID != a || got[0].RelationType != "depends_on" || got[0].Direction != brain.DirectionIn {
 			t.Errorf("after unlinking one edge (twice) = %v, want only depends_on", got)
@@ -301,7 +301,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		put(t, g, brain.Object{ID: a, Kind: "Document", Title: "node", Namespace: ns}, newWord)
 		edges := neighbors(t, g, ns, a, "references")
 		text := func(word string) []uuid.UUID {
-			return ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Query: word, Limit: 10}))
+			return ids(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, Limit: 10}))
 		}
 
 		if len(edges) != 1 || edges[0].ObjectID != b || edges[0].Meta.Note != "kept" {
@@ -328,27 +328,26 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		link(t, g, ns, mid2, beyond, "references", brain.EdgeMeta{})
 		link(t, g, ns, open, secret, EdgeSearchLabel, brain.EdgeMeta{Note: "the " + word + " clause veca"})
 		link(t, g, ns, open, mid, EdgeSearchLabel, brain.EdgeMeta{Note: "a " + word + " note vecb"})
+		scope := func(principals []string) brain.Scope { return brain.Scope{Namespace: ns, Principals: principals} }
 		objects := func(principals []string, filters brain.Filter, limit int) []uuid.UUID {
-			return ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Principals: principals, Query: word + " veca", Filters: plan(filters), Limit: limit}))
+			return ids(findObjects(t, g, scope(principals), brain.ObjectSearch{Query: word + " veca", Filters: plan(filters), Limit: limit}))
 		}
 		edges := func(principals []string, limit int) [][2]uuid.UUID {
-			hits, err := g.FindLinks(ctx, brain.LinkSearch{Namespace: ns, Principals: principals, RelationType: EdgeSearchLabel, Query: word + " veca", Limit: limit})
+			hits, err := g.FindLinks(ctx, scope(principals), brain.LinkSearch{RelationType: EdgeSearchLabel, Query: word + " veca", Limit: limit})
 			must(t, err)
 			return edgeEnds(hits)
 		}
-		readerWalk := func(principals []string) brain.Walk {
-			return brain.Walk{Namespace: ns, Principals: principals, ObjectID: open, Relations: []string{"references"}, Direction: brain.DirectionOut, MaxHops: 2, FrontierK: 10}
-		}
+		readerWalk := brain.Walk{ObjectID: open, Relations: []string{"references"}, Direction: brain.DirectionOut, MaxHops: 2, FrontierK: 10}
 		walk := func(principals []string) []uuid.UUID {
-			return sortedIDs(neighborIDs(walkAll(t, g, brain.NeighborhoodQuery{Walk: readerWalk(principals), Limit: 10})))
+			return sortedIDs(neighborIDs(walkAll(t, g, scope(principals), brain.NeighborhoodQuery{Walk: readerWalk, Limit: 10})))
 		}
 		reached := func(principals []string) []uuid.UUID {
-			got, err := g.Reach(ctx, readerWalk(principals))
+			got, err := g.Reach(ctx, scope(principals), readerWalk)
 			must(t, err)
 			return sortedIDs(got.IDs)
 		}
 		counted := func(principals []string) int {
-			page, err := g.Neighborhood(ctx, brain.NeighborhoodQuery{Walk: readerWalk(principals), Limit: 1, Count: true})
+			page, err := g.Neighborhood(ctx, scope(principals), brain.NeighborhoodQuery{Walk: readerWalk, Limit: 1, Count: true})
 			must(t, err)
 			return page.Counts.Total
 		}
@@ -386,7 +385,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		team := append(tenant.Clone(), brain.Attr{Name: "team", Value: "x"})
 		id := put(t, g, brain.Object{Kind: "Document", Namespace: team, Readers: []string{"group:legal"}}, word)
 		found := func(ns brain.Namespace, principals ...string) bool {
-			return slices.Equal(ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Principals: principals, Query: word, Limit: 10})), []uuid.UUID{id})
+			return slices.Equal(ids(findObjects(t, g, brain.Scope{Namespace: ns, Principals: principals}, brain.ObjectSearch{Query: word, Limit: 10})), []uuid.UUID{id})
 		}
 		again := func(ns brain.Namespace, readers ...string) {
 			put(t, g, brain.Object{ID: id, Kind: "Document", Namespace: ns, Readers: readers}, word)
@@ -421,7 +420,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 			if kind != "" {
 				f.Kind = brain.StringMatch{Eq: kind}
 			}
-			return ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Query: query, Filters: plan(f), Limit: limit}))
+			return ids(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: query, Filters: plan(f), Limit: limit}))
 		}
 
 		cases := map[string]struct{ got, want []uuid.UUID }{
@@ -451,7 +450,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		}}, word)
 		lost := put(t, g, brain.Object{Kind: "Deal", Title: "globex", Namespace: ns, Properties: map[string]any{"stage": "lost", "amount": 7.0}}, word+" "+word)
 		filtered := func(f brain.Filter, limit int) []uuid.UUID {
-			return sortedIDs(ids(findObjects(t, g, brain.ObjectSearch{Namespace: ns, Query: word, Filters: plan(f), Limit: limit})))
+			return sortedIDs(ids(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, Filters: plan(f), Limit: limit})))
 		}
 		prop := func(key string, pf brain.PropFilter) brain.Filter {
 			return brain.Filter{Props: map[string]brain.PropFilter{key: pf}}
@@ -494,7 +493,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		link(t, g, ns, a, c, OtherEdgeSearchLabel, brain.EdgeMeta{Note: "a " + word + " quote"})
 		link(t, g, ns, a, d, "references", brain.EdgeMeta{Note: "an unindexed " + word})
 
-		hits, err := g.FindLinks(ctx, brain.LinkSearch{Namespace: ns, Query: word, Limit: 10})
+		hits, err := g.FindLinks(ctx, brain.Scope{Namespace: ns}, brain.LinkSearch{Query: word, Limit: 10})
 
 		got := map[[2]uuid.UUID]string{}
 		for _, h := range hits {
@@ -521,7 +520,7 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 		x, y := node(t, g, team, ""), node(t, g, team, "")
 		link(t, g, team, x, y, EdgeSearchLabel, brain.EdgeMeta{Note: "the team " + word + " clause veca"})
 		search := func(ns brain.Namespace, query string, limit int) []brain.EdgeSearchHit {
-			hits, err := g.FindLinks(ctx, brain.LinkSearch{Namespace: ns, RelationType: EdgeSearchLabel, Query: query, Limit: limit})
+			hits, err := g.FindLinks(ctx, brain.Scope{Namespace: ns}, brain.LinkSearch{RelationType: EdgeSearchLabel, Query: query, Limit: limit})
 			must(t, err)
 			return hits
 		}
@@ -558,8 +557,8 @@ func Run(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brain.Gra
 
 		first := g.Erase(ctx, brain.Scope{Namespace: team})
 		again := g.Erase(ctx, brain.Scope{Namespace: team})
-		left := ids(findObjects(t, g, brain.ObjectSearch{Namespace: tenant, Principals: []string{"legal"}, Query: word, Limit: 10}))
-		farLeft := ids(findObjects(t, g, brain.ObjectSearch{Namespace: elsewhere, Query: word, Limit: 10}))
+		left := ids(findObjects(t, g, brain.Scope{Namespace: tenant, Principals: []string{"legal"}}, brain.ObjectSearch{Query: word, Limit: 10}))
+		farLeft := ids(findObjects(t, g, brain.Scope{Namespace: elsewhere}, brain.ObjectSearch{Query: word, Limit: 10}))
 		edges := neighbors(t, g, tenant, kept, "references")
 
 		if first != nil || again != nil {
@@ -621,9 +620,9 @@ func link(t *testing.T, g brain.Graph, ns brain.Namespace, from, to uuid.UUID, r
 	must(t, g.Link(t.Context(), brain.GraphEdge{Namespace: ns, From: from, To: to, RelationType: rel, Meta: meta}))
 }
 
-func findObjects(t *testing.T, g brain.Graph, q brain.ObjectSearch) []brain.ScoredID {
+func findObjects(t *testing.T, g brain.Graph, scope brain.Scope, q brain.ObjectSearch) []brain.ScoredID {
 	t.Helper()
-	hits, err := g.FindObjects(t.Context(), q)
+	hits, err := g.FindObjects(t.Context(), scope, q)
 	must(t, err)
 	return hits
 }
@@ -631,15 +630,16 @@ func findObjects(t *testing.T, g brain.Graph, q brain.ObjectSearch) []brain.Scor
 // neighbors is the one-hop neighborhood of id on rels.
 func neighbors(t *testing.T, g brain.Graph, ns brain.Namespace, id uuid.UUID, rels ...string) []brain.GraphNeighbor {
 	t.Helper()
-	return walkAll(t, g, brain.NeighborhoodQuery{Walk: brain.Walk{Namespace: ns, ObjectID: id, Relations: rels, Direction: brain.DirectionBoth, MaxHops: 1, FrontierK: 10}, Limit: 10})
+	return walkAll(t, g, brain.Scope{Namespace: ns}, brain.NeighborhoodQuery{Walk: brain.Walk{ObjectID: id, Relations: rels, Direction: brain.DirectionBoth, MaxHops: 1, FrontierK: 10}, Limit: 10})
 }
 
-// walkAll is every page of q, in order. A page longer than q.Limit fails.
-func walkAll(t *testing.T, g brain.Graph, q brain.NeighborhoodQuery) []brain.GraphNeighbor {
+// walkAll is every page of q under scope, in order. A page longer than
+// q.Limit fails.
+func walkAll(t *testing.T, g brain.Graph, scope brain.Scope, q brain.NeighborhoodQuery) []brain.GraphNeighbor {
 	t.Helper()
 	var all []brain.GraphNeighbor
 	for {
-		page, err := g.Neighborhood(t.Context(), q)
+		page, err := g.Neighborhood(t.Context(), scope, q)
 		must(t, err)
 		if len(page.Neighbors) > q.Limit {
 			t.Fatalf("a page of %d, want at most %d", len(page.Neighbors), q.Limit)

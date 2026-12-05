@@ -4,6 +4,7 @@
 // does what steps.txt, next to its own path, says, one step a line:
 //
 //	connect   connect to the supervisor's control port, as a guest's init
+//	cat PATH TEXT  read PATH of /workspace over 9P2000.L, and fail unless it is TEXT
 //	send JSON write a control frame
 //	raw HEX   write raw bytes
 //	read N    read N bytes
@@ -25,6 +26,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/hugelgupf/p9/p9"
 
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/sandbox/worker"
@@ -67,8 +70,17 @@ func run() (int, error) {
 		verb, arg, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
 		switch verb {
 		case "connect":
-			if conn, err = net.Dial("unix", vsock+"_1024"); err != nil {
+			if conn, err = net.Dial("unix", fmt.Sprintf("%s_%d", vsock, wire.ControlPort)); err != nil {
 				return 1, err
+			}
+		case "cat":
+			path, want, _ := strings.Cut(arg, " ")
+			got, err := cat(fmt.Sprintf("%s_%d", vsock, wire.WorkspacePort), path)
+			if err != nil {
+				return 1, err
+			}
+			if got != want {
+				return 1, fmt.Errorf("%s is %q, want %q", path, got, want)
 			}
 		case "send":
 			var m wire.Message
@@ -112,4 +124,32 @@ func run() (int, error) {
 		}
 	}
 	return 0, nil
+}
+
+// cat reads path of the 9P2000.L server at socket, as the guest's mount of
+// /workspace does.
+func cat(socket, path string) (string, error) {
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		return "", err
+	}
+	client, err := p9.NewClient(conn)
+	if err != nil {
+		return "", err
+	}
+	defer client.Close()
+	root, err := client.Attach("")
+	if err != nil {
+		return "", err
+	}
+	_, file, err := root.Walk(strings.Split(path, "/"))
+	if err != nil {
+		return "", err
+	}
+	if _, _, err := file.Open(p9.ReadOnly); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	_, err = io.Copy(&b, io.NewSectionReader(file, 0, 1<<20))
+	return b.String(), err
 }

@@ -25,10 +25,8 @@ type Client struct {
 	// ends the call before anything is sent.
 	Token func(ctx context.Context) (string, error)
 	// Refresh replaces stale, a token the API refused with 401, and is
-	// required with Token. The request
-	// then goes once more with the new token, unless its body cannot be
-	// sent again (a stream that is not a bytes or strings reader). Its
-	// error ends the call.
+	// required with Token. The request then goes once more with the new
+	// token. Its error ends the call.
 	Refresh func(ctx context.Context, stale string) error
 	// MapError is the error a call returns for a non-2xx reply.
 	MapError func(*Error) error
@@ -54,16 +52,16 @@ func (e *Error) Error() string {
 // the reply is dropped). path is relative to Base, or an absolute URL under
 // Base (a page link the API returned).
 func (c Client) Call(ctx context.Context, method, path string, q url.Values, in, out any) error {
-	var body io.Reader
+	var body []byte
 	if in != nil {
-		body = bytes.NewReader(Encode(in))
+		body = Encode(in)
 	}
-	return c.Stream(ctx, method, path, q, "application/json", body, out)
+	return c.Send(ctx, method, path, q, "application/json", body, out)
 }
 
-// Stream sends body as is with contentType and decodes the reply into out
-// (nil: the reply is dropped). A *bytes.Reader body sets Content-Length.
-func (c Client) Stream(ctx context.Context, method, path string, q url.Values, contentType string, body io.Reader, out any) error {
+// Send sends body as is with contentType (nil: no body) and decodes the
+// reply into out (nil: the reply is dropped).
+func (c Client) Send(ctx context.Context, method, path string, q url.Values, contentType string, body []byte, out any) error {
 	res, err := c.send(ctx, method, path, q, body, contentType, nil)
 	if err != nil {
 		return err
@@ -79,8 +77,8 @@ func (c Client) Media(ctx context.Context, path string, q url.Values, header htt
 
 // send makes the request and returns the reply when it is 2xx, else the
 // MapError of its *Error. A 401 refreshes the token and sends the request
-// once more when its body can be sent again.
-func (c Client) send(ctx context.Context, method, path string, q url.Values, body io.Reader, contentType string, header http.Header) (*http.Response, error) {
+// once more.
+func (c Client) send(ctx context.Context, method, path string, q url.Values, body []byte, contentType string, header http.Header) (*http.Response, error) {
 	u, err := c.resolve(path)
 	if err != nil {
 		return nil, err
@@ -88,7 +86,11 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u, body)
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, r)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +114,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 		if res, err = c.HTTP.Do(req); err != nil {
 			return nil, err
 		}
-		if sent || c.Token == nil || res.StatusCode != http.StatusUnauthorized || (req.Body != nil && req.GetBody == nil) {
+		if sent || c.Token == nil || res.StatusCode != http.StatusUnauthorized {
 			break
 		}
 		_ = res.Body.Close()

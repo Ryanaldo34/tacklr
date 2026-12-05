@@ -22,11 +22,10 @@ import (
 // returns ErrNotFound and changes nothing. Save refuses objects that already
 // have DeletedAt set.
 // The store indexes the object's text (and embeds it when it has an
-// Embedder); an embedding failure fails the Save. A first-class object then
-// goes to every index (a graph upserts its node and keeps its edges).
-// If an index write fails after the store write, the store row remains
-// (source of truth) and the write is still audited; Save again after fixing
-// the index.
+// Embedder); an embedding failure fails the Save. A record then goes to the
+// graph, which upserts its node and keeps its edges. If the graph write
+// fails after the store write, the store row remains (source of truth) and
+// the write is still audited; Save again after fixing the graph.
 func (e *Engine) Save(ctx context.Context, scope Scope, obj Object) (Object, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return Object{}, err
@@ -39,34 +38,32 @@ func (e *Engine) Save(ctx context.Context, scope Scope, obj Object) (Object, err
 	if err != nil {
 		return Object{}, err
 	}
-	if err := e.committed(ctx, scope, AuditEvent{Op: AuditPut, ObjectIDs: []uuid.UUID{stored.ID}}, e.putIndexes(ctx, stored, in.Text)); err != nil {
+	if err := e.committed(ctx, scope, AuditEvent{Op: AuditPut, ObjectIDs: []uuid.UUID{stored.ID}}, e.putGraph(ctx, stored, in.Text)); err != nil {
 		return Object{}, err
 	}
 	return stored, nil
 }
 
-// committed audits a write the store has committed, whatever indexErr, the
-// result of its index writes, is, and returns both errors.
-func (e *Engine) committed(ctx context.Context, scope Scope, ev AuditEvent, indexErr error) error {
-	return errors.Join(indexErr, e.record(ctx, scope, ev))
+// committed audits a write the store has committed, whatever graphErr, the
+// result of its graph write, is, and returns both errors.
+func (e *Engine) committed(ctx context.Context, scope Scope, ev AuditEvent, graphErr error) error {
+	return errors.Join(graphErr, e.record(ctx, scope, ev))
 }
 
-// SoftDelete marks an object and its parts deleted. A first-class object
-// leaves every index first, so an index failure keeps the store row. If the
-// store SoftDelete then fails, Save puts the object back in the indexes.
+// SoftDelete marks an object and its parts deleted. A record leaves the
+// graph first, so a graph failure keeps the store row. If the store
+// SoftDelete then fails, Save puts the record back in the graph.
 func (e *Engine) SoftDelete(ctx context.Context, scope Scope, id uuid.UUID) error {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return err
 	}
-	// Read under scope first, so a scope that cannot see the object cannot
-	// remove it from an index.
 	obj, err := e.store.Get(ctx, scope, id)
 	if err != nil {
 		return err
 	}
-	if obj.ParentID == nil {
-		if err := e.removeIndexes(ctx, id); err != nil {
-			return err
+	if obj.ParentID == nil && e.graph != nil {
+		if err := e.graph.Remove(ctx, id); err != nil {
+			return fmt.Errorf("%w: %w", ErrGraphRemove, err)
 		}
 	}
 	if err := e.store.SoftDelete(ctx, scope, id); err != nil {
@@ -88,19 +85,18 @@ func (e *Engine) PurgeDeleted(ctx context.Context, scope Scope, before time.Time
 	return n, e.record(ctx, scope, AuditEvent{Op: AuditPurge, Count: n})
 }
 
-// Erase hard-deletes everything under scope (erasure requests and tenant
-// offboarding): it erases every index by scope, then the store's objects and
-// saved session messages. Readers do not limit Erase. A failure leaves the
-// store intact, and calling Erase again finishes the erase everywhere.
+// Erase hard-deletes everything under scope (erasure requests, tenant
+// offboarding, and a session's saved windows under Namespace.ForSession):
+// the graph first, by scope, then the store. Readers do not limit Erase.
+// The graph's erase is idempotent, so a failure leaves the store intact and
+// calling Erase again finishes the erase everywhere.
 func (e *Engine) Erase(ctx context.Context, scope Scope) error {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return err
 	}
-	// Indexes first: their erase is idempotent, so a failure leaves the
-	// store intact and a retry erases what remains everywhere.
-	for _, ix := range e.indexes {
-		if err := ix.Erase(ctx, scope); err != nil {
-			return fmt.Errorf("%w: %w", ErrIndexRemove, err)
+	if e.graph != nil {
+		if err := e.graph.Erase(ctx, scope); err != nil {
+			return fmt.Errorf("%w: %w", ErrGraphRemove, err)
 		}
 	}
 	ids, err := e.store.Erase(ctx, scope)
@@ -110,27 +106,13 @@ func (e *Engine) Erase(ctx context.Context, scope Scope) error {
 	return e.record(ctx, scope, AuditEvent{Op: AuditErase, ObjectIDs: ids, Count: len(ids)})
 }
 
-// putIndexes puts a first-class object in every index (parts are not
-// indexed). Every index is tried; their errors are joined.
-func (e *Engine) putIndexes(ctx context.Context, obj Object, text string) error {
-	if obj.ParentID != nil {
+// putGraph puts a record in the graph (parts are not graph nodes).
+func (e *Engine) putGraph(ctx context.Context, obj Object, text string) error {
+	if obj.ParentID != nil || e.graph == nil {
 		return nil
 	}
-	var errs []error
-	for _, ix := range e.indexes {
-		if err := ix.Put(ctx, Indexed{Object: obj, Text: text}); err != nil {
-			errs = append(errs, fmt.Errorf("%w: %w", ErrIndexPut, err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// removeIndexes removes id from every index, stopping at the first failure.
-func (e *Engine) removeIndexes(ctx context.Context, id uuid.UUID) error {
-	for _, ix := range e.indexes {
-		if err := ix.Remove(ctx, id); err != nil {
-			return fmt.Errorf("%w: %w", ErrIndexRemove, err)
-		}
+	if err := e.graph.Put(ctx, Indexed{Object: obj, Text: text}); err != nil {
+		return fmt.Errorf("%w: %w", ErrGraphPut, err)
 	}
 	return nil
 }
@@ -146,9 +128,10 @@ type LinkRequest struct {
 }
 
 // Link creates or updates a non-containment edge between two visible
-// first-class objects, or removes it when req.Remove is set (removing a
-// missing edge succeeds). The edge takes the source object's namespace.
-// Link needs a graph (ErrUnsupported without one).
+// records, or removes it when req.Remove is set (removing a missing edge
+// succeeds). With WithRelations, a new edge's relation must be one of them,
+// between records of the kinds it names. The edge takes the source
+// record's namespace. Link needs a graph (ErrUnsupported without one).
 func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return err
@@ -163,7 +146,7 @@ func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 	if isContainment(rel) {
 		return fmt.Errorf("%w: %q is containment, not a link; set the part's parent instead", ErrInvalid, rel)
 	}
-	var src Object
+	var ends [2]Object
 	for i, end := range []struct {
 		id    uuid.UUID
 		label string
@@ -175,9 +158,7 @@ func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 		if obj.ParentID != nil {
 			return fmt.Errorf("%w: link %s must be a record, not a part", ErrInvalid, end.label)
 		}
-		if i == 0 {
-			src = obj
-		}
+		ends[i] = obj
 	}
 	if req.Remove {
 		if err := e.graph.Unlink(ctx, req.From, req.To, rel); err != nil {
@@ -185,11 +166,14 @@ func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 		}
 		return e.record(ctx, scope, AuditEvent{Op: AuditUnlink, ObjectIDs: []uuid.UUID{req.From, req.To}})
 	}
+	if err := e.checkRelation(rel, ends[0].Kind, ends[1].Kind); err != nil {
+		return err
+	}
 	meta := req.Meta
 	now := e.cfg.Now()
 	meta.CreatedAt, meta.UpdatedAt = cmp.Or(meta.CreatedAt, now), cmp.Or(meta.UpdatedAt, now)
 	meta.Note = strings.TrimSpace(meta.Note)
-	if err := e.graph.Link(ctx, GraphEdge{Namespace: src.Namespace, From: req.From, To: req.To, RelationType: rel, Meta: meta}); err != nil {
+	if err := e.graph.Link(ctx, GraphEdge{Namespace: ends[0].Namespace, From: req.From, To: req.To, RelationType: rel, Meta: meta}); err != nil {
 		return fmt.Errorf("brain: link: %w", err)
 	}
 	return e.record(ctx, scope, AuditEvent{Op: AuditLink, ObjectIDs: []uuid.UUID{req.From, req.To}})
@@ -353,19 +337,14 @@ func capRunes(s string, maxRunes int) string {
 	return s
 }
 
-// indexText: parents use entity index text; parts use parent-prefixed corpus IndexText.
+// indexText is a record's entity index text, or a part's text prefixed with
+// its parent's title.
 func (e *Engine) indexText(obj Object, parent *Object) string {
-	var text string
-	if parent == nil {
-		spec, _ := e.catalog.Get(obj.Kind)
-		text = obj.EntityIndexText(spec)
-	} else {
-		text = obj.IndexTextWithParent(parent.Title)
+	if parent != nil {
+		return obj.IndexTextWithParent(parent.Title)
 	}
-	if e.indexTextFn != nil {
-		text = strings.TrimSpace(e.indexTextFn(obj, text))
-	}
-	return text
+	spec, _ := e.catalog.Get(obj.Kind)
+	return obj.EntityIndexText(spec)
 }
 
 // Validate checks an object against the kind catalog when non-empty.

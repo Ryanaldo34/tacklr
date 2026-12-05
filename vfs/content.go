@@ -13,7 +13,7 @@ import (
 )
 
 // Codec decodes raw bytes into a Document IR.
-// mediaType is chosen by the caller (typically DetectMediaType); codecs must not re-sniff.
+// mediaType is the file's FileInfo.MediaType; codecs must not re-sniff.
 type Codec interface {
 	MediaTypes() []string
 	Decode(ctx context.Context, path, mediaType string, data []byte) (Document, error)
@@ -90,7 +90,6 @@ func (r *ContentRegistry) with(codecs ...Codec) (*ContentRegistry, error) {
 			return nil, errors.New("vfs: codec media types required")
 		}
 		for _, mt := range types {
-			mt = normalizeMediaType(mt)
 			if mt == "" {
 				return nil, errors.New("vfs: codec media type required")
 			}
@@ -103,13 +102,9 @@ func (r *ContentRegistry) with(codecs ...Codec) (*ContentRegistry, error) {
 	return out, nil
 }
 
-// kind is one lookup: identity is true for IdentityCodec owners. Empty,
-// octet-stream, and unregistered types are neither identity nor projected.
+// kind is one lookup: identity is true for IdentityCodec owners.
+// Unregistered types are neither identity nor projected.
 func (r *ContentRegistry) kind(mediaType string) (identity, registered bool) {
-	mediaType = normalizeMediaType(mediaType)
-	if mediaType == "" || mediaType == "application/octet-stream" {
-		return false, false
-	}
 	c, ok := r.codecs[mediaType]
 	if !ok {
 		return false, false
@@ -135,49 +130,39 @@ func (r *ContentRegistry) Identity(mediaType string) bool {
 // HasStructure reports whether documents of mediaType expose a block tree
 // (Structured.Blocks): Markdown headings, or a projected rich or grid codec.
 func (r *ContentRegistry) HasStructure(mediaType string) bool {
-	return normalizeMediaType(mediaType) == "text/markdown" || r.Projected(mediaType)
+	return mediaType == "text/markdown" || r.Projected(mediaType)
 }
 
 // Lookup returns the codec bound to mediaType, if any.
 func (r *ContentRegistry) Lookup(mediaType string) (Codec, bool) {
-	c, ok := r.codecs[normalizeMediaType(mediaType)]
+	c, ok := r.codecs[mediaType]
 	return c, ok
 }
 
-func normalizeMediaType(mediaType string) string {
-	mediaType, _, _ = strings.Cut(mediaType, ";")
-	return strings.ToLower(strings.TrimSpace(mediaType))
-}
+// octetStream is the media type of a file whose type is not known.
+const octetStream = "application/octet-stream"
 
-// DetectMediaType is a helper for providers filling FileInfo.MediaType.
-// OpenDocument does not call this — it trusts the provider.
-//
-// Order:
-//  1. Well-known extension map (source code and text formats)
-//  2. If sample is non-empty: http.DetectContentType (+ UTF-8 text fallback)
-//  3. application/octet-stream
-func DetectMediaType(virtualPath string, sample []byte) string {
-	if ext := path.Ext(virtualPath); ext != "" {
-		if mt, ok := extMediaTypes[strings.ToLower(ext)]; ok {
-			return mt
-		}
+// mediaTypeOf is the media type of a file: the type its backend declared,
+// lowercase without parameters, unless that is empty or octet-stream (the
+// backend does not know). Then it is the type of name's extension, else
+// the type sniffed from sample's bytes (nil: none to sniff), else
+// octet-stream. Every FileInfo.MediaType is this.
+func mediaTypeOf(declared, name string, sample func() []byte) string {
+	t, _, _ := strings.Cut(declared, ";")
+	t = strings.ToLower(strings.TrimSpace(t))
+	if t != "" && t != octetStream && t != "binary/octet-stream" {
+		return t
 	}
-	if len(sample) > 0 {
-		return sniffBytes(sample)
+	if mt, ok := extMediaTypes[strings.ToLower(path.Ext(name))]; ok {
+		return mt
 	}
-	return "application/octet-stream"
-}
-
-// mediaTypeOf is the type a backend declared for a file (its parameters
-// dropped), or the type DetectMediaType finds from name and sample when the
-// backend declared none or only octet-stream, its "unknown".
-func mediaTypeOf(declared, name string, sample []byte) string {
-	t, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(declared)), ";")
-	t = strings.TrimSpace(t)
-	if t == "" || t == "application/octet-stream" || t == "binary/octet-stream" {
-		return DetectMediaType(name, sample)
+	if sample == nil {
+		return octetStream
 	}
-	return t
+	if b := sample(); len(b) > 0 {
+		return sniffBytes(b)
+	}
+	return octetStream
 }
 
 var extMediaTypes = map[string]string{
@@ -196,25 +181,19 @@ var extMediaTypes = map[string]string{
 	".xml": "application/xml", ".sql": "application/sql", ".csv": "text/csv",
 }
 
+// sniffBytes is the type of sample's first 512 bytes: what
+// http.DetectContentType finds when it is not text that is not UTF-8, and
+// text/plain for UTF-8 with no NUL that it does not know.
 func sniffBytes(sample []byte) string {
-	if len(sample) > 512 {
-		sample = sample[:512]
-	}
-	mt := http.DetectContentType(sample)
-	if before, _, ok := strings.Cut(mt, ";"); ok {
-		mt = strings.TrimSpace(before)
-	}
-	if mt != "" && mt != "application/octet-stream" {
-		if strings.HasPrefix(mt, "text/") && !utf8.Valid(sample) {
-			return "application/octet-stream"
-		}
-		return mt
-	}
-	// DetectContentType often returns octet-stream for plain source without BOM.
-	if utf8.Valid(sample) && bytes.IndexByte(sample, 0) < 0 {
+	sample = sample[:min(len(sample), 512)]
+	mt := mediaTypeOf(http.DetectContentType(sample), "", nil)
+	switch {
+	case mt == octetStream && utf8.Valid(sample) && bytes.IndexByte(sample, 0) < 0:
 		return "text/plain"
+	case strings.HasPrefix(mt, "text/") && !utf8.Valid(sample):
+		return octetStream
 	}
-	return "application/octet-stream"
+	return mt
 }
 
 // IsTextLike reports whether mediaType is treated as text for IR/index routing.
