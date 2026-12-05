@@ -8,8 +8,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/google/uuid"
-
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine"
@@ -28,7 +26,7 @@ func agent(model tacklr.Model, tools ...*tacklr.Tool) tacklr.AgentOptions {
 // engineOf is an engine over a memory ledger that runs a.
 func engineOf(t *testing.T, a tacklr.AgentOptions) *engine.Engine {
 	t.Helper()
-	return start(t, engine.Config{Agent: a, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
+	return start(t, engine.Config{Agent: a, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"})
 }
 
 func create(t *testing.T, e *engine.Engine, req engine.CreateSession) session.ID {
@@ -153,7 +151,7 @@ func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 
 	// Assert
 	for name, ev := range map[string]session.Event{"tool": tool, "model request": request} {
-		if ev.FailKind != session.FailCancelled {
+		if failKind(ev) != session.FailCancelled {
 			t.Errorf("after cancelling the %s: %+v; want the turn failed as cancelled", name, ev)
 		}
 	}
@@ -248,41 +246,38 @@ func TestEngine_aRunSpecialistsSessionRunsItOnEachPrompt(t *testing.T) {
 	if built.Type != session.EventComplete || err != nil || st.Result != "built main" || st.Specialist != "ci" {
 		t.Fatalf("end %+v, status %+v %v; want the specialist's output", built, st, err)
 	}
-	if failed.Type != session.EventError || !strings.Contains(failed.Fail, "the build broke") {
+	if failed.Type != session.EventError || !strings.Contains(failed.Content, "the build broke") {
 		t.Fatalf("the failing turn %+v; want it failed with the error", failed)
 	}
 }
 
-// TestEngine_aSessionTheDeploymentCannotRunFailsItsTurn: a specialist no
-// one registered, a session with no tenant, and MCP servers the deployment
-// cannot reach each fail the turn, naming why.
-func TestEngine_aSessionTheDeploymentCannotRunFailsItsTurn(t *testing.T) {
+// TestEngine_aTurnTheHarnessRefusesFails: a session the host's
+// SessionScope has no tenant for, and a prompt the model cannot read,
+// each fail the turn, naming why.
+func TestEngine_aTurnTheHarnessRefusesFails(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	a := agent(testkit.ScriptedModel(t, func([]*message.Message) testkit.Chunk { return testkit.Text("hi") }))
+	a := agent(testkit.TextHTTPModel(t, nil))
 	a.SessionScope = func(_ context.Context, id string) (brain.Scope, error) {
-		if strings.HasPrefix(id, "unscoped-") {
+		if id == "unscoped" {
 			return brain.Scope{}, errors.New("no tenant for " + id)
 		}
 		return brain.Scope{}, nil
 	}
 	e := engineOf(t, a)
-	end := func(req engine.CreateSession) session.Event {
-		t.Helper()
-		return last(prompt(t, e, create(t, e, req), "go"))
-	}
+	image := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{{
+		Type: message.ContentTypeInputImage, FileData: &message.FileData{MIMEType: "image/png"},
+	}}}
+	id := create(t, e, engine.CreateSession{})
 
 	// Act
-	ends := map[string]session.Event{
-		"nobody":    end(engine.CreateSession{Specialist: "nobody"}),
-		"no tenant": end(engine.CreateSession{SessionID: session.ID("unscoped-" + uuid.NewString())}),
-		"MCP":       end(engine.CreateSession{MCPServers: []session.MCPServer{{Name: "remote", Type: "http", URL: "http://127.0.0.1:1/mcp"}}}),
-	}
+	unscoped := last(prompt(t, e, create(t, e, engine.CreateSession{SessionID: "unscoped"}), "go"))
+	unreadable := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{UserMessage: image}) }))
 
 	// Assert
-	for name, ev := range ends {
-		if ev.Type != session.EventError || !strings.Contains(ev.Fail, name) {
-			t.Errorf("the turn of %s: %+v; want it failed naming why", name, ev)
+	for want, end := range map[string]session.Event{"no tenant for unscoped": unscoped, "image/png": unreadable} {
+		if end.Type != session.EventError || !strings.Contains(end.Content, want) {
+			t.Errorf("the turn ended %+v; want it failed naming %q", end, want)
 		}
 	}
 }
@@ -337,7 +332,7 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	}
 	a := agent(testkit.ScriptedModel(t, func([]*message.Message) testkit.Chunk { return testkit.Text("hi") }))
 	a.Brain, a.SearchNamespace = eng, ns
-	cfg := engine.Config{Agent: a, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"}
+	cfg := engine.Config{Agent: a, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"}
 	e := start(t, cfg)
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
@@ -368,7 +363,9 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	}
 }
 
-// TestEngine_refusesABadRequest: state JSON cannot hold is invalid.
+// TestEngine_refusesABadRequest: state JSON cannot hold or with an empty
+// key, a specialist the agent does not have, and MCP servers an agent
+// with no MCP client cannot reach are invalid.
 func TestEngine_refusesABadRequest(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -376,18 +373,25 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	bad := map[string]any{"f": func() {}}
+	servers := []session.MCPServer{{Name: "remote", Type: session.MCPHTTP, URL: "http://127.0.0.1:1/mcp"}}
 
 	// Act
 	_, badState := e.CreateSession(ctx, engine.CreateSession{State: bad})
+	_, nobody := e.CreateSession(ctx, engine.CreateSession{Specialist: "nobody"})
+	_, mcpCreate := e.CreateSession(ctx, engine.CreateSession{MCPServers: servers})
 	invalid := map[string]error{
-		"a create's bad state": badState,
-		"a prompt's bad state": e.Prompt(ctx, id, engine.Prompt{Text: "x", State: bad}),
-		"a resume's bad state": e.Resume(ctx, id, engine.Resume{State: bad}),
+		"a create's bad state":          badState,
+		"a create's unknown specialist": nobody,
+		"a create's MCP servers":        mcpCreate,
+		"a prompt's MCP servers":        e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: servers}),
+		"a prompt's state with no key":  e.Prompt(ctx, id, engine.Prompt{Text: "x", State: map[string]any{"": 1}}),
+		"a prompt's bad state":          e.Prompt(ctx, id, engine.Prompt{Text: "x", State: bad}),
+		"a resume's bad state":          e.Resume(ctx, id, engine.Resume{State: bad}),
 	}
 
 	// Assert
 	for name, err := range invalid {
-		if !errors.Is(err, session.ErrInvalid) {
+		if !errors.Is(err, tacklr.ErrInvalid) {
 			t.Errorf("%s: %v; want invalid", name, err)
 		}
 	}

@@ -2,6 +2,7 @@ package tacklr_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -42,22 +43,24 @@ func TestLoadState_theRowsEachStepChangedLoadAsTheSessionsState(t *testing.T) {
 		return "noted", cc.StateSet("k", "after")
 	}})
 	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", OnCall: []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall}, Handler: func(context.Context) (string, error) { return "ok", nil }})
-	model, _ := counted(t, windowTokens, []testkit.Chunk{calls(call("g1", "gate", "{}"), call("s1", "search", `{"query":"fact"}`), call("n1", "note", "{}"))})
+	model, _ := counted(t, windowTokens, []testkit.Chunk{testkit.Calls(call("g1", "gate", "{}"), call("s1", "search", `{"query":"fact"}`), call("n1", "note", "{}"))})
 	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 100000, Brain: eng, SearchNamespace: ns, Tools: []*tacklr.Tool{gate, note}}
 	L := memory.New()
-	if err := L.Create(ctx, ledger.Session{ID: "s", Root: "s"}, nil); err != nil {
+	if _, err := L.Append(ctx, ledger.Write{Session: ledger.Session{ID: "s", Root: "s"}, Create: true}); err != nil {
 		t.Fatal(err)
 	}
 	var tail session.Seq
+	var saved tacklr.State
 	h := planned(t, "rows", opts, tacklr.Todo{Title: "check"}, tacklr.Todo{Title: "drop"})
 	save := func() []string {
 		t.Helper()
-		var rows []ledger.RowChange
-		rows, h.st = h.st.Changes()
-		var err error
-		if tail, err = L.Append(ctx, "s", "", []ledger.Entry{{Kind: "commit", Changes: rows}}); err != nil {
+		rows := tacklr.Rows(saved, h.st)
+		saved = h.st
+		tails, err := L.Append(ctx, ledger.Write{Session: ledger.Session{ID: "s"}, Entries: []ledger.Entry{{Kind: "commit", Changes: rows}}})
+		if err != nil {
 			t.Fatal(err)
 		}
+		tail = tails[0]
 		var messages []string
 		for _, r := range rows {
 			if r.Kind == "message" {
@@ -95,11 +98,41 @@ func TestLoadState_theRowsEachStepChangedLoadAsTheSessionsState(t *testing.T) {
 	}
 }
 
+// TestRows_deleteWhatTheNextStateNoLongerHolds: a State whose window,
+// count, plan and user state shrank deletes the rows of what it dropped,
+// and writes nothing for what it shares.
+func TestRows_deleteWhatTheNextStateNoLongerHolds(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	goal := userMsg("goal")
+	prev, err := tacklr.LoadState([]session.Row{{Kind: "count", Value: []byte(`{"tokens":9,"messages":3}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev.Window = []*message.Message{goal, userMsg("b"), userMsg("c")}
+	prev.Values = map[string]json.RawMessage{"k": json.RawMessage(`1`), "old": json.RawMessage(`2`)}
+	prev.Todos, prev.Document = []tacklr.Todo{{Title: "a"}, {Title: "b"}}, "plan"
+	next := tacklr.State{Window: []*message.Message{goal}, Values: map[string]json.RawMessage{"k": json.RawMessage(`1`)}, Todos: []tacklr.Todo{{Title: "a"}}}
+
+	// Act
+	rows := tacklr.Rows(prev, next)
+
+	// Assert
+	var got []string
+	for _, r := range rows {
+		got = append(got, fmt.Sprintf("%s %s %v", r.Kind, r.Key, r.Delete))
+	}
+	want := []string{"count  true", "message 00000001 true", "message 00000002 true", "plan  true", "state old true", "todo 00000001 true"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("rows %q; want %q", got, want)
+	}
+}
+
 // TestLoadState_refusesRowsItCannotRead: a corrupt message or row, an
 // invalid window, or a row of a kind it does not know is not a State.
 func TestLoadState_refusesRowsItCannotRead(t *testing.T) {
 	t.Parallel()
-	for name, row := range map[string]ledger.Row{
+	for name, row := range map[string]session.Row{
 		"a corrupt message":        {Kind: "message", Key: "00000000", Value: []byte("x")},
 		"an invalid window":        {Kind: "message", Key: "00000000", Value: []byte(`{"role":"nobody"}`)},
 		"a corrupt count":          {Kind: "count", Value: []byte("x")},
@@ -111,7 +144,7 @@ func TestLoadState_refusesRowsItCannotRead(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := tacklr.LoadState([]ledger.Row{row})
+			_, err := tacklr.LoadState([]session.Row{row})
 
 			if err == nil {
 				t.Fatalf("rows with %s loaded", name)

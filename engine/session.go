@@ -2,11 +2,11 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -40,7 +40,8 @@ type sess struct {
 	// mail are the wakes in the log after the state's TakenThrough, in
 	// order.
 	mail []queued
-	// stepCancel stops the step that runs, when it can be cancelled.
+	// stepCancel stops the step that runs, when it can be cancelled: a
+	// cancel the session is delivered, or its run stopping.
 	stepCancel context.CancelFunc
 	// subs are the session's subscribers.
 	subs map[*subscriber]struct{}
@@ -49,34 +50,32 @@ type sess struct {
 	// only appended to and dropped from the front, never moved.
 	recent     []ledger.Entry
 	recentFrom session.Seq
-	// status and jobs are the session's status and running jobs as of its
-	// last entry.
-	status Status
-	jobs   []tacklr.Job
-	// running says the session's goroutine runs. state, st and ran are
-	// what its next run starts from: its state, its State and the calls of
-	// the Tools step it waits on that ended. The run takes them.
+	// running says the session's goroutine runs.
 	running bool
-	state   *sessionState
-	st      tacklr.State
-	ran     map[int]tacklr.Call
-	// ended says the session ended: it takes no wake but a close. closed
-	// says a close was delivered: clients no longer find it.
-	ended  bool
-	closed bool
-	// h is the session's harness, built for the MCP servers key hashes.
-	// The run that runs uses it; it closes when the session closes or
-	// leaves memory.
-	h   *tacklr.Harness
-	key [sha256.Size]byte
+	// state is the session's state. Its run changes it under mu, and reads
+	// it without; readers read it under mu.
+	state *sessionState
+	// st is the session's State, and saved the State as of its last step
+	// entry; ran are the calls of the Tools step it waits on that ended,
+	// by index, under mu. Only its run, or a load, touches st and saved.
+	st, saved tacklr.State
+	ran       map[int]ran
+	// secrets are the session's credentials, which the last request that
+	// brought some left; stale says it brought MCP servers, so the harness
+	// is built again before its next step.
+	secrets session.Secrets
+	stale   bool
+	// h is the session's harness. Its run builds and uses it; it closes
+	// when the session closes or leaves memory.
+	h *tacklr.Harness
 }
 
 // errStopped is a run that stopped because the engine shut down.
 var errStopped = errors.New("engine: shut down")
 
 // load reads the session from the ledger as of its tail: its state, its
-// State, the calls of the Tools step it waits on that ended, and its
-// mailbox. Call it with s.mu held.
+// State, the calls of the Tools step it waits on that ended, its secrets
+// and its mailbox. Call it with s.mu held.
 func (s *sess) load(ctx context.Context) error {
 	L := s.e.cfg.Ledger
 	rec, err := L.Session(ctx, s.id)
@@ -88,17 +87,17 @@ func (s *sess) load(ctx context.Context) error {
 		return err
 	}
 	var state *sessionState
-	var own []ledger.Row
-	ran := map[int]tacklr.Call{}
+	var own []session.Row
+	done := map[int]ran{}
 	for _, row := range rows {
 		switch row.Kind {
 		case rowEngine:
 			err = json.Unmarshal(row.Value, &state)
 		case rowCall:
-			var c tacklr.Call
+			var c ran
 			err = json.Unmarshal(row.Value, &c)
 			i, _ := strconv.Atoi(row.Key)
-			ran[i] = c
+			done[i] = c
 		default:
 			own = append(own, row)
 		}
@@ -113,6 +112,10 @@ func (s *sess) load(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("session %s: %w", s.id, err)
 	}
+	secrets, err := session.OpenSecrets(ctx, s.e.cfg.Sealer, s.id, rec.Secrets)
+	if err != nil {
+		return err
+	}
 	wakes, err := L.Read(ctx, s.id, state.TakenThrough+1, rec.Tail, kindWake)
 	if err != nil {
 		return err
@@ -124,35 +127,44 @@ func (s *sess) load(ctx context.Context) error {
 			return fmt.Errorf("session %s entry %d: %w", s.id, en.Seq, err)
 		}
 	}
-	isClose := func(w Wake) bool { return w.Kind == WakeClose }
-	closing := slices.ContainsFunc(state.Held, isClose) || slices.ContainsFunc(mail, func(q queued) bool { return isClose(q.Wake) })
 	s.rec, s.tail, s.recent, s.recentFrom = rec, rec.Tail, nil, rec.Tail+1
-	s.state, s.st, s.ran, s.mail = state, st, ran, mail
-	s.ended, s.closed = state.Ended, state.Phase == phaseClosed || closing
-	s.status, s.jobs = state.status(), state.jobs()
+	s.state, s.st, s.saved, s.ran, s.mail, s.secrets = state, st, st, done, mail, secrets
 	return nil
 }
 
-// busy reports whether the session has work: wakes, effects, or a step
-// that is not a wait for a wake. Call it with s.mu held.
+// closed reports whether the session was delivered a close: clients no
+// longer find it. Call it with s.mu held.
+func (s *sess) closed() bool {
+	isClose := func(w Wake) bool { return w.Kind == WakeClose }
+	return s.state.Phase == phaseClosed || slices.ContainsFunc(s.state.Held, isClose) || slices.ContainsFunc(s.mail, func(q queued) bool { return isClose(q.Wake) })
+}
+
+// busy reports whether the session has work: wakes, brain writes, or a
+// step that is not a wait for a wake. Call it with s.mu held.
 func (s *sess) busy() bool {
 	return len(s.mail) > 0 || len(s.state.Pending) > 0 || s.state.Next.Kind != reqTake || !s.state.Next.Block
 }
 
-// append writes entries after the log's tail, in the trace of ctx; only
-// the engine's shutdown stops it. Call it with s.mu held.
-func (s *sess) append(ctx context.Context, entries []ledger.Entry) error {
+// append writes entries after the log's tail, and others to other
+// sessions, in one write, in the trace of ctx; only the engine's shutdown
+// stops it. It returns the tails of others. Call it with s.mu held, and
+// with the mu of each session others add to (Engine.lock).
+func (s *sess) append(ctx context.Context, entries []ledger.Entry, others ...ledger.Write) ([]session.Seq, error) {
 	if err := s.e.ctx.Err(); err != nil {
-		return errStopped
+		return nil, errStopped
 	}
+	writes := append([]ledger.Write{{Session: ledger.Session{ID: s.id}, Entries: entries}}, others...)
 	now := time.Now()
-	for i := range entries {
-		entries[i].At = now
+	for _, w := range writes {
+		for i := range w.Entries {
+			w.Entries[i].At = now
+		}
 	}
-	tail, err := s.e.cfg.Ledger.Append(trace.ContextWithSpan(s.e.ctx, trace.SpanFromContext(ctx)), s.id, s.e.cfg.Addr, entries)
+	tails, err := s.e.cfg.Ledger.Append(trace.ContextWithSpan(s.e.ctx, trace.SpanFromContext(ctx)), writes...)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	tail := tails[0]
 	first := tail - session.Seq(len(entries)) + 1
 	logged := false
 	for i, en := range entries {
@@ -169,32 +181,94 @@ func (s *sess) append(ctx context.Context, entries []ledger.Entry) error {
 	if logged {
 		s.logged()
 	}
-	return nil
+	return tails[1:], nil
 }
 
-// deliver logs w in the session's mailbox, in the trace of ctx, and starts the session when it
-// does not run; a cancel also stops the step that runs. A wake to a
-// session that ended is not found, except a close; a session closes once
-// it is delivered a close, and takes no wake after it.
-func (s *sess) deliver(ctx context.Context, w Wake) error {
+// commit appends entries, the session's step, in one write with the
+// sessions it creates and the wakes it sends others (sends, by session),
+// and puts each wake in the mailbox of its session when this process has
+// it in memory. It returns the sessions to start once s.mu is released:
+// the ones it created, and the ones it woke that are not in memory. Call it with s.mu held; it unlocks it to lock the sessions it
+// wakes (Engine.lock), and holds it again when it returns.
+func (s *sess) commit(ctx context.Context, entries []ledger.Entry, creates []ledger.Write, sends map[session.ID][]Wake) ([]session.ID, error) {
+	targets := s.e.lock(s, slices.Sorted(maps.Keys(sends)))
+	writes := creates
+	for _, t := range targets {
+		w := ledger.Write{Session: ledger.Session{ID: t.id}}
+		for _, wake := range sends[t.id] {
+			w.Entries = append(w.Entries, wakeEntry(wake))
+		}
+		writes = append(writes, w)
+	}
+	tails, err := s.append(ctx, entries, writes...)
+	var start []session.ID
+	for i, t := range targets {
+		switch wakes := sends[t.id]; {
+		case err == nil && t.owned:
+			t.tail = tails[len(creates)+i]
+			seq := t.tail - session.Seq(len(wakes))
+			for _, wake := range wakes {
+				seq++
+				t.queue(seq, wake)
+			}
+		case err == nil:
+			start = append(start, t.id)
+		}
+		t.mu.Unlock()
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range creates {
+		start = append(start, w.Session.ID)
+	}
+	return start, nil
+}
+
+// deliver logs w in the session's mailbox, in the trace of ctx, with the
+// session's secrets updated by sec, sealed in the same append; a close
+// clears them. It starts the session when it does not run; a cancel also
+// stops the step that runs. A wake to a session that ended is not found,
+// except a close; a session closes once it is delivered a close, and takes
+// no wake after it. It fails with the Sealer's error too.
+func (s *sess) deliver(ctx context.Context, w Wake, sec session.Secrets) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
-	case s.closed:
+	case s.closed():
 		return nil
-	case s.ended && w.Kind != WakeClose:
+	case s.state.Ended && w.Kind != WakeClose:
 		return fmt.Errorf("%w: session %s ended", session.ErrNotFound, s.id)
 	}
-	if err := s.append(ctx, []ledger.Entry{{Kind: kindWake, Value: encode(w)}}); err != nil {
+	entry := wakeEntry(w)
+	secrets := s.secrets.With(sec)
+	if w.Kind != WakeClose && (len(sec.Auth.Bindings) > 0 || sec.MCP != nil) {
+		sealed, err := secrets.Seal(ctx, s.e.cfg.Sealer, s.id)
+		if err != nil {
+			return err
+		}
+		entry.Secrets = sealed
+	}
+	if _, err := s.append(ctx, []ledger.Entry{entry}); err != nil {
 		return err
 	}
-	s.mail = append(s.mail, queued{Seq: s.tail, Wake: w})
-	s.closed = w.Kind == WakeClose
-	if w.Kind == WakeCancel && s.stepCancel != nil {
+	s.secrets, s.stale = secrets, s.stale || sec.MCP != nil
+	s.queue(s.tail, w)
+	return nil
+}
+
+// queue puts w, logged at seq, in the session's mailbox and starts the
+// session when it does not run: a close clears its credentials, and a
+// cancel stops the step that runs. Call it with s.mu held.
+func (s *sess) queue(seq session.Seq, w Wake) {
+	s.mail = append(s.mail, queued{Seq: seq, Wake: w})
+	switch {
+	case w.Kind == WakeClose:
+		s.secrets = session.Secrets{}
+	case w.Kind == WakeCancel && s.stepCancel != nil:
 		s.stepCancel()
 	}
 	s.startLocked()
-	return nil
 }
 
 // startLocked starts the session's goroutine when it does not run. Call
@@ -217,7 +291,7 @@ func (s *sess) closeHarness() {
 }
 
 // loop runs the session until it suspends. A run the ledger, the secret
-// storage or an effect stopped starts again from the ledger after a
+// storage or a brain write stopped starts again from the ledger after a
 // backoff; one the engine's shutdown stopped, or one whose session is
 // gone or no longer reads, stops for good.
 func (s *sess) loop() {
@@ -251,21 +325,18 @@ func (s *sess) restart(err error, failures int) bool {
 	return false
 }
 
-// runOnce is one run of the session, from the state it read last, until
-// it suspends. Its steps run on a goroutine of their own, which a step
-// that cannot go on ends (run.exit) with why.
+// runOnce is one run of the session, from its state, until it suspends.
+// Its steps run on a goroutine of their own, which a step that cannot go
+// on ends (run.exit) with why.
 func (s *sess) runOnce() error {
-	s.mu.Lock()
-	r := &run{e: s.e, s: s, state: s.state, st: s.st, ran: s.ran}
-	s.state, s.ran = nil, nil
-	s.mu.Unlock()
-	spec := tacklr.FindSpecialist(s.e.cfg.Agent.Specialists, r.state.Specialist)
-	r.state.runs = spec != nil && spec.Run != nil
+	r := &run{e: s.e, s: s}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		r.steps()
 	}()
 	<-done
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return r.stopped
 }

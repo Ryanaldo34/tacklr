@@ -87,61 +87,20 @@ func (s stream) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// queuedRuns is how many runs the supervisor may send ahead of the one
-// that goes on. Its client sends one run at a time.
-const queuedRuns = 16
-
-// Serve sends ready, then runs the supervisor's scripts on conn until it
-// closes the connection, and returns once the runs it got before have
-// ended. Runs go one at a time, with runner. It returns an error if the
-// connection fails or carries a frame it cannot read.
+// Serve sends ready, then runs each script the supervisor sends on conn,
+// with runner, and replies done, until the supervisor closes the
+// connection. The supervisor sends only runs, one at a time. Serve returns an error if the connection
+// fails or carries a frame it cannot read.
 func Serve(conn io.ReadWriter, runner Runner) error {
-	var mu sync.Mutex
-	send := func(write func(io.Writer) error) error {
-		mu.Lock()
-		defer mu.Unlock()
-		return write(conn)
-	}
-	reply := func(m wire.Message) error {
-		return send(func(w io.Writer) error { return wire.Write(w, m) })
-	}
-	if err := reply(wire.Message{Type: wire.TypeReady}); err != nil {
+	if err := wire.Write(conn, wire.Message{Type: wire.TypeReady}); err != nil {
 		return err
 	}
-	runs := make(chan wire.Message, queuedRuns)
-	ran := make(chan error, 1)
-	go func() {
-		var failed error
-		for m := range runs {
-			if failed == nil {
-				failed = run(m, runner, send, reply)
-			}
-		}
-		ran <- failed
-	}()
-	err := read(conn, runs)
-	close(runs)
-	return errors.Join(err, <-ran)
-}
-
-// run runs the script of m and replies done.
-func run(m wire.Message, runner Runner, send func(func(io.Writer) error) error, reply func(wire.Message) error) error {
-	done := wire.Message{Type: wire.TypeDone, ID: m.ID}
-	code, err := runner.Run(m.Script, func(kind byte, data []byte) error {
-		return send(func(w io.Writer) error { return wire.WriteData(w, kind, data) })
-	})
-	done.Code = &code
-	if err != nil {
-		done.Error = err.Error()
+	var mu sync.Mutex
+	output := func(kind byte, data []byte) error {
+		mu.Lock()
+		defer mu.Unlock()
+		return wire.WriteData(conn, kind, data)
 	}
-	return reply(done)
-}
-
-// read queues the supervisor's runs on runs until the end of the
-// connection. The supervisor sends only runs, so the worker ignores any
-// other frame. It returns the error of the connection, or of a frame it
-// cannot read.
-func read(conn io.Reader, runs chan<- wire.Message) error {
 	for {
 		f, err := wire.Read(conn)
 		switch {
@@ -149,8 +108,14 @@ func read(conn io.Reader, runs chan<- wire.Message) error {
 			return nil
 		case err != nil:
 			return err
-		case f.Message.Type == wire.TypeRun:
-			runs <- f.Message
+		}
+		code, err := runner.Run(f.Message.Script, output)
+		done := wire.Message{Type: wire.TypeDone, Code: &code}
+		if err != nil {
+			done.Error = err.Error()
+		}
+		if err := wire.Write(conn, done); err != nil {
+			return err
 		}
 	}
 }

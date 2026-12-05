@@ -6,7 +6,9 @@ package mcp
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 
@@ -17,10 +19,17 @@ import (
 
 // Client is the session.MCPClient that connects with the official MCP Go
 // SDK, over stdio, streamable HTTP or SSE. Set AgentOptions.MCP to Client{}.
-// Logger reports servers that fail to connect, list or close; nil is
-// slog.Default.
+// It is the host's: its fields are trusted, and no session sets them.
 type Client struct {
+	// Logger reports servers that fail to connect, list or close; nil is
+	// slog.Default.
 	Logger *slog.Logger
+	// HostEnv names the host environment variables each stdio server
+	// inherits, beside HOME, LANG, LC_ALL, PATH and TMPDIR.
+	HostEnv []string
+	// InheritHostEnv gives each stdio server the host's whole
+	// environment.
+	InheritHostEnv bool
 }
 
 // Connect implements session.MCPClient: it connects to each server and
@@ -33,7 +42,7 @@ func (m Client) Connect(ctx context.Context, servers []session.MCPServer) ([]ses
 	var tools []session.MCPTool
 	for _, cfg := range servers {
 		c := newClient(cfg, log)
-		if err := c.connect(ctx); err != nil {
+		if err := c.connect(ctx, m.environment(os.Environ(), cfg)); err != nil {
 			log.Warn("failed to connect to MCP server, skipping", "server", cfg.Name, "error", err)
 			continue
 		}
@@ -73,7 +82,7 @@ func (c *client) tools(ctx context.Context) ([]session.MCPTool, error) {
 			Name:        t.Name,
 			Description: cmp.Or(t.Description, t.Title),
 			Schema:      schema,
-			Call: func(ctx context.Context, args map[string]any) (string, error) {
+			Call: func(ctx context.Context, args json.RawMessage) (string, error) {
 				return c.callTool(ctx, t.Name, args)
 			},
 		})

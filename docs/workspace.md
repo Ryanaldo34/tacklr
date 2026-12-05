@@ -21,7 +21,7 @@ sup, err := supervisor.New(supervisor.Config{
 })
 ```
 
-Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. The session's first `run_command` starts its worker with the session ID and the turn's bindings, and the supervisor opens the tree with them. Each later call sends its own bindings, and the supervisor opens the tree again when they changed.
+Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. The session's first `run_command` starts its worker with the session ID. Each call sends its own bindings, and the supervisor opens the tree with them on the first call and again whenever they change. A call whose worker ends fails, and the next call starts a new worker.
 
 A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its files out of the knowledge store. A member with a binding in the turn takes writes only when its binding is `Writable`. The root, `/workspace` and each member's own directory hold the members: a change to them is `ErrPermission`.
 
@@ -71,7 +71,7 @@ func open(ctx context.Context, id string, req vfs.Request) (*vfs.MountSession, e
 }
 ```
 
-The token goes to `session.SealedSecrets`, sealed. It is never in the session's log or its State. The supervisor holds it while the session's worker runs, and it never reaches the VM. See [Sessions in production](session.md#credentials).
+The token is sealed with the session's other credentials in its ledger record. It is never in the session's log entries or its State. The supervisor holds it while the session's worker runs, and it never reaches the VM. See [Sessions in production](session.md#credentials).
 
 A token lasts until it expires: when it does, or Drive or Microsoft 365 refuses it, the call fails, and the client sends a new token with the next prompt. The next `run_command` carries it, and the supervisor opens the tree with it. A supervisor that can get a new token itself, for example from your identity provider, passes a refresh function as the second argument of `vfs.NewTokenHolder`; the holder calls it when the token is near expiry or refused.
 
@@ -84,7 +84,7 @@ An `organization` account needs a `siteId` or a `driveId`, and a SharePoint libr
 
 ## How the agent works on files
 
-The agent has one tool for files, `run_command`. A session's first call boots its Firecracker microVM on the sandbox host, which stays up for the session's later calls until the session's harness closes; a VM that has ended is booted again by the next call. Each call runs its script with bash in `/workspace`, as an unprivileged user, with native tools (coreutils, git, Python, jq) and no network. The guest mounts `/workspace` over 9P2000.L on a vsock connection, and the supervisor serves it from the tree (`vfs.Files`), so a script reads and writes the sources directly.
+The agent has one tool for files, `run_command`. A session's first call boots its Firecracker microVM on the sandbox host, which stays up for the session's later calls until the session's harness closes; a call whose VM ends fails, and the next call boots a new one. Each call runs its script with bash in `/workspace`, as an unprivileged user, with native tools (coreutils, git, Python, jq) and no network. The guest mounts `/workspace` over 9P2000.L on a vsock connection, and the supervisor serves it from the tree (`vfs.Files`), so a script reads and writes the sources directly.
 
 - Text, Markdown, JSON, YAML and code read and write as bytes.
 - Google Docs, Sheets, Word (`.docx`) and Excel (`.xlsx`) read as their text and cannot be written. Word and Excel need `WithCodecs(adapters.Codecs()...)` on the tree.

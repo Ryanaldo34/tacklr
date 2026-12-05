@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
-	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -18,8 +17,6 @@ import (
 	mcpjsonrpc "github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-var errTransportNotSupported = errors.New("mcp transport not supported")
 
 // client wraps a connection to a single MCP server.
 type client struct {
@@ -33,18 +30,15 @@ func newClient(cfg session.MCPServer, log *slog.Logger) *client {
 	return &client{config: cfg, log: log}
 }
 
-func (c *client) connect(ctx context.Context) error {
-	transport, err := c.buildTransport()
-	if err != nil {
-		return err
-	}
-
+// connect connects to the server over its transport; a stdio server's
+// command gets env as its environment.
+func (c *client) connect(ctx context.Context, env []string) error {
 	c.sdk = mcpsdk.NewClient(&mcpsdk.Implementation{
 		Name:    "tackle-harness",
 		Version: "v1.0.0",
 	}, nil)
 
-	session, err := c.sdk.Connect(ctx, transport, nil)
+	session, err := c.sdk.Connect(ctx, c.transport(env), nil)
 	if err != nil {
 		return c.interpretError("connect", err)
 	}
@@ -52,56 +46,37 @@ func (c *client) connect(ctx context.Context) error {
 	return nil
 }
 
-func (c *client) buildTransport() (mcpsdk.Transport, error) {
+// transport is the server's transport, which the engine validated: HTTP,
+// SSE, or a stdio command with env as its environment.
+func (c *client) transport(env []string) mcpsdk.Transport {
 	switch c.config.Type {
-	case "", session.MCPStdio:
-		if c.config.Command == "" {
-			return nil, fmt.Errorf("mcp server %q: command is required for stdio transport", c.config.Name)
-		}
-		cmd := exec.Command(c.config.Command, c.config.Args...)
-		cmd.Env = environment(os.Environ(), c.config)
-		return &mcpsdk.CommandTransport{Command: cmd}, nil
 	case session.MCPHTTP:
-		if c.config.URL == "" {
-			return nil, fmt.Errorf("mcp server %q: url is required for http transport", c.config.Name)
-		}
-		return &mcpsdk.StreamableClientTransport{
-			Endpoint:   c.config.URL,
-			HTTPClient: buildHTTPClient(c.config),
-		}, nil
+		return &mcpsdk.StreamableClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
 	case session.MCPSSE:
-		if c.config.URL == "" {
-			return nil, fmt.Errorf("mcp server %q: url is required for sse transport", c.config.Name)
-		}
-		return &mcpsdk.SSEClientTransport{
-			Endpoint:   c.config.URL,
-			HTTPClient: buildHTTPClient(c.config),
-		}, nil
-	default:
-		return nil, fmt.Errorf("mcp server %q: unsupported transport %q: %w", c.config.Name, c.config.Type, errTransportNotSupported)
+		return &mcpsdk.SSEClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
 	}
+	cmd := exec.Command(c.config.Command, c.config.Args...)
+	cmd.Env = env
+	return &mcpsdk.CommandTransport{Command: cmd}
 }
 
 // defaultMCPHostEnvironment are the host variables every stdio server gets.
 var defaultMCPHostEnvironment = []string{"HOME", "LANG", "LC_ALL", "PATH", "TMPDIR"}
 
 // environment is the sorted environment of a stdio server's command, from
-// host (KEY=value entries): every host variable when the server inherits
-// the host's, else only the default ones and those it names, then its own
-// variables over them. A variable of its own whose name is empty or holds
-// "=" is left out.
-func environment(host []string, config session.MCPServer) []string {
-	allowed := append(slices.Clone(defaultMCPHostEnvironment), config.HostEnv...)
+// host (KEY=value entries): every host variable when m inherits the
+// host's, else only the default ones and those m names, then the server's
+// own variables over them.
+func (m Client) environment(host []string, config session.MCPServer) []string {
+	allowed := append(slices.Clone(defaultMCPHostEnvironment), m.HostEnv...)
 	values := map[string]string{}
 	for _, entry := range host {
-		if name, value, _ := strings.Cut(entry, "="); config.InheritHostEnv || slices.Contains(allowed, name) {
+		if name, value, _ := strings.Cut(entry, "="); m.InheritHostEnv || slices.Contains(allowed, name) {
 			values[name] = value
 		}
 	}
 	for _, env := range config.Env {
-		if env.Name != "" && !strings.Contains(env.Name, "=") {
-			values[env.Name] = env.Value
-		}
+		values[env.Name] = env.Value
 	}
 	out := make([]string, 0, len(values))
 	for _, name := range slices.Sorted(maps.Keys(values)) {
@@ -131,7 +106,15 @@ func (c *client) listTools(ctx context.Context) ([]*mcpsdk.Tool, error) {
 	return all, nil
 }
 
-func (c *client) callTool(ctx context.Context, name string, args map[string]any) (string, error) {
+// callTool calls tool name with args, a JSON object. Args that are not
+// one fail before the call.
+func (c *client) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	var args map[string]any
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return "", fmt.Errorf("mcp server %q: tool %q: arguments are not a JSON object: %w", c.config.Name, name, err)
+		}
+	}
 	res, err := c.session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      name,
 		Arguments: args,

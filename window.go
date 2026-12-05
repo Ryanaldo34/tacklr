@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -47,26 +45,27 @@ type requestCount struct {
 // archived and replaced by one summary. The window is then small, so the
 // next rounds append without collapsing. A round still over the window's
 // size has its largest results cut.
-func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, counted int) (State, error) {
-	msgs, count, size := st.Window, st.count, int(a.opts.MaxWindowSize)
+func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, counted int) (State, []Keep, error) {
+	msgs, count, size, prefix := st.Window, st.count, int(a.opts.MaxWindowSize), st.prefix()
 	if counted > 0 {
 		count = requestCount{Tokens: counted, Messages: len(msgs)}
 	}
 	if !nearPressure(a.bound(count, msgs, round), size) {
-		return st.withWindow(slices.Concat(msgs, round), count), nil
+		return st.withWindow(slices.Concat(msgs, round), count), nil, nil
 	}
 	threshold := pressure(size)
 	collapsed := false
+	var keeps []Keep
 	round = slices.Clone(round)
 	full, kept := map[int]string{}, map[int]int{}
 	for {
-		n, err := a.measure(ctx, count, msgs, round)
+		n, err := a.measure(ctx, count, msgs, round, prefix)
 		if err != nil {
-			return st, err
+			return st, nil, err
 		}
-		if !collapsed && n > threshold && len(msgs) > protectedPrefixLen(msgs) {
-			if msgs, err = a.collapse(ctx, &st, msgs, len(msgs)); err != nil {
-				return st, err
+		if !collapsed && n > threshold && len(msgs) > prefix {
+			if msgs, keeps, err = a.collapse(ctx, msgs, prefix, len(msgs)); err != nil {
+				return st, nil, err
 			}
 			collapsed, count, round = true, requestCount{}, withoutReasoning(round)
 			continue
@@ -76,7 +75,7 @@ func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, c
 		}
 		i := largestResult(round, kept)
 		if i < 0 {
-			return st, fmt.Errorf("%w: the round needs %d tokens and the context window holds %d", ErrFailed, n, size)
+			return st, nil, fmt.Errorf("%w: the round needs %d tokens and the context window holds %d", ErrFailed, n, size)
 		}
 		if _, ok := full[i]; !ok {
 			full[i], kept[i] = round[i].Content, len(round[i].Content)
@@ -85,7 +84,7 @@ func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, c
 		cut.Content, kept[i] = cutText(full[i], int(int64(kept[i])*int64(size)/int64(n)))
 		round[i] = &cut
 	}
-	return st.withWindow(slices.Concat(msgs, round), count), nil
+	return st.withWindow(slices.Concat(msgs, round), count), keeps, nil
 }
 
 // refit collapses st's window after the provider refused a request on it
@@ -94,21 +93,21 @@ func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, c
 // carried become one summary: the provider took that request, so the
 // summary request fits. The messages after it stay. With no count,
 // everything after the prefix becomes the summary. A window with nothing
-// to collapse fails with session.ErrContextLength.
-func (a *Harness) refit(ctx context.Context, st State) (State, error) {
-	keep := protectedPrefixLen(st.Window)
+// to collapse fails with ErrContextLength.
+func (a *Harness) refit(ctx context.Context, st State) (State, []Keep, error) {
+	keep := st.prefix()
 	end := st.count.Messages
 	if end <= keep {
 		end = len(st.Window)
 	}
 	if end <= keep {
-		return st, fmt.Errorf("%w: the window has nothing to collapse", session.ErrContextLength)
+		return st, nil, fmt.Errorf("%w: the window has nothing to collapse", ErrContextLength)
 	}
-	msgs, err := a.collapse(ctx, &st, st.Window, end)
+	msgs, keeps, err := a.collapse(ctx, st.Window, keep, end)
 	if err != nil {
-		return st, err
+		return st, nil, err
 	}
-	return st.withWindow(msgs, requestCount{}), nil
+	return st.withWindow(msgs, requestCount{}), keeps, nil
 }
 
 // installPlan is st with the window set to its first user message and the
@@ -120,22 +119,21 @@ func installPlan(st State) (State, error) {
 	return st.withWindow([]*message.Message{st.Window[0], planDocument(st.Document)}, requestCount{}), nil
 }
 
-// collapse archives msgs[keep:end] in st and replaces it with one summary
-// of msgs[:end], where keep is the protected prefix.
-func (a *Harness) collapse(ctx context.Context, st *State, msgs []*message.Message, end int) ([]*message.Message, error) {
+// collapse replaces msgs[keep:end], after the protected prefix of keep
+// messages, with one summary of msgs[:end], and gives the brain write that
+// archives what it replaced.
+func (a *Harness) collapse(ctx context.Context, msgs []*message.Message, keep, end int) ([]*message.Message, []Keep, error) {
 	slog.InfoContext(ctx, "context window over pressure, collapsing it into a summary",
 		"area", telemetry.AreaModelTasks, "max_size", a.opts.MaxWindowSize, "messages", end)
-	keep := protectedPrefixLen(msgs)
-	text, err := a.summarize(ctx, msgs[:end])
+	text, err := a.summarize(ctx, msgs[:end], keep)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	kept := a.archive(st, msgs[keep:end])
 	content := contextSummaryPrefix + text
-	if kept {
+	if a.keepsHistory() {
 		content += "\n\n" + searchableHistoryNote
 	}
-	return slices.Concat(msgs[:keep], []*message.Message{{Role: message.RoleDeveloper, Content: content}}, withoutReasoning(msgs[end:])), nil
+	return slices.Concat(msgs[:keep], []*message.Message{{Role: message.RoleDeveloper, Content: content}}, withoutReasoning(msgs[end:])), a.archive(msgs[keep:end]), nil
 }
 
 // withoutReasoning is msgs without their reasoning. A collapse drops the
@@ -151,16 +149,17 @@ func withoutReasoning(msgs []*message.Message) []*message.Message {
 // request (ModelRequest.encodedSize).
 func (a *Harness) bound(count requestCount, msgs, round []*message.Message) int {
 	if count.Tokens == 0 {
-		return a.request(slices.Concat(msgs, round)).encodedSize()
+		return a.request(slices.Concat(msgs, round), 0).encodedSize()
 	}
 	return count.Tokens + messagesSize(msgs[count.Messages:]) + messagesSize(round)
 }
 
-// measure is the input tokens of a request with msgs and round: the
-// provider's count, or the bound when the provider cannot count.
-func (a *Harness) measure(ctx context.Context, count requestCount, msgs, round []*message.Message) (int, error) {
+// measure is the input tokens of a request with msgs, whose first prefix
+// messages are the protected prefix, and round: the provider's count, or
+// the bound when the provider cannot count.
+func (a *Harness) measure(ctx context.Context, count requestCount, msgs, round []*message.Message, prefix int) (int, error) {
 	if !a.cannotCount.Load() {
-		n, err := a.opts.Model.CountTokens(ctx, a.request(slices.Concat(msgs, round)))
+		n, err := a.opts.Model.CountTokens(ctx, a.request(slices.Concat(msgs, round), prefix))
 		if err == nil {
 			return n, nil
 		}
@@ -212,13 +211,14 @@ func messagesSize(msgs []*message.Message) int {
 	return n
 }
 
-// protectedPrefixLen is what a collapse keeps: the first user message, and
-// the plan document after it.
-func protectedPrefixLen(msgs []*message.Message) int {
-	if len(msgs) > 1 && IsPlanDocument(msgs[1]) {
+// prefix is how many messages of s's window a collapse keeps and a
+// provider may cache: the first user message, and the plan document after
+// it once there is a plan.
+func (s State) prefix() int {
+	if s.Document != "" && len(s.Window) > 1 {
 		return 2
 	}
-	return min(len(msgs), 1)
+	return min(len(s.Window), 1)
 }
 
 // truncationNote ends a cut result: how much of it is left, and what the
@@ -227,14 +227,8 @@ func truncationNote(kept, total int) string {
 	return fmt.Sprintf("\n\n[Output truncated to fit the context window: kept the first %d of %d bytes. Run a narrower command or query to see the rest.]", kept, total)
 }
 
-// planDocumentPrefix identifies durable plan messages so a collapse keeps
-// them.
+// planDocumentPrefix heads the plan document's message.
 const planDocumentPrefix = "PROJECT PLAN\n────────────\n"
-
-// IsPlanDocument reports the durable PROJECT PLAN developer message.
-func IsPlanDocument(m *message.Message) bool {
-	return m != nil && strings.HasPrefix(m.Content, planDocumentPrefix)
-}
 
 func planDocument(raw string) *message.Message {
 	return &message.Message{Role: message.RoleDeveloper, Content: planDocumentPrefix + raw}

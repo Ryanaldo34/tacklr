@@ -42,6 +42,8 @@ type RecordSearch struct {
 	// IDs, when set, keeps only these records and their parts.
 	IDs   []uuid.UUID
 	Limit int
+	// Now is the time hits age against (Ranking).
+	Now time.Time
 }
 
 // Store is the knowledge store Engine runs on: the source of truth for
@@ -86,8 +88,8 @@ type Store interface {
 	// PutTree of the same parent commits first, PutTree returns ErrConflict
 	// and changes nothing. It returns the stored parent.
 	PutTree(ctx context.Context, scope Scope, parent Indexed, parts iter.Seq2[Indexed, error]) (Object, error)
-	// SoftDelete marks id and its parts deleted.
-	SoftDelete(ctx context.Context, scope Scope, id uuid.UUID) error
+	// SoftDelete marks id and its parts deleted at deletedAt.
+	SoftDelete(ctx context.Context, scope Scope, id uuid.UUID, deletedAt time.Time) error
 	// PurgeDeleted removes the objects under scope soft-deleted before
 	// cutoff, and those saved under a session (a namespace with the
 	// SessionTailName attr) last updated before it, and returns how many it

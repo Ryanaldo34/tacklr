@@ -1,10 +1,7 @@
 package telemetry
 
 import (
-	"context"
-
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/trace"
@@ -42,45 +39,6 @@ func SetMeterProvider(mp metric.MeterProvider) {
 		mp = noop.NewMeterProvider()
 	}
 	otel.SetMeterProvider(mp)
-}
-
-type agentContextKey struct{}
-
-// ContextWithAgent attaches the agent's name.
-func ContextWithAgent(ctx context.Context, agent string) context.Context {
-	return context.WithValue(ctx, agentContextKey{}, agent)
-}
-
-// AgentFromContext is the agent's name, or "".
-func AgentFromContext(ctx context.Context) string {
-	s, _ := ctx.Value(agentContextKey{}).(string)
-	return s
-}
-
-type sessionIDContextKey struct{}
-
-// ContextWithSessionID attaches the session id (gen_ai.conversation.id).
-func ContextWithSessionID(ctx context.Context, sessionID string) context.Context {
-	return context.WithValue(ctx, sessionIDContextKey{}, sessionID)
-}
-
-// SessionIDFromContext returns the session id or "".
-func SessionIDFromContext(ctx context.Context) string {
-	s, _ := ctx.Value(sessionIDContextKey{}).(string)
-	return s
-}
-
-// Identity is the static attributes every span of a session carries: its
-// conversation id and its agent, when ctx has them.
-func Identity(ctx context.Context) []attribute.KeyValue {
-	var attrs []attribute.KeyValue
-	if sid := SessionIDFromContext(ctx); sid != "" {
-		attrs = append(attrs, attribute.String(AttrGenAIConversationID, sid))
-	}
-	if agent := AgentFromContext(ctx); agent != "" {
-		attrs = append(attrs, attribute.String(AttrGenAIAgentName, agent))
-	}
-	return attrs
 }
 
 // SpanName is a GenAI span's name: its operation and its target, when it

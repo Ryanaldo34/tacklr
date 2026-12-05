@@ -46,7 +46,7 @@ The session's **State** (`tacklr.State`) is a value: its context window, plan, u
 
 The **harness** (`tacklr.Harness`) does the work of each step. It holds only the agent's configuration: its model, tools, MCP clients, specialists, skills and search scope, never a session's State. You do not create it: the engine checks your `AgentOptions` once, in `engine.New`, and builds a harness for each session's MCP servers, which it keeps for the session's life.
 
-The engine decides which step comes next, from the session's phase (idle, running, parked on a question, or closed) and the wake it takes. Each step's entry in the session's log holds its result and the engine's state after it, so a session that runs again loads the state at its log's tail and goes on; nothing is computed again. What a step asks of other sessions and stores (start or cancel a job, tell the parent how the session ended, clean up after a close, save to the brain) is data in its entry, carried out once the entry is logged. A step that cannot log its result, or an effect that cannot reach another session or store, stops the run, which goes on from the log after a backoff.
+The engine decides which step comes next, from the session's phase (idle, running, parked on a question, or closed) and the wake it takes. Each step's entry in the session's log holds its result and the engine's state after it, so a session that runs again loads the state at its log's tail and goes on; nothing is computed again. What a step does to other sessions (start a job, cancel one, tell the parent how the session ended, close the children of a closed session) is written with its entry, in one atomic ledger write: the new sessions and the wakes in their logs are there exactly when the step is. What it asks of the brain (save a record, forget a closed session's messages) is data in its entry, carried out once the entry is logged. A step that cannot log its write, or a brain write that fails, stops the run, which goes on from the log after a backoff.
 
 ## Context window
 
@@ -74,7 +74,7 @@ The main agent can wait for a child's result, or continue and get the result lat
 - **Durable events** are stored in the session's log: complete messages and reasoning, tool calls, tool results, plan updates, questions (`EventInterrupt`), and turn ends.
 - **Live events** are not stored: pieces of a message as the model writes it (`Event.Delta` is true), and tool progress. They go straight to the clients that listen at that moment.
 
-A turn's error is an `EventError` whose `Error` you check with `errors.Is`: `session.ErrModelRefused`, `session.ErrMaxTokens`, `session.ErrContextLength`, or `context.Canceled`.
+A turn's error is an `EventError` whose `Failure` holds its text and, for a failure a client acts on, its `Kind`: `session.FailRefused`, `session.FailMaxTokens`, `session.FailContextLength`, or `session.FailCancelled`. `Status.Result` holds the failure's text.
 
 ## Backend, engine, and ledger
 

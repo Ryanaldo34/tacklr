@@ -3,18 +3,18 @@
 // microVM.
 //
 // A client opens one HTTP/2 stream over mTLS for each worker, and names the
-// session and its bindings first. The supervisor opens the session's tree
-// with Config.Workspace, then boots a VM: Firecracker in new user, pid,
+// session first. The supervisor boots a VM: Firecracker in new user, pid,
 // mount, network, IPC, UTS and cgroup namespaces, with the guest kernel,
 // the read-only root file system image, no network device, and a vsock
 // device. The guest's init, the worker (sandbox/worker), mounts
 // /workspace over 9P2000.L on one vsock connection, which the supervisor
-// serves from the tree itself, and sends ready on another. Then the
-// supervisor relays control frames between the stream and the guest: only
-// a run's output and its done reach the client, and no credential reaches
-// the VM. Each run carries the bindings of its call: when they differ from
-// the tree's, the supervisor opens the tree again with them, and the run
-// and every later 9P request see the new tree.
+// serves itself, and sends ready on another. Then the supervisor relays
+// control frames between the stream and the guest: only a run's output
+// and its done reach the client, and no credential reaches the VM.
+// /workspace is empty until the first run. Each run carries the bindings
+// of its call: when they differ from the last run's, the supervisor opens
+// the session's tree with them (Config.Workspace) before it sends the run
+// on, and the run and every later 9P request see the new tree.
 //
 // The guest is not trusted. The supervisor reads at most wire.MaxBody per
 // frame from it, accepts only ready (once, first), and the output and done
@@ -47,6 +47,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 const (
@@ -87,8 +88,8 @@ type Config struct {
 	// If it is nil, every client that ClientCAs verifies may start workers.
 	Authorize func(client *x509.Certificate) error
 	// Workspace opens a session's tree for its workers: the host's tree, as
-	// its session runtime builds it, with the bindings the client sends at
-	// open and with each run. The supervisor serves the guest's /workspace
+	// its session runtime builds it, with the bindings the client sends with
+	// each run. The supervisor serves the guest's /workspace
 	// from it; the guest never holds a credential. A host that refreshes a
 	// token itself builds the binding's holder with that refresh
 	// (vfs.NewTokenHolder). Nil is an empty tree.
@@ -195,21 +196,15 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 			_ = stream.Flush()
 		}
 	}
-	refuse := func(status int, message string) {
-		send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeRefused, Code: &status, Error: message}})
-	}
-	ms, err := s.config.Workspace(r.Context(), open.Message.Session, vfs.Request{Bindings: open.Message.Bindings})
-	if err != nil {
-		refuse(http.StatusBadGateway, "the workspace could not open: "+err.Error())
-		return
-	}
 	p, err := startProcess(s.machine)
 	if err != nil {
-		refuse(http.StatusInternalServerError, "the worker could not start")
+		status := http.StatusInternalServerError
+		send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeRefused, Code: &status, Error: "the worker could not start"}})
 		return
 	}
 	defer p.close()
-	ws := newWorkspace(r.Context(), vfs.NewFiles(ms))
+	empty, _ := vfs.Tree()(context.Background(), open.Message.Session, vfs.Request{})
+	ws := newWorkspace(r.Context(), vfs.NewFiles(empty))
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
@@ -227,39 +222,38 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeExit, Exit: p.exit()}})
 		return
 	}
-	s.relay(r, send, p, ws, open.Message)
+	s.relay(r, send, p, ws, open.Message.Session)
 }
 
 // relay moves frames between the client's stream r and the guest until
-// one of them ends. Before it sends a run on whose bindings differ from
-// the tree's, it opens the tree again with them and serves ws from it; if
-// the tree cannot open, the run is done with that error.
-func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, ws *workspace, open wire.Message) {
+// one of them ends. Before it sends on a run whose bindings the tree must
+// open with, it opens the tree with them and serves ws from it; if the tree
+// cannot open, the run is done with that error.
+func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, ws *workspace, session string) {
 	done := make(chan struct{})
 	defer close(done)
 	client := receive(r.Body, done)
 	worker := receive(p.conn, done)
-	bindings := open.Bindings
 	var stopTimeout <-chan time.Time
 	var stream protocol
 	for {
 		select {
 		case c := <-client:
-			forward, valid := stream.fromClient(c.frame)
+			forward, reopen, valid := stream.fromClient(c.frame)
 			if c.err != nil || !valid {
 				return
 			}
-			if m := c.frame.Message; !reflect.DeepEqual(m.Bindings, bindings) {
-				ms, err := s.config.Workspace(r.Context(), open.Session, vfs.Request{Bindings: m.Bindings})
+			bindings := c.frame.Message.Bindings
+			if reopen {
+				ms, err := s.config.Workspace(r.Context(), session, vfs.Request{Bindings: bindings})
 				if err != nil {
-					stream.runs--
 					code := -1
-					send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeDone, ID: m.ID, Code: &code, Error: "the workspace could not open: " + err.Error()}})
+					send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeDone, Code: &code, Error: "the workspace could not open: " + err.Error()}})
 					continue
 				}
-				bindings = m.Bindings
 				ws.serve(vfs.NewFiles(ms))
 			}
+			stream.run(bindings)
 			_ = writeFrame(p.conn, forward)
 		case g := <-worker:
 			if errors.Is(g.err, io.EOF) {
@@ -286,23 +280,33 @@ func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, w
 }
 
 // protocol is what each side of one worker's stream may send now. The
-// client sends runs. The guest sends ready once and first, then the output
-// and done of the runs the client started. Each frame it lets through
-// carries only the fields of its type.
+// client sends a run when none goes on. The guest sends ready once and
+// first, then the output and done of the run that goes on. Each frame it
+// lets through carries only the fields of its type. It keeps the bindings
+// that the session's tree last opened with, so a run opens the tree again
+// only when its own differ.
 type protocol struct {
-	ready bool
-	runs  int
+	ready    bool
+	running  bool
+	opened   bool
+	bindings []mount.Binding
 }
 
 // fromClient returns the frame to send to the guest for a frame from the
-// client, and false if the client may not send f.
-func (p *protocol) fromClient(f wire.Frame) (wire.Frame, bool) {
+// client, whether the tree must open with the run's bindings first, and
+// false if the client may not send f now.
+func (p *protocol) fromClient(f wire.Frame) (wire.Frame, bool, bool) {
 	m := f.Message
-	if m.Type != wire.TypeRun || m.ID == 0 {
-		return wire.Frame{}, false
+	if f.Kind != wire.KindControl || m.Type != wire.TypeRun || p.running {
+		return wire.Frame{}, false, false
 	}
-	p.runs++
-	return control(wire.Message{Type: wire.TypeRun, ID: m.ID, Script: m.Script})
+	forward, _ := control(wire.Message{Type: wire.TypeRun, Script: m.Script})
+	return forward, !p.opened || !reflect.DeepEqual(m.Bindings, p.bindings), true
+}
+
+// run records that the run of bindings goes on, on the tree they opened.
+func (p *protocol) run(bindings []mount.Binding) {
+	p.running, p.opened, p.bindings = true, true, bindings
 }
 
 // fromWorker returns the frame to send to the client for a frame from the
@@ -310,14 +314,14 @@ func (p *protocol) fromClient(f wire.Frame) (wire.Frame, bool) {
 func (p *protocol) fromWorker(f wire.Frame) (wire.Frame, bool) {
 	m := f.Message
 	switch {
-	case f.Kind != wire.KindControl && p.ready && p.runs > 0:
+	case f.Kind != wire.KindControl && p.running:
 		return f, true
 	case m.Type == wire.TypeReady && !p.ready:
 		p.ready = true
 		return control(wire.Message{Type: wire.TypeReady})
-	case m.Type == wire.TypeDone && p.ready && p.runs > 0 && m.ID != 0 && m.Code != nil:
-		p.runs--
-		return control(wire.Message{Type: wire.TypeDone, ID: m.ID, Code: m.Code, Error: m.Error})
+	case m.Type == wire.TypeDone && p.running && m.Code != nil:
+		p.running = false
+		return control(wire.Message{Type: wire.TypeDone, Code: m.Code, Error: m.Error})
 	}
 	return wire.Frame{}, false
 }

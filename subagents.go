@@ -3,7 +3,6 @@ package tacklr
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -29,56 +28,15 @@ type Specialist struct {
 	Run func(ctx context.Context, task string) (string, error)
 }
 
-// initSpecialists registers worker specs. Invalid or duplicate specs are
-// constructor errors: a misconfigured host must not start a harness that
-// silently drops workers.
-func (h *Harness) initSpecialists(specs []*Specialist) error {
-	for _, spec := range specs {
-		if err := validateSpecialist(spec); err != nil {
-			return err
-		}
-		if _, exists := h.specialists[spec.Name]; exists {
-			return fmt.Errorf("tacklr: duplicate Specialist name %s", spec.Name)
-		}
-		cp := *spec
-		h.specialists[spec.Name] = &cp
-	}
-	return nil
-}
-
-// validateSpecialist checks spec and the specialists nested in it, so
-// FindSpecialist meets only valid specs.
-func validateSpecialist(spec *Specialist) error {
-	if spec == nil {
-		return fmt.Errorf("tacklr: Specialist must not be nil")
-	}
-	if spec.Name == "" {
-		return fmt.Errorf("tacklr: Specialist.Name is required")
-	}
-	if (spec.Model == nil) == (spec.Run == nil) {
-		return fmt.Errorf("tacklr: Specialist %s needs exactly one of Model and Run", spec.Name)
-	}
-	for _, nested := range spec.Specialists {
-		if err := validateSpecialist(nested); err != nil {
-			return fmt.Errorf("specialist %s: %w", spec.Name, err)
-		}
-	}
-	return nil
-}
-
 // formatSpecialistPromptList builds the deterministic AVAILABLE SPECIALISTS list.
 func (a *Harness) formatSpecialistPromptList() string {
-	names := slices.Sorted(maps.Keys(a.specialists))
-	if len(names) == 0 {
-		return ""
-	}
+	specs := slices.SortedFunc(slices.Values(a.opts.Specialists), func(x, y *Specialist) int { return strings.Compare(x.Name, y.Name) })
 	var b strings.Builder
-	for _, name := range names {
-		spec := a.specialists[name]
+	for _, spec := range specs {
 		if spec.Description != "" {
-			fmt.Fprintf(&b, " - %s: %s\n", name, spec.Description)
+			fmt.Fprintf(&b, " - %s: %s\n", spec.Name, spec.Description)
 		} else {
-			fmt.Fprintf(&b, " - %s\n", name)
+			fmt.Fprintf(&b, " - %s\n", spec.Name)
 		}
 	}
 	return b.String()
@@ -90,7 +48,7 @@ type spawnSpecialistArgs struct {
 	Block                     *bool  `json:"block" desc:"Wait for the worker and return its result. Defaults to true. Set false to start a job and continue the turn; the result arrives as a later message."`
 }
 
-func (a *Harness) spawnTool() *Tool {
+func spawnTool() *Tool {
 	return NewTool(ToolConfig{
 		Name:        "spawn_specialist",
 		DisplayName: "Spawn {specialist}",
@@ -106,7 +64,7 @@ type cancelChildArgs struct {
 	ChildID string `json:"child_id" desc:"Job id returned by spawn_specialist when block is false"`
 }
 
-func (a *Harness) listChildrenTool() *Tool {
+func listChildrenTool() *Tool {
 	return NewTool(ToolConfig{
 		Name:        "list_children",
 		DisplayName: "List jobs",
@@ -116,7 +74,7 @@ func (a *Harness) listChildrenTool() *Tool {
 	})
 }
 
-func (a *Harness) cancelChildTool() *Tool {
+func cancelChildTool() *Tool {
 	return NewTool(ToolConfig{
 		Name:        "cancel_child",
 		DisplayName: "Cancel job {child_id}",
@@ -124,18 +82,4 @@ func (a *Harness) cancelChildTool() *Tool {
 		Category:    message.ToolCategoryExecute,
 		Handler:     cancelChild,
 	})
-}
-
-// FindSpecialist is the specialist name in specs or nested in them; nil
-// when there is none.
-func FindSpecialist(specs []*Specialist, name string) *Specialist {
-	for _, spec := range specs {
-		if spec.Name == name {
-			return spec
-		}
-		if found := FindSpecialist(spec.Specialists, name); found != nil {
-			return found
-		}
-	}
-	return nil
 }

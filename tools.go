@@ -39,8 +39,6 @@ const (
 // Allows reports whether a includes p.
 func (a ToolAccess) Allows(p ToolPermission) bool { return a&ToolAccess(p) != 0 }
 
-type ToolHandlerFunc func(ctx context.Context, args map[string]any, cc *CallContext) (string, error)
-
 // Tool is a registered harness tool. Construct with NewTool(ToolConfig{...}).
 // Fields are unexported; hosts read metadata through the getters below.
 type Tool struct {
@@ -58,7 +56,7 @@ type Tool struct {
 	// onCall is the pre-invoke middleware stack. Each constructor may park.
 	onCall []OnCallFunc
 
-	handlerFunc func(ctx context.Context, args map[string]any, cc *CallContext) (ToolOutcome, error)
+	handlerFunc func(ctx context.Context, args json.RawMessage, cc *CallContext) (ToolOutcome, error)
 	parameters  map[string]any
 	strict      bool
 }
@@ -100,16 +98,6 @@ type ToolConfig struct {
 // OnCallFunc builds a check that runs before the handler and may park the
 // call. Return nil to skip it.
 type OnCallFunc func(ToolInvocation) Interrupt
-
-type mcpToolConfig struct {
-	Name        string
-	Description string
-	DisplayName string
-	Namespace   string
-	Schema      map[string]any
-	Timeout     time.Duration
-	Handler     ToolHandlerFunc
-}
 
 var timeType = reflect.TypeOf(time.Time{})
 var harnessRuntimeType = reflect.TypeFor[*CallContext]()
@@ -201,7 +189,7 @@ func NewTool(cfg ToolConfig) *Tool {
 	}
 
 	handlerValue := reflect.ValueOf(cfg.Handler)
-	t.handlerFunc = func(ctx context.Context, args map[string]any, cc *CallContext) (ToolOutcome, error) {
+	t.handlerFunc = func(ctx context.Context, args json.RawMessage, cc *CallContext) (ToolOutcome, error) {
 		var callArgs []reflect.Value
 		if hasCtx {
 			callArgs = append(callArgs, reflect.ValueOf(ctx))
@@ -210,10 +198,8 @@ func NewTool(cfg ToolConfig) *Tool {
 		if argsType != nil {
 			argPtr := reflect.New(argsType)
 			if len(args) > 0 {
-				// args were decoded from JSON, so they encode.
-				b, _ := json.Marshal(args)
-				if err := json.Unmarshal(b, argPtr.Interface()); err != nil {
-					return ToolOutcome{}, fmt.Errorf("unmarshal args: %w", err)
+				if err := json.Unmarshal(args, argPtr.Interface()); err != nil {
+					return ToolOutcome{}, Correctionf(ErrInvalid, "%s: the arguments do not fit the tool's schema (%v). Check the schema and retry with a JSON object", t.name, err)
 				}
 			}
 			if argsIsPtr {
@@ -250,22 +236,6 @@ func NewTool(cfg ToolConfig) *Tool {
 	return t
 }
 
-func newMCPTool(cfg mcpToolConfig) *Tool {
-	return &Tool{
-		name:        cfg.Name,
-		displayName: cfg.DisplayName,
-		description: cfg.Description,
-		namespace:   cfg.Namespace,
-		timeout:     cfg.Timeout,
-		strict:      false,
-		parameters:  cfg.Schema,
-		handlerFunc: func(ctx context.Context, args map[string]any, cc *CallContext) (ToolOutcome, error) {
-			out, err := cfg.Handler(ctx, args, cc)
-			return ToolOutcome{Output: out}, err
-		},
-	}
-}
-
 // titleParamRE matches {param} placeholders (top-level JSON arg keys).
 var titleParamRE = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
@@ -296,13 +266,7 @@ func (t *Tool) invoke(ctx context.Context, argsJson string, cc *CallContext) (To
 }
 
 func (t *Tool) invokeRaw(ctx context.Context, argsJson string, cc *CallContext) (ToolOutcome, error) {
-	var args map[string]any
-	if argsJson != "" {
-		if err := json.Unmarshal([]byte(argsJson), &args); err != nil {
-			return ToolOutcome{}, Correctionf(ErrInvalid, "%s: arguments were not valid JSON. Check the tool schema and retry with a JSON object", t.name)
-		}
-	}
-
+	args := json.RawMessage(argsJson)
 	if t.timeout <= 0 {
 		return t.handlerFunc(ctx, args, cc)
 	}
@@ -534,7 +498,7 @@ func (e *correctionError) Is(target error) bool { return target == ErrCorrection
 func Correction(cause error, msg string) error {
 	msg = strings.TrimSpace(msg)
 	if msg == "" && cause != nil {
-		msg = strings.TrimPrefix(cause.Error(), "vfs: ")
+		msg = cause.Error()
 	}
 	if msg == "" {
 		return ErrCorrection
@@ -557,7 +521,7 @@ func presentToolError(name string, err error) error {
 	if _, ok := errors.AsType[Interrupt](err); ok || errors.Is(err, context.Canceled) || errors.Is(err, ErrCorrection) || errors.Is(err, ErrFailed) {
 		return err
 	}
-	msg := strings.TrimPrefix(err.Error(), "vfs: ")
+	msg := err.Error()
 	if name != "" && !strings.HasPrefix(msg, name) {
 		msg = name + ": " + msg
 	}

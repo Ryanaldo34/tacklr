@@ -11,8 +11,8 @@ import (
 
 // Carrier is a trace context (W3C traceparent, tracestate and baggage) as
 // plain data: how a turn's trace crosses what a context cannot, such as a
-// wake to a session, a step of a durable runtime, a journal, or a message
-// between objects. It is nil when there is no trace.
+// wake to a session or a session's state in its log. It is nil when there
+// is no trace.
 type Carrier map[string]string
 
 // Inject is ctx's trace context as a Carrier, by the process-wide

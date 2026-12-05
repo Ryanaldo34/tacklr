@@ -78,10 +78,7 @@ func Tree(members ...Member) OpenVFS {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ms, err := NewMountSession(sessionID)
-		if err != nil {
-			return nil, err
-		}
+		ms := &MountSession{mounts: map[string]mountEntry{}, codecs: builtinCodecs}
 		seen := make(map[string]struct{}, len(members))
 		for _, m := range members {
 			if m.open == nil {
@@ -119,12 +116,10 @@ func Tree(members ...Member) OpenVFS {
 			}
 			spec := MountSpec{
 				Point:      mount.WorkspacePoint + "/" + m.name,
-				Params:     b.Params,
 				ReadOnly:   !writable,
-				Profile:    m.name,
 				NotIndexed: m.notIndexed,
 			}
-			ms.mount(spec, p)
+			ms.mounts[spec.Point] = mountEntry{provider: p, spec: spec}
 		}
 		return ms, nil
 	}

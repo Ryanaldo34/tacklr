@@ -11,6 +11,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/message"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 
@@ -27,11 +28,15 @@ import (
 type Harness struct {
 	opts AgentOptions
 	turn Turn
+	// agent names the session's agent in telemetry (Agent.Label).
+	agent string
+	// run is a Run specialist's func: the session's replies are its
+	// output on the session's last prompt.
+	run func(ctx context.Context, task string) (string, error)
 	// tools are the agent's tools, the MCP servers' and the built-in ones.
 	tools []*Tool
 	// scope is the host's search namespace and principals.
 	scope          brain.Scope
-	specialists    map[string]*Specialist
 	skillSummaries []skills.Summary
 	// Nil: it is not kept.
 	mcpCleanup func()
@@ -47,10 +52,10 @@ type Harness struct {
 // commitRound appends one complete round to st's window. A round with a
 // window effect goes in as it is, and the effect then replaces the window.
 // Any other round is fitted; counted is the provider's count of the
-// request its reply answered.
-func (a *Harness) commitRound(ctx context.Context, st State, round []*message.Message, effect ToolResultEffect, counted int) (State, error) {
+// request its reply answered. It also gives the brain writes it asks for.
+func (a *Harness) commitRound(ctx context.Context, st State, round []*message.Message, effect ToolResultEffect, counted int) (State, []Keep, error) {
 	if err := ctx.Err(); err != nil {
-		return st, err
+		return st, nil, err
 	}
 	if effect == EffectNone {
 		return a.fit(ctx, st, round, counted)
@@ -207,9 +212,10 @@ These instructions describe how the user generally wants you to behave, not what
 
 // applyEffect applies a round's window effect to st: install the plan
 // document, or hand off the remaining todos.
-func (a *Harness) applyEffect(ctx context.Context, st State, effect ToolResultEffect) (State, error) {
+func (a *Harness) applyEffect(ctx context.Context, st State, effect ToolResultEffect) (State, []Keep, error) {
 	if effect == EffectHandoff {
-		return a.handoff(ctx, st)
+		next, keeps := a.handoff(ctx, st)
+		return next, keeps, nil
 	}
 	next, err := installPlan(st)
 	attrs, severity := []attribute.KeyValue{attribute.Int("todos", len(st.Todos)), attribute.Int(eventAttrOpenTodos, openTodos(st.Todos))}, log.SeverityInfo
@@ -217,7 +223,7 @@ func (a *Harness) applyEffect(ctx context.Context, st State, effect ToolResultEf
 		attrs, severity = append(attrs, attribute.String(telemetry.EventAttrError, err.Error())), log.SeverityError
 	}
 	telemetry.EmitEventSeverity(ctx, "plan.installed", severity, attrs...)
-	return next, err
+	return next, nil, err
 }
 
 // keepsHistory reports whether messages that leave the window are saved
@@ -226,26 +232,24 @@ func (a *Harness) keepsHistory() bool {
 	return a.opts.Brain != nil && strings.TrimSpace(a.turn.ID) != ""
 }
 
-// archive keeps the messages that leave st's window (a collapse or a
-// handoff) as this session's messages, so search finds them and open
-// reads one exactly: a brain write the engine makes once the step is
-// logged. It reports whether the session keeps them.
-func (a *Harness) archive(st *State, window []*message.Message) bool {
+// archive is the brain write that keeps the messages that leave the window
+// (a collapse or a handoff) as this session's messages, so search finds
+// them and open reads one exactly; none when the session keeps none.
+func (a *Harness) archive(window []*message.Message) []Keep {
 	if !a.keepsHistory() || len(window) == 0 {
-		return a.keepsHistory()
+		return nil
 	}
 	msgs := make([]brain.SessionMessage, 0, len(window))
 	for _, m := range window {
-		// A Message is strings all the way down: it always encodes.
 		raw, _ := json.Marshal(m)
 		msgs = append(msgs, brain.SessionMessage{
+			ID:         uuid.New(),
 			Role:       string(m.Role),
 			Body:       raw,
 			SearchText: messageSearchText(m),
 		})
 	}
-	st.keep(Keep{Scope: a.scope, Session: a.turn.ID, Messages: msgs})
-	return true
+	return []Keep{newKeep(a.scope, a.turn.ID, msgs, "")}
 }
 
 func messageSearchText(m *message.Message) string {
@@ -359,15 +363,16 @@ func (a *Harness) initMCP(ctx context.Context) {
 	tools, closeAll := a.opts.MCP.Connect(ctx, a.opts.MCPConfigs)
 	a.mcpCleanup = closeAll
 	for _, t := range tools {
-		a.tools = append(a.tools, newMCPTool(mcpToolConfig{
-			Name:        t.Name,
-			Description: t.Description,
-			Namespace:   t.Server,
-			Schema:      t.Schema,
-			Handler: func(ctx context.Context, args map[string]any, _ *CallContext) (string, error) {
-				return t.Call(ctx, args)
+		a.tools = append(a.tools, &Tool{
+			name:        t.Name,
+			description: t.Description,
+			namespace:   t.Server,
+			parameters:  t.Schema,
+			handlerFunc: func(ctx context.Context, args json.RawMessage, _ *CallContext) (ToolOutcome, error) {
+				out, err := t.Call(ctx, args)
+				return ToolOutcome{Output: out}, err
 			},
-		}))
+		})
 	}
 }
 
@@ -396,13 +401,13 @@ func EpisodeKinds() []brain.KindSpec {
 	}}
 }
 
-// keepSpecialistResult keeps a blocking specialist's result as an
-// Episode under the session's namespace: a brain write the engine makes
-// once the step is logged.
-func (a *Harness) keepSpecialistResult(st *State, output string) {
+// keepSpecialistResult is the brain write that keeps a blocking
+// specialist's result as an Episode under the session's namespace; none
+// without a brain or a result.
+func (a *Harness) keepSpecialistResult(output string) []Keep {
 	output = strings.TrimSpace(output)
 	if a.opts.Brain == nil || output == "" {
-		return
+		return nil
 	}
-	st.keep(Keep{Scope: brain.Scope{Namespace: a.scope.Namespace.Clone(), Principals: a.scope.Principals}, Session: a.turn.ID, Episode: output})
+	return []Keep{newKeep(brain.Scope{Namespace: a.scope.Namespace.Clone(), Principals: a.scope.Principals}, a.turn.ID, nil, output)}
 }

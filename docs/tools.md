@@ -151,7 +151,7 @@ agent.MCPConfigs = []session.MCPServer{
 
 Each server's tools are namespaced by its name (`github__create_issue`). A server connects when the session's harness is built. Your backend can also name servers for a session, in `CreateSession.MCPServers` or `Prompt.MCPServers`.
 
-For a session's servers, the engine seals the credentials in `Env` and `Headers` with the session's other secrets and never logs them; the session's harness connects with them, and keeps the connection for the session's life.
+For a session's servers, the engine seals the credentials in `Env` and `Headers` with the session's other secrets and never logs them; the session's harness connects with them, and keeps the connection for the session's life. A server that is not valid fails the request with `tacklr.ErrInvalid`. A stdio server gets only the host variables `HOME`, `LANG`, `LC_ALL`, `PATH` and `TMPDIR`, plus those you name in `mcp.Client.HostEnv`, or all of them with `mcp.Client.InheritHostEnv`.
 
 ## Skills
 

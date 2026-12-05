@@ -15,43 +15,47 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Commit is the Commit step: it applies in to st (host state, then a
 // round: each done call's state writes in call order, then the round's
 // messages; then each user message as a round of its own) and returns the
-// next State. A call of the round without its result is cancelled. A
-// Commit that fails returns st as it was.
-func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(session.Event)) (State, error) {
+// next State and the brain writes it asks for. A call of the round without
+// its result is cancelled. A Commit that fails returns st as it was.
+func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(session.Event)) (State, []Keep, error) {
 	var host callWrites
 	for k, v := range in.State {
 		host.State = append(host.State, stateWrite{Key: k, Value: encode(v)})
 	}
 	next := st.apply(host)
+	var keeps, more []Keep
 	var err error
 	if in.Round != nil {
-		if next, err = a.commitReplyRound(ctx, next, in.Round, emit); err != nil {
-			return st, err
+		if next, keeps, err = a.commitReplyRound(ctx, next, in.Round, emit); err != nil {
+			return st, nil, err
 		}
 	}
 	for _, user := range in.Users {
 		if bad := UnsupportedMIMEs(a.opts.Model, user.MIMETypes()); len(bad) > 0 {
-			return st, fmt.Errorf("unsupported content type(s): %s", strings.Join(bad, ", "))
+			return st, nil, fmt.Errorf("unsupported content type(s): %s", strings.Join(bad, ", "))
 		}
-		if next, err = a.commitRound(ctx, next, []*message.Message{user}, EffectNone, 0); err != nil {
-			return st, err
+		if next, more, err = a.commitRound(ctx, next, []*message.Message{user}, EffectNone, 0); err != nil {
+			return st, nil, err
 		}
+		keeps = append(keeps, more...)
 	}
-	return next, nil
+	return next, keeps, nil
 }
 
 // commitReplyRound commits a reply and its calls' results to st, applying
 // each done call's writes in call order. A call without its result is
 // cancelled. A model specialist's result a call waited on is kept as an
 // Episode.
-func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit func(session.Event)) (State, error) {
+func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit func(session.Event)) (State, []Keep, error) {
 	msgs := slices.Clone(r.Messages)
 	effect := EffectNone
+	var keeps []Keep
 	for _, c := range r.Calls {
 		if !c.Out.Done() {
 			result, _ := a.toolResultMessage(c.In.Tool, CancelledToolResultContent, "error")
@@ -63,37 +67,67 @@ func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit
 			emit(session.Event{Type: session.EventPlanUpdate, Data: encode(st.Todos)})
 		}
 		if end := c.In.JobEnd; end != nil && !end.Failed {
-			if spec := a.specialists[end.Name]; spec != nil && spec.Model != nil {
-				a.keepSpecialistResult(&st, end.Output)
+			if i := slices.IndexFunc(a.opts.Specialists, func(s *Specialist) bool { return s.Name == end.Name }); i >= 0 && a.opts.Specialists[i].Model != nil {
+				keeps = append(keeps, a.keepSpecialistResult(end.Output)...)
 			}
 		}
 		msgs = append(msgs, c.Out.Result)
 		effect = max(effect, c.Out.Effect)
 	}
-	return a.commitRound(ctx, st, msgs, effect, r.InputTokens)
+	st, more, err := a.commitRound(ctx, st, msgs, effect, r.InputTokens)
+	return st, append(keeps, more...), err
 }
 
 // Infer is the Infer step: one model request on st's window, whose reply
 // and calls are the round it returns. The round commits once its calls
 // have their results. A request the provider refuses as over the context
 // window collapses the window (refit) and is made once more: the State it
-// returns has the collapse, whether the second request succeeds or not.
-func (a *Harness) Infer(ctx context.Context, st State, emit func(session.Event)) (*Round, State, error) {
-	round, err := a.infer(ctx, st.Window, emit)
-	if !errors.Is(err, session.ErrContextLength) {
-		return round, st, err
+// returns has the collapse, whether the second request succeeds or not,
+// and the brain writes the collapse asks for. A Run specialist's session
+// replies with its Run's output on the window's last prompt.
+func (a *Harness) Infer(ctx context.Context, st State, emit func(session.Event)) (*Round, State, []Keep, error) {
+	if a.run != nil {
+		round, err := a.runSpecialist(ctx, st.Window, emit)
+		return round, st, nil, err
 	}
-	if st, err = a.refit(ctx, st); err != nil {
-		return nil, st, err
+	round, err := a.infer(ctx, st, emit)
+	if !errors.Is(err, ErrContextLength) {
+		return round, st, nil, err
 	}
-	round, err = a.infer(ctx, st.Window, emit)
-	return round, st, err
+	st, keeps, err := a.refit(ctx, st)
+	if err != nil {
+		return nil, st, keeps, err
+	}
+	round, err = a.infer(ctx, st, emit)
+	return round, st, keeps, err
 }
 
-func (a *Harness) infer(ctx context.Context, window []*message.Message, emit func(session.Event)) (*Round, error) {
-	req := a.request(window)
-	reply, err := a.call(ctx, phaseTurn, window, func(d Delta) {
-		emit(session.Event{Type: d.Type, MessageID: d.MessageID, Content: d.Content, Delta: true})
+// runSpecialist is a Run specialist's reply: its Run's output on the last
+// prompt of window, as the round's message and result.
+func (a *Harness) runSpecialist(ctx context.Context, window []*message.Message, emit func(session.Event)) (*Round, error) {
+	var task string
+	for _, m := range window {
+		if m.Role == message.RoleUser {
+			task = m.Content
+		}
+	}
+	out, err := a.run(ctx, task)
+	if err != nil {
+		return nil, err
+	}
+	reply := &message.Message{Role: message.RoleAssistant, Content: out}
+	emit(a.messageEvent(reply))
+	return &Round{Messages: []*message.Message{reply}, Result: out}, nil
+}
+
+func (a *Harness) infer(ctx context.Context, st State, emit func(session.Event)) (*Round, error) {
+	req := a.request(st.Window, st.prefix())
+	reply, err := a.call(ctx, phaseTurn, req, func(d Delta) {
+		ev := session.Event{Type: session.EventMessage, MessageID: d.MessageID, Content: d.Content, Delta: true}
+		if d.Kind == DeltaReasoning {
+			ev.Type = session.EventReasoning
+		}
+		emit(ev)
 	})
 	if err != nil {
 		return nil, err
@@ -124,31 +158,32 @@ func (a *Harness) infer(ctx context.Context, window []*message.Message, emit fun
 	return r, nil
 }
 
-// RunCall is the Tool step: one run of c. A call whose job ended
-// (c.In.JobEnd) is done with the job's output, keeping the writes of the
-// run that waited on it. Any other call's tool runs on c.In through the
-// interceptor chain, its parks taking c.In's answers in order, and the
-// outcome is how the run ended: the call's result, its park, or the job it
-// waits on; with what it writes, starts and stops. It changes no State:
-// Commit applies the writes once the call is done. It fails only for an
-// answer a park refuses. Once it returns, the run's CallContext changes
-// nothing: a tool goroutine that outlived the run writes and emits
+// RunCall is the Tool step: one run of the call in, on the session's State
+// st with the turn's mounts and their credentials. A call whose job ended
+// (in.JobEnd) is done with the job's output. Any other call's tool runs on
+// in through the interceptor chain, its parks taking in's answers in
+// order, and the outcome is how the run ended: the call's result, its
+// park, or the job it waits on; with what it writes, starts and stops. A
+// tool that ends with ErrAuthExpired parks on AuthExpired. It changes no
+// State: Commit applies the writes once the call is done. It fails only
+// for an answer a park refuses. Once it returns, the run's CallContext
+// changes nothing: a tool goroutine that outlived the run writes and emits
 // nothing.
-func (a *Harness) RunCall(ctx context.Context, c Call, emit func(session.Event)) (CallOut, error) {
-	tc := c.In.Tool
-	if end := c.In.JobEnd; end != nil {
+func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, emit func(session.Event)) (CallOut, error) {
+	tc := in.Tool
+	if end := in.JobEnd; end != nil {
 		status := "success"
 		if end.Failed {
 			status = "error"
 		}
-		return CallOut{Result: a.emitToolResult(emit, tc, end.Output, status), Writes: c.Out.Writes}, nil
+		return CallOut{Result: a.emitToolResult(emit, tc, end.Output, status)}, nil
 	}
-	cc := &CallContext{in: c.In, emit: emit, sessionID: a.turn.ID, specialists: a.specialists, maxJobs: a.turn.MaxJobs, resources: a.resources}
+	cc := &CallContext{in: in, st: st, bindings: bindings, emit: emit, sessionID: a.turn.ID, specialists: a.opts.Specialists, maxJobs: a.turn.MaxJobs, resources: a.resources}
 	toolType := telemetry.ToolTypeFunction
 	if tc.Namespace != "" {
 		toolType = telemetry.ToolTypeExtension
 	}
-	toolCtx, toolSpan := telemetry.StartToolSpan(ctx, telemetry.Tool{Name: tc.Name, Namespace: tc.Namespace, CallID: tc.ID, Type: toolType})
+	toolCtx, toolSpan := telemetry.StartToolSpan(ctx, telemetry.Tool{Name: tc.Name, Namespace: tc.Namespace, CallID: tc.ID, Type: toolType, Session: a.turn.ID, Agent: a.agent})
 	tool := a.findTool(tc.Name, tc.Namespace)
 	if tool == nil {
 		toolErr := Correctionf(ErrNotFound, "%s: not found. That is not a registered tool. Use a name from the available tools", tc.Name)
@@ -177,7 +212,7 @@ func (a *Harness) RunCall(ctx context.Context, c Call, emit func(session.Event))
 		})
 		interrupts, _ := telemetry.Meter().Int64Counter("tacklr.interrupt.total", metric.WithDescription("Interrupts raised (human-in-the-loop)"))
 		interrupts.Add(toolCtx, 1, metric.WithAttributes(
-			attribute.String(telemetry.LabelAgent, telemetry.AgentFromContext(ctx)),
+			attribute.String(telemetry.LabelAgent, a.agent),
 			attribute.String("kind", parked.TypeName()),
 		))
 		toolSpan.Finish("interrupt", nil)

@@ -64,7 +64,7 @@ func gone(pid int) func() bool {
 func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
 	ca := sandboxtest.NewAuthority(t)
 	dir, tree := workspace(t)
-	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, supervisor.Config{Workspace: tree}).Address, sandboxtest.ClientConfig(t, ca, ca)).Start(t.Context(), "s", nil)
+	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, supervisor.Config{Workspace: tree}).Address, sandboxtest.ClientConfig(t, ca, ca)).Start(t.Context(), "s")
 	require.NoError(t, err)
 	defer worker.Close()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.txt"), []byte("b\na\n"), 0o600))
@@ -86,7 +86,7 @@ func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
 
 func TestSupervisorKillsAGuestThatBreaksTheProtocol(t *testing.T) {
 	client, _ := fake(t, supervisor.Config{StopTimeout: time.Hour}, append(ready, `send {"type":"ready"}`, "hang")...)
-	worker, err := client.Start(t.Context(), "s", nil)
+	worker, err := client.Start(t.Context(), "s")
 	require.NoError(t, err)
 	defer worker.Close()
 
@@ -97,7 +97,7 @@ func TestSupervisorKillsAGuestThatBreaksTheProtocol(t *testing.T) {
 
 func TestRunEndsWithItsContextAndKillsTheWorker(t *testing.T) {
 	client, _ := fake(t, supervisor.Config{}, serving...)
-	worker, err := client.Start(t.Context(), "s", nil)
+	worker, err := client.Start(t.Context(), "s")
 	require.NoError(t, err)
 	pid := childPID(t, "firecracker")
 	ctx, cancel := context.WithCancel(t.Context())
@@ -110,8 +110,8 @@ func TestRunEndsWithItsContextAndKillsTheWorker(t *testing.T) {
 }
 
 func TestRunReportsAScriptTheWorkersRuntimeCouldNotRun(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{}, append(ready, readRun(t, 1, "true"), `send {"type":"done","id":1,"code":-1,"error":"bash could not start"}`, "hang")...)
-	worker, err := client.Start(t.Context(), "s", nil)
+	client, _ := fake(t, supervisor.Config{}, append(ready, readRun(t, "true"), `send {"type":"done","code":-1,"error":"bash could not start"}`, "hang")...)
+	worker, err := client.Start(t.Context(), "s")
 	require.NoError(t, err)
 	defer worker.Close()
 
@@ -139,7 +139,7 @@ func TestRunCommandRunsTheModelsScriptInTheSandbox(t *testing.T) {
 func TestRunCommandReportsAWorkerThatCannotStartOrRun(t *testing.T) {
 	ca := sandboxtest.NewAuthority(t)
 	refused := sandboxtest.Start(t, ca, supervisor.Config{Firecracker: filepath.Join(t.TempDir(), "missing")}).Address
-	ending, _ := fake(t, supervisor.Config{}, append(ready, readRun(t, 1, "true"), "exit 1")...)
+	ending, _ := fake(t, supervisor.Config{}, append(ready, readRun(t, "true"), "exit 1")...)
 
 	callRefused, _ := toolCaller(t, sandbox.RunCommand(sandbox.NewClient(refused, sandboxtest.ClientConfig(t, ca, ca))))
 	callEnding, _ := toolCaller(t, sandbox.RunCommand(ending))
@@ -164,17 +164,19 @@ func TestRunCommandKeepsOneWorkerForTheSessionsCalls(t *testing.T) {
 	require.Equal(t, first, second)
 }
 
-func TestRunCommandStartsTheSessionsWorkerAgainWhenItHasEnded(t *testing.T) {
+func TestRunCommandStartsANewWorkerAfterTheSessionsWorkerHasEnded(t *testing.T) {
 	client, _ := fake(t, supervisor.Config{}, serving...)
 	call, _ := toolCaller(t, sandbox.RunCommand(client))
 	first, firstErr := call(`{"command":"pwd"}`, nil)
 	require.NoError(t, syscall.Kill(childPID(t, "firecracker"), syscall.SIGKILL))
 
-	second, secondErr := call(`{"command":"pwd"}`, nil)
+	ended, endedErr := call(`{"command":"pwd"}`, nil)
+	next, nextErr := call(`{"command":"pwd"}`, nil)
 
-	require.NoError(t, errors.Join(firstErr, secondErr))
-	require.Contains(t, second, "tacklr-vm-")
-	require.NotEqual(t, first, second)
+	require.NoError(t, errors.Join(firstErr, endedErr, nextErr))
+	require.True(t, strings.HasPrefix(ended, "run_command: sandbox: the worker ended"), ended)
+	require.Contains(t, next, "tacklr-vm-")
+	require.NotEqual(t, first, next)
 }
 
 func TestClosingTheHarnessStopsTheSessionsWorker(t *testing.T) {
@@ -203,8 +205,8 @@ func TestRunCommandRunsOnTheTreeOfItsCallsBindings(t *testing.T) {
 		}}
 	}
 	client, _ := fake(t, supervisor.Config{Workspace: workspace}, append(ready,
-		readRun(t, 1, "cat drive/readme.txt"), "cat drive/readme.txt hello", `send {"type":"done","id":1,"code":0}`,
-		readRun(t, 2, "cat drive/nda.pdf"), "cat drive/nda.pdf %PDF", `send {"type":"done","id":2,"code":0}`,
+		readRun(t, "cat drive/readme.txt"), "cat drive/readme.txt hello", `send {"type":"done","code":0}`,
+		readRun(t, "cat drive/nda.pdf"), "cat drive/nda.pdf %PDF", `send {"type":"done","code":0}`,
 		"hang")...)
 	call, _ := toolCaller(t, sandbox.RunCommand(client))
 
@@ -218,18 +220,18 @@ func TestRunCommandRunsOnTheTreeOfItsCallsBindings(t *testing.T) {
 	require.True(t, strings.HasPrefix(missing, "run_command: sandbox: the worker could not run the script: the workspace could not open: "), missing)
 }
 
-// readRun is the fake guest's step that reads the run id of script, as the
+// readRun is the fake guest's step that reads the run of script, as the
 // supervisor sends it on.
-func readRun(t *testing.T, id uint64, script string) string {
+func readRun(t *testing.T, script string) string {
 	t.Helper()
-	run, err := json.Marshal(wire.Message{Type: wire.TypeRun, ID: id, Script: script})
+	run, err := json.Marshal(wire.Message{Type: wire.TypeRun, Script: script})
 	require.NoError(t, err)
 	return "expect " + string(run)
 }
 
 func TestSupervisorKillsAGuestThatClosesItsConnectionAndDoesNotPowerOff(t *testing.T) {
 	client, _ := fake(t, supervisor.Config{StopTimeout: 50 * time.Millisecond}, append(ready, "close", "hang")...)
-	worker, err := client.Start(t.Context(), "s", nil)
+	worker, err := client.Start(t.Context(), "s")
 	require.NoError(t, err)
 	defer worker.Close()
 
@@ -254,7 +256,7 @@ func TestStartReportsAGuestThatEndsBeforeItIsReady(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			client, _ := fake(t, supervisor.Config{BootTimeout: c.bootTimeout}, c.steps...)
 
-			_, err := client.Start(t.Context(), "s", nil)
+			_, err := client.Start(t.Context(), "s")
 
 			var exitErr *sandbox.ExitError
 			require.ErrorAs(t, err, &exitErr)
@@ -282,28 +284,21 @@ func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
 	ca := sandboxtest.NewAuthority(t)
 	address := sandboxtest.Start(t, ca, supervisor.Config{Firecracker: sandboxtest.FakeVM(t, serving...)}).Address
 
-	_, response := rawStream(t, ca, address, wire.Message{Type: wire.TypeRun, ID: 1})
+	_, response := rawStream(t, ca, address, wire.Message{Type: wire.TypeRun})
 
 	require.Equal(t, http.StatusBadRequest, response.StatusCode)
 }
 
-func TestStartRefusesBindingsLargerThanAFrame(t *testing.T) {
-	client := sandbox.NewClient("127.0.0.1:1", &tls.Config{MinVersion: tls.VersionTLS13})
+func TestRunRefusesBindingsLargerThanAFrame(t *testing.T) {
+	client, _ := fake(t, supervisor.Config{}, append(ready, "hang")...)
+	worker, err := client.Start(t.Context(), "s")
+	require.NoError(t, err)
+	defer worker.Close()
 	huge := []mount.Binding{{Provider: "gdrive", Params: map[string]string{"name": strings.Repeat("x", wire.MaxBody)}}}
 
-	_, err := client.Start(t.Context(), "s", huge)
+	_, err = worker.Run(t.Context(), "true", huge, io.Discard, io.Discard)
 
 	require.ErrorContains(t, err, "is larger than 1048576")
-}
-
-func TestSupervisorRefusesAWorkerWhoseWorkspaceCannotOpen(t *testing.T) {
-	client, _ := fake(t, supervisor.Config{Workspace: func(context.Context, string, vfs.Request) (*vfs.MountSession, error) {
-		return nil, errors.New("drive token expired")
-	}}, serving...)
-
-	_, err := client.Start(t.Context(), "s", nil)
-
-	require.Equal(t, &sandbox.RefusedError{StatusCode: http.StatusBadGateway, Message: "the workspace could not open: drive token expired"}, err)
 }
 
 // rawStream opens a worker stream whose first frame is first, and returns
@@ -332,7 +327,7 @@ func TestSupervisorRefusesAClientThatAuthorizeDenies(t *testing.T) {
 		},
 	}, serving...)
 
-	_, err := client.Start(t.Context(), "s", nil)
+	_, err := client.Start(t.Context(), "s")
 
 	require.EqualError(t, err, "sandbox: the supervisor refused the worker: 403 spiffe://tacklr.test/runtime may not start workers")
 }
@@ -341,14 +336,14 @@ func TestSupervisorRefusesAClientCertificateFromAnotherAuthority(t *testing.T) {
 	ca := sandboxtest.NewAuthority(t)
 	address := sandboxtest.Start(t, ca, supervisor.Config{Firecracker: sandboxtest.FakeVM(t, serving...)}).Address
 
-	_, err := sandbox.NewClient(address, sandboxtest.ClientConfig(t, ca, sandboxtest.NewAuthority(t))).Start(t.Context(), "s", nil)
+	_, err := sandbox.NewClient(address, sandboxtest.ClientConfig(t, ca, sandboxtest.NewAuthority(t))).Start(t.Context(), "s")
 
 	require.ErrorContains(t, err, "sandbox: start a worker:")
 }
 
 func TestServeStopsItsWorkersWhenItsContextEnds(t *testing.T) {
 	client, host := fake(t, supervisor.Config{}, serving...)
-	worker, err := client.Start(t.Context(), "s", nil)
+	worker, err := client.Start(t.Context(), "s")
 	require.NoError(t, err)
 	defer worker.Close()
 	pid := childPID(t, "firecracker")
@@ -427,7 +422,7 @@ func toolCaller(t *testing.T, tool *tacklr.Tool) (func(arguments string, binding
 	require.NoError(t, err)
 	t.Cleanup(h.Close)
 	return func(arguments string, bindings []mount.Binding) (string, error) {
-		c, err := h.RunCall(t.Context(), tacklr.Call{In: tacklr.CallIn{Tool: message.ToolCall{ID: "c1", Name: tool.Name(), Arguments: arguments}, Bindings: bindings}}, func(session.Event) {})
+		c, err := h.RunCall(t.Context(), tacklr.State{}, bindings, tacklr.CallIn{Tool: message.ToolCall{ID: "c1", Name: tool.Name(), Arguments: arguments}}, func(session.Event) {})
 		return c.Text(), err
 	}, h
 }
@@ -454,4 +449,8 @@ func childPID(t *testing.T, name string) int {
 	}
 	t.Fatalf("no child process %s", name)
 	return 0
+}
+
+func TestMain(m *testing.M) {
+	sandboxtest.Main(m)
 }

@@ -20,24 +20,23 @@ import (
 func TestRanking_fusesListsByRankAfterAgingEach(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
 	a, b, c := uuid.New(), uuid.New(), uuid.New()
 	stale, fresh, timeless := uuid.New(), uuid.New(), uuid.New()
 	from, staleTo, freshTo := uuid.New(), uuid.New(), uuid.New()
 	oldEdge := brain.EdgeSearchHit{FromID: from, ToID: staleTo, RelationType: "about", Score: 1, Meta: brain.EdgeMeta{UpdatedAt: now.AddDate(0, -6, 0)}}
 	newEdge := brain.EdgeSearchHit{FromID: from, ToID: freshTo, RelationType: "about", Score: 0.9, Meta: brain.EdgeMeta{UpdatedAt: now}}
 
-	fused := brain.Ranking{}.Fuse(
+	fused := brain.Ranking{}.Fuse(now,
 		[]brain.ScoredID{{ID: a, Score: 9, UpdatedAt: now.Add(-time.Hour)}, {ID: b, Score: 8}, {ID: c, Score: 1}},
 		[]brain.ScoredID{{ID: c, Score: 9}, {ID: a, Score: 5}},
 	)
-	aged := brain.Ranking{Decay: 0.02, Now: clock}.Fuse([]brain.ScoredID{
+	aged := brain.Ranking{Decay: 0.02}.Fuse(now, []brain.ScoredID{
 		{ID: stale, Score: 1, UpdatedAt: now.AddDate(0, 0, -30)},
 		{ID: fresh, Score: 1, UpdatedAt: now.AddDate(0, 0, -1)},
 		{ID: timeless, Score: 0.9},
 	})
-	plainEdges := brain.Ranking{}.FuseEdges([]brain.EdgeSearchHit{oldEdge, newEdge})
-	agedEdges := brain.Ranking{Decay: 0.05, Now: clock}.FuseEdges([]brain.EdgeSearchHit{oldEdge, newEdge}, []brain.EdgeSearchHit{newEdge})
+	plainEdges := brain.Ranking{}.FuseEdges(now, []brain.EdgeSearchHit{oldEdge, newEdge})
+	agedEdges := brain.Ranking{Decay: 0.05}.FuseEdges(now, []brain.EdgeSearchHit{oldEdge, newEdge}, []brain.EdgeSearchHit{newEdge})
 
 	ids := func(hits []brain.ScoredID) []uuid.UUID {
 		out := make([]uuid.UUID, len(hits))

@@ -86,6 +86,7 @@ func TestStreamParts_chunkPlainTextIntoLineAlignedParts(t *testing.T) {
 // preamble part, and an empty one has no parts.
 func TestBlockParts_chunkMarkdownBySection(t *testing.T) {
 	t.Parallel()
+	defaults, _ := ChunkSizes{}.withDefaults()
 	for name, c := range map[string]struct {
 		body  string
 		sizes ChunkSizes
@@ -93,7 +94,7 @@ func TestBlockParts_chunkMarkdownBySection(t *testing.T) {
 	}{
 		"sections and a preamble": {
 			body:  "intro line\n\n# Title\n\n## Install\n\npip install x\n\n## API\n\ncall me\n",
-			sizes: DefaultChunkSizes,
+			sizes: defaults,
 			want: []part{
 				{"intro line\n", "preamble", 1, 3},
 				{"# Title\n\n## Install\n\npip install x\n\n## API\n\ncall me\n", "title", 3, 13},
@@ -103,10 +104,10 @@ func TestBlockParts_chunkMarkdownBySection(t *testing.T) {
 		},
 		"no heading is one preamble": {
 			body:  "line one\nline two\nline three\n",
-			sizes: DefaultChunkSizes,
+			sizes: defaults,
 			want:  []part{{"line one\nline two\nline three\n", "preamble", 1, 5}},
 		},
-		"an empty document has no parts": {sizes: DefaultChunkSizes},
+		"an empty document has no parts": {sizes: defaults},
 	} {
 		doc := vfs.NewTextDocument("/w/guide.md", "text/markdown", "utf-8", c.body)
 

@@ -127,8 +127,10 @@ func encode(v any) json.RawMessage {
 // in a system-reminder tag. Reasoning, text and tool calls of one reply
 // form one assistant turn, in the order the model wrote them, and the
 // results of its calls open the next user turn. A result whose call is
-// not in the turn before it is dropped: the API rejects it.
-func turns(msgs []*message.Message) []turn {
+// not in the turn before it is dropped: the API rejects it. The text of
+// the developer message that ends the cacheable prefix (msgs[prefix-1],
+// the plan document) is a cache breakpoint.
+func turns(msgs []*message.Message, prefix int) []turn {
 	var out []turn
 	calls := map[string]bool{} // tool_use ids of the last assistant turn
 	results := 0               // tool_result blocks that open the last user turn
@@ -152,7 +154,7 @@ func turns(msgs []*message.Message) []turn {
 		}
 		results++
 	}
-	for _, m := range msgs {
+	for i, m := range msgs {
 		if m == nil {
 			continue
 		}
@@ -164,7 +166,7 @@ func turns(msgs []*message.Message) []turn {
 		case message.RoleDeveloper, message.RoleSystem:
 			if text := strings.TrimSpace(m.Content); text != "" {
 				block := textBlock{Type: "text", Text: "<system-reminder>\n" + text + "\n</system-reminder>"}
-				if tacklr.IsPlanDocument(m) {
+				if i == prefix-1 {
 					block.CacheControl = &ephemeral
 				}
 				add("user", encode(block))

@@ -25,9 +25,11 @@ import (
 // nowhere.
 type CallContext struct {
 	in          CallIn
+	st          State
+	bindings    []mount.Binding
 	emit        func(session.Event)
 	sessionID   string
-	specialists map[string]*Specialist
+	specialists []*Specialist
 	maxJobs     int
 	resources   *resources
 
@@ -58,7 +60,7 @@ func (cc *CallContext) view() State {
 	cc.mu.Lock()
 	w := cc.out.Writes
 	cc.mu.Unlock()
-	return cc.in.State.apply(w)
+	return cc.st.apply(w)
 }
 
 // CurrentToolCallID is this call's id. A call's tool can run more than
@@ -80,8 +82,8 @@ func (cc *CallContext) SessionID() string {
 // connected source itself takes the source's token from here. Each call gets
 // its own copy.
 func (cc *CallContext) Bindings() []mount.Binding {
-	out := make([]mount.Binding, len(cc.in.Bindings))
-	for i, b := range cc.in.Bindings {
+	out := make([]mount.Binding, len(cc.bindings))
+	for i, b := range cc.bindings {
 		b.Params = maps.Clone(b.Params)
 		out[i] = b
 	}
@@ -219,7 +221,7 @@ func (cc *CallContext) Schedule(_ context.Context, job JobRequest) (Job, error) 
 	switch {
 	case name == "":
 		return Job{}, Correctionf(ErrInvalid, "a job name is required. Pass a name from the available specialists")
-	case cc.specialists[name] == nil:
+	case !slices.ContainsFunc(cc.specialists, func(s *Specialist) bool { return s.Name == name }):
 		return Job{}, Correctionf(ErrNotFound, "%s is not a registered specialist. Pass a name from the available specialists", name)
 	case task == "":
 		return Job{}, Correctionf(ErrInvalid, "a task is required. Describe the job's goal and constraints")

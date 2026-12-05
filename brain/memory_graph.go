@@ -142,7 +142,7 @@ func (g *MemoryGraph) FindObjects(ctx context.Context, scope Scope, q ObjectSear
 		}
 	}
 	g.mu.RUnlock()
-	hits := Ranking{}.Fuse(g.rank(ctx, docs, q.Query)...)
+	hits := Ranking{}.Fuse(q.Now, g.rank(ctx, docs, q.Query)...)
 	for i := range hits {
 		hits[i].Content = ""
 	}
@@ -175,7 +175,7 @@ func (g *MemoryGraph) FindLinks(ctx context.Context, scope Scope, q LinkSearch) 
 		}
 		lists = append(lists, hits)
 	}
-	hits := Ranking{}.FuseEdges(lists...)
+	hits := Ranking{}.FuseEdges(q.Now, lists...)
 	return hits[:min(len(hits), max(q.Limit, 0))], nil
 }
 

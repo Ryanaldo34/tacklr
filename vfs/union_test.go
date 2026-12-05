@@ -55,15 +55,7 @@ func TestMountSession_unionMergesBackends(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	specs := ms.Specs()
-	if len(specs) != 1 || specs[0].Point != "/workspace/skills" {
-		t.Fatalf("Specs = %+v", specs)
-	}
-	mem := specs[0]
-	if mem.Profile != "skills" || !mem.ReadOnly || mem.NotIndexed {
-		t.Fatalf("skills member = %+v", mem)
-	}
-	if spec, err := ms.SpecAt("/workspace/skills/alpha/SKILL.md"); err != nil || spec.Point != "/workspace/skills" || spec.Profile != "skills" || !spec.ReadOnly || spec.NotIndexed {
+	if spec, err := ms.SpecAt("/workspace/skills/alpha/SKILL.md"); err != nil || spec.Point != "/workspace/skills" || !spec.ReadOnly || spec.NotIndexed {
 		t.Fatalf("SpecAt: %+v err=%v", spec, err)
 	}
 

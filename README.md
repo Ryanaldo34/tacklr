@@ -42,6 +42,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log"
 	"os"
@@ -73,13 +74,21 @@ func main() {
 		Tools:        []*tacklr.Tool{weather},
 	}
 
+	// The sealer seals each session's credentials in the ledger; keep its
+	// key, or implement session.Sealer over your KMS.
+	key := make([]byte, 32)
+	rand.Read(key)
+	sealer, err := session.NewAESGCM(key)
+	if err != nil {
+		log.Fatal(err)
+	}
 	// A memory ledger keeps the logs in this process; ledger/postgres keeps
 	// them across restarts.
 	sessions, err := engine.New(ctx, engine.Config{
-		Agent:   agent,
-		Ledger:  memory.New(),
-		Secrets: session.NewMemorySecretStorage(),
-		Addr:    "quick-start",
+		Agent:  agent,
+		Ledger: memory.New(),
+		Sealer: sealer,
+		Addr:   "quick-start",
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -154,7 +163,7 @@ flowchart LR
 ```
 
 - **Your backend** drives sessions through `engine.Engine` and keeps no session state. The **engine** (package `engine`) runs each active session in a goroutine and logs every step in the **ledger** (package `ledger`), so every model request and tool call runs once, even across crashes: a session that stops goes on from its log.
-- Each session moves through explicit phases (idle, running, parked on a question, closed). The engine decides each step from the phase and the wake it takes, and logs it. A job's end and a close's cleanup are steps too: they run again until they are logged.
+- Each session moves through explicit phases (idle, running, parked on a question, closed). The engine decides each step from the phase and the wake it takes, and logs it. A step, the jobs it starts, and the wakes it sends other sessions (a job's end to its parent, a close to each child) are one atomic ledger write.
 - The **agent core** calls the model, runs tools, and saves sessions and knowledge. Each turn is one trace, from your backend's request through the runtime, the model, the tools and the Postgres statements of each step.
 - `run_command` goes to a **supervisor** on a separate sandbox host. The supervisor boots one warm **microVM** per session and opens the session's tree with each call's bindings, so a new token from the next prompt reaches the next run.
 - The **worker** is the VM's init. It mounts `/workspace` over 9P from the supervisor and runs the script with native tools. The VM holds no credential and has no network: only the script's output leaves it.

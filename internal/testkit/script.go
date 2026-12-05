@@ -7,21 +7,27 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
 )
 
-// Chunk is one piece of a scripted provider's answer, which the provider
-// sends as Responses API events: a piece of message or reasoning text, a
-// complete message or reasoning item (IsComplete, with the text of the
-// pieces before it and its own), the tool calls of a function call, or a
-// failure (Error).
+// Chunk is one item of a scripted provider's answer, which the provider
+// sends as Responses API events: a message or reasoning item (Text,
+// Reasoning), the tool calls of a function call (Calls), or a failure
+// (Fail).
 type Chunk struct {
-	Type       session.EventType
-	Content    string
-	IsComplete bool
-	ToolCalls  []message.ToolCall
-	Error      error
+	kind  chunkKind
+	parts []string
+	calls []message.ToolCall
+	err   error
 }
+
+type chunkKind int
+
+const (
+	chunkText chunkKind = iota
+	chunkReasoning
+	chunkCalls
+	chunkFail
+)
 
 // Reply is what a scripted model answers to a conversation.
 type Reply func(msgs []*message.Message) Chunk
@@ -34,9 +40,16 @@ func ScriptedModel(tb testing.TB, reply Reply) tacklr.Model {
 	})
 }
 
-// Text is a reply of the whole message s.
-func Text(s string) Chunk {
-	return Chunk{Type: session.EventMessage, Content: s, IsComplete: true}
+// Text is a message streamed as one delta per part, then complete with
+// their text.
+func Text(parts ...string) Chunk {
+	return Chunk{kind: chunkText, parts: parts}
+}
+
+// Reasoning is a reasoning item streamed as one delta per part, then
+// complete with their text.
+func Reasoning(parts ...string) Chunk {
+	return Chunk{kind: chunkReasoning, parts: parts}
 }
 
 // Failure is a provider's HTTP error answer: its status and its body.
@@ -50,7 +63,7 @@ func (f Failure) Error() string { return f.Body }
 // Fail is a reply that the provider answers with HTTP status and body,
 // which the client classifies as it would a real provider's.
 func Fail(status int, body string) Chunk {
-	return Chunk{Type: session.EventError, Error: Failure{Status: status, Body: body}}
+	return Chunk{kind: chunkFail, err: Failure{Status: status, Body: body}}
 }
 
 // Call is a call of tool name with args, by id.
@@ -60,7 +73,7 @@ func Call(id, name, args string) message.ToolCall {
 
 // Calls is a reply that makes calls.
 func Calls(calls ...message.ToolCall) Chunk {
-	return Chunk{Type: session.EventFunctionCall, IsComplete: true, ToolCalls: calls}
+	return Chunk{kind: chunkCalls, calls: calls}
 }
 
 // CallThenAnswer calls tool with args, and answers "done: " and the tool's

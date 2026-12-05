@@ -67,7 +67,8 @@ type CreateSession struct {
 type Prompt struct {
 	Text        string
 	UserMessage *message.Message
-	// MCPServers, when non-nil, replaces session-scoped MCP configs for this turn.
+	// MCPServers, when non-nil, replaces the session's MCP servers from its
+	// next step.
 	MCPServers []session.MCPServer
 	Auth       session.AuthContext
 	// State is host values the turn's first step writes into the

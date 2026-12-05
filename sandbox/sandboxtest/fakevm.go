@@ -1,20 +1,4 @@
-// Command fakevm stands in for Firecracker in the sandbox tests that boot
-// no VM. The supervisor starts it as it starts Firecracker: it reads the
-// VM's configuration file (--config-file), finds the VM's vsock socket, and
-// does what steps.txt, next to its own path, says, one step a line:
-//
-//	connect   connect to the supervisor's control port, as a guest's init
-//	cat PATH TEXT  read PATH of /workspace over 9P2000.L, on the one 9P connection of the VM, and fail unless it is TEXT
-//	send JSON write a control frame
-//	raw HEX   write raw bytes
-//	expect JSON  read one frame, and fail unless it is the control message JSON
-//	close     close the control connection
-//	serve     serve the supervisor with the worker (package worker): bash in the VM's directory
-//	hang      wait until the supervisor kills it
-//	exit N    exit with code N
-//
-// It exits 0 after the last step.
-package main
+package sandboxtest
 
 import (
 	"encoding/hex"
@@ -27,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"testing"
 
 	"github.com/hugelgupf/p9/p9"
 
@@ -34,16 +19,38 @@ import (
 	"github.com/ryanaldo34/tacklr/sandbox/worker"
 )
 
-func main() {
-	code, err := run()
+// fakeVMName is the name of FakeVM's link to the test binary.
+const fakeVMName = "firecracker"
+
+// Main is the TestMain of a test binary that uses FakeVM. Started as
+// FakeVM, the test binary stands in for Firecracker: it reads the VM's
+// configuration file (--config-file), finds the VM's vsock socket, and
+// does what steps.txt, next to its own path, says, one step a line:
+//
+//	connect   connect to the supervisor's control port, as a guest's init
+//	cat PATH TEXT  read PATH of /workspace over 9P2000.L, on the one 9P connection of the VM, and fail unless it is TEXT
+//	send JSON write a control frame
+//	raw HEX   write raw bytes
+//	expect JSON  read one frame, and fail unless it is the control message JSON
+//	close     close the control connection
+//	serve     serve the supervisor with the worker (package worker): bash in the VM's directory
+//	hang      wait until the supervisor kills it
+//	exit N    exit with code N
+//
+// It exits 0 after the last step. Otherwise Main runs the tests.
+func Main(m *testing.M) {
+	if filepath.Base(os.Args[0]) != fakeVMName {
+		os.Exit(m.Run())
+	}
+	code, err := fakeVM()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fakevm:", err)
 	}
 	os.Exit(code)
 }
 
-// run does the steps and returns the exit code.
-func run() (int, error) {
+// fakeVM does the steps and returns the exit code.
+func fakeVM() (int, error) {
 	var vsock string
 	for i, arg := range os.Args {
 		if arg == "--config-file" && i+1 < len(os.Args) {

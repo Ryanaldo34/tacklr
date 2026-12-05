@@ -62,7 +62,7 @@ func (e *APIStatusError) ErrorClass() string {
 	return telemetry.ErrorClassOther
 }
 
-// Is reports a status the durable runtime retries as tacklr.ErrNetwork: a
+// Is reports a status the engine retries as tacklr.ErrNetwork: a
 // timeout, a rate limit, or a server failure.
 func (e *APIStatusError) Is(target error) bool {
 	return target == tacklr.ErrNetwork && (e.Status == http.StatusRequestTimeout || e.Status == http.StatusTooManyRequests || e.Status >= 500)

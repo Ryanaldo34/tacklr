@@ -11,24 +11,24 @@ func (r Route) Stat(ctx context.Context) (FileInfo, error) {
 	switch {
 	case r.err != nil:
 		return FileInfo{}, r.err
-	case r.Rel == "":
-		return FileInfo{Name: path.Base(r.Point), IsDir: true}, nil
-	case r.Provider == nil:
+	case r.rel == "":
+		return FileInfo{Name: path.Base(r.point), IsDir: true}, nil
+	case r.provider == nil:
 		return FileInfo{}, ErrNotExist
 	}
-	return r.Provider.Stat(ctx, r.Rel)
+	return r.provider.Stat(ctx, r.rel)
 }
 
 func (r Route) Open(ctx context.Context) (File, error) {
 	switch {
 	case r.err != nil:
 		return nil, r.err
-	case r.Rel == "":
+	case r.rel == "":
 		return nil, ErrIsDir
-	case r.Provider == nil:
+	case r.provider == nil:
 		return nil, ErrNotExist
 	}
-	return r.Provider.Open(ctx, r.Rel)
+	return r.provider.Open(ctx, r.rel)
 }
 
 // ReadFile reads the whole file, up to MaxReadFileBytes.
@@ -48,9 +48,9 @@ func (r Route) changeable() error {
 	switch {
 	case r.err != nil:
 		return r.err
-	case r.Provider == nil || r.Rel == "":
+	case r.provider == nil || r.rel == "":
 		return ErrPermission
-	case r.Spec.ReadOnly:
+	case r.spec.ReadOnly:
 		return ErrReadOnly
 	}
 	return nil
@@ -64,20 +64,20 @@ func (r Route) WriteFile(ctx context.Context, data []byte) error {
 	if len(data) > MaxReadFileBytes {
 		return errFileExceeds(MaxReadFileBytes)
 	}
-	return r.Provider.Put(ctx, r.Rel, data)
+	return r.provider.Put(ctx, r.rel, data)
 }
 
 func (r Route) ReadDir(ctx context.Context) ([]DirEntry, error) {
 	switch {
 	case r.err != nil:
 		return nil, r.err
-	case r.Provider != nil:
-		return r.Provider.ReadDir(ctx, r.Rel)
-	case r.Rel != "":
+	case r.provider != nil:
+		return r.provider.ReadDir(ctx, r.rel)
+	case r.rel != "":
 		return nil, ErrNotExist
-	case r.Point == "/" && len(r.sess.memberEntries()) > 0:
+	case r.point == "/" && len(r.sess.memberEntries()) > 0:
 		return []DirEntry{{Name: "workspace", IsDir: true}}, nil
-	case r.Point == "/":
+	case r.point == "/":
 		return []DirEntry{}, nil
 	}
 	return r.sess.memberEntries(), nil
@@ -87,14 +87,14 @@ func (r Route) Remove(ctx context.Context) error {
 	if err := r.changeable(); err != nil {
 		return err
 	}
-	return r.Provider.Remove(ctx, r.Rel)
+	return r.provider.Remove(ctx, r.rel)
 }
 
 func (r Route) MkdirAll(ctx context.Context) error {
 	if err := r.changeable(); err != nil {
 		return err
 	}
-	return r.Provider.MkdirAll(ctx, r.Rel)
+	return r.provider.MkdirAll(ctx, r.rel)
 }
 
 // OpenDocument decodes the file with the session's codec for its media

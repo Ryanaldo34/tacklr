@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/ryanaldo34/tacklr/brain"
 )
 
@@ -20,7 +22,7 @@ func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 	ns := tenant(t)
 	scope := brain.Scope{Namespace: ns, SessionID: "s1"}
 	fact := save(t, eng, brain.Scope{Namespace: ns}, brain.Object{Kind: "Fact", Title: "fact", Content: "marker"})
-	if err := eng.SaveSessionMessages(t.Context(), ns, "s1", "k", []brain.SessionMessage{{Role: "tool", SearchText: "marker"}}); err != nil {
+	if err := eng.SaveSessionMessages(t.Context(), ns, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "tool", SearchText: "marker"}}); err != nil {
 		t.Fatal(err)
 	}
 	kinds := func(req brain.SearchRequest) []string {
@@ -58,16 +60,16 @@ func TestEngine_sessionWritesNeedASessionAKeyAndAJSONWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns := tenant(t)
-	msg := []brain.SessionMessage{{Role: "user", Body: []byte(`{"role":"user"}`)}}
-	save := func(sessionID, key string, messages []brain.SessionMessage) error {
+	msg := []brain.SessionMessage{{ID: uuid.New(), Role: "user", Body: []byte(`{"role":"user"}`)}}
+	save := func(sessionID string, key uuid.UUID, messages []brain.SessionMessage) error {
 		return eng.SaveSessionMessages(t.Context(), ns, sessionID, key, messages)
 	}
 
 	errs := map[string]error{
-		"no session":       save(" ", "k", msg),
-		"no key":           save("s1", " ", msg),
-		"no messages":      save("s1", "k", nil),
-		"a malformed body": save("s1", "k", append(msg, brain.SessionMessage{Role: "user", Body: []byte(`{not json`)})),
+		"no session":       save(" ", uuid.New(), msg),
+		"no key":           save("s1", uuid.Nil, msg),
+		"no messages":      save("s1", uuid.New(), nil),
+		"a malformed body": save("s1", uuid.New(), append(msg, brain.SessionMessage{ID: uuid.New(), Role: "user", Body: []byte(`{not json`)})),
 	}
 
 	for name, err := range errs {

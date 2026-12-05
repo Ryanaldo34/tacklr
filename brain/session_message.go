@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -23,9 +22,11 @@ const (
 	KindSessionMessage = "SessionMessage"
 )
 
-// SessionMessage is one exact message saved from a context window. Body is
-// the message JSON. SearchText is its visible text, which search matches.
+// SessionMessage is one exact message saved from a context window, under
+// its ID. Body is the message JSON. SearchText is its visible text, which
+// search matches.
 type SessionMessage struct {
+	ID         uuid.UUID
 	Role       string
 	Body       []byte
 	SearchText string
@@ -47,45 +48,48 @@ func (n Namespace) session() (string, bool) {
 }
 
 // SaveSessionMessages saves one context window of sessionID under
-// host.ForSession(sessionID): a KindSessionWindow record whose id comes from
-// generationKey, with one KindSessionMessage part per message, in order. A
+// host.ForSession(sessionID): a KindSessionWindow record with id, with one
+// KindSessionMessage part per message with its ID, in order. A
 // part's title is its role, its summary the SearchText, and its content the
 // exact Body. Only scopes whose
 // SessionID is sessionID read the window, and their searches rank its
 // messages. PurgeDeleted removes windows last saved before its cutoff, and
 // Erase under the session's namespace removes the session's windows.
-// Saving a generationKey again saves the same window. sessionID and
-// generationKey are required, the window must not be empty, and each Body
+// Saving an id again saves the same window. sessionID, id and each
+// message's ID are required, the window must not be empty, and each Body
 // must be JSON when set (ErrInvalid otherwise). An embedding failure fails
 // the save.
-func (e *Engine) SaveSessionMessages(ctx context.Context, host Namespace, sessionID, generationKey string, messages []SessionMessage) error {
+func (e *Engine) SaveSessionMessages(ctx context.Context, host Namespace, sessionID string, id uuid.UUID, messages []SessionMessage) error {
 	if err := checkScope(ctx, host); err != nil {
 		return err
 	}
-	sessionID, generationKey = strings.TrimSpace(sessionID), strings.TrimSpace(generationKey)
+	sessionID = strings.TrimSpace(sessionID)
 	switch {
 	case sessionID == "":
 		return fmt.Errorf("%w: session id is required", ErrInvalid)
-	case generationKey == "":
-		return fmt.Errorf("%w: generation key is required", ErrInvalid)
+	case id == uuid.Nil:
+		return fmt.Errorf("%w: window id is required", ErrInvalid)
 	case len(messages) == 0:
 		return fmt.Errorf("%w: window is empty", ErrInvalid)
 	}
 	for i, msg := range messages {
-		if len(msg.Body) > 0 && !json.Valid(msg.Body) {
+		switch {
+		case msg.ID == uuid.Nil:
+			return fmt.Errorf("%w: message %d id is required", ErrInvalid, i)
+		case len(msg.Body) > 0 && !json.Valid(msg.Body):
 			return fmt.Errorf("%w: message %d body is not JSON", ErrInvalid, i)
 		}
 	}
 	scope := Scope{Namespace: host.ForSession(sessionID), SessionID: sessionID}
 	now := e.cfg.Now()
 	window := Object{
-		ID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(scope.Namespace.Key()+generationKey)), Kind: KindSessionWindow,
+		ID: id, Kind: KindSessionWindow,
 		Namespace: scope.Namespace, CreatedAt: now, UpdatedAt: now,
 	}
 	parts := func(yield func(Indexed, error) bool) {
 		for i, msg := range messages {
 			part := Object{
-				ID: uuid.NewSHA1(window.ID, []byte(strconv.Itoa(i))), Kind: KindSessionMessage, Title: msg.Role, Summary: strings.TrimSpace(msg.SearchText), Content: string(msg.Body),
+				ID: msg.ID, Kind: KindSessionMessage, Title: msg.Role, Summary: strings.TrimSpace(msg.SearchText), Content: string(msg.Body),
 				ParentID: &window.ID, Position: new(i), Namespace: window.Namespace, CreatedAt: now, UpdatedAt: now,
 			}
 			if !yield(Indexed{Object: part, Text: strings.TrimSpace(msg.SearchText)}, nil) {

@@ -38,12 +38,12 @@ These replace the window, so the round that asks for them goes in without a fit:
 
 ## A request the provider refuses
 
-The bound can be too low, for example when a message refers to a file that is larger in tokens than in bytes. When the provider refuses a request as too long (`session.ErrContextLength`):
+The bound can be too low, for example when a message refers to a file that is larger in tokens than in bytes. When the provider refuses a request as too long (`tacklr.ErrContextLength`):
 
 1. The `Infer` step collapses the window. The summary covers the messages that the last counted request carried, which the provider accepted, so the summary request fits.
 2. The same step asks the model again, once. The State it returns has the collapse, whether that request succeeds or not, and the step's log entry keeps the rows it changed.
 
-A second refusal, or a window with nothing to collapse, fails the turn with `session.ErrContextLength`.
+A second refusal, or a window with nothing to collapse, fails the turn with `tacklr.ErrContextLength`.
 
 ## The log
 
@@ -53,4 +53,4 @@ The system prompt and the tools stay the same for the life of a session's harnes
 
 ## What a model must do
 
-A `tacklr.Model` takes part in sizing. It counts with the provider's API, reports the input tokens of each response, and reports a request that is too long as `session.ErrContextLength`. See [Models](models.md#write-your-own-model).
+A `tacklr.Model` takes part in sizing. It counts with the provider's API, reports the input tokens of each response, and reports a request that is too long as `tacklr.ErrContextLength`. See [Models](models.md#write-your-own-model).

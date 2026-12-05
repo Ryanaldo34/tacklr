@@ -2,7 +2,6 @@ package tacklr
 
 import (
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -14,11 +13,19 @@ const (
 	TodoStatusInProgress TodoStatus = "in_progress"
 )
 
+// DeltaKind is what a Delta is a piece of: a message's text or its
+// reasoning.
+type DeltaKind uint8
+
+const (
+	DeltaText DeltaKind = iota
+	DeltaReasoning
+)
+
 // Delta is a piece of a reply's message or reasoning text as the model
-// streams it (Type session.EventMessage or session.EventReasoning).
-// MessageID names the message it belongs to.
+// streams it. MessageID names the message it belongs to.
 type Delta struct {
-	Type      session.EventType
+	Kind      DeltaKind
 	MessageID string
 	Content   string
 }

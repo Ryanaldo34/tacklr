@@ -16,10 +16,10 @@ err = ledger.Setup(ctx)                                // creates what is missin
 sealer, err := session.NewAESGCM(key) // 32 bytes, or your own session.Sealer over a KMS
 
 sessions, err := engine.New(ctx, engine.Config{ // checks and builds the agent once
-	Agent:   agent,
-	Ledger:  ledger,
-	Secrets: &session.SealedSecrets{Store: ledger, Sealer: sealer},
-	Addr:    "runtime-1", // this process, as its sessions' owner
+	Agent:  agent,
+	Ledger: ledger,
+	Sealer: sealer,      // seals each session's credentials in its ledger record
+	Addr:   "runtime-1", // this process, as its sessions' owner
 })
 err = sessions.Recover(ctx) // take back the sessions this address owned
 defer sessions.Shutdown(ctx)
@@ -27,17 +27,17 @@ defer sessions.Shutdown(ctx)
 
 - **A session** runs in a goroutine of its own while it has work, and stops when it waits: for a prompt, an answer, or a job. The next wake starts it again from its log.
 - **Every step is a log entry.** Each model request, commit, tool call and wake is an entry in the session's log in the ledger, appended when it ends, with the events subscribers read and the session's state after it. A step that ended never runs again: a session that stops (a crash, a deploy, a failed append) loads the state at its log's tail and goes on from there.
-- **Side effects are data.** Starting or cancelling a job, telling a parent how its job ended, cleaning up after a close, and saving to the agent's brain are recorded in the step's entry, then carried out. A crash before they are done carries them out again from the log.
+- **One write per step, across sessions.** A step's entry, the jobs it starts, and the wakes it sends other sessions (a cancel to a job, a job's end to its parent, a close to each child) are one atomic ledger write: all of it is logged, or none of it. Once it is logged, the engine starts the sessions it created or woke in memory. A crash after the write loses nothing: `Recover` finds the new sessions and their wakes in their logs.
+- **Brain writes are data.** Saving to the agent's brain, and forgetting a closed session's messages, are recorded in the step's entry, then carried out. A crash before they are done carries them out again from the log.
 - **A tool call** appends its own entry when it ends, so a reply whose calls were cut short runs only the calls that did not end.
-- **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life; the ledger takes appends only from it. An engine asked to prompt, resume, cancel, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns.
-- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session first runs, keeps it while the session is in memory, and builds it again only when the session's MCP servers or their credentials change. It closes with the session.
+- **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life, which the ledger records; a session's children are its owner's too, and only the owner appends to their logs. An engine asked to prompt, resume, cancel, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns.
+- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session first runs, keeps it while the session is in memory, and builds it again only when a prompt brings MCP servers. It closes with the session.
 
 ## Stores
 
 | Store | Holds |
 |---|---|
-| `ledger.Store` | Each session's log, and its State (its context window, plan, state, permission answers and search cursors) as rows the log's steps change. A step writes only the rows it changed, and `State` reads the State as of any entry. `ledger/postgres` keeps it in Postgres, and `ledger/memory` in the process, for tests. |
-| `session.SealedStore` | The credentials users send, which `session.SealedSecrets` seals with the session id, so one session's row cannot be opened as another's. `ledger/postgres` keeps them in Postgres beside the ledger, and `session.NewMemorySecretStorage` in the process, for tests. |
+| `ledger.Store` | Each session's log, and its State (its context window, plan, state, permission answers and search cursors) as rows the log's steps change. A step writes only the rows it changed, and `State` reads the State as of any entry. One `Append` writes a step's entry with the sessions it creates and the wakes it sends others, all of it or none. `ledger/postgres` keeps it in Postgres, and `ledger/memory` in the process, for tests. |
 
 To use your own database, implement the interfaces, and run the shared contract tests in `ledger/ledgertest`.
 
@@ -50,11 +50,11 @@ Credentials belong to the work, not to the connection. A client sends them with 
 | `CreateSession.Mounts` | Recipes for the user's folders: provider, name, and folder ids. No secrets. |
 | `Prompt.Auth`, `Resume.Auth` | Access tokens, and folders to add or drop. |
 
-The engine puts tokens in `SealedSecrets` before it logs the wake, so tokens are never in the log or the State. A session reads them when it builds its harness, and a child session without its own falls back to its root session's. `Close` deletes them.
+The engine keeps a session's credentials in memory where it runs, and seals them with `Config.Sealer`, bound to the session id, into the session's ledger record in the same write as the create or the wake that brought them: a request whose credentials cannot be sealed stores nothing. Tokens are never in the log's entries or the State. A job's session starts with its parent's tokens. `Close` clears them.
 
-`SealedSecrets` holds only these session credentials, such as a user's Google Drive token. Your own service credentials stay in the sources and tools you build.
+The sealed credentials are only these session credentials, such as a user's Google Drive token. Your own service credentials stay in the sources and tools you build.
 
-When a token expires during a turn, the step fails on its first attempt, and the client sends a new token with the next prompt; each later tool call, including the session's warm sandbox worker, uses it. See [Workspace](workspace.md#users-own-folders). The `Env` and `Headers` of the MCP servers in `CreateSession.MCPServers` and `Prompt.MCPServers` go to `SealedSecrets` too, beside the tokens; the log keeps each server without them, and the session's harness connects with them.
+When a token expires during a turn, the step fails on its first attempt, and the client sends a new token with the next prompt; each later tool call, including the session's warm sandbox worker, uses it. See [Workspace](workspace.md#users-own-folders). The `Env` and `Headers` of the MCP servers in `CreateSession.MCPServers` and `Prompt.MCPServers` are sealed too, beside the tokens; the log never holds them, and the session's harness connects with them. A request with an MCP server that is not valid, or that names a specialist the agent does not have, fails with `tacklr.ErrInvalid`.
 
 Prompts, tool arguments and results are in the log as they are. Encrypt them at rest in your database if you need to.
 
@@ -68,7 +68,7 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 - **`Prompt.Auth` and `Prompt.State`** apply at once. New MCP servers apply when the harness is built next.
 - **`Cancel`** stops the turn and the session's children, and drops queued prompts. A commit that is running finishes first. The session stays open for the next prompt.
 - **A subscriber that leaves** cancels nothing. The turn goes on, and a new `Subscribe` follows it again, from a sequence or from now.
-- **`Close`** waits for the running turn, then stops the children and ends the session. Its cleanup then deletes the session's credentials, closes its children and forgets its saved messages, and runs again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
+- **`Close`** clears the session's credentials, waits for the running turn, then ends the session: the step that ends it cancels its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
 
 ## Specialists and jobs
 

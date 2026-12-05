@@ -690,7 +690,7 @@ func (g *Graph) FindObjects(ctx context.Context, sc brain.Scope, sq brain.Object
 	if err != nil {
 		return nil, err
 	}
-	fused := g.ranking.Fuse(scoredIDs(out[p.text]), scoredIDs(out[p.vector]))
+	fused := g.ranking.Fuse(sq.Now, scoredIDs(out[p.text]), scoredIDs(out[p.vector]))
 	return fused[:min(len(fused), sq.Limit)], nil
 }
 
@@ -795,7 +795,7 @@ func (g *Graph) FindLinks(ctx context.Context, sc brain.Scope, lq brain.LinkSear
 	for i, rel := range rels {
 		lists = append(lists, edgeHits(rel, out[plans[i].text]), edgeHits(rel, out[plans[i].vector]))
 	}
-	fused := g.ranking.FuseEdges(lists...)
+	fused := g.ranking.FuseEdges(lq.Now, lists...)
 	return fused[:min(len(fused), lq.Limit)], nil
 }
 

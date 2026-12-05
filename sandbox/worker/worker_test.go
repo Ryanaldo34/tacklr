@@ -54,24 +54,23 @@ func readRun(t *testing.T, conn net.Conn) (string, string, wire.Message) {
 	}
 }
 
-func run(t *testing.T, conn net.Conn, id uint64, script string) {
+func run(t *testing.T, conn net.Conn, script string) {
 	t.Helper()
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeRun, ID: id, Script: script}))
+	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeRun, Script: script}))
 }
 
 func TestRunStreamsTheOutputAndReturnsTheExitCode(t *testing.T) {
 	conn, served := serve(t, runner(t))
 
-	run(t, conn, 1, "printf 'b\\na\\n' | sort; echo warn >&2; head -c 200000 /dev/zero | tr '\\0' x; exit 3")
+	run(t, conn, "printf 'b\\na\\n' | sort; echo warn >&2; head -c 200000 /dev/zero | tr '\\0' x; exit 3")
 	stdout, stderr, done := readRun(t, conn)
-	run(t, conn, 2, "kill -9 $$")
+	run(t, conn, "kill -9 $$")
 	_, _, killed := readRun(t, conn)
 	require.NoError(t, conn.Close())
 
 	require.Equal(t, "a\nb\n"+strings.Repeat("x", 200000), stdout)
 	require.Equal(t, "warn\n", stderr)
 	require.Equal(t, 3, *done.Code)
-	require.Equal(t, uint64(1), done.ID)
 	require.Equal(t, 128+int(syscall.SIGKILL), *killed.Code)
 	require.NoError(t, <-served)
 }
@@ -80,7 +79,7 @@ func TestRunEndsWhenBashExits(t *testing.T) {
 	conn, served := serve(t, runner(t))
 	started := time.Now()
 
-	run(t, conn, 1, "(sleep 30; echo late) & echo on")
+	run(t, conn, "(sleep 30; echo late) & echo on")
 	stdout, _, done := readRun(t, conn)
 	require.NoError(t, conn.Close())
 
@@ -95,7 +94,7 @@ func TestRunGoesAsTheRunnersUser(t *testing.T) {
 	r.Credential = &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid()), NoSetGroups: true} //nolint:gosec // IDs fit in 32 bits
 	conn, served := serve(t, r)
 
-	run(t, conn, 1, "id -u")
+	run(t, conn, "id -u")
 	stdout, _, done := readRun(t, conn)
 	require.NoError(t, conn.Close())
 
@@ -109,7 +108,7 @@ func TestRunReportsABashThatCannotStart(t *testing.T) {
 	r.Bash = "/missing/bash"
 	conn, served := serve(t, r)
 
-	run(t, conn, 1, "true")
+	run(t, conn, "true")
 	_, _, done := readRun(t, conn)
 	require.NoError(t, conn.Close())
 
@@ -121,7 +120,7 @@ func TestRunReportsABashThatCannotStart(t *testing.T) {
 func TestRunFailsWhenTheSupervisorGoesAway(t *testing.T) {
 	conn, served := serve(t, runner(t))
 
-	run(t, conn, 1, "yes")
+	run(t, conn, "yes")
 	_, err := wire.Read(conn)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())

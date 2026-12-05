@@ -86,10 +86,10 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 		Name: "lookup", Handler: func(context.Context) (string, error) { return "42", nil },
 	})
 	call := func(ch chan<- testkit.Chunk, tc message.ToolCall) {
-		ch <- testkit.Chunk{Type: session.EventFunctionCall, IsComplete: true, ToolCalls: []message.ToolCall{tc}}
+		ch <- testkit.Calls(tc)
 	}
 	say := func(ch chan<- testkit.Chunk, text string) {
-		ch <- testkit.Chunk{Type: session.EventMessage, Content: text, IsComplete: true}
+		ch <- testkit.Text(text)
 	}
 	// The agent deploys (it asks first), searches the knowledge base over
 	// MCP, and has the researcher look the answer up.
@@ -132,7 +132,7 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessions := start(t, engine.Config{Agent: agent, Ledger: ledger, Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
+	sessions := start(t, engine.Config{Agent: agent, Ledger: ledger, Sealer: sealer(t), Addr: "proc"})
 	// Arrange
 	ctx := t.Context()
 	mcpURL, mcpTraces := tracedMCPServer(t)
@@ -230,7 +230,7 @@ func next(t *testing.T, sub *engine.Subscription, kind session.EventType) sessio
 			case kind:
 				return ev
 			case session.EventComplete, session.EventError, session.EventInterrupt:
-				t.Fatalf("got a %s event (%s), want %s", ev.Type, ev.Fail, kind)
+				t.Fatalf("got a %s event (%s), want %s", ev.Type, ev.Content, kind)
 			}
 		case <-time.After(30 * time.Second):
 			t.Fatalf("no %s event in 30 seconds", kind)

@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/session"
-
 	"github.com/ryanaldo34/tacklr/message"
 
 	"github.com/ryanaldo34/tacklr"
@@ -103,7 +101,7 @@ func newHTTPModel(tb testing.TB, model string, respond Respond, count func(msgs 
 		}
 		sse := &events{w: w}
 		for c := range ch {
-			if f, ok := errors.AsType[Failure](c.Error); ok && !sse.started {
+			if f, ok := errors.AsType[Failure](c.err); ok && !sse.started {
 				w.WriteHeader(f.Status)
 				_, _ = io.WriteString(w, f.Body)
 				cancelReq()
@@ -131,12 +129,10 @@ func completedSSE(inputTokens int) string {
 	return fmt.Sprintf("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":%d,\"output_tokens\":1}}}\n\n", inputTokens)
 }
 
-// events writes chunks as a Responses API event stream. A completed
-// message or reasoning item carries the text its deltas streamed.
+// events writes chunks as a Responses API event stream.
 type events struct {
-	w             http.ResponseWriter
-	started       bool
-	text, thought strings.Builder
+	w       http.ResponseWriter
+	started bool
 }
 
 func (e *events) begin() {
@@ -155,37 +151,32 @@ func (e *events) send(event map[string]any) {
 
 func (e *events) write(c Chunk) {
 	e.begin()
-	switch c.Type {
-	case session.EventFunctionCall:
-		for _, tc := range c.ToolCalls {
+	text := strings.Join(c.parts, "")
+	switch c.kind {
+	case chunkCalls:
+		for _, tc := range c.calls {
 			e.send(map[string]any{"type": "response.output_item.done", "item": map[string]any{
 				"type": "function_call", "call_id": tc.ID,
 				"name": message.QualifiedName(tc.Namespace, tc.Name), "arguments": tc.Arguments, "status": "completed",
 			}})
 		}
-	case session.EventReasoning:
-		if c.Content != "" {
-			e.thought.WriteString(c.Content)
-			e.send(map[string]any{"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": c.Content})
+	case chunkReasoning:
+		for _, p := range c.parts {
+			e.send(map[string]any{"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": p})
 		}
-		if c.IsComplete {
-			e.send(map[string]any{"type": "response.output_item.done", "item": map[string]any{
-				"id": "rs_1", "type": "reasoning", "summary": []map[string]string{{"type": "summary_text", "text": e.thought.String()}},
-			}})
+		e.send(map[string]any{"type": "response.output_item.done", "item": map[string]any{
+			"id": "rs_1", "type": "reasoning", "summary": []map[string]string{{"type": "summary_text", "text": text}},
+		}})
+	case chunkText:
+		for _, p := range c.parts {
+			e.send(map[string]any{"type": "response.output_text.delta", "item_id": "msg_1", "delta": p})
 		}
-	case session.EventMessage:
-		if c.Content != "" {
-			e.text.WriteString(c.Content)
-			e.send(map[string]any{"type": "response.output_text.delta", "item_id": "msg_1", "delta": c.Content})
-		}
-		if c.IsComplete {
-			e.send(map[string]any{"type": "response.output_item.done", "item": map[string]any{
-				"id": "msg_1", "type": "message", "status": "completed", "content": []map[string]string{{"type": "output_text", "text": e.text.String()}},
-			}})
-		}
-	case session.EventError:
+		e.send(map[string]any{"type": "response.output_item.done", "item": map[string]any{
+			"id": "msg_1", "type": "message", "status": "completed", "content": []map[string]string{{"type": "output_text", "text": text}},
+		}})
+	case chunkFail:
 		e.send(map[string]any{"type": "response.failed", "response": map[string]any{
-			"status": "failed", "error": map[string]string{"message": c.Error.Error(), "code": "server_error"},
+			"status": "failed", "error": map[string]string{"message": c.err.Error(), "code": "server_error"},
 		}})
 	}
 }

@@ -211,10 +211,8 @@ type localFile struct {
 
 func (f localFile) Stat() FileInfo { return f.info }
 
-// Local opens providers under a fixed jail. Params: "subpath" (optional),
-// "session_scoped=true" (optional: the session's own directory, as
-// SessionLocal gives). The jail stays in the closure; providers never
-// expose host roots.
+// Local opens providers under a fixed jail. Params: "subpath" (optional).
+// The jail stays in the closure; providers never expose host roots.
 func Local(base string) Open { return local(base, false) }
 
 // SessionLocal is Local where each session gets its own directory under
@@ -232,7 +230,7 @@ func local(base string, perSession bool) Open {
 		if rel != "" && !fs.ValidPath(rel) {
 			return nil, fmt.Errorf("%w: subpath %q", ErrInvalidPath, rel)
 		}
-		if (perSession || b.Params["session_scoped"] == "true") && sessionID != "" {
+		if perSession {
 			dir, err := sessionDir(sessionID)
 			if err != nil {
 				return nil, err

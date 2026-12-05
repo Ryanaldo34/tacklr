@@ -66,7 +66,7 @@ func (e *Engine) SoftDelete(ctx context.Context, scope Scope, id uuid.UUID) erro
 			return fmt.Errorf("%w: %w", ErrGraphRemove, err)
 		}
 	}
-	if err := e.store.SoftDelete(ctx, scope, id); err != nil {
+	if err := e.store.SoftDelete(ctx, scope, id, e.cfg.Now()); err != nil {
 		return err
 	}
 	return e.record(ctx, scope, AuditEvent{Op: AuditDelete, ObjectIDs: []uuid.UUID{id}})

@@ -35,7 +35,7 @@ type MountIndexer struct {
 
 	DocumentKind string // default Document
 	ChunkKind    string // default Chunk
-	// Chunking sizes the chunks; zero fields take DefaultChunkSizes.
+	// Chunking sizes the chunks; zero fields take the defaults.
 	Chunking ChunkSizes
 	// MaxIndexBytes caps how much of a plain-text file is read and indexed
 	// (default DefaultMaxIndexBytes). Structured files (Markdown, Docs,

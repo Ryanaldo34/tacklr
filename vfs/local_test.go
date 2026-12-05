@@ -185,7 +185,7 @@ func TestLocal_refusesABaseOrSubpathItCannotJail(t *testing.T) {
 	refused := map[string]error{
 		"a subpath ..":           opened(open, "s", map[string]string{"subpath": ".."}),
 		"an absolute subpath":    opened(open, "s", map[string]string{"subpath": "/abs"}),
-		"a session id ..":        opened(open, "..", map[string]string{"session_scoped": "true"}),
+		"a session id ..":        opened(vfs.SessionLocal(t.TempDir()), "..", nil),
 		"a relative base":        func() error { _, err := vfs.Tree(vfs.At("w", vfs.Local("rel")))(ctx, "s", vfs.Request{}); return err }(),
 		"a file as the base":     opened(vfs.Local(file), "s", nil),
 		"a relative provider":    func() error { _, err := vfs.NewLocalProvider("relative"); return err }(),

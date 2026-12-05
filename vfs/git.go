@@ -35,8 +35,8 @@ type GitRepo struct {
 // clone credential is not kept.
 //
 // The first open for a session clones; later opens on the same worker reuse
-// the checkout as the agent left it. A checkout lives on worker disk only:
-// work that is not pushed is lost when a session moves to another worker.
+// the checkout as the agent left it. A checkout lives on the host's disk
+// only: work that is not pushed is lost with that disk.
 //
 //	vfs.Tree(vfs.At("api", vfs.Git(api)), vfs.At("docs", vfs.Git(docs)).ReadOnly())
 func Git(repo GitRepo) Open {

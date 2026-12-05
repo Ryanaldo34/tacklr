@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -37,7 +35,7 @@ func (p *provider) respond(_ context.Context, msgs []*message.Message, tools []s
 	p.mu.Lock()
 	n := len(p.requests)
 	p.requests = append(p.requests, request{msgs: msgs, tools: tools})
-	reply := []testkit.Chunk{text("done")}
+	reply := []testkit.Chunk{testkit.Text("done")}
 	if n < len(p.replies) {
 		reply = p.replies[n]
 	}
@@ -92,14 +90,6 @@ func windowTokens(msgs []*message.Message) (int, error) {
 	return testkit.ContentTokenEstimate(msgs[min(len(msgs), 1):]), nil
 }
 
-func text(s string) testkit.Chunk {
-	return testkit.Chunk{Type: session.EventMessage, Content: s, IsComplete: true}
-}
-
-func calls(tcs ...message.ToolCall) testkit.Chunk {
-	return testkit.Chunk{Type: session.EventFunctionCall, ToolCalls: tcs, IsComplete: true}
-}
-
 func call(id, name, args string) message.ToolCall {
 	return message.ToolCall{ID: id, Name: name, Arguments: args}
 }
@@ -110,12 +100,11 @@ func userMsg(content string) *message.Message {
 
 // harness is the harness of one session and the session's State, which
 // it threads from step to step as the engine does: Commit and Infer
-// replace it, and RunCall reads it.
+// replace it and make the brain writes they ask for, and RunCall reads it.
 type harness struct {
 	*tacklr.Harness
+	agent *tacklr.Agent
 	st    tacklr.State
-	brain *brain.Engine
-	keeps int
 }
 
 // newHarness builds the harness of session id from opts, on an empty State.
@@ -128,49 +117,47 @@ func newHarness(t *testing.T, id string, opts tacklr.AgentOptions) *harness {
 // State.
 func harnessFor(t *testing.T, opts tacklr.AgentOptions, turn tacklr.Turn) *harness {
 	t.Helper()
-	h, err := tacklr.NewHarness(t.Context(), opts, turn)
+	a, err := tacklr.NewAgent(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := a.Harness(t.Context(), turn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(h.Close)
-	return &harness{Harness: h, brain: opts.Brain}
+	return &harness{Harness: h, agent: a}
 }
 
 // Commit commits in to the session's State, and makes the brain writes
 // it asks for, as the engine does once the step is logged.
 func (h *harness) Commit(ctx context.Context, in tacklr.CommitIn, emit func(session.Event)) error {
-	var err error
-	h.st, err = h.Harness.Commit(ctx, h.st, in, emit)
-	return cmp.Or(err, h.keep(ctx))
+	st, keeps, err := h.Harness.Commit(ctx, h.st, in, emit)
+	h.st = st
+	return cmp.Or(err, h.save(ctx, keeps))
 }
 
 // Infer asks the model for a reply on the session's State, and makes the
 // brain writes it asks for.
 func (h *harness) Infer(ctx context.Context, emit func(session.Event)) (*tacklr.Round, error) {
-	r, st, err := h.Harness.Infer(ctx, h.st, emit)
+	r, st, keeps, err := h.Harness.Infer(ctx, h.st, emit)
 	h.st = st
-	return r, cmp.Or(err, h.keep(ctx))
+	return r, cmp.Or(err, h.save(ctx, keeps))
 }
 
-// keep makes the brain writes the session's steps asked for, each keyed
-// by its place among them.
-func (h *harness) keep(ctx context.Context) error {
-	var keeps []tacklr.Keep
-	keeps, h.st = h.st.Keeps()
+// save makes the brain writes keeps.
+func (h *harness) save(ctx context.Context, keeps []tacklr.Keep) error {
 	for _, k := range keeps {
-		h.keeps++
-		k.Key = strconv.Itoa(h.keeps)
-		if err := k.Save(ctx, h.brain); err != nil {
+		if err := h.agent.Save(ctx, k); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// RunCall runs in on the session's State.
+// RunCall runs in on the session's State, with no bindings.
 func (h *harness) RunCall(ctx context.Context, in tacklr.CallIn, emit func(session.Event)) (tacklr.CallOut, error) {
-	in.State = h.st
-	return h.Harness.RunCall(ctx, tacklr.Call{In: in}, emit)
+	return h.Harness.RunCall(ctx, h.st, nil, in, emit)
 }
 
 // stream records a step's events.
@@ -265,4 +252,9 @@ func contents(msgs []*message.Message) []string {
 // containsAll reports whether s contains each of subs.
 func containsAll(s string, subs ...string) bool {
 	return !slices.ContainsFunc(subs, func(sub string) bool { return !strings.Contains(s, sub) })
+}
+
+// isPlan reports whether m is the plan document's message.
+func isPlan(m *message.Message) bool {
+	return m.Role == message.RoleDeveloper && strings.HasPrefix(m.Content, "PROJECT PLAN\n")
 }

@@ -18,7 +18,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai"
-	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -163,7 +162,7 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 		"xAI": {
 			model: func(c *http.Client) *openai.Model { return openai.New(c).WithModel("grok-4.6") },
 			ctx:   t.Context(),
-			req:   tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, SystemPrompt: "stable system", CacheKey: "sess-1"},
+			req:   tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, CachePrefix: 2, SystemPrompt: "stable system", CacheKey: "sess-1"},
 			usage: `{"input_tokens":10,"output_tokens":1,"input_tokens_details":{"cached_tokens":8}}`,
 			want:  want{header: "sess-1", cached: [2]int{8, 0}},
 		},
@@ -176,7 +175,7 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 				{Role: message.RoleUser, Content: "ask"}, plan,
 				{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: "call_1", Name: "echo", Arguments: "{}"}}},
 				{Role: message.RoleTool, ToolCallID: "call_1", Content: "tool-out"},
-			}, Tools: []*tacklr.Tool{echo}, SystemPrompt: "stable system", CacheKey: " sess-1 "},
+			}, Tools: []*tacklr.Tool{echo}, SystemPrompt: "stable system", CacheKey: " sess-1 ", CachePrefix: 2},
 			usage: `{"input_tokens":20,"output_tokens":2,"input_tokens_details":{"cached_tokens":12,"cache_write_tokens":8}}`,
 			want: want{
 				options: map[string]any{"mode": "implicit", "ttl": "30m"}, breakpoints: 3, toolChoice: "none",
@@ -189,7 +188,7 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 				return openai.NewOpenRouter(c).WithModel("openai/gpt-5.6").WithReasoningSummary("concise")
 			},
 			ctx:   t.Context(),
-			req:   tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, SystemPrompt: "stable system", CacheKey: "sess-1"},
+			req:   tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, CachePrefix: 2, SystemPrompt: "stable system", CacheKey: "sess-1"},
 			usage: `{"input_tokens":5,"output_tokens":1}`,
 			want:  want{reasoning: map[string]any{"summary": "concise"}},
 		},
@@ -404,7 +403,8 @@ func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 
 	var got []string
 	for _, d := range deltas {
-		got = append(got, fmt.Sprintf("delta %s %s %q", d.Type, d.MessageID, d.Content))
+		kind := map[tacklr.DeltaKind]string{tacklr.DeltaText: "message", tacklr.DeltaReasoning: "reasoning"}[d.Kind]
+		got = append(got, fmt.Sprintf("delta %s %s %q", kind, d.MessageID, d.Content))
 	}
 	for _, msg := range reply.Messages {
 		line := fmt.Sprintf("%s %s %q", msg.Role, msg.MessageID, msg.Content)
@@ -444,21 +444,21 @@ func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 		is     error
 		says   string
 	}{
-		"an answer past the context length":         {answer(http.StatusBadRequest, `{"error":{"message":"too long","code":"context_length_exceeded"}}`), session.ErrContextLength, "too long"},
+		"an answer past the context length":         {answer(http.StatusBadRequest, `{"error":{"message":"too long","code":"context_length_exceeded"}}`), tacklr.ErrContextLength, "too long"},
 		"a rate limit":                              {answer(http.StatusTooManyRequests, `slow down`), tacklr.ErrNetwork, "slow down"},
-		"an answer past the token limit":            {answer(http.StatusBadRequest, `{"error":{"message":"max_tokens is too large"}}`), session.ErrMaxTokens, "max_tokens is too large"},
-		"an incomplete response at the token limit": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`}, session.ErrMaxTokens, "max_output_tokens"},
+		"an answer past the token limit":            {answer(http.StatusBadRequest, `{"error":{"message":"max_tokens is too large"}}`), tacklr.ErrMaxTokens, "max_tokens is too large"},
+		"an incomplete response at the token limit": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`}, tacklr.ErrMaxTokens, "max_output_tokens"},
 		"an incomplete response for another reason": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"other"}}}`}, nil, "response incomplete (other)"},
 		"an incomplete response with no reason":     {[]string{`{"type":"response.incomplete","response":{"status":"incomplete"}}`}, nil, "status=incomplete"},
-		"a completed response that is incomplete":   {[]string{`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_tokens"}}}`}, session.ErrMaxTokens, "max_tokens"},
-		"a failed response the filter stopped":      {[]string{`{"type":"response.failed","incomplete_details":{"reason":"content_filter"}}`}, session.ErrModelRefused, "content_filter"},
-		"a failed response with an error":           {[]string{`{"type":"response.failed","error":{"code":"content_filter","message":"blocked by filter"}}`}, session.ErrModelRefused, "blocked by filter"},
+		"a completed response that is incomplete":   {[]string{`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_tokens"}}}`}, tacklr.ErrMaxTokens, "max_tokens"},
+		"a failed response the filter stopped":      {[]string{`{"type":"response.failed","incomplete_details":{"reason":"content_filter"}}`}, tacklr.ErrModelRefused, "content_filter"},
+		"a failed response with an error":           {[]string{`{"type":"response.failed","error":{"code":"content_filter","message":"blocked by filter"}}`}, tacklr.ErrModelRefused, "blocked by filter"},
 		"a failed response with a nested error":     {[]string{`{"type":"response.failed","response":{"error":{"code":"server_error","message":"nested block"}}}`}, nil, "(server_error): nested block"},
 		"a failed response with only an error type": {[]string{`{"type":"response.failed","response":{"error":{"type":"server_error"}}}`}, nil, "server_error"},
 		"a failed response with a flat error":       {[]string{`{"type":"response.failed","response":{"error_message":"flat failure","error_code":"bad_input"}}`}, nil, "(bad_input): flat failure"},
 		"an error event":                            {[]string{partial, `{"type":"error","error":{"message":"provider failed mid stream"}}`}, nil, "provider failed mid stream"},
-		"a message that only refuses":               {[]string{`{"type":"response.output_item.done","item":{"id":"msg_r","type":"message","content":[{"type":"refusal","refusal":"I cannot help with that"}]}}`, completed}, session.ErrModelRefused, "I cannot help with that"},
-		"a message that refuses with no text":       {[]string{`{"type":"response.output_item.done","item":{"id":"msg_e","type":"message","content":[{"type":"refusal","refusal":""}]}}`, completed}, session.ErrModelRefused, "model refused"},
+		"a message that only refuses":               {[]string{`{"type":"response.output_item.done","item":{"id":"msg_r","type":"message","content":[{"type":"refusal","refusal":"I cannot help with that"}]}}`, completed}, tacklr.ErrModelRefused, "I cannot help with that"},
+		"a message that refuses with no text":       {[]string{`{"type":"response.output_item.done","item":{"id":"msg_e","type":"message","content":[{"type":"refusal","refusal":""}]}}`, completed}, tacklr.ErrModelRefused, "model refused"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

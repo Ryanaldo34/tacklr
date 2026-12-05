@@ -27,10 +27,10 @@ func pingServer() *mcpsdk.Server {
 	return srv
 }
 
-// TestConnect_skipsServersThatFail: a server whose config cannot connect, a
-// server that does not answer or does not speak MCP, and one that connects but cannot list its
-// tools are skipped; the streamable HTTP and SSE servers that answer keep
-// their tools.
+// TestConnect_skipsServersThatFail: a command that does not start, a
+// server that does not answer or does not speak MCP, and one that connects
+// but cannot list its tools are skipped; the streamable HTTP and SSE
+// servers that answer keep their tools.
 func TestConnect_skipsServersThatFail(t *testing.T) {
 	t.Parallel()
 	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,11 +55,7 @@ func TestConnect_skipsServersThatFail(t *testing.T) {
 	t.Cleanup(noList.Close)
 
 	tools, cleanup := Client{}.Connect(t.Context(), []session.MCPServer{
-		{Name: "no command"},
 		{Name: "missing command", Command: "/nonexistent/mcp-server"},
-		{Name: "http without a url", Type: session.MCPHTTP},
-		{Name: "sse without a url", Type: session.MCPSSE},
-		{Name: "an unknown transport", Type: "grpc"},
 		{Type: session.MCPHTTP, Name: "nothing listening", URL: "http://127.0.0.1:1"},
 		{Type: session.MCPHTTP, Name: "broken", URL: broken.URL},
 		{Type: session.MCPHTTP, Name: "nolist", URL: noList.URL},
@@ -119,8 +115,9 @@ func TestConnect_closingReportsOnlyAServerThatFailsToEndItsSession(t *testing.T)
 // TestClient_callToolReturnsWhatTheServerAnswers: the client lists every page
 // of tools, and a call sends the server's headers and returns the tool's
 // text or its structured result, also when the result has no text. A tool
-// error joins its texts, a JSON-RPC error names its code and data, and a
-// call after the connections close names the closed connection.
+// error joins its texts, a JSON-RPC error names its code and data,
+// arguments that are not a JSON object are refused, and a call after the
+// connections close names the closed connection.
 func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 	t.Parallel()
 	type kv struct {
@@ -185,12 +182,13 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 	for _, tool := range tools {
 		byName[tool.Name] = tool
 	}
-	call := func(name string) (string, error) { return byName[name].Call(t.Context(), map[string]any{}) }
+	call := func(name string) (string, error) { return byName[name].Call(t.Context(), json.RawMessage(`{}`)) }
 
 	structured, structuredErr := call("obj")
 	raw, rawErr := call("raw")
 	_, toolErr := call("fail")
 	_, rpcErr := call("rpc")
+	_, argsErr := byName["obj"].Call(t.Context(), json.RawMessage(`[1]`))
 	cleanup()
 	_, closedErr := call("obj")
 
@@ -204,9 +202,10 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 		err  error
 		want string
 	}{
-		"a tool error":        {toolErr, `tool "fail" error: nope; denied`},
-		"a json-rpc error":    {rpcErr, `call tool "rpc": JSON-RPC error -32602: invalid params (data: {"detail":"missing field"})`},
-		"a closed connection": {closedErr, `call tool "obj": connection closed`},
+		"a tool error":                     {toolErr, `tool "fail" error: nope; denied`},
+		"arguments that are not an object": {argsErr, `tool "obj": arguments are not a JSON object`},
+		"a json-rpc error":                 {rpcErr, `call tool "rpc": JSON-RPC error -32602: invalid params (data: {"detail":"missing field"})`},
+		"a closed connection":              {closedErr, `call tool "obj": connection closed`},
 	} {
 		if tc.err == nil || !strings.Contains(tc.err.Error(), tc.want) {
 			t.Errorf("%s = %v, want %q", name, tc.err, tc.want)

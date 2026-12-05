@@ -30,7 +30,7 @@ func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
 		"soft delete":  eng.SoftDelete(ctx, none, id),
 		"link":         eng.Link(ctx, none, brain.LinkRequest{From: id, To: id, Relation: "rel"}),
 		"erase":        eng.Erase(ctx, none),
-		"save session": eng.SaveSessionMessages(ctx, nil, "s", "k", []brain.SessionMessage{{Role: "user"}}),
+		"save session": eng.SaveSessionMessages(ctx, nil, "s", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
 	}
 	_, errs["save"] = eng.Save(ctx, none, brain.Object{Kind: "Note"})
 	_, errs["put tree"] = eng.PutTree(ctx, none, brain.Object{Kind: "Note"}, nil)
@@ -128,7 +128,7 @@ func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 		{brain.AuditRead, func() { _, _ = eng.Get(ctx, scope, doc.ID) }},
 		{brain.AuditRead, func() { _, _ = eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID}) }},
 		{brain.AuditSessionSave, func() {
-			_ = eng.SaveSessionMessages(ctx, scope.Namespace, "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "hi"}})
+			_ = eng.SaveSessionMessages(ctx, scope.Namespace, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user", SearchText: "hi"}})
 		}},
 		{brain.AuditDelete, func() { _ = eng.SoftDelete(ctx, scope, other.ID) }},
 		{brain.AuditPurge, func() { _, _ = eng.PurgeDeleted(ctx, scope, time.Now().Add(time.Minute)) }},

@@ -8,7 +8,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -121,10 +120,10 @@ func (s *stream) delta(ev event) {
 	switch d.Type {
 	case "text_delta":
 		b.text.WriteString(d.Text)
-		s.send(session.EventMessage, ev.Index, d.Text)
+		s.send(tacklr.DeltaText, ev.Index, d.Text)
 	case "thinking_delta":
 		b.text.WriteString(d.Thinking)
-		s.send(session.EventReasoning, ev.Index, d.Thinking)
+		s.send(tacklr.DeltaReasoning, ev.Index, d.Thinking)
 	case "signature_delta":
 		b.signature += d.Signature
 	case "input_json_delta":
@@ -133,9 +132,9 @@ func (s *stream) delta(ev event) {
 }
 
 // send streams a delta of block index.
-func (s *stream) send(t session.EventType, index int, text string) {
+func (s *stream) send(kind tacklr.DeltaKind, index int, text string) {
 	if text != "" {
-		s.emit(tacklr.Delta{Type: t, MessageID: s.blockID(index), Content: text})
+		s.emit(tacklr.Delta{Kind: kind, MessageID: s.blockID(index), Content: text})
 	}
 }
 
@@ -187,11 +186,11 @@ func (s *stream) complete(index int, b *block) {
 func (s *stream) finish() error {
 	switch s.stop {
 	case "refusal":
-		return fmt.Errorf("%w: %s", session.ErrModelRefused, cmp.Or(s.reason, "the model refused"))
+		return fmt.Errorf("%w: %s", tacklr.ErrModelRefused, cmp.Or(s.reason, "the model refused"))
 	case "max_tokens":
-		return fmt.Errorf("%w: the response reached max_tokens", session.ErrMaxTokens)
+		return fmt.Errorf("%w: the response reached max_tokens", tacklr.ErrMaxTokens)
 	case "model_context_window_exceeded":
-		return fmt.Errorf("%w: the response reached the context window", session.ErrContextLength)
+		return fmt.Errorf("%w: the response reached the context window", tacklr.ErrContextLength)
 	default:
 		u := s.usage
 		s.reply.Usage = telemetry.TokenUsage{

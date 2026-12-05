@@ -64,7 +64,7 @@ func TestEngine_aSessionsMCPServerGetsItsInlineCredentialsAcrossItsTurns(t *test
 		return testkit.Calls(message.ToolCall{ID: "s" + testkit.LastMessage(msgs).Content, Name: "search", Namespace: "kb", Arguments: `{}`})
 	})
 	L := memory.New()
-	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}}, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
+	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}}, Ledger: L, Sealer: sealer(t), Addr: "proc"})
 	server := session.MCPServer{Type: session.MCPHTTP, Name: "kb", URL: url, Headers: []session.MCPHeader{{Name: "Authorization", Value: "Bearer " + token}}}
 	id := create(t, e, engine.CreateSession{MCPServers: []session.MCPServer{server}})
 

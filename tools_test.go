@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -65,8 +66,8 @@ func TestNewTool_runsAHandlerOfEachShape(t *testing.T) {
 		{t.Context(), "number", "", "42"},
 		{t.Context(), "args", `{"name":"test","age":10}`, "test 10"},
 		{t.Context(), "pointer", `{"name":"x"}`, "x"},
-		{t.Context(), "args", `{"name":123}`, "unmarshal args"},
-		{t.Context(), "args", `{bad`, "args: arguments were not valid JSON"},
+		{t.Context(), "args", `{"name":123}`, "args: the arguments do not fit the tool's schema"},
+		{t.Context(), "args", `{bad`, "args: the arguments do not fit the tool's schema"},
 		{t.Context(), "channel", "", "marshal result"},
 		{t.Context(), "fails", `{"name":"x","age":1}`, "fails: boom"},
 		{t.Context(), "inner", "", "inner timed out"},
@@ -265,8 +266,8 @@ func TestCorrection_isTheModelsToCorrect(t *testing.T) {
 
 // TestRunCall_aToolsOutcomeIsItsCallsResult: a tool's failure, a tool that
 // is not registered, and an interceptor's change are each the call's
-// result in the window; a tool whose credentials expired parks the call on
-// auth_expired. A tool's progress updates name the call.
+// result in the window; a tool whose workspace read got a 401 parks the
+// call on auth_expired. A tool's progress updates name the call.
 // An outcome that installs the plan document fails its round's Commit when
 // the session has no plan.
 func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
@@ -276,7 +277,7 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 			return "", fmt.Errorf("upstream: the search provider failed: %w", tacklr.ErrFailed)
 		}}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "expired", Handler: func(context.Context) (string, error) {
-			return "", fmt.Errorf("token refresh: %w", tacklr.ErrAuthExpired)
+			return "", fmt.Errorf("read report.txt: %w", vfs.StatusErr(http.StatusUnauthorized, errors.New("token rejected")))
 		}}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "big", Handler: func(context.Context) (string, error) { return "very long output", nil }}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "needs_call", Handler: func(context.Context, *tacklr.CallContext) (string, error) { return "ran", nil }}),
@@ -298,7 +299,7 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 		}
 		return out, err
 	}
-	model, _ := scripted(t, []testkit.Chunk{text("the handoff")})
+	model, _ := scripted(t, []testkit.Chunk{testkit.Text("the handoff")})
 	h := newHarness(t, "outcomes", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tools, ToolInterceptors: []tacklr.ToolInterceptor{capBig}})
 	prompt(t, h, "goal")
 	updates := newStream(t)

@@ -3,6 +3,7 @@ package wire
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -40,4 +41,21 @@ func TestWriteRefusesAMessageLargerThanTheLimit(t *testing.T) {
 	err := Write(io.Discard, Message{Type: strings.Repeat("x", MaxBody)})
 
 	require.EqualError(t, err, "wire: frame body of 1048587 bytes is larger than 1048576")
+}
+
+func TestReadReturnsTheFramesWriteWrote(t *testing.T) {
+	var stream bytes.Buffer
+	code := 3
+	done := Message{Type: TypeDone, Code: &code, Error: "x"}
+
+	require.NoError(t, Write(&stream, done))
+	require.NoError(t, WriteData(&stream, KindStderr, []byte("warn")))
+	control, controlErr := Read(&stream)
+	data, dataErr := Read(&stream)
+	_, endErr := Read(&stream)
+
+	require.NoError(t, errors.Join(controlErr, dataErr))
+	require.Equal(t, Frame{Kind: KindControl, Message: done}, control)
+	require.Equal(t, Frame{Kind: KindStderr, Data: []byte("warn")}, data)
+	require.ErrorIs(t, endErr, io.EOF)
 }

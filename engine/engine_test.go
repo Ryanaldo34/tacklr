@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,16 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
+
+// sealer is a sealer with a fixed key.
+func sealer(t *testing.T) session.Sealer {
+	t.Helper()
+	s, err := session.NewAESGCM(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
 
 // start is an engine of cfg, whose retries wait milliseconds, that shuts
 // down with the test.
@@ -77,11 +88,21 @@ func exec(t *testing.T, pool *pgxpool.Pool, sql string) {
 }
 
 // refuse makes the ledger in schema refuse each entry cond holds for (SQL
-// over its session_id and kind), until the returned func runs.
-func refuse(t *testing.T, pool *pgxpool.Pool, schema, cond string) func() {
+// over its session_id and kind), and so the whole write it is in, until
+// restore runs; refused reports whether it refused one yet.
+func refuse(t *testing.T, pool *pgxpool.Pool, schema, cond string) (restore func(), refused func() bool) {
 	t.Helper()
-	exec(t, pool, "ALTER TABLE "+schema+".ledger_entries ADD CONSTRAINT refused CHECK (NOT ("+cond+")) NOT VALID")
-	return func() { exec(t, pool, "ALTER TABLE "+schema+".ledger_entries DROP CONSTRAINT refused") }
+	exec(t, pool, "CREATE SEQUENCE "+schema+".refusals")
+	exec(t, pool, "CREATE FUNCTION "+schema+".refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "+
+		"IF EXISTS (SELECT FROM (SELECT NEW.*) e WHERE "+cond+") THEN PERFORM nextval('"+schema+".refusals'); RAISE EXCEPTION 'refused'; END IF; "+
+		"RETURN NEW; END $$")
+	exec(t, pool, "CREATE TRIGGER refused BEFORE INSERT ON "+schema+".ledger_entries FOR EACH ROW EXECUTE FUNCTION "+schema+".refuse()")
+	restore = func() { exec(t, pool, "DROP TRIGGER refused ON "+schema+".ledger_entries") }
+	refused = func() bool {
+		var called bool
+		return pool.QueryRow(context.Background(), "SELECT is_called FROM "+schema+".refusals").Scan(&called) == nil && called
+	}
+	return restore, refused
 }
 
 // eventually reports whether done holds within a minute.
@@ -164,10 +185,10 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 		return testkit.Calls(testkit.Call("f1", "fast", `{}`), testkit.Call("s1", "slow", `{}`))
 	})
 	cfg := engine.Config{
-		Agent:   tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{fast, slow}},
-		Ledger:  memory.New(),
-		Secrets: session.NewMemorySecretStorage(),
-		Addr:    "proc-1",
+		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{fast, slow}},
+		Ledger: memory.New(),
+		Sealer: sealer(t),
+		Addr:   "proc-1",
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
@@ -254,7 +275,7 @@ func TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest(t *testing.T) {
 	L := memory.New()
 	cfg := engine.Config{
 		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup}},
-		Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc-1",
+		Ledger: L, Sealer: sealer(t), Addr: "proc-1",
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
@@ -309,7 +330,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	L := memory.New()
 	cfg := engine.Config{
 		Agent:  tacklr.AgentOptions{Model: caller(t, "slow", &requests), MaxWindowSize: 8192, Tools: []*tacklr.Tool{slow}},
-		Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc",
+		Ledger: L, Sealer: sealer(t), Addr: "proc",
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
@@ -324,7 +345,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	if err := first.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := L.Append(ctx, id, "proc", []ledger.Entry{{Kind: "wake", Value: json.RawMessage(`{"Kind":"cancel"}`)}}); err != nil {
+	if _, err := L.Append(ctx, ledger.Write{Session: ledger.Session{ID: id}, Entries: []ledger.Entry{{Kind: "wake", Value: json.RawMessage(`{"Kind":"cancel"}`)}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -338,7 +359,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
 
 	// Assert
-	if recoverErr != nil || end.FailKind != session.FailCancelled || requests.Load() != 1 {
+	if recoverErr != nil || failKind(end) != session.FailCancelled || requests.Load() != 1 {
 		t.Fatalf("recover %v, end %+v, %d model requests; want the turn cancelled after its one request", recoverErr, end, requests.Load())
 	}
 }
@@ -353,7 +374,7 @@ func TestEngine_aSessionDeletedWhileItRunsStops(t *testing.T) {
 	agent := tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192, SessionScope: func(ctx context.Context, id string) (brain.Scope, error) {
 		return brain.Scope{}, L.Delete(ctx, session.ID(id))
 	}}
-	e := start(t, engine.Config{Agent: agent, Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
+	e := start(t, engine.Config{Agent: agent, Ledger: L, Sealer: sealer(t), Addr: "proc"})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
@@ -393,7 +414,7 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	echo := tacklr.NewTool(tacklr.ToolConfig{Name: "echo", Handler: func(context.Context) (string, error) { return "ok", nil }})
 	e := start(t, engine.Config{
 		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 1 << 20, Tools: []*tacklr.Tool{echo}},
-		Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc",
+		Ledger: memory.New(), Sealer: sealer(t), Addr: "proc",
 	})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
@@ -439,11 +460,9 @@ func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	model := testkit.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- testkit.Chunk) {
-		ch <- testkit.Chunk{Type: session.EventMessage, Content: "hel"}
-		ch <- testkit.Chunk{Type: session.EventMessage, Content: "lo"}
-		ch <- testkit.Chunk{Type: session.EventMessage, IsComplete: true}
+		ch <- testkit.Text("hel", "lo")
 	})
-	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
+	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"})
 	id, err := e.CreateSession(t.Context(), engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
@@ -467,4 +486,12 @@ func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
 	if want := []string{"message true hel", "message true lo", "message false hello", "complete false "}; !slices.Equal(got, want) {
 		t.Fatalf("events %q; want %q", got, want)
 	}
+}
+
+// failKind is the kind of ev's failure, or empty.
+func failKind(ev session.Event) session.FailKind {
+	if ev.Failure == nil {
+		return ""
+	}
+	return ev.Failure.Kind
 }

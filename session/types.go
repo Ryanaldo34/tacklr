@@ -17,8 +17,8 @@ type Seq uint64
 
 // AuthContext is credentials and mount intent a prompt or a resume brings
 // to its session. Protocols map their wire auth into this type. Tokens are
-// never in the session's log: the engine writes them to SealedSecrets
-// before it delivers the prompt or resume.
+// never in the session's log's entries: the engine seals them with the
+// session's secrets in the write that delivers the prompt or resume.
 type AuthContext struct {
 	// Bindings are this slice's mounts and/or provider tokens. A binding with
 	// an alias upserts the recipe. A binding with only provider+token refreshes
@@ -44,9 +44,6 @@ var (
 	ErrNotFound = errors.New("session not found")
 	// ErrExists is CreateSession with an id that is already live.
 	ErrExists = errors.New("session already exists")
-	// ErrInvalid is a request refused before it reaches a session: state
-	// JSON cannot hold.
-	ErrInvalid = errors.New("invalid session request")
 )
 
 // WithoutSecrets returns a copy with Credential Token and ExpiresAt cleared.
@@ -60,14 +57,3 @@ func (a AuthContext) WithoutSecrets() AuthContext {
 	}
 	return out
 }
-
-// ErrModelRefused, ErrMaxTokens and ErrContextLength are why a turn ended
-// that a client acts on (a refusal, the token limit); its error event names
-// them.
-var (
-	ErrModelRefused error = &failure{kind: FailRefused, text: "model refused"}
-	ErrMaxTokens    error = &failure{kind: FailMaxTokens, text: "max tokens reached"}
-	// ErrContextLength is a request the provider refused because it is over
-	// the model's context window. It is also ErrMaxTokens.
-	ErrContextLength error = &failure{kind: FailContextLength, text: "max tokens reached: the request is over the context window"}
-)

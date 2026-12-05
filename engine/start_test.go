@@ -1,58 +1,42 @@
 package engine
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
-	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// newEngine is an engine over a memory ledger, shut down with the test.
-func newEngine(t *testing.T) *Engine {
-	t.Helper()
-	e, err := New(t.Context(), Config{Agent: tacklr.AgentOptions{Model: testkit.ScriptedModel(t, nil), MaxWindowSize: 8192}, Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = e.Shutdown(t.Context()) })
-	return e
-}
-
-// TestStartChild_aChildThatExistsRunsAsItIs: a start effect carried out
-// again finds its child created, and runs it.
-func TestStartChild_aChildThatExistsRunsAsItIs(t *testing.T) {
+// TestFailure_namesTheStopAClientActsOn: a turn's failure carries its
+// error's text, and the kind of a cancel, a request over the context
+// window, the token limit and a refusal; any other failure has no kind.
+func TestFailure_namesTheStopAClientActsOn(t *testing.T) {
 	t.Parallel()
-	// Arrange
-	e := newEngine(t)
-	ident := Identity{Parent: "root", Task: true}
-	task := Wake{Kind: WakePrompt, Prompt: Prompt{Text: "go"}}
-	if err := e.startChild(t.Context(), "root", "root/c", ident, task); err != nil {
-		t.Fatal(err)
-	}
-
-	// Act
-	err := e.startChild(t.Context(), "root", "root/c", ident, task)
-
-	// Assert
-	if err != nil {
-		t.Fatalf("start again = %v; want the child run", err)
+	for err, want := range map[error]session.Failure{
+		fmt.Errorf("step: %w", context.Canceled): {Text: "context canceled", Kind: session.FailCancelled},
+		tacklr.ErrContextLength:                  {Text: tacklr.ErrContextLength.Error(), Kind: session.FailContextLength},
+		tacklr.ErrMaxTokens:                      {Text: tacklr.ErrMaxTokens.Error(), Kind: session.FailMaxTokens},
+		tacklr.ErrModelRefused:                   {Text: tacklr.ErrModelRefused.Error(), Kind: session.FailRefused},
+		errors.New("broke"):                      {Text: "broke"},
+	} {
+		if got := failure(err); *got != want {
+			t.Errorf("failure(%v) = %+v; want %+v", err, *got, want)
+		}
 	}
 }
 
-// TestWake_aSessionThatIsGoneIsNotAnError: a wake to a session that does
-// not exist is dropped.
-func TestWake_aSessionThatIsGoneIsNotAnError(t *testing.T) {
+// TestEncode_panicsOnAValueJSONCannotHold: a value the engine cannot log is
+// a bug in the engine, not a log entry.
+func TestEncode_panicsOnAValueJSONCannotHold(t *testing.T) {
 	t.Parallel()
-	// Arrange
-	e := newEngine(t)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("encode of a channel did not panic")
+		}
+	}()
 
-	// Act
-	err := e.wake(t.Context(), "gone", Wake{Kind: WakeCancel})
-
-	// Assert
-	if err != nil {
-		t.Fatalf("wake = %v; want it dropped", err)
-	}
+	encode(make(chan int))
 }

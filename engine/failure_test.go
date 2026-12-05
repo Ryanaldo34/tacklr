@@ -25,7 +25,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	w := newWaiter("wait")
 	e := start(t, engine.Config{
 		Agent:  tacklr.AgentOptions{Model: caller(t, "wait", &requests), MaxWindowSize: 8192, Tools: []*tacklr.Tool{w.tool}},
-		Ledger: L, Secrets: session.NewMemorySecretStorage(), Addr: "proc",
+		Ledger: L, Sealer: sealer(t), Addr: "proc",
 	})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
@@ -40,7 +40,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-w.started
-	restore := refuse(t, pool, schema, "kind = 'call' OR kind = 'wake' OR session_id = 'late'")
+	restore, _ := refuse(t, pool, schema, "kind = 'call' OR kind = 'wake' OR session_id = 'late'")
 
 	// Act
 	close(w.release)
@@ -74,7 +74,7 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	var requests atomic.Int32
 	cfg := engine.Config{
 		Agent:  tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192},
-		Ledger: memory.New(), Secrets: session.NewMemorySecretStorage(), Addr: "proc-a",
+		Ledger: memory.New(), Sealer: sealer(t), Addr: "proc-a",
 	}
 	first := start(t, cfg)
 	ctx := t.Context()

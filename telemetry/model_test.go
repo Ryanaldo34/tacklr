@@ -164,7 +164,7 @@ func (o observed) span(t *testing.T, name string, attrs ...attribute.KeyValue) s
 
 // TestModelSpan_recordsTheRequestAndItsOutcome: a model request is a
 // client span named chat and its model, with its provider, its phase, and
-// the session and agent of its step. It ends with its outcome, the
+// the session and agent that made it. It ends with its outcome, the
 // provider-reported usage and, on failure, error.type, the HTTP status and
 // the provider's error code (cut to 64 bytes). The GenAI metrics count its
 // duration and its tokens by type.
@@ -172,16 +172,18 @@ func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 	o := observe(t)
 	code := strings.Repeat("c", 80)
 	rateLimited := fmt.Errorf("invoke: %w", &provider.APIStatusError{Status: http.StatusTooManyRequests, Body: "slow down", Code: code})
-	step := telemetry.ContextWithAgent(telemetry.ContextWithSessionID(t.Context(), "s1"), "agent-1")
 	gpt := telemetry.ModelIdentity{Provider: telemetry.GenAIProviderOpenAI, Model: "gpt-4o"}
+	call := func(model telemetry.ModelIdentity, phase string) telemetry.ModelCall {
+		return telemetry.ModelCall{Model: model, Phase: phase, Session: "s1", Agent: "agent-1"}
+	}
 
-	_, ok := telemetry.StartModelSpan(step, gpt, "turn")
+	_, ok := telemetry.StartModelSpan(t.Context(), call(gpt, "turn"))
 	ok.End(nil, telemetry.TokenUsage{Input: 10, Output: 5, Reasoning: 2, Cached: 4, CacheWrite: 3})
-	_, limited := telemetry.StartModelSpan(step, gpt, "handoff")
+	_, limited := telemetry.StartModelSpan(t.Context(), call(gpt, "handoff"))
 	limited.End(rateLimited, telemetry.TokenUsage{})
-	_, cancelled := telemetry.StartModelSpan(step, telemetry.ModelIdentity{Model: "llama"}, "compress")
+	_, cancelled := telemetry.StartModelSpan(t.Context(), call(telemetry.ModelIdentity{Model: "llama"}, "compress"))
 	cancelled.End(context.Canceled, telemetry.TokenUsage{})
-	_, bare := telemetry.StartModelSpan(t.Context(), telemetry.ModelIdentity{}, "compress")
+	_, bare := telemetry.StartModelSpan(t.Context(), telemetry.ModelCall{Phase: "compress"})
 	bare.End(nil, telemetry.TokenUsage{})
 
 	turn := o.span(t, "chat gpt-4o", attribute.String(telemetry.AttrModelPhase, "turn"))
@@ -250,19 +252,17 @@ func TestErrorType_isTheContextsOrTheClassTheErrorNames(t *testing.T) {
 }
 
 // TestToolSpan_recordsTheCallsOutcome: a tool call is an execute_tool
-// span of its name, call id and type, with the session and agent of its
-// step: it ends ok, as an error (whose text is on its tool.failed log), or
+// span of its name, call id and type, with the session and agent that
+// made it: it ends ok, as an error (whose text is on its tool.failed log), or
 // parked (yield). The tool metrics count each under the agent. An event
 // needs a name.
 func TestToolSpan_recordsTheCallsOutcome(t *testing.T) {
 	o := observe(t)
-	step := telemetry.ContextWithAgent(telemetry.ContextWithSessionID(t.Context(), "s1"), "agent-1")
-
-	_, okTool := telemetry.StartToolSpan(step, telemetry.Tool{Name: "grep", CallID: "call-1", Type: telemetry.ToolTypeFunction})
+	_, okTool := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "grep", CallID: "call-1", Type: telemetry.ToolTypeFunction, Session: "s1", Agent: "agent-1"})
 	okTool.Finish("success", nil)
-	_, failedTool := telemetry.StartToolSpan(step, telemetry.Tool{Name: "read", Namespace: "docs", CallID: "call-2", Type: telemetry.ToolTypeExtension})
+	_, failedTool := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "read", Namespace: "docs", CallID: "call-2", Type: telemetry.ToolTypeExtension, Session: "s1", Agent: "agent-1"})
 	failedTool.Finish("error", errors.New("boom"))
-	_, parked := telemetry.StartToolSpan(step, telemetry.Tool{Name: "deploy", CallID: "call-3", Type: telemetry.ToolTypeFunction})
+	_, parked := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "deploy", CallID: "call-3", Type: telemetry.ToolTypeFunction, Session: "s1", Agent: "agent-1"})
 	parked.Finish("interrupt", nil)
 	telemetry.EmitEvent(t.Context(), "")
 

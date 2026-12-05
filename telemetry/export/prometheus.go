@@ -12,9 +12,8 @@ import (
 // The host owns the HTTP server and scrape URL, for example:
 //
 //	reg := prometheus.NewRegistry()
-//	mp := telemetry.PrometheusMeterProvider(reg, "my-agent", "")
-//	// worker.New(c, cfg)
-//	// http.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+//	telemetry.SetMeterProvider(export.PrometheusMeterProvider(reg, "my-agent", ""))
+//	http.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 //
 // serviceName/serviceVersion set the same resource attributes as OTLP Init.
 func PrometheusMeterProvider(reg prometheus.Registerer, serviceName, serviceVersion string) *sdkmetric.MeterProvider {

@@ -277,14 +277,14 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	pool.Close()
 
 	errs := map[string]error{
-		"soft delete":         store.SoftDelete(ctx, scope, id),
+		"soft delete":         store.SoftDelete(ctx, scope, id, time.Now()),
 		"put kind":            store.PutKind(ctx, brain.ObjectKind{Kind: "Document"}),
 		"record":              store.Record(ctx, brain.AuditEvent{Op: brain.AuditRead, Namespace: ns}),
 		"setup":               store.Setup(ctx),
 		"apply kinds":         eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Document", IsParent: true}),
 		"load kinds":          fresh.LoadKindsFromStore(ctx),
 		"engine erase":        fresh.Erase(ctx, scope),
-		"engine save session": eng.SaveSessionMessages(ctx, ns, "s1", "k", []brain.SessionMessage{{Role: "user"}}),
+		"engine save session": eng.SaveSessionMessages(ctx, ns, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
 	}
 	_, errs["put"] = store.Put(ctx, scope, doc)
 	_, errs["put tree"] = store.PutTree(ctx, scope, doc, nil)

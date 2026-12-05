@@ -78,7 +78,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 
 		_, putErr := s.Put(ctx, f.scopeB, indexed(takeover))
 		_, treeErr := s.PutTree(ctx, f.scopeB, indexed(takeover), parts())
-		delErr := s.SoftDelete(ctx, f.scopeB, f.docA)
+		delErr := s.SoftDelete(ctx, f.scopeB, f.docA, time.Now().UTC())
 		_, getErr := s.Get(ctx, f.scopeB, f.docA)
 		_, treeReadErr := s.GetTree(ctx, f.scopeB, f.docA, 0)
 		mine, mineErr := s.Get(ctx, f.scopeA, f.docA)
@@ -180,7 +180,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 
 		_, replaced := s.PutTree(ctx, f.scopeA, indexed(parent), parts(next))
 		swapped := treeParts(ctx, s, f.scopeA, f.docA)
-		deleted := s.SoftDelete(ctx, f.scopeA, f.docA)
+		deleted := s.SoftDelete(ctx, f.scopeA, f.docA, time.Now().UTC())
 		_, partErr := s.Get(ctx, f.scopeA, next.ID)
 
 		if replaced != nil || !slices.Equal(objectIDs(swapped), []uuid.UUID{next.ID}) {
@@ -221,7 +221,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		bySynonym, _ := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "winner", Limit: 10})
 		// A reused part is purged while this tree reads its parts.
 		purging := func(yield func(brain.Indexed, error) bool) {
-			must(t, s.SoftDelete(ctx, f.scopeA, won[0].ID))
+			must(t, s.SoftDelete(ctx, f.scopeA, won[0].ID, time.Now().UTC()))
 			_, err := s.PurgeDeleted(ctx, f.scopeA, time.Now().Add(time.Minute))
 			must(t, err)
 			yield(brain.Indexed{Object: won[0], Text: won[0].Content}, nil)
@@ -438,7 +438,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			must(t, err)
 			saved[name] = window.ID
 		}
-		must(t, s.SoftDelete(ctx, f.scopeB, f.chunkB))
+		must(t, s.SoftDelete(ctx, f.scopeB, f.chunkB, time.Now().UTC()))
 
 		purgedB, purgeErr := s.PurgeDeleted(ctx, f.scopeB, time.Now().Add(time.Minute))
 		erased, eraseErr := s.Erase(ctx, f.scopeA)

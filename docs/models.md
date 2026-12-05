@@ -77,9 +77,9 @@ Both clients map provider failures to the same errors, so the runtime and your c
 | Error | Means | What happens |
 |---|---|---|
 | wraps `tacklr.ErrNetwork` | A transport failure, a timeout, a rate limit, an overload, or a 5xx | The runtime retries the step. |
-| `session.ErrContextLength` | The request is larger than the context window | The turn collapses the window and asks again, once. |
-| `session.ErrModelRefused` | The model refused to answer | The turn ends with stop reason `refusal`. |
-| `session.ErrMaxTokens` | The response reached its token limit | The turn ends with stop reason `max_tokens`. |
+| `tacklr.ErrContextLength` | The request is larger than the context window | The turn collapses the window and asks again, once. |
+| `tacklr.ErrModelRefused` | The model refused to answer | The turn ends with stop reason `refusal`. |
+| `tacklr.ErrMaxTokens` | The response reached its token limit | The turn ends with stop reason `max_tokens`. |
 | any other error | Any other HTTP error; its message names the status and error code | The turn fails. |
 
 ## Write your own model
@@ -96,11 +96,11 @@ type Model interface {
 }
 ```
 
-`ModelRequest` holds the messages, the tools, the system prompt, and a cache key (the session id). The model holds no state for a request, so it must be safe to share.
+`ModelRequest` holds the messages, the tools, the system prompt, a cache key (the session id), and `CachePrefix`: the number of leading messages that stay the same from request to request (the goal and the plan document), so a provider with cache breakpoints marks `Messages[CachePrefix-1]`. The model holds no state for a request, so it must be safe to share.
 
 `Invoke` sends one streaming request and returns once the response ends:
 
-- Call `emit` with each piece of text or reasoning as it streams: a `Delta` with `Type` `EventMessage` or `EventReasoning`, the item's `MessageID`, and the new `Content`.
+- Call `emit` with each piece of text or reasoning as it streams: a `Delta` with `Kind` `DeltaText` or `DeltaReasoning`, the item's `MessageID`, and the new `Content`.
 - Return a `Reply` with each complete item as a message: text as a `RoleAssistant` message, reasoning as a `RoleReasoning` message, and each tool call as a `RoleAssistant` message with the call in `ToolCalls`. Put the provider's replay data for a reasoning item in `EncryptedContent`; you get it back on the message in later requests. Put the token usage in `Usage`; `Usage.Input` is everything the request sent, cached tokens included.
 - Return any failure as the error, a request the client cannot send included, and the context's error once it ends.
 

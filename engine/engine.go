@@ -3,27 +3,31 @@
 // step the session takes (a model request, a tool call, a job, the wakes
 // it takes from its mailbox) is an entry, with the durable events it made,
 // the State rows it changed and the session's state after it, appended in
-// one write. A session that stopped, in a crash or a shutdown, goes on
+// one write with what the step writes to other sessions: the jobs it
+// starts, and the wakes it sends them or its parent. A session that stopped, in a crash or a shutdown, goes on
 // from the state at its log's tail: nothing is run again but the step that
 // had no entry yet, and a fork from an entry starts from the state there.
 //
 // A session runs only while it has work: when it would wait for a wake,
 // its goroutine ends; the next wake starts it again. A job runs as a child
-// session, with its own log, and its end is a wake to its parent. What a
-// step asks of other sessions and stores (start or cancel a job, tell the
-// parent, clean up, write to the brain) is data in its entry, carried out
-// once the entry is logged. Events go to subscribers from the log, and the
-// model's deltas only to the subscribers that listen as they stream.
+// session, with its own log, and its end is a wake to its parent. A step's
+// writes to the agent's brain are data in its entry, carried out once the
+// entry is logged. Events go to subscribers from the log, and the model's
+// deltas only to the subscribers that listen as they stream.
 //
 // One process owns a session: the one that created it, by its stable
-// address; the ledger takes appends only from it, and Recover takes its
-// sessions back after a restart. Engine is the API hosts drive sessions
-// with.
+// address, which the ledger records; a session's tree is all one
+// process's, which alone appends to its logs, and Recover takes its
+// sessions back after a restart. A session's
+// credentials are sealed (Config.Sealer) in its ledger record, written
+// with the create or the wake that brought them. Engine is the API hosts
+// drive sessions with.
 package engine
 
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -46,8 +50,9 @@ type Config struct {
 	Agent tacklr.AgentOptions
 	// Ledger keeps the sessions' logs. It is required.
 	Ledger ledger.Store
-	// Secrets keeps each session's credentials. It is required.
-	Secrets *session.SealedSecrets
+	// Sealer seals each session's credentials, which the ledger keeps
+	// sealed with the session. It is required.
+	Sealer session.Sealer
 	// Addr is this process's stable address: the owner the ledger records
 	// for the sessions it creates, which Recover takes back after a
 	// restart. It is required.
@@ -96,15 +101,15 @@ type Engine struct {
 }
 
 // New returns an engine for cfg, with its agent checked and built
-// (tacklr.NewAgent). It fails without cfg.Ledger, cfg.Secrets or
+// (tacklr.NewAgent). It fails without cfg.Ledger, cfg.Sealer or
 // cfg.Addr, and with the agent's error. Call Recover once it can serve,
 // and Shutdown when the process stops.
 func New(ctx context.Context, cfg Config) (*Engine, error) {
 	switch {
 	case cfg.Ledger == nil:
 		return nil, errors.New("engine: Config.Ledger is required")
-	case cfg.Secrets == nil:
-		return nil, errors.New("engine: Config.Secrets is required")
+	case cfg.Sealer == nil:
+		return nil, errors.New("engine: Config.Sealer is required")
 	case cfg.Addr == "":
 		return nil, errors.New("engine: Config.Addr is required")
 	}
@@ -132,8 +137,8 @@ func (e *Engine) backoff(ctx context.Context, n int) bool {
 
 // Recover takes back the sessions the ledger records this process as the
 // owner of, after a restart: each one with work (wakes it did not take,
-// a step it did not log, effects it did not carry out) runs again from
-// the state at its log's tail. It returns the sessions it could not read.
+// a step it did not log, brain writes it did not carry out) runs again
+// from the state at its log's tail. It returns the sessions it could not read.
 func (e *Engine) Recover(ctx context.Context) error {
 	ids, err := e.cfg.Ledger.Owned(ctx, e.cfg.Addr)
 	if err != nil {
@@ -258,10 +263,38 @@ func (e *Engine) open(ctx context.Context, id session.ID, owned bool) (*sess, er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed() {
 		return nil, fmt.Errorf("%w: session %s is closed", session.ErrNotFound, id)
 	}
 	return s, nil
+}
+
+// lock locks the sessions of ids, sorted, that this process keeps, with
+// s, which the caller holds: all of them in ID order, so steps that write
+// to each other's sessions never wait on each other, s unlocked while it
+// waits. A session of ids that is not in memory is kept as one not read
+// yet, so a read of it (own) waits for the write. It returns the sessions
+// of ids, in order.
+func (e *Engine) lock(s *sess, ids []session.ID) []*sess {
+	if len(ids) == 0 {
+		return nil
+	}
+	targets := make([]*sess, len(ids))
+	e.mu.Lock()
+	for i, id := range ids {
+		if targets[i] = e.sessions[id]; targets[i] == nil {
+			targets[i] = &sess{e: e, id: id}
+			e.sessions[id] = targets[i]
+		}
+	}
+	e.mu.Unlock()
+	all := append([]*sess{s}, targets...)
+	slices.SortFunc(all, func(a, b *sess) int { return cmp.Compare(a.id, b.id) })
+	s.mu.Unlock()
+	for _, t := range all {
+		t.mu.Lock()
+	}
+	return targets
 }
 
 // drop forgets s in memory: the next own reads it again.
@@ -273,91 +306,52 @@ func (e *Engine) drop(s *sess) {
 	}
 }
 
-// create stores a new session, owned by this process, with its first
-// state and first wakes, and runs it when it has wakes. It fails with
-// session.ErrExists.
-func (e *Engine) create(ctx context.Context, rec ledger.Session, st *sessionState, wakes ...Wake) error {
+// newSession is the write that creates rec, owned by this process, with
+// its first state, its secrets sealed, and its first wakes. It fails with
+// the Sealer's error.
+func (e *Engine) newSession(ctx context.Context, rec ledger.Session, st *sessionState, sec session.Secrets, wakes ...Wake) (ledger.Write, error) {
 	rec.Created, rec.Owner = time.Now(), e.cfg.Addr
-	state := ledger.RowChange{Row: ledger.Row{Kind: rowEngine, Value: encode(st)}}
-	entries := []ledger.Entry{{Kind: kindStep, Value: encode(record{}), Changes: []ledger.RowChange{state}, At: rec.Created}}
-	for _, w := range wakes {
-		entries = append(entries, ledger.Entry{Kind: kindWake, Value: encode(w), At: rec.Created})
+	if len(sec.Auth.Bindings) > 0 || sec.MCP != nil {
+		sealed, err := sec.Seal(ctx, e.cfg.Sealer, rec.ID)
+		if err != nil {
+			return ledger.Write{}, err
+		}
+		rec.Secrets = sealed
 	}
-	if err := e.cfg.Ledger.Create(ctx, rec, entries); err != nil {
-		return err
+	state := session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(st)}}
+	w := ledger.Write{Session: rec, Create: true, Entries: []ledger.Entry{{Kind: kindStep, Changes: []session.RowChange{state}}}}
+	for _, wake := range wakes {
+		w.Entries = append(w.Entries, wakeEntry(wake))
 	}
-	if len(wakes) == 0 {
-		return nil
+	for i := range w.Entries {
+		w.Entries[i].At = rec.Created
 	}
-	_, err := e.own(ctx, rec.ID)
-	return err
+	return w, nil
 }
 
-// startChild creates job id, a child of the session at root, with its task
-// as its first wake, and runs it. A child that exists already (the effect
-// that started it is carried out again) is run instead.
-func (e *Engine) startChild(ctx context.Context, root, id session.ID, ident Identity, task Wake) error {
-	rec := ledger.Session{ID: id, Root: root, Parent: ident.Parent}
-	err := e.create(ctx, rec, newState(id, ident, nil, nil), task)
-	if errors.Is(err, session.ErrExists) {
-		_, err = e.own(ctx, id)
-	}
-	return err
-}
-
-// wake delivers w to session id. A session that is gone is not an error.
-func (e *Engine) wake(ctx context.Context, id session.ID, w Wake) error {
-	s, err := e.own(ctx, id)
-	if err == nil {
-		err = s.deliver(ctx, w)
-	}
-	if errors.Is(err, session.ErrNotFound) {
-		return nil
-	}
-	return err
-}
-
-// cleanUp is what a session's close does once it is logged: it deletes the
-// session's credentials, closes its children, and forgets the messages it
-// saved in the agent's brain.
-func (e *Engine) cleanUp(ctx context.Context, id session.ID) error {
-	err := e.cfg.Secrets.Delete(ctx, id)
-	var children []session.ID
-	if err == nil {
-		children, err = e.cfg.Ledger.Children(ctx, id)
-	}
-	for _, child := range children {
-		if err == nil {
-			err = e.wake(ctx, child, Wake{Kind: WakeClose})
+// check fails with tacklr.ErrInvalid for a request a session cannot run:
+// host state JSON cannot hold, an MCP server that is not valid, or a
+// specialist the agent does not have.
+func (e *Engine) check(specialist string, servers []session.MCPServer, state map[string]any) error {
+	for key, value := range state {
+		if key == "" {
+			return fmt.Errorf("%w: session state key must not be empty", tacklr.ErrInvalid)
+		}
+		if _, err := json.Marshal(value); err != nil {
+			return fmt.Errorf("%w: session state %q: %w", tacklr.ErrInvalid, key, err)
 		}
 	}
-	if err == nil {
-		err = e.agent.ForgetSession(ctx, string(id))
-	}
-	return err
-}
-
-// topology is servers without their inline credentials (Env and Headers),
-// which the session's secrets keep: what its log holds.
-func topology(servers []session.MCPServer) []session.MCPServer {
-	if servers == nil {
-		return nil
-	}
-	out := make([]session.MCPServer, len(servers))
-	for i, m := range servers {
-		m.Env, m.Headers = nil, nil
-		out[i] = m
-	}
-	return out
+	return e.agent.Check(specialist, servers)
 }
 
 // CreateSession creates a session: a child of req.Parent when it is set,
-// which must run in this process. Its MCP servers' credentials go to the
-// secret storage. It fails with session.ErrInvalid for state JSON cannot
-// hold, with session.ErrExists for an id that is taken, and with an
-// *OwnerError for a parent another process owns.
+// which must run in this process. Its MCP servers, with their
+// credentials, are sealed with it. It fails with tacklr.ErrInvalid for a
+// request it cannot run (check), with session.ErrExists for an id that
+// is taken, with the Sealer's error, and with an *OwnerError for a parent
+// another process owns.
 func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.ID, error) {
-	if err := checkState(req.State); err != nil {
+	if err := e.check(req.Specialist, req.MCPServers, req.State); err != nil {
 		return "", err
 	}
 	id := cmp.Or(req.SessionID, session.ID(uuid.NewString()))
@@ -373,10 +367,11 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 		rec.Root = parent.Root
 	}
 	ident := Identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: req.Mounts}
-	if err := e.create(ctx, rec, newState(id, ident, topology(req.MCPServers), req.State)); err != nil {
-		return "", err
+	w, err := e.newSession(ctx, rec, newState(id, ident, req.State), session.Secrets{MCP: req.MCPServers})
+	if err == nil {
+		_, err = e.cfg.Ledger.Append(ctx, w)
 	}
-	if err := e.cfg.Secrets.Put(ctx, id, session.Secrets{MCP: req.MCPServers}); err != nil {
+	if err != nil {
 		return "", err
 	}
 	return id, nil
@@ -384,49 +379,47 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 
 // Prompt delivers a prompt to the session. While a turn runs or is parked
 // it steers it; it does not cancel the model call in flight. Its
-// credentials and its MCP servers' go to the secret storage.
+// credentials and its MCP servers are sealed with the session in the
+// same write, and its MCP servers apply from the session's next step.
 func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
 	sec := session.Secrets{Auth: p.Auth, MCP: p.MCPServers}
-	p.MCPServers, p.Auth = topology(p.MCPServers), p.Auth.WithoutSecrets()
-	return e.send(ctx, id, &sec, p.State, Wake{Kind: WakePrompt, Prompt: p})
+	if err := e.check("", p.MCPServers, p.State); err != nil {
+		return err
+	}
+	p.MCPServers, p.Auth = nil, p.Auth.WithoutSecrets()
+	return e.send(ctx, id, sec, Wake{Kind: WakePrompt, Prompt: p})
 }
 
 // Resume answers the session's parked call.
 func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
 	sec := session.Secrets{Auth: r.Auth}
+	if err := e.check("", nil, r.State); err != nil {
+		return err
+	}
 	r.Auth = r.Auth.WithoutSecrets()
-	return e.send(ctx, id, &sec, r.State, Wake{Kind: WakeResume, Resume: r})
+	return e.send(ctx, id, sec, Wake{Kind: WakeResume, Resume: r})
 }
 
 // Cancel aborts the session's turn and stops its jobs. The session stays
 // open.
 func (e *Engine) Cancel(ctx context.Context, id session.ID) error {
-	return e.send(ctx, id, nil, nil, Wake{Kind: WakeCancel})
+	return e.send(ctx, id, session.Secrets{}, Wake{Kind: WakeCancel})
 }
 
-// send delivers w, in the trace of ctx, to session id. sec goes to the
-// secret storage, where the session's jobs read it too; w holds none of
-// it. It fails with session.ErrInvalid for state JSON cannot hold, with
-// session.ErrNotFound, and with an *OwnerError.
-func (e *Engine) send(ctx context.Context, id session.ID, sec *session.Secrets, state map[string]any, w Wake) error {
-	if err := checkState(state); err != nil {
-		return err
-	}
+// send delivers w, in the trace of ctx, to session id, with the
+// credentials sec, which w holds none of. It fails with
+// session.ErrNotFound, with an *OwnerError, and with the Sealer's error.
+func (e *Engine) send(ctx context.Context, id session.ID, sec session.Secrets, w Wake) error {
 	s, err := e.open(ctx, id, true)
 	if err != nil {
 		return err
 	}
-	if sec != nil {
-		if err := e.cfg.Secrets.Put(ctx, id, *sec); err != nil {
-			return err
-		}
-	}
 	w.Trace = telemetry.Inject(ctx)
-	return s.deliver(ctx, w)
+	return s.deliver(ctx, w, sec)
 }
 
 // Close destroys the session: it ends, closes its jobs, forgets the
-// messages it saved and deletes its credentials. Its log stays until
+// messages it saved and clears its credentials. Its log stays until
 // Delete. Closing a closed session is not an error. It fails with
 // session.ErrNotFound, and with an *OwnerError.
 func (e *Engine) Close(ctx context.Context, id session.ID) error {
@@ -434,7 +427,7 @@ func (e *Engine) Close(ctx context.Context, id session.ID) error {
 	if err != nil {
 		return err
 	}
-	return s.deliver(ctx, Wake{Kind: WakeClose, Trace: telemetry.Inject(ctx)})
+	return s.deliver(ctx, Wake{Kind: WakeClose, Trace: telemetry.Inject(ctx)}, session.Secrets{})
 }
 
 // Status is the session's status: running, complete or failed. A child
@@ -447,7 +440,7 @@ func (e *Engine) Status(ctx context.Context, id session.ID) (Status, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.status, nil
+	return s.state.status(), nil
 }
 
 // Jobs is the session's running jobs, in start order: the ones its tools
@@ -460,7 +453,7 @@ func (e *Engine) Jobs(ctx context.Context, id session.ID) ([]tacklr.Job, error) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.jobs, nil
+	return s.state.jobs(), nil
 }
 
 // Head is the Seq of the session's last entry. Pass it to Subscribe to

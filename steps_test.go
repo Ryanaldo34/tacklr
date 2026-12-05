@@ -30,10 +30,9 @@ func lookup() *tacklr.Tool {
 func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []testkit.Chunk{
-		{Type: session.EventReasoning, Content: "think", IsComplete: true},
-		{Type: session.EventMessage, Content: "hel"},
-		{Type: session.EventMessage, Content: "lo", IsComplete: true},
-		calls(message.ToolCall{ID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
+		testkit.Reasoning("think"),
+		testkit.Text("hel", "lo"),
+		testkit.Calls(message.ToolCall{ID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
 	})
 	h := newHarness(t, "infer", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
 	prompt(t, h, "go")
@@ -69,7 +68,7 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 // has its text as its result.
 func TestInfer_theRequestAfterARoundCarriesItsResults(t *testing.T) {
 	t.Parallel()
-	model, provider := scripted(t, []testkit.Chunk{calls(call("c1", "lookup", `{"q":"x"}`))}, []testkit.Chunk{text("all done")})
+	model, provider := scripted(t, []testkit.Chunk{testkit.Calls(call("c1", "lookup", `{"q":"x"}`))}, []testkit.Chunk{testkit.Text("all done")})
 	h := newHarness(t, "after-round", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
 	prompt(t, h, "go")
 	out := newStream(t).out
@@ -96,7 +95,6 @@ func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 	// Arrange
 	ctx, cancel := context.WithCancel(t.Context())
 	model := testkit.HTTPModel(t, func(req context.Context, _ []*message.Message, _ []string, ch chan<- testkit.Chunk) {
-		ch <- testkit.Chunk{Type: session.EventMessage, Content: "partial"}
 		cancel()
 		<-req.Done()
 	})

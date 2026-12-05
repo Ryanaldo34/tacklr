@@ -60,9 +60,13 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 		"a specialist without a name":         {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Model: model}}}, "Name is required"},
 		"a specialist without a model or run": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w"}}}, "exactly one of Model and Run"},
 		"a duplicate specialist":              {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model}, {Name: "w", Model: model}}}, "duplicate Specialist"},
+		"a specialist with a nil tool":        {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model, Tools: []*tacklr.Tool{nil}}}}, "specialist w: tacklr: AgentOptions.Tools[0] is nil"},
 		"a nil nested specialist": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{
 			{Name: "lead", Model: model, Specialists: []*tacklr.Specialist{nil}},
 		}}, "specialist lead"},
+		"a nested specialist named as another": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{
+			{Name: "w", Model: model}, {Name: "lead", Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Run: func(context.Context, string) (string, error) { return "", nil }}}},
+		}}, "duplicate Specialist name w"},
 		"a skill directory without SKILL.md": {tacklr.AgentOptions{Model: model, Skills: skills.Dir{Root: broken}}, "initialize skills"},
 	}
 	for name, tc := range cases {
@@ -79,12 +83,79 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 			}
 		})
 	}
-	if _, err := tacklr.NewHarness(t.Context(), tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Turn{Specialist: "gone"}); !errors.Is(err, tacklr.ErrNotFound) {
-		t.Fatalf("a turn of an unknown specialist = %v, want not found", err)
+	if _, err := tacklr.NewHarness(t.Context(), tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Turn{Specialist: "gone"}); !errors.Is(err, tacklr.ErrInvalid) {
+		t.Fatalf("a turn of an unknown specialist = %v, want invalid", err)
 	}
-	valid := tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")}
-	if err := valid.Validate(); err != nil || valid.MaxWindowSize != 200000 {
-		t.Fatalf("validate = %v with window %d, want the model's window", err, valid.MaxWindowSize)
+	if _, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")}); err != nil {
+		t.Fatalf("an agent on a model that reports its window = %v, want it built", err)
+	}
+	mcpAllowed := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{remote("kb", "https://example.test")}, AllowTools: []string{"kb__search"}}
+	if _, err := tacklr.NewAgent(t.Context(), mcpAllowed); err != nil {
+		t.Fatalf("an agent that allows an MCP server's tool = %v, want it built", err)
+	}
+	a, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Harness(t.Context(), tacklr.Turn{Specialist: "removed"}); !errors.Is(err, tacklr.ErrNotFound) {
+		t.Fatalf("the harness of a specialist the agent no longer has = %v, want not found", err)
+	}
+}
+
+// closer is a resource that counts its closes and fails them with err.
+type closer struct {
+	closes *int
+	err    error
+}
+
+func (c closer) Close() error {
+	*c.closes++
+	return c.err
+}
+
+// TestResource_aSessionKeepsWhatItsToolsOpenUntilItsHarnessCloses: a
+// resource a tool opens is open for the session's later calls and closes
+// once with the harness, also when its close fails; one whose open failed
+// is opened again.
+func TestResource_aSessionKeepsWhatItsToolsOpenUntilItsHarnessCloses(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	opens, closes := 0, 0
+	conn := tacklr.NewTool(tacklr.ToolConfig{Name: "conn", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		_, err := tacklr.Resource(cc, "db", func() (closer, error) {
+			if opens++; opens == 1 {
+				return closer{}, errors.New("db down")
+			}
+			return closer{closes: &closes, err: errors.New("already gone")}, nil
+		})
+		return "connected", err
+	}})
+	model, _ := scripted(t)
+	a, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{conn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := a.Harness(t.Context(), tacklr.Turn{ID: "res"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func() string {
+		out, err := h.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c", "conn", "{}")}, newStream(t).out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.Text()
+	}
+
+	// Act
+	down := run()
+	run()
+	run()
+	h.Close()
+
+	// Assert
+	if !strings.Contains(down, "db down") || opens != 2 || closes != 1 {
+		t.Fatalf("first call %q, %d opens, %d closes; want the open's failure, then one open kept and closed once", down, opens, closes)
 	}
 }
 

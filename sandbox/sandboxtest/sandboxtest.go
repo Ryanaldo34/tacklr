@@ -1,8 +1,8 @@
 // Package sandboxtest starts sandbox supervisors for tests: a test
 // certificate authority, a supervisor on a loopback port, and FakeVM, a
 // stand-in for Firecracker whose guest follows a script. A test that boots
-// real Firecracker microVMs builds the guest image (make sandbox-image)
-// once per test binary, and needs /dev/kvm.
+// real Firecracker microVMs builds the guest image (make sandbox-image),
+// and needs /dev/kvm.
 package sandboxtest
 
 import (
@@ -15,7 +15,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"fmt"
 	"math/big"
 	"net"
 	"net/url"
@@ -34,58 +33,34 @@ import (
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 )
 
-// image is the guest image: Firecracker, the kernel and the root file
-// system.
-var image struct {
-	once  sync.Once
-	err   error
-	paths Image
-}
-
 // Image is the paths of the guest image.
 type Image struct {
 	Firecracker, Kernel, Rootfs string
 }
 
-// BuildImage builds the guest image once per test binary, one test binary
-// at a time (make sandbox-image), and returns its paths. It fails the
-// test on a host without /dev/kvm: the sandbox tests boot real microVMs.
+// BuildImage builds the guest image, one test binary at a time (make
+// sandbox-image), and returns its paths. It fails the test on a host
+// without /dev/kvm: the sandbox tests boot real microVMs.
 func BuildImage(t *testing.T) Image {
 	t.Helper()
-	image.once.Do(func() {
-		if _, err := os.Stat("/dev/kvm"); err != nil {
-			image.err = fmt.Errorf("the sandbox tests boot Firecracker microVMs and need /dev/kvm: %w", err)
-			return
-		}
-		_, file, _, _ := runtime.Caller(0)
-		root := filepath.Join(filepath.Dir(file), "..", "..")
-		out := filepath.Join(root, "sandbox", "image", "out")
-		if err := os.MkdirAll(out, 0o750); err != nil {
-			image.err = err
-			return
-		}
-		lock, err := os.OpenFile(filepath.Join(out, ".build.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-		if err != nil {
-			image.err = err
-			return
-		}
-		defer lock.Close()
-		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-			image.err = err
-			return
-		}
-		if output, err := exec.Command("make", "-C", root, "sandbox-image").CombinedOutput(); err != nil {
-			image.err = fmt.Errorf("build the sandbox image: %w\n%s", err, output)
-			return
-		}
-		image.paths = Image{
-			Firecracker: filepath.Join(out, "firecracker"),
-			Kernel:      filepath.Join(out, "vmlinux"),
-			Rootfs:      filepath.Join(out, "rootfs.ext4"),
-		}
-	})
-	require.NoError(t, image.err)
-	return image.paths
+	_, err := os.Stat("/dev/kvm")
+	require.NoError(t, err, "the sandbox tests boot Firecracker microVMs and need /dev/kvm")
+	_, file, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	root := filepath.Join(filepath.Dir(file), "..", "..")
+	out := filepath.Join(root, "sandbox", "image", "out")
+	require.NoError(t, os.MkdirAll(out, 0o750))
+	lock, err := os.OpenFile(filepath.Join(out, ".build.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	require.NoError(t, err)
+	defer lock.Close()
+	require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX))
+	output, err := exec.Command("make", "-C", root, "sandbox-image").CombinedOutput()
+	require.NoError(t, err, "build the sandbox image:\n%s", output)
+	return Image{
+		Firecracker: filepath.Join(out, "firecracker"),
+		Kernel:      filepath.Join(out, "vmlinux"),
+		Rootfs:      filepath.Join(out, "rootfs.ext4"),
+	}
 }
 
 // Host is a running supervisor.
@@ -137,37 +112,17 @@ func Start(t *testing.T, ca *Authority, config supervisor.Config) Host {
 	return Host{Address: listener.Addr().String(), Stop: stop}
 }
 
-// fakeVM is the fakevm program, built once per test binary.
-var fakeVM struct {
-	once   sync.Once
-	err    error
-	binary string
-}
-
-// FakeVM is a Firecracker for a test that boots no VM: the fakevm program
-// (sandbox/sandboxtest/fakevm), which the supervisor starts as it starts
-// Firecracker, and which does steps (see the program) as the VM's guest.
-// It is named firecracker.
+// FakeVM is a Firecracker for a test that boots no VM: the test binary,
+// which the supervisor starts as it starts Firecracker, and which does
+// steps (see fakeVM) as the VM's guest. The test binary's TestMain must
+// call Main. It is named firecracker.
 func FakeVM(t *testing.T, steps ...string) string {
 	t.Helper()
-	fakeVM.once.Do(func() {
-		_, file, _, _ := runtime.Caller(0)
-		dir, err := os.MkdirTemp("", "tacklr-fakevm-")
-		if err != nil {
-			fakeVM.err = err
-			return
-		}
-		fakeVM.binary = filepath.Join(dir, "fakevm")
-		build := exec.Command("go", "build", "-o", fakeVM.binary, "./fakevm") //nolint:gosec // G204: builds this package's own program
-		build.Dir = filepath.Dir(file)
-		if output, err := build.CombinedOutput(); err != nil {
-			fakeVM.err = fmt.Errorf("build fakevm: %w\n%s", err, output)
-		}
-	})
-	require.NoError(t, fakeVM.err)
+	self, err := os.Executable()
+	require.NoError(t, err)
 	dir := t.TempDir()
-	path := filepath.Join(dir, "firecracker")
-	require.NoError(t, os.Symlink(fakeVM.binary, path))
+	path := filepath.Join(dir, fakeVMName)
+	require.NoError(t, os.Symlink(self, path))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "steps.txt"), []byte(strings.Join(steps, "\n")+"\n"), 0o600))
 	return path
 }

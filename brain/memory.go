@@ -145,30 +145,22 @@ func (s *MemoryStore) storeLocked(obj Object) Object {
 	if obj.Properties == nil {
 		obj.Properties = map[string]any{}
 	}
-	now := time.Now().UTC()
-	if obj.CreatedAt.IsZero() {
-		obj.CreatedAt = now
-	}
-	if obj.UpdatedAt.IsZero() {
-		obj.UpdatedAt = now
-	}
 	s.objects[obj.ID] = obj
 	return obj.clone()
 }
 
 // SoftDelete implements Store.
-func (s *MemoryStore) SoftDelete(_ context.Context, scope Scope, id uuid.UUID) error {
+func (s *MemoryStore) SoftDelete(_ context.Context, scope Scope, id uuid.UUID, deletedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	obj, ok := s.objects[id]
 	if !ok || !live(scope, obj) {
 		return fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
-	now := time.Now().UTC()
 	for cid, c := range s.objects {
 		if cid == id || (c.ParentID != nil && *c.ParentID == id && c.DeletedAt == nil) {
-			c.DeletedAt = &now
-			c.UpdatedAt = now
+			c.DeletedAt = &deletedAt
+			c.UpdatedAt = deletedAt
 			s.objects[cid] = c
 		}
 	}
@@ -352,7 +344,7 @@ func (s *MemoryStore) Search(ctx context.Context, scope Scope, q RecordSearch) (
 	} else if vec != nil {
 		lists = append(lists, vectorScores(parts, s.embedding.Model(), vec))
 	}
-	fused := Ranking{}.Fuse(lists...)
+	fused := Ranking{}.Fuse(q.Now, lists...)
 	if q.Exact {
 		fused = TitleFirst(fused, q.Query)
 	}

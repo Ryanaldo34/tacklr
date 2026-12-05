@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -75,7 +74,6 @@ func (s *Store) treeState(ctx context.Context, scope brain.Scope, parentID uuid.
 // stage copies one batch into objects_staging. Vectors go as binary real[];
 // commitTree casts them.
 func (s *Store) stage(ctx context.Context, run uuid.UUID, parts []brain.TreePart) error {
-	now := time.Now().UTC()
 	src := pgx.CopyFromSlice(len(parts), func(i int) ([]any, error) {
 		p := parts[i].Object
 		props := p.Properties
@@ -94,7 +92,7 @@ func (s *Store) stage(ctx context.Context, run uuid.UUID, parts []brain.TreePart
 		return []any{
 			run, p.ID, parts[i].Reused, p.ParentID, p.Position, props,
 			p.Kind, p.Title, p.Summary, p.Content, p.ContentType,
-			emb, model, p.Namespace, readers, cmp.Or(p.CreatedAt, now), cmp.Or(p.UpdatedAt, now),
+			emb, model, p.Namespace, readers, p.CreatedAt, p.UpdatedAt,
 		}, nil
 	})
 	if _, err := s.db.CopyFrom(ctx, pgx.Identifier{"objects_staging"}, stagingCols, src); err != nil {

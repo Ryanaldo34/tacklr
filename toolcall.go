@@ -5,7 +5,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Call is one tool call of a round: the input of its next run and what its
@@ -14,16 +13,13 @@ import (
 type Call struct {
 	In  CallIn  `json:"in"`
 	Out CallOut `json:"out"`
-	// Err is why the call's run failed, when it did: not the tool's own
-	// failure, which is the call's result. It does not travel.
-	Err error `json:"-"`
 }
 
-// CallIn is everything a run of a call reads: the call, the answers its
-// parks got so far, the end of the job it waits on, the session's running
-// jobs, and, set by the runtime for the run, the session's State and the
-// turn's mounts. A run on the same CallIn does the same thing, so the log
-// keeps a call's CallIn with its CallOut and a fork runs it again.
+// CallIn is the input of a run of a call, beside the session's State and
+// the turn's mounts: the call, the answers its parks got so far, the end
+// of the job it waits on, and the session's running jobs. A run on the
+// same input does the same thing, so the log keeps a call's CallIn with
+// its CallOut and a fork runs it again.
 type CallIn struct {
 	Tool message.ToolCall `json:"tool"`
 	// Answers are the user's answers to the call's parks, in order: the
@@ -33,9 +29,6 @@ type CallIn struct {
 	// with it.
 	JobEnd  *JobEnd `json:"jobEnd,omitempty"`
 	Running []Job   `json:"running,omitempty"`
-
-	State    State           `json:"-"`
-	Bindings []mount.Binding `json:"-"`
 }
 
 // CallOut is how a run of a call ended: with its result (Done), parked on

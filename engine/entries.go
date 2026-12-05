@@ -15,11 +15,11 @@ const (
 	kindWake ledger.Kind = "wake"
 	// kindEvent is a durable event of the session, for its subscribers.
 	kindEvent ledger.Kind = "event"
-	// kindStep is a step the session ran and its result; it puts the
-	// session's state after the step (rowEngine).
+	// kindStep is a step the session ran: it puts the session's state
+	// after the step (rowEngine) and the State rows the step changed.
 	kindStep ledger.Kind = "step"
-	// kindCall is one call of a Tools step that ran; it puts the call's
-	// outcome (rowCall).
+	// kindCall is one call of a Tools step that ran: it puts the call's
+	// input and outcome (rowCall) until the step's own entry.
 	kindCall ledger.Kind = "call"
 )
 
@@ -28,18 +28,9 @@ const (
 	// rowEngine is the one row of the session's state (sessionState).
 	rowEngine = "engine"
 	// rowCall is one call of the Tools step the session waits on that ran
-	// (a tacklr.Call), keyed by its index; the step's own entry deletes
-	// them.
+	// (a ran), keyed by its index; the step's own entry deletes them.
 	rowCall = "call"
 )
-
-// record is the value of a step's entry: its kind, its result and the
-// error it ended with.
-type record struct {
-	Step  requestKind     `json:"step,omitempty"`
-	Value json.RawMessage `json:"value,omitempty"`
-	Err   *stepError      `json:"err,omitempty"`
-}
 
 // queued is a wake in the mailbox: the Seq of its entry, and the wake.
 type queued struct {
@@ -47,24 +38,20 @@ type queued struct {
 	Wake Wake
 }
 
-// stepError is a step's error as the log keeps it: its text, and the kind
-// of failure a client acts on.
-type stepError struct {
-	Text string           `json:"text"`
-	Kind session.FailKind `json:"kind,omitempty"`
-}
-
-func encodeErr(err error) *stepError {
-	if err == nil {
-		return nil
+// wakeEntry is w as an entry of a session's log. A close clears the
+// session's sealed credentials.
+func wakeEntry(w Wake) ledger.Entry {
+	e := ledger.Entry{Kind: kindWake, Value: encode(w)}
+	if w.Kind == WakeClose {
+		e.Secrets = []byte{}
 	}
-	return &stepError{Text: err.Error(), Kind: session.KindOf(err)}
+	return e
 }
 
 // encode is v as an entry's or a row's value. Every type the engine logs
-// is plain data (host state is checked by checkState before it enters a
-// session), so a value JSON cannot hold is a bug in the engine: it panics
-// rather than log what it could not keep.
+// is plain data (host state is checked before it enters a session), so a
+// value JSON cannot hold is a bug in the engine: it panics rather than log
+// what it could not keep.
 func encode(v any) json.RawMessage {
 	raw, err := json.Marshal(v)
 	if err != nil {

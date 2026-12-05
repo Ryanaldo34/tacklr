@@ -1,7 +1,6 @@
 package postgres
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -154,7 +153,6 @@ func upsertObject(scope brain.Scope, obj brain.Object) (string, []any) {
 	if len(obj.Embedding) > 0 {
 		model = &obj.EmbeddingModel
 	}
-	now := time.Now().UTC()
 	return `
 		INSERT INTO objects (
 			id, kind, title, summary, properties, content, content_type,
@@ -185,15 +183,15 @@ func upsertObject(scope brain.Scope, obj brain.Object) (string, []any) {
 		RETURNING ` + objectSelectCols, append([]any{
 			obj.ID, obj.Kind, obj.Title, obj.Summary, obj.Properties, obj.Content, obj.ContentType,
 			obj.ParentID, obj.Position, obj.Embedding, model, obj.Namespace, obj.Readers,
-			cmp.Or(obj.CreatedAt, now), cmp.Or(obj.UpdatedAt, now),
+			obj.CreatedAt, obj.UpdatedAt,
 		}, scopeArgs(scope)...)
 }
 
 // SoftDelete implements brain.Store: id and its parts.
-func (s *Store) SoftDelete(ctx context.Context, scope brain.Scope, id uuid.UUID) error {
+func (s *Store) SoftDelete(ctx context.Context, scope brain.Scope, id uuid.UUID, deletedAt time.Time) error {
 	tag, err := s.db.Exec(ctx, `UPDATE objects SET deleted_at = $1, updated_at = $1
 		WHERE (id = $2 OR parent_id = $2) AND deleted_at IS NULL AND `+readable("", 3),
-		append([]any{time.Now().UTC(), id}, scopeArgs(scope)...)...)
+		append([]any{deletedAt, id}, scopeArgs(scope)...)...)
 	if err != nil {
 		return fmt.Errorf("postgres: soft delete: %w", err)
 	}

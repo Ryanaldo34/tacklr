@@ -11,12 +11,10 @@ package wire
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
-	"sync"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -51,10 +49,10 @@ const (
 )
 
 // The message types. Open and run come from the client: open names the
-// session and its bindings, and each run carries the bindings of its own
-// call. Ready and done come from the worker. Exit and refused come from the
-// supervisor: refused, before ready, has the status (Code) and the reason
-// (Error) the worker did not start for.
+// session, and each run carries the bindings of its own call. One run goes
+// at a time. Ready and done come from the worker. Exit and refused come
+// from the supervisor: refused, before ready, has the status (Code) and the
+// reason (Error) the worker did not start for.
 const (
 	TypeOpen    = "open"
 	TypeReady   = "ready"
@@ -67,7 +65,6 @@ const (
 // Message is one control message. Only the fields of its Type are set.
 type Message struct {
 	Type     string          `json:"type"`
-	ID       uint64          `json:"id,omitzero"`
 	Script   string          `json:"script,omitempty"`
 	Session  string          `json:"session,omitempty"`
 	Bindings []mount.Binding `json:"bindings,omitempty"`
@@ -147,70 +144,4 @@ func Read(r io.Reader) (Frame, error) {
 		return Frame{}, fmt.Errorf("wire: frame body: %w", err)
 	}
 	return Frame{Kind: kind, Message: m}, nil
-}
-
-// Calls pairs the requests one side of a link sends with the replies of
-// the same ID. Its zero value is ready, and its first ID is 0.
-type Calls struct {
-	mu      sync.Mutex
-	next    uint64
-	waiting map[uint64]chan Message
-	ended   error
-}
-
-// Call takes the next ID, hands it to send, which writes the request, and
-// waits for the reply with that ID. send runs under the lock, so requests
-// go out in ID order. Call returns the error of End if the calls end
-// first, or have ended, and ctx.Err() if ctx ends first.
-func (c *Calls) Call(ctx context.Context, send func(id uint64)) (Message, error) {
-	reply := make(chan Message, 1)
-	c.mu.Lock()
-	if c.ended != nil {
-		defer c.mu.Unlock()
-		return Message{}, c.ended
-	}
-	if c.waiting == nil {
-		c.waiting = map[uint64]chan Message{}
-	}
-	id := c.next
-	c.next++
-	c.waiting[id] = reply
-	send(id)
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.waiting, id)
-		c.mu.Unlock()
-	}()
-	select {
-	case m, ok := <-reply:
-		if !ok {
-			return Message{}, c.ended
-		}
-		return m, nil
-	case <-ctx.Done():
-		return Message{}, ctx.Err()
-	}
-}
-
-// Reply hands m to the call that waits for m.ID, if one does.
-func (c *Calls) Reply(m Message) {
-	c.mu.Lock()
-	reply := c.waiting[m.ID]
-	delete(c.waiting, m.ID)
-	c.mu.Unlock()
-	if reply != nil {
-		reply <- m
-	}
-}
-
-// End ends each call that waits, and each later one, with err.
-func (c *Calls) End(err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.ended = err
-	for _, reply := range c.waiting {
-		close(reply)
-	}
-	c.waiting = nil
 }

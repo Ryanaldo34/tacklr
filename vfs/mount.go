@@ -1,20 +1,9 @@
 package vfs
 
-import "maps"
-
-// MountSpec is the durable, secret-free description of a mount.
-// Safe to JSON into the session's log. Never store credentials here.
+// MountSpec is the secret-free description of a mount, safe to log.
 type MountSpec struct {
-	Point    string            `json:"point"`
-	Profile  string            `json:"profile"`
-	ReadOnly bool              `json:"readOnly,omitempty"`
-	Params   map[string]string `json:"params,omitempty"`
+	Point    string
+	ReadOnly bool
 	// NotIndexed makes index_file refuse files on this mount.
-	NotIndexed bool `json:"notIndexed,omitempty"`
-}
-
-func cloneSpec(spec MountSpec) MountSpec {
-	out := spec
-	out.Params = maps.Clone(spec.Params)
-	return out
+	NotIndexed bool
 }

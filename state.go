@@ -1,8 +1,8 @@
 package tacklr
 
 import (
+	"bytes"
 	"cmp"
-	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -11,8 +11,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/session"
 )
 
 // permissionDecision is a tool's remembered allow-always or deny-always.
@@ -29,8 +29,8 @@ const (
 // document), the user's permission answers and each search tool's ranked
 // rest. It is a value: a change returns a new State and changes none, so a
 // step reads one without a lock. The engine holds one per session: Commit
-// and Infer return the next, RunCall reads it, Changes gives what the
-// ledger stores of it, and Keeps the brain writes its steps asked for.
+// and Infer return the next, RunCall reads it, and Rows gives the rows a
+// step changed.
 type State struct {
 	Window   []*message.Message
 	Values   map[string]json.RawMessage
@@ -43,19 +43,15 @@ type State struct {
 	count       requestCount
 	permissions map[string]permissionDecision
 	rests       map[string]brain.Rest
-	// changes are the rows changed since LoadState or the last Changes, in
-	// the order they changed; keeps, the brain writes asked for since
-	// LoadState or the last Keeps.
-	changes []ledger.RowChange
-	keeps   []Keep
 }
 
 // Keep is a write to the agent's brain that a step asks for and the engine
 // makes once the step is logged: the messages that left the window (a
 // collapse or a handoff), kept as the session's messages for search, or a
-// model specialist's result, kept as an Episode. It is data, so a step
-// that runs again asks for it again instead of writing twice.
+// model specialist's result, kept as an Episode. Its ID is the brain
+// record's, so making it twice writes the same record.
 type Keep struct {
+	ID uuid.UUID `json:"id"`
 	// Scope is the session's brain scope.
 	Scope   brain.Scope `json:"scope"`
 	Session string      `json:"session"`
@@ -63,25 +59,13 @@ type Keep struct {
 	Messages []brain.SessionMessage `json:"messages,omitempty"`
 	// Episode is the specialist's result.
 	Episode string `json:"episode,omitempty"`
-	// Key names the write, so making it again writes the same window or
-	// Episode: the engine sets it from the entry that logged the step.
-	Key string `json:"key"`
 }
 
-// Save makes the write in b. It fails with b's error.
-func (k Keep) Save(ctx context.Context, b *brain.Engine) error {
-	if k.Messages != nil {
-		return b.SaveSessionMessages(ctx, k.Scope.Namespace, k.Session, k.Key, k.Messages)
-	}
-	_, err := b.Save(ctx, k.Scope, brain.Object{
-		ID:         uuid.NewSHA1(uuid.NameSpaceURL, []byte("tacklr.episode:"+k.Key)),
-		Kind:       KindEpisode,
-		Title:      "specialist",
-		Content:    k.Episode,
-		Namespace:  k.Scope.Namespace,
-		Properties: map[string]any{"session_id": k.Session},
-	})
-	return err
+// newKeep is the Keep of session's scope with msgs or episode, under a
+// new ID: the engine logs it with the Keep, and the brain write is an
+// upsert by it.
+func newKeep(scope brain.Scope, session string, msgs []brain.SessionMessage, episode string) Keep {
+	return Keep{ID: uuid.New(), Scope: scope, Session: session, Messages: msgs, Episode: episode}
 }
 
 // The kinds of a State's rows.
@@ -109,7 +93,7 @@ func position(n int) string { return fmt.Sprintf("%08d", n) }
 
 // LoadState is the State whose rows are rows, in kind and key order, as
 // ledger.Store.State gives them.
-func LoadState(rows []ledger.Row) (State, error) {
+func LoadState(rows []session.Row) (State, error) {
 	s := State{Values: map[string]json.RawMessage{}, permissions: map[string]permissionDecision{}, rests: map[string]brain.Rest{}}
 	for _, r := range rows {
 		var err error
@@ -149,40 +133,73 @@ func LoadState(rows []ledger.Row) (State, error) {
 	return s, nil
 }
 
-// Changes are the rows of s changed since LoadState or the last Changes,
-// one change per row (its last) in kind and key order, and s without them.
-func (s State) Changes() ([]ledger.RowChange, State) {
-	last := map[[2]string]ledger.RowChange{}
-	for _, c := range s.changes {
-		last[[2]string{c.Kind, c.Key}] = c
+// Rows are the row changes that take prev to next, in kind and key order:
+// the window's messages after the ones next shares with prev from the
+// start, its count, the todos that changed or left, the plan document, and
+// the user-state, permission and rest keys that changed or left.
+func Rows(prev, next State) []session.RowChange {
+	var out []session.RowChange
+	put := func(kind, key string, value []byte) {
+		out = append(out, session.RowChange{Row: session.Row{Kind: kind, Key: key, Value: value}})
 	}
-	s.changes = nil
-	return slices.SortedFunc(maps.Values(last), func(a, b ledger.RowChange) int {
+	del := func(kind, key string) {
+		out = append(out, session.RowChange{Row: session.Row{Kind: kind, Key: key}, Delete: true})
+	}
+	shared := 0
+	for shared < min(len(next.Window), len(prev.Window)) && next.Window[shared] == prev.Window[shared] {
+		shared++
+	}
+	for i := shared; i < len(next.Window); i++ {
+		put(rowMessage, position(i), encode(next.Window[i]))
+	}
+	for i := len(next.Window); i < len(prev.Window); i++ {
+		del(rowMessage, position(i))
+	}
+	switch {
+	case next.count == prev.count:
+	case next.count.Tokens > 0:
+		put(rowCount, "", encode(next.count))
+	default:
+		del(rowCount, "")
+	}
+	for i, td := range next.Todos {
+		if i >= len(prev.Todos) || td != prev.Todos[i] {
+			put(rowTodo, position(i), encode(td))
+		}
+	}
+	for i := len(next.Todos); i < len(prev.Todos); i++ {
+		del(rowTodo, position(i))
+	}
+	switch {
+	case next.Document == prev.Document:
+	case next.Document != "":
+		put(rowPlan, "", []byte(next.Document))
+	default:
+		del(rowPlan, "")
+	}
+	diffRows(rowState, prev.Values, next.Values, put, del)
+	diffRows(rowPermission, prev.permissions, next.permissions, put, del)
+	diffRows(rowRest, prev.rests, next.rests, put, del)
+	slices.SortFunc(out, func(a, b session.RowChange) int {
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key))
-	}), s
+	})
+	return out
 }
 
-// Keeps are the brain writes the steps on s asked for since LoadState or
-// the last Keeps, in order, and s without them.
-func (s State) Keeps() ([]Keep, State) {
-	keeps := s.keeps
-	s.keeps = nil
-	return keeps, s
-}
-
-// keep notes the brain write k.
-func (s *State) keep(k Keep) {
-	s.keeps = append(slices.Clip(s.keeps), k)
-}
-
-// put notes a put of the row kind and key with value.
-func (s *State) put(kind, key string, value []byte) {
-	s.changes = append(slices.Clip(s.changes), ledger.RowChange{Row: ledger.Row{Kind: kind, Key: key, Value: value}})
-}
-
-// del notes a delete of the row kind and key.
-func (s *State) del(kind, key string) {
-	s.changes = append(slices.Clip(s.changes), ledger.RowChange{Row: ledger.Row{Kind: kind, Key: key}, Delete: true})
+// diffRows puts each key of next whose value is not prev's as a row of
+// kind, and deletes each key of prev that next has not.
+func diffRows[V any](kind string, prev, next map[string]V, put func(kind, key string, value []byte), del func(kind, key string)) {
+	for key, v := range next {
+		value := encode(v)
+		if old, ok := prev[key]; !ok || !bytes.Equal(encode(old), value) {
+			put(kind, key, value)
+		}
+	}
+	for key := range prev {
+		if _, ok := next[key]; !ok {
+			del(kind, key)
+		}
+	}
 }
 
 // encode is v as a row's value. Every row holds plain data.
@@ -191,26 +208,8 @@ func encode(v any) []byte {
 	return raw
 }
 
-// withWindow is s with the window msgs and its count. The messages s's
-// window shares with msgs from the start keep their rows.
+// withWindow is s with the window msgs and its count.
 func (s State) withWindow(msgs []*message.Message, count requestCount) State {
-	keep := 0
-	for keep < min(len(msgs), len(s.Window)) && msgs[keep] == s.Window[keep] {
-		keep++
-	}
-	for i := keep; i < len(msgs); i++ {
-		s.put(rowMessage, position(i), encode(msgs[i]))
-	}
-	for i := len(msgs); i < len(s.Window); i++ {
-		s.del(rowMessage, position(i))
-	}
-	switch {
-	case count == s.count:
-	case count.Tokens > 0:
-		s.put(rowCount, "", encode(count))
-	default:
-		s.del(rowCount, "")
-	}
 	s.Window, s.count = msgs, count
 	return s
 }
@@ -222,34 +221,19 @@ func (s State) apply(w callWrites) State {
 	for _, sw := range w.State {
 		if sw.Deleted {
 			delete(s.Values, sw.Key)
-			s.del(rowState, sw.Key)
-			continue
+		} else {
+			s.Values[sw.Key] = sw.Value
 		}
-		s.Values[sw.Key] = sw.Value
-		s.put(rowState, sw.Key, sw.Value)
 	}
 	for _, pw := range w.Permissions {
 		s.permissions[pw.Tool] = pw.Decision
-		s.put(rowPermission, pw.Tool, encode(pw.Decision))
 	}
 	for _, rw := range w.Rests {
 		s.rests[rw.Key] = rw.Rest
-		s.put(rowRest, rw.Key, encode(rw.Rest))
 	}
-	if w.Plan == nil {
-		return s
+	if w.Plan != nil {
+		s.Todos, s.Document = w.Plan.Todos, w.Plan.Document
 	}
-	todos, doc := w.Plan.Todos, w.Plan.Document
-	for i, td := range todos {
-		s.put(rowTodo, position(i), encode(td))
-	}
-	for i := len(todos); i < len(s.Todos); i++ {
-		s.del(rowTodo, position(i))
-	}
-	if doc != "" {
-		s.put(rowPlan, "", []byte(doc))
-	}
-	s.Todos, s.Document = todos, doc
 	return s
 }
 

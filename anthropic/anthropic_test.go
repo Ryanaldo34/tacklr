@@ -231,7 +231,7 @@ func TestInvoke_cachesThePlan(t *testing.T) {
 	body := sent(t.Context(), t, m, a, tacklr.ModelRequest{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "hi"},
 		{Role: message.RoleDeveloper, Content: "PROJECT PLAN\n────────────\nship it"},
-	}})
+	}, CachePrefix: 2})
 
 	plan := turnsOf(body)[0]["content"].([]any)[1]
 	if !same(plan, `{"cache_control":{"type":"ephemeral"},"text":"<system-reminder>\nPROJECT PLAN\n────────────\nship it\n</system-reminder>","type":"text"}`) {
@@ -378,9 +378,9 @@ func TestInvoke_streamsDeltasAndRepliesWithEachBlock(t *testing.T) {
 	deltas, reply, err := invoke(t.Context(), m, hello())
 
 	wantDeltas := []tacklr.Delta{
-		{Type: session.EventReasoning, MessageID: "msg_1:0", Content: "let me "},
-		{Type: session.EventReasoning, MessageID: "msg_1:0", Content: "see"},
-		{Type: session.EventMessage, MessageID: "msg_1:1", Content: "on it"},
+		{Kind: tacklr.DeltaReasoning, MessageID: "msg_1:0", Content: "let me "},
+		{Kind: tacklr.DeltaReasoning, MessageID: "msg_1:0", Content: "see"},
+		{Kind: tacklr.DeltaText, MessageID: "msg_1:1", Content: "on it"},
 	}
 	want := tacklr.Reply{Messages: []*message.Message{
 		{Role: message.RoleReasoning, MessageID: "msg_1:0", Content: "let me see", EncryptedContent: `{"type":"thinking","thinking":"let me see","signature":"sig"}`},
@@ -421,25 +421,23 @@ func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := func(session.Event) {}
-	st, err := h.Commit(t.Context(), tacklr.State{}, tacklr.CommitIn{Users: []*message.Message{{Role: message.RoleUser, Content: "greet"}}}, out)
+	st, _, err := h.Commit(t.Context(), tacklr.State{}, tacklr.CommitIn{Users: []*message.Message{{Role: message.RoleUser, Content: "greet"}}}, out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	round, st, err := h.Infer(t.Context(), st, out)
+	round, st, _, err := h.Infer(t.Context(), st, out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := round.Calls[0]
-	c.In.State = st
-	if round.Calls[0].Out, err = h.RunCall(t.Context(), c, out); err != nil {
+	if round.Calls[0].Out, err = h.RunCall(t.Context(), st, nil, round.Calls[0].In, out); err != nil {
 		t.Fatal(err)
 	}
-	if st, err = h.Commit(t.Context(), st, tacklr.CommitIn{Round: round}, out); err != nil {
+	if st, _, err = h.Commit(t.Context(), st, tacklr.CommitIn{Round: round}, out); err != nil {
 		t.Fatal(err)
 	}
 
 	// Act
-	answer, _, err := h.Infer(t.Context(), st, out)
+	answer, _, _, err := h.Infer(t.Context(), st, out)
 
 	// Assert
 	turns := turnsOf(a.requests[1])
@@ -469,9 +467,9 @@ func TestInvoke_failuresAreTyped(t *testing.T) {
 		want    func(err error) bool
 	}{
 		"a prompt over the window": {handler: answer(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1000001 tokens > 1000000 maximum"}}`), want: func(err error) bool {
-			return errors.Is(err, session.ErrContextLength)
+			return errors.Is(err, tacklr.ErrContextLength)
 		}},
-		"a request too large": {handler: answer(http.StatusRequestEntityTooLarge, `{"type":"error","error":{"type":"request_too_large","message":"too big"}}`), want: func(err error) bool { return errors.Is(err, session.ErrContextLength) }},
+		"a request too large": {handler: answer(http.StatusRequestEntityTooLarge, `{"type":"error","error":{"type":"request_too_large","message":"too big"}}`), want: func(err error) bool { return errors.Is(err, tacklr.ErrContextLength) }},
 		"an overload": {handler: answer(529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`), want: func(err error) bool {
 			apiErr, ok := errors.AsType[*provider.APIStatusError](err)
 			return errors.Is(err, tacklr.ErrNetwork) && ok && apiErr.Status == 529 && apiErr.Code == "overloaded_error"
@@ -486,13 +484,13 @@ func TestInvoke_failuresAreTyped(t *testing.T) {
 			return err != nil && err.Error() == "provider HTTP 200: no error body"
 		}},
 		"a refusal": {handler: answer(http.StatusOK, sse(start, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"not allowed"}}}`, stop)), want: func(err error) bool {
-			return errors.Is(err, session.ErrModelRefused) && strings.Contains(err.Error(), "not allowed")
+			return errors.Is(err, tacklr.ErrModelRefused) && strings.Contains(err.Error(), "not allowed")
 		}},
 		"a refusal without an explanation": {handler: answer(http.StatusOK, sse(start, usage("refusal"), stop)), want: func(err error) bool {
-			return errors.Is(err, session.ErrModelRefused) && strings.Contains(err.Error(), "the model refused")
+			return errors.Is(err, tacklr.ErrModelRefused) && strings.Contains(err.Error(), "the model refused")
 		}},
-		"the response limit":   {handler: answer(http.StatusOK, sse(start, usage("max_tokens"), stop)), want: func(err error) bool { return errors.Is(err, session.ErrMaxTokens) }},
-		"a stop at the window": {handler: answer(http.StatusOK, sse(start, usage("model_context_window_exceeded"), stop)), want: func(err error) bool { return errors.Is(err, session.ErrContextLength) }},
+		"the response limit":   {handler: answer(http.StatusOK, sse(start, usage("max_tokens"), stop)), want: func(err error) bool { return errors.Is(err, tacklr.ErrMaxTokens) }},
+		"a stop at the window": {handler: answer(http.StatusOK, sse(start, usage("model_context_window_exceeded"), stop)), want: func(err error) bool { return errors.Is(err, tacklr.ErrContextLength) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

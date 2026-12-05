@@ -52,7 +52,11 @@ func TestCallContext_givesAToolItsSessionCredentialsAndPlan(t *testing.T) {
 
 	var first, second turnView
 	for _, v := range []*turnView{&first, &second} {
-		if err := json.Unmarshal([]byte(run(t, h, tacklr.CallIn{Tool: call("p", "probe", `{}`), Bindings: bindings}).Text()), v); err != nil {
+		out, err := h.Harness.RunCall(t.Context(), h.st, bindings, tacklr.CallIn{Tool: call("p", "probe", `{}`)}, newStream(t).out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(out.Text()), v); err != nil {
 			t.Fatal(err)
 		}
 	}

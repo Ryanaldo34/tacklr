@@ -155,7 +155,7 @@ func (m *Model) request(req tacklr.ModelRequest) request {
 		Stream:       true,
 		System:       systemBlocks(req.SystemPrompt),
 		Tools:        toolDefinitions(req.Tools),
-		Messages:     turns(req.Messages),
+		Messages:     turns(req.Messages, req.CachePrefix),
 		CacheControl: &ephemeral,
 	}
 	if r.MaxTokens <= 0 {

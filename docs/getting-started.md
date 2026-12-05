@@ -171,7 +171,7 @@ func runtime(ctx context.Context, pool *pgxpool.Pool, key []byte, agent tacklr.A
 	if err != nil {
 		return nil, err
 	}
-	e, err := engine.New(ctx, engine.Config{Agent: agent, Ledger: ledger, Secrets: &session.SealedSecrets{Store: ledger, Sealer: sealer}, Addr: "runtime-1"})
+	e, err := engine.New(ctx, engine.Config{Agent: agent, Ledger: ledger, Sealer: sealer, Addr: "runtime-1"})
 	if err != nil {
 		return nil, err
 	}

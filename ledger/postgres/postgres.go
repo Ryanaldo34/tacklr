@@ -1,6 +1,6 @@
-// Package postgres is a ledger.Store in Postgres, and the
-// session.SealedStore of the users' sealed tokens beside it. Each method is
-// one statement, so an Append is atomic and one round trip.
+// Package postgres is a ledger.Store in Postgres. An Append to one session
+// is one statement and one round trip; one that creates a session or writes
+// to several is one transaction.
 //
 // The host owns the connection pool and passes it in. Every table is
 // qualified by the schema, so the pool needs no search_path. Run
@@ -66,7 +66,7 @@ func Configure(cfg *pgxpool.Config) {
 
 func (s *Store) sql(query string) string { return strings.ReplaceAll(query, "{s}", s.schema) }
 
-// Setup creates the schema, the ledger tables and the sealed secrets. Every statement is
+// Setup creates the schema and the ledger tables. Every statement is
 // idempotent, and concurrent runs wait for each other on an advisory lock.
 func (s *Store) Setup(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, s.sql(setupScript), pgx.QueryExecModeSimpleProtocol); err != nil {
@@ -85,7 +85,8 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_sessions (
 	parent     text NOT NULL,
 	created_at timestamptz NOT NULL,
 	tail       bigint NOT NULL DEFAULT 0,
-	owner      text NOT NULL
+	owner      text NOT NULL,
+	secrets    bytea
 );
 CREATE INDEX IF NOT EXISTS ledger_sessions_root ON {s}.ledger_sessions (root);
 CREATE INDEX IF NOT EXISTS ledger_sessions_owner ON {s}.ledger_sessions (owner);
@@ -115,36 +116,15 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_values (
 	data bytea NOT NULL,
 	PRIMARY KEY (root, hash)
 );
-
-CREATE TABLE IF NOT EXISTS {s}.ledger_secrets (
-	session_id text PRIMARY KEY,
-	sealed     bytea NOT NULL
-);
 `
-
-func (s *Store) Create(ctx context.Context, sess ledger.Session, entries []ledger.Entry) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, s.sql(`
-			INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner)
-			VALUES ($1, $2, $3, $4, $5)`),
-			sess.ID, sess.Root, sess.Parent, sess.Created, sess.Owner)
-		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" {
-			return session.ErrExists
-		}
-		if err == nil {
-			_, err = s.append(ctx, tx, sess.ID, sess.Owner, entries)
-		}
-		return err
-	})
-}
 
 func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, error) {
 	sess := ledger.Session{ID: id}
 	var tail uint64
 	err := s.pool.QueryRow(ctx, s.sql(`
-		SELECT root, parent, created_at, tail, owner
+		SELECT root, parent, created_at, tail, owner, secrets
 		FROM {s}.ledger_sessions WHERE id = $1`), id).
-		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner)
+		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner, &sess.Secrets)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ledger.Session{}, session.ErrNotFound
 	}
@@ -155,25 +135,61 @@ func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, err
 	return sess, nil
 }
 
-func (s *Store) Append(ctx context.Context, id session.ID, owner string, entries []ledger.Entry) (session.Seq, error) {
-	return s.append(ctx, s.pool, id, owner, entries)
+func (s *Store) Append(ctx context.Context, writes ...ledger.Write) ([]session.Seq, error) {
+	tails := make([]session.Seq, len(writes))
+	write := func(q querier) error {
+		for i, w := range writes {
+			var err error
+			if w.Create {
+				_, err = q.Exec(ctx, s.sql(`
+					INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner, secrets)
+					VALUES ($1, $2, $3, $4, $5, $6)`),
+					w.Session.ID, w.Session.Root, w.Session.Parent, w.Session.Created, w.Session.Owner, w.Session.Secrets)
+				if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" {
+					err = session.ErrExists
+				}
+			}
+			if err == nil {
+				tails[i], err = s.append(ctx, q, w.Session.ID, w.Entries)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var err error
+	if len(writes) == 1 && !writes[0].Create {
+		err = write(s.pool)
+	} else {
+		err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return write(tx) })
+	}
+	if err != nil {
+		return nil, err
+	}
+	return tails, nil
 }
 
 // querier is the pool, or a transaction on it.
 type querier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
 // append is Append on q.
-func (s *Store) append(ctx context.Context, q querier, id session.ID, owner string, entries []ledger.Entry) (session.Seq, error) {
+func (s *Store) append(ctx context.Context, q querier, id session.ID, entries []ledger.Entry) (session.Seq, error) {
 	kinds := make([]string, len(entries))
 	values := make([][]byte, len(entries))
 	ats := make([]time.Time, len(entries))
 	var rowAt []int64
 	var rowKinds, rowKeys []string
 	var rowHashes, hashes, data [][]byte
+	var secrets []byte
 	for i, e := range entries {
 		kinds[i], values[i], ats[i] = string(e.Kind), e.Value, e.At
+		if e.Secrets != nil {
+			secrets = e.Secrets
+		}
 		for _, c := range e.Changes {
 			var hash []byte
 			if !c.Delete {
@@ -185,11 +201,10 @@ func (s *Store) append(ctx context.Context, q querier, id session.ID, owner stri
 		}
 	}
 	var tail *uint64
-	var found bool
 	err := q.QueryRow(ctx, s.sql(`
 		WITH moved AS (
-			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($3::text[])
-			WHERE id = $1 AND owner = $2
+			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($3::text[]), secrets = coalesce($2::bytea, secrets)
+			WHERE id = $1
 			RETURNING root, tail - cardinality($3::text[]) AS base, tail
 		), added AS (
 			INSERT INTO {s}.ledger_entries (session_id, seq, kind, value, at)
@@ -205,18 +220,16 @@ func (s *Store) append(ctx context.Context, q querier, id session.ID, owner stri
 			FROM moved m, unnest($10::bytea[], $11::bytea[]) AS v (hash, data)
 			ON CONFLICT DO NOTHING
 		)
-		SELECT (SELECT tail FROM moved), EXISTS (SELECT 1 FROM {s}.ledger_sessions WHERE id = $1)`),
-		id, owner, kinds, values, ats,
-		rowAt, rowKinds, rowKeys, rowHashes, hashes, data).Scan(&tail, &found)
+		SELECT (SELECT tail FROM moved)`),
+		id, secrets, kinds, values, ats,
+		rowAt, rowKinds, rowKeys, rowHashes, hashes, data).Scan(&tail)
 	switch {
 	case err != nil:
 		return 0, err
-	case tail != nil:
-		return session.Seq(*tail), nil
-	case !found:
+	case tail == nil:
 		return 0, session.ErrNotFound
 	}
-	return 0, ledger.ErrFenced
+	return session.Seq(*tail), nil
 }
 
 func (s *Store) Read(ctx context.Context, id session.ID, from, to session.Seq, kinds ...ledger.Kind) ([]ledger.Entry, error) {
@@ -257,7 +270,7 @@ func (s *Store) entries(rows pgx.Rows) ([]ledger.Entry, error) {
 	return entries, err
 }
 
-func (s *Store) State(ctx context.Context, id session.ID, at session.Seq) ([]ledger.Row, error) {
+func (s *Store) State(ctx context.Context, id session.ID, at session.Seq) ([]session.Row, error) {
 	rows, err := s.pool.Query(ctx, s.sql(`
 		SELECT r.kind, r.key, r.hash IS NOT NULL, v.data
 		FROM {s}.ledger_sessions s
@@ -271,7 +284,7 @@ func (s *Store) State(ctx context.Context, id session.ID, at session.Seq) ([]led
 	if err != nil {
 		return nil, err
 	}
-	var out []ledger.Row
+	var out []session.Row
 	found := false
 	var kind, key *string
 	var live bool
@@ -279,7 +292,7 @@ func (s *Store) State(ctx context.Context, id session.ID, at session.Seq) ([]led
 	_, err = pgx.ForEachRow(rows, []any{&kind, &key, &live, &data}, func() error {
 		found = true
 		if live {
-			out = append(out, ledger.Row{Kind: *kind, Key: *key, Value: data})
+			out = append(out, session.Row{Kind: *kind, Key: *key, Value: data})
 		}
 		return nil
 	})
@@ -309,30 +322,6 @@ func (s *Store) Delete(ctx context.Context, root session.ID) error {
 	_, err := s.pool.Exec(ctx, s.sql(`
 		WITH gone AS (DELETE FROM {s}.ledger_sessions WHERE root = $1)
 		DELETE FROM {s}.ledger_values WHERE root = $1`), root)
-	return err
-}
-
-// PutSealed implements session.SealedStore.
-func (s *Store) PutSealed(ctx context.Context, id session.ID, sealed []byte) error {
-	_, err := s.pool.Exec(ctx, s.sql(`
-		INSERT INTO {s}.ledger_secrets (session_id, sealed) VALUES ($1, $2)
-		ON CONFLICT (session_id) DO UPDATE SET sealed = excluded.sealed`), id, sealed)
-	return err
-}
-
-// GetSealed implements session.SealedStore.
-func (s *Store) GetSealed(ctx context.Context, id session.ID) ([]byte, error) {
-	var sealed []byte
-	err := s.pool.QueryRow(ctx, s.sql(`SELECT sealed FROM {s}.ledger_secrets WHERE session_id = $1`), id).Scan(&sealed)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	return sealed, err
-}
-
-// DeleteSealed implements session.SealedStore.
-func (s *Store) DeleteSealed(ctx context.Context, id session.ID) error {
-	_, err := s.pool.Exec(ctx, s.sql(`DELETE FROM {s}.ledger_secrets WHERE session_id = $1`), id)
 	return err
 }
 

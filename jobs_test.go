@@ -108,16 +108,17 @@ func TestRunCall_aWaitingCallEndsWithItsJob(t *testing.T) {
 	h := jobs(t)
 	in := tacklr.CallIn{Tool: call("b1", "build", `{"name":"ci","task":"test","wait":true}`)}
 	waited := runJobCall(t, h, in)
-	ended := func(output string, failed bool) tacklr.Call {
-		c := tacklr.Call{In: in, Out: waited}
-		c.In.JobEnd = &tacklr.JobEnd{Job: tacklr.Job{ID: ciJob, Name: "ci"}, Output: output, Failed: failed}
+	ended := func(output string, failed bool) tacklr.CallIn {
+		c := in
+		c.JobEnd = &tacklr.JobEnd{Job: tacklr.Job{ID: ciJob, Name: "ci"}, Output: output, Failed: failed}
 		return c
 	}
 
-	built, err := h.Harness.RunCall(t.Context(), ended("built it", false), newStream(t).out)
-	broke, _ := h.Harness.RunCall(t.Context(), ended("it broke", true), newStream(t).out)
+	built, err := h.RunCall(t.Context(), ended("built it", false), newStream(t).out)
+	broke, _ := h.RunCall(t.Context(), ended("it broke", true), newStream(t).out)
 	r := round(in.Tool)
-	r.Calls[0] = tacklr.Call{In: ended("built it", false).In, Out: built}
+	r.Record(in, waited)
+	r.Record(ended("built it", false), built)
 	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
 
 	if err != nil || built.Text() != "built it" || broke.Text() != "it broke" {

@@ -193,6 +193,8 @@ type ObjectSearch struct {
 	// IDs, when set, ranks only these objects.
 	IDs   []uuid.UUID
 	Limit int
+	// Now is the time hits age against (Ranking).
+	Now time.Time
 }
 
 // LinkSearch is one edge search. Query matches the edge note. Only an edge
@@ -203,6 +205,8 @@ type LinkSearch struct {
 	RelationType string
 	Query        string
 	Limit        int
+	// Now is the time hits age against (Ranking).
+	Now time.Time
 }
 
 // EdgeSearchHit is one graph edge search result (endpoints + meta + score).

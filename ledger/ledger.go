@@ -11,7 +11,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"github.com/ryanaldo34/tacklr/session"
@@ -35,12 +34,16 @@ type Entry struct {
 	// Changes are the State rows the entry's step changed. The Store keeps
 	// them as the State's rows from this entry on, and State reads them
 	// back; Read returns entries without them.
-	Changes []RowChange
+	Changes []session.RowChange
+	// Secrets, when non-nil, replaces the session's sealed credentials
+	// (Session.Secrets) as of this entry; an empty one clears them. Read
+	// returns entries without them.
+	Secrets []byte
 	At      time.Time
 }
 
-// Session is a session's record. Create stores ID, Root, Parent, Created
-// and Owner; Tail is the Store's.
+// Session is a session's record. Its create stores ID, Root, Parent,
+// Created, Owner and Secrets; Tail is the Store's.
 type Session struct {
 	ID session.ID
 	// Root is the session at the top of its tree: itself for a session a
@@ -56,25 +59,33 @@ type Session struct {
 	// Owner is the address of the process that runs the session, the one
 	// that created it: it never changes, and only it appends.
 	Owner string
+	// Secrets are the session's credentials, sealed: the Store keeps the
+	// bytes and never reads them.
+	Secrets []byte
 }
 
-// ErrFenced is an Append by a process that does not own the session.
-var ErrFenced = errors.New("ledger: the session has another owner")
+// Write is one session's part of an Append: Entries after the tail of
+// Session.ID's log. With Create, the Append creates the session with the
+// record Session (its Tail aside), and Entries are its log from Seq 1.
+type Write struct {
+	Session Session
+	Create  bool
+	Entries []Entry
+}
 
 // Store keeps the ledger. Its methods are safe for concurrent use.
 type Store interface {
-	// Create stores a new session owned by s.Owner, with entries as its log
-	// from Seq 1, all of it or none. It fails with session.ErrExists when
-	// the ID is taken.
-	Create(ctx context.Context, s Session, entries []Entry) error
+	// Append makes each of writes, in order, all of them or none: it
+	// creates the sessions to create, and adds each write's entries after
+	// its session's tail, numbering them on from it, with the State changes
+	// and the secrets they carry. It returns each write's new tail, in
+	// writes' order. A row value is stored once per session tree, however
+	// many rows and commits hold it. It fails with session.ErrExists when a
+	// session to create is taken, and with session.ErrNotFound when one to
+	// add to is not there.
+	Append(ctx context.Context, writes ...Write) ([]session.Seq, error)
 	// Session is id's record. It fails with session.ErrNotFound.
 	Session(ctx context.Context, id session.ID) (Session, error)
-	// Append adds entries after the log's tail, numbering them on from it,
-	// with the State changes they carry, all of them or none, and returns
-	// the new tail. A row value is stored once per session tree, however
-	// many rows and commits hold it. It fails with session.ErrNotFound, and
-	// with ErrFenced when owner is not the session's owner.
-	Append(ctx context.Context, id session.ID, owner string, entries []Entry) (session.Seq, error)
 	// Read is id's entries from from through to, in order, of kinds only
 	// (all kinds when kinds is empty); a to past the tail reads to the tail.
 	// It fails with session.ErrNotFound.
@@ -82,7 +93,7 @@ type Store interface {
 	// State is id's State as of entry at: the newest value of each row the
 	// entries through at put and did not delete, in kind and key order. It
 	// fails with session.ErrNotFound.
-	State(ctx context.Context, id session.ID, at session.Seq) ([]Row, error)
+	State(ctx context.Context, id session.ID, at session.Seq) ([]session.Row, error)
 	// Owned is the IDs of the sessions addr owns, in ID order.
 	Owned(ctx context.Context, addr string) ([]session.ID, error)
 	// Children is the IDs of the sessions whose parent is id, in ID order;

@@ -21,6 +21,9 @@ type Tool struct {
 	// Type is ToolTypeFunction for a host's tool, ToolTypeExtension for an
 	// MCP server's.
 	Type string
+	// Session and Agent are the session that made the call and its agent.
+	Session string
+	Agent   string
 }
 
 // ToolSpan is an in-flight execute_tool span. Call Finish once.
@@ -33,7 +36,7 @@ type ToolSpan struct {
 
 // StartToolSpan starts the execute_tool span of one tool call.
 func StartToolSpan(ctx context.Context, t Tool) (context.Context, *ToolSpan) {
-	attrs := append(Identity(ctx),
+	attrs := append(identity(t.Session, t.Agent),
 		attribute.String(AttrGenAIOperationName, OperationExecuteTool),
 		attribute.String(AttrGenAIToolName, t.Name),
 		attribute.String(AttrGenAIToolCallID, t.CallID),
@@ -64,7 +67,7 @@ func (t *ToolSpan) Finish(status string, err error) {
 	t.span.SetAttributes(attribute.String(AttrOutcome, outcome))
 	t.span.End()
 	attrs := metric.WithAttributes(
-		attribute.String(LabelAgent, AgentFromContext(t.ctx)),
+		attribute.String(LabelAgent, t.tool.Agent),
 		attribute.String(LabelTool, t.tool.Name),
 		attribute.String(LabelToolNS, t.tool.Namespace),
 		attribute.String(LabelStatus, status),

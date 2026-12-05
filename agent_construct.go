@@ -1,11 +1,13 @@
 package tacklr
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -99,22 +101,36 @@ type Turn struct {
 }
 
 // Agent is AgentOptions checked and built once, for every session a
-// process runs: the options, the skills' catalog, and the options each
-// model specialist's sessions run with. Harness builds one session's
-// harness from it.
+// process runs: the options, the skills' catalog, and every specialist of
+// its tree with the options its sessions run with. Harness builds one
+// session's harness from it.
 type Agent struct {
 	opts   AgentOptions
 	skills []skills.Summary
-	// specialists are the options of each model specialist, by name.
-	specialists map[string]AgentOptions
+	// specialists are every specialist of the agent's tree, by its name,
+	// which is unique in the tree.
+	specialists map[string]specialist
+}
+
+// specialist is a specialist of the tree and the options its sessions run
+// with: a model specialist's own on the agent's world, and for a Run
+// specialist the agent's without its tools and specialists.
+type specialist struct {
+	*Specialist
+	opts AgentOptions
 }
 
 // NewAgent checks opts and builds the agent: MaxWindowSize from the model
-// when it is zero, the skills' catalog, and each model specialist as an
-// agent of its own, on the agent's world. It fails naming the option that
-// is wrong, and with the skills provider's error.
+// when it is zero, the skills' catalog, and each specialist of the tree.
+// It fails naming the option that is wrong, for a specialist that is not
+// valid or whose name another specialist of the tree has, for an AllowTools
+// name that is not a tool of the agent's, and with the skills provider's
+// error.
 func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
-	a := &Agent{specialists: map[string]AgentOptions{}}
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+	a := &Agent{specialists: map[string]specialist{}}
 	if opts.Skills != nil {
 		listed, err := opts.Skills.List(ctx)
 		if err != nil {
@@ -122,106 +138,124 @@ func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
 		}
 		a.skills = listed
 	}
-	orig := opts
-	if err := a.check(&opts, Turn{}); err != nil {
+	var err error
+	if a.opts, err = sized(opts); err != nil {
 		return nil, err
 	}
-	a.opts = opts
-	var add func(specs []*Specialist) error
-	add = func(specs []*Specialist) error {
-		for _, spec := range specs {
-			if _, ok := a.specialists[spec.Name]; ok || spec.Model == nil {
-				continue
-			}
-			so := orig
-			so.SystemPrompt, so.Model, so.Tools, so.Specialists, so.AllowTools = spec.Instructions, spec.Model, slices.Clone(spec.Tools), spec.Specialists, nil
-			if err := a.check(&so, Turn{Specialist: spec.Name}); err != nil {
-				return fmt.Errorf("specialist %s: %w", spec.Name, err)
-			}
-			a.specialists[spec.Name] = so
-			if err := add(spec.Specialists); err != nil {
-				return err
-			}
+	for _, name := range opts.AllowTools {
+		server, _ := message.SplitQualified(name)
+		mcp := server != "" && slices.ContainsFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Name == server })
+		if !mcp && !slices.ContainsFunc(a.tools(a.opts, brain.Scope{}, ""), func(t *Tool) bool { return t.QualifiedName() == name }) {
+			return nil, fmt.Errorf("tacklr: AgentOptions.AllowTools: %q is not a registered tool", name)
 		}
-		return nil
 	}
-	if err := add(opts.Specialists); err != nil {
+	if err := a.add(opts, opts.Specialists); err != nil {
 		return nil, err
 	}
 	return a, nil
 }
 
-// check validates opts, the agent's or a specialist's, and checks that
-// AllowTools names the tools a harness of opts has or the tools of its
-// MCP servers.
-func (a *Agent) check(opts *AgentOptions, turn Turn) error {
-	if err := opts.Validate(); err != nil {
-		return err
+// sized is opts with MaxWindowSize from its model when it is zero. It
+// fails with the model's error.
+func sized(opts AgentOptions) (AgentOptions, error) {
+	if opts.MaxWindowSize > 0 {
+		return opts, nil
 	}
-	h, err := a.harness(*opts, turn, brain.Scope{})
+	size, err := opts.Model.MaxContextWindow()
 	if err != nil {
-		return err
+		return opts, fmt.Errorf("tacklr: resolve model context window: %w", err)
 	}
-	for _, name := range opts.AllowTools {
-		server, _ := message.SplitQualified(name)
-		mcp := server != "" && slices.ContainsFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Name == server })
-		if !mcp && !slices.ContainsFunc(h.tools, func(t *Tool) bool { return t.QualifiedName() == name }) {
-			return fmt.Errorf("tacklr: AgentOptions.AllowTools: %q is not a registered tool", name)
+	opts.MaxWindowSize = uint(size)
+	return opts, nil
+}
+
+// add checks specs and the specialists nested in them and adds each to the
+// agent's, with the options its sessions run with on base, the agent's
+// options as the host gave them.
+func (a *Agent) add(base AgentOptions, specs []*Specialist) error {
+	for _, spec := range specs {
+		switch {
+		case spec == nil:
+			return errors.New("tacklr: Specialist must not be nil")
+		case spec.Name == "":
+			return errors.New("tacklr: Specialist.Name is required")
+		case (spec.Model == nil) == (spec.Run == nil):
+			return fmt.Errorf("tacklr: Specialist %s needs exactly one of Model and Run", spec.Name)
+		}
+		if _, ok := a.specialists[spec.Name]; ok {
+			return fmt.Errorf("tacklr: duplicate Specialist name %s", spec.Name)
+		}
+		so := a.opts
+		so.SystemPrompt, so.Tools, so.Specialists, so.AllowTools = "", nil, nil, nil
+		if spec.Model != nil {
+			so = base
+			so.SystemPrompt, so.Model, so.Tools, so.Specialists, so.AllowTools = spec.Instructions, spec.Model, slices.Clone(spec.Tools), spec.Specialists, nil
+			err := so.Validate()
+			if err == nil {
+				so, err = sized(so)
+			}
+			if err != nil {
+				return fmt.Errorf("specialist %s: %w", spec.Name, err)
+			}
+		}
+		a.specialists[spec.Name] = specialist{Specialist: spec, opts: so}
+		if err := a.add(base, spec.Specialists); err != nil {
+			return fmt.Errorf("specialist %s: %w", spec.Name, err)
 		}
 	}
 	return nil
 }
 
+// Label names a session of specialist in telemetry: the specialist's name,
+// else the agent's.
+func (a *Agent) Label(specialist string) string {
+	return cmp.Or(specialist, a.opts.Name)
+}
+
+// Check checks a session's request before it reaches the session: the
+// specialist it runs, which must be one of the agent's (empty runs the
+// agent), and its own MCP servers, each valid and named apart from each
+// other and from the agent's. It fails with ErrInvalid.
+func (a *Agent) Check(specialist string, servers []session.MCPServer) error {
+	opts := a.opts
+	if specialist != "" {
+		s, ok := a.specialists[specialist]
+		if !ok {
+			return fmt.Errorf("%w: specialist %q is not one of the agent's", ErrInvalid, specialist)
+		}
+		opts = s.opts
+	}
+	opts.MCPConfigs = slices.Concat(opts.MCPConfigs, servers)
+	return validateMCP(opts)
+}
+
 // Harness builds the harness of turn's session: a specialist session runs
 // its specialist. It connects the agent's MCP servers and the session's;
-// a server that does not answer is skipped. It fails with ErrNotFound for
-// a specialist the agent has not, with an invalid or duplicate MCP server
-// of the session, and with SessionScope's error.
+// a server that does not answer is skipped. It fails with SessionScope's
+// error. Check the turn first.
 func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 	opts := a.opts
+	var run func(ctx context.Context, task string) (string, error)
 	if turn.Specialist != "" {
 		spec, ok := a.specialists[turn.Specialist]
 		if !ok {
 			return nil, fmt.Errorf("%w: specialist %q", ErrNotFound, turn.Specialist)
 		}
-		opts = spec
+		opts, run = spec.opts, spec.Run
 	}
-	if len(turn.MCP) > 0 {
-		opts.MCPConfigs = slices.Concat(opts.MCPConfigs, turn.MCP)
-		if err := validateMCP(opts); err != nil {
-			return nil, err
-		}
-	}
+	opts.MCPConfigs = slices.Concat(opts.MCPConfigs, turn.MCP)
 	scope, err := opts.sessionScope(ctx, turn.ID)
 	if err != nil {
 		return nil, err
 	}
-	h, _ := a.harness(opts, turn, scope)
-	h.initMCP(ctx)
-	return h, nil
-}
-
-// NewHarness builds the harness of opts for turn's session: NewAgent and
-// Agent.Harness, for a host that runs one session.
-func NewHarness(ctx context.Context, opts AgentOptions, turn Turn) (*Harness, error) {
-	a, err := NewAgent(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	return a.Harness(ctx, turn)
-}
-
-// harness is the harness of opts, checked, for turn's session with scope,
-// before its MCP servers connect: its tools, built-in ones too, and its
-// specialists. It fails for an invalid or duplicate specialist.
-func (a *Agent) harness(opts AgentOptions, turn Turn, scope brain.Scope) (*Harness, error) {
 	opts.SearchNamespace, opts.SearchPrincipals = scope.Namespace, scope.Principals
 	h := &Harness{
 		opts:           opts,
 		turn:           turn,
+		agent:          a.Label(turn.Specialist),
+		run:            run,
 		scope:          brain.Scope{Namespace: scope.Namespace.Clone(), Principals: slices.Clone(scope.Principals)},
-		tools:          slices.Clone(opts.Tools),
-		specialists:    make(map[string]*Specialist),
+		tools:          a.tools(opts, scope, turn.ID),
 		skillSummaries: a.skills,
 		resources:      &resources{},
 	}
@@ -230,14 +264,39 @@ func (a *Agent) harness(opts AgentOptions, turn Turn, scope brain.Scope) (*Harne
 		chain = append(chain, h.planningWriteLock)
 	}
 	h.toolRunner = newToolRunner(append(chain, h.onCall)...)
-	if len(a.skills) > 0 {
-		h.tools = append(h.tools, h.skillTool())
+	h.initMCP(ctx)
+	return h, nil
+}
+
+// NewHarness builds the harness of opts for turn's session: NewAgent,
+// Agent.Check and Agent.Harness, for a host that runs one session.
+func NewHarness(ctx context.Context, opts AgentOptions, turn Turn) (*Harness, error) {
+	a, err := NewAgent(ctx, opts)
+	if err == nil {
+		err = a.Check(turn.Specialist, turn.MCP)
 	}
-	if err := h.initSpecialists(opts.Specialists); err != nil {
+	if err != nil {
 		return nil, err
 	}
-	h.injectBuiltinTools()
-	return h, nil
+	return a.Harness(ctx, turn)
+}
+
+// tools are the tools of a harness of opts for session id with scope: the
+// host's, read_skill when the agent has skills, the plan tools, the brain
+// tools when it has a brain, and the job tools when it has specialists.
+func (a *Agent) tools(opts AgentOptions, scope brain.Scope, id string) []*Tool {
+	tools := slices.Clone(opts.Tools)
+	if len(a.skills) > 0 {
+		tools = append(tools, skillTool(opts.Skills))
+	}
+	tools = append(tools, newCreatePlanTool(), newEditPlanTool(), newCompleteTodoTool(), newListPlanTool(), askUserChoiceTool)
+	if opts.Brain != nil {
+		tools = append(tools, newBrainTools(opts.Brain, scope, id, opts.BrainWriteKinds)...)
+	}
+	if len(opts.Specialists) > 0 {
+		tools = append(tools, spawnTool(), listChildrenTool(), cancelChildTool())
+	}
+	return tools
 }
 
 // sessionScope is the brain scope of session id: the one SessionScope
@@ -251,6 +310,23 @@ func (opts AgentOptions) sessionScope(ctx context.Context, id string) (brain.Sco
 		return brain.Scope{}, fmt.Errorf("session %s scope: %w", id, err)
 	}
 	return scope, nil
+}
+
+// Save makes the brain write k in the agent's brain. It fails with the
+// brain's error.
+func (a *Agent) Save(ctx context.Context, k Keep) error {
+	if k.Messages != nil {
+		return a.opts.Brain.SaveSessionMessages(ctx, k.Scope.Namespace, k.Session, k.ID, k.Messages)
+	}
+	_, err := a.opts.Brain.Save(ctx, k.Scope, brain.Object{
+		ID:         k.ID,
+		Kind:       KindEpisode,
+		Title:      "specialist",
+		Content:    k.Episode,
+		Namespace:  k.Scope.Namespace,
+		Properties: map[string]any{"session_id": k.Session},
+	})
+	return err
 }
 
 // ForgetSession deletes the messages session id saved in the agent's
@@ -267,18 +343,12 @@ func (a *Agent) ForgetSession(ctx context.Context, id string) error {
 	return a.opts.Brain.Erase(ctx, brain.Scope{Namespace: scope.Namespace.ForSession(id)})
 }
 
-// Validate checks the construction contract and fills MaxWindowSize from the
-// model when the host left it at zero.
-func (opts *AgentOptions) Validate() error {
+// Validate checks the construction contract: a model, a SearchNamespace
+// with Brain, no nil tool, and valid MCP servers named apart. It changes
+// nothing and makes no call.
+func (opts AgentOptions) Validate() error {
 	if opts.Model == nil {
 		return fmt.Errorf("tacklr: AgentOptions.Model is required")
-	}
-	if opts.MaxWindowSize == 0 {
-		size, err := opts.Model.MaxContextWindow()
-		if err != nil {
-			return fmt.Errorf("tacklr: resolve model context window: %w", err)
-		}
-		opts.MaxWindowSize = uint(size)
 	}
 	if opts.Brain != nil {
 		if err := opts.SearchNamespace.Validate(); err != nil {
@@ -290,61 +360,45 @@ func (opts *AgentOptions) Validate() error {
 			return fmt.Errorf("tacklr: AgentOptions.Tools[%d] is nil", i)
 		}
 	}
-	return validateMCP(*opts)
+	return validateMCP(opts)
 }
 
 // validateMCP checks opts' MCP servers: each one valid, their names
-// unique, and a client to connect them.
+// unique, and a client to connect them. It fails with ErrInvalid.
 func validateMCP(opts AgentOptions) error {
 	if len(opts.MCPConfigs) > 0 && opts.MCP == nil {
-		return errors.New("tacklr: AgentOptions.MCP is required with MCP servers")
+		return fmt.Errorf("%w: AgentOptions.MCP is required with MCP servers", ErrInvalid)
 	}
 	seen := make(map[string]struct{}, len(opts.MCPConfigs))
 	for _, config := range opts.MCPConfigs {
 		if err := config.Validate(); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
 		if _, ok := seen[config.Name]; ok {
-			return fmt.Errorf("tacklr: duplicate MCP server name %q", config.Name)
+			return fmt.Errorf("%w: duplicate MCP server name %q", ErrInvalid, config.Name)
 		}
 		seen[config.Name] = struct{}{}
 	}
 	return nil
 }
 
-// injectBuiltinTools registers the plan, brain and specialist tools.
-func (a *Harness) injectBuiltinTools() {
-	a.tools = append(a.tools,
-		newCreatePlanTool(),
-		newEditPlanTool(),
-		newCompleteTodoTool(),
-		newListPlanTool(),
-		askUserChoiceTool,
-	)
-	if a.opts.Brain != nil {
-		a.tools = append(a.tools, newBrainTools(a.opts.Brain, a.scope, a.turn.ID, a.opts.BrainWriteKinds)...)
-	}
-	if len(a.specialists) > 0 {
-		a.tools = append(a.tools, a.spawnTool(), a.listChildrenTool(), a.cancelChildTool())
-	}
-}
-
 // planningWriteLock blocks write tools until create_plan has set a plan.
 func (a *Harness) planningWriteLock(ctx context.Context, inv ToolInvocation, next ToolCallFunc) (ToolOutcome, error) {
-	if inv.Tool.access.Allows(WritePermission) && len(inv.CallContext.in.State.Todos) == 0 {
+	if inv.Tool.access.Allows(WritePermission) && len(inv.CallContext.st.Todos) == 0 {
 		return ToolOutcome{}, fmt.Errorf("%w: write tools are locked until create_plan establishes a todo list", ErrToolPermissionDenied)
 	}
 	return next(ctx, inv)
 }
 
-func (a *Harness) skillTool() *Tool {
+// skillTool is read_skill, which reads a skill of the catalog from p.
+func skillTool(p skills.Provider) *Tool {
 	return NewTool(ToolConfig{
 		Name:        "read_skill",
 		Description: "Load the full instructions for a skill listed in the skills catalog. Call when that method should shape the current work. Returns the skill body. Fails if the name is not in the catalog.",
 		Handler: func(ctx context.Context, args struct {
 			Name string `json:"name" desc:"Skill name from the available skills catalog"`
 		}) (string, error) {
-			skill, err := a.opts.Skills.Read(ctx, args.Name)
+			skill, err := p.Read(ctx, args.Name)
 			if err != nil {
 				return "", err
 			}
@@ -354,31 +408,39 @@ func (a *Harness) skillTool() *Tool {
 }
 
 // resources are what a session's tools keep open for the session's life,
-// by key; the harness closes them when it closes. The sandbox tools' warm
-// sandbox is the first.
+// by key and type; the harness closes them when it closes. The sandbox
+// tools' warm sandbox is the first.
 type resources struct {
 	mu   sync.Mutex
-	open map[string]io.Closer
+	open map[resourceKey]io.Closer
 }
 
-// Resource is what the session's tools keep open under key: the one open
-// already, else the one open makes, which stays open until the session's
-// harness closes. It fails with open's error, and keeps nothing then.
-func (cc *CallContext) Resource(key string, open func() (io.Closer, error)) (io.Closer, error) {
+// resourceKey names a resource: its key and its type.
+type resourceKey struct {
+	name string
+	typ  reflect.Type
+}
+
+// Resource is what the session's tools keep open as a T under key: the one
+// open already, else the one open makes, which stays open until the
+// session's harness closes. It fails with open's error, and keeps nothing
+// then.
+func Resource[T io.Closer](cc *CallContext, key string, open func() (T, error)) (T, error) {
 	r := cc.resources
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c, ok := r.open[key]; ok {
+	k := resourceKey{name: key, typ: reflect.TypeFor[T]()}
+	if c, ok := r.open[k].(T); ok {
 		return c, nil
 	}
 	c, err := open()
 	if err != nil {
-		return nil, err
+		return c, err
 	}
 	if r.open == nil {
-		r.open = map[string]io.Closer{}
+		r.open = map[resourceKey]io.Closer{}
 	}
-	r.open[key] = c
+	r.open[k] = c
 	return c, nil
 }
 
@@ -388,7 +450,7 @@ func (r *resources) close() {
 	defer r.mu.Unlock()
 	for key, c := range r.open {
 		if err := c.Close(); err != nil {
-			slog.Warn("session resource close failed", "area", telemetry.AreaHarness, "resource", key, "error", err)
+			slog.Warn("session resource close failed", "area", telemetry.AreaHarness, "resource", key.name, "error", err)
 		}
 	}
 	r.open = nil

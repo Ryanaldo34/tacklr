@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"sync"
 
@@ -23,10 +22,10 @@ type runCommandArgs struct {
 // session's sandboxed worker, which client starts on a sandbox host on the
 // session's first call and keeps warm until the session's harness closes.
 // Each run sends the call's bindings, and the supervisor serves the
-// worker's /workspace from the session's tree opened with them. A worker
-// that has ended is started again within the next call, once. The turn's
-// context bounds each call. It asks for execute permission unless the host
-// lists it in AgentOptions.AllowTools.
+// worker's /workspace from the session's tree opened with them. A call
+// whose worker ends fails, and the next call starts a new worker. The
+// turn's context bounds each call. It asks for execute permission unless
+// the host lists it in AgentOptions.AllowTools.
 func RunCommand(client *Client) *tacklr.Tool {
 	key := "sandbox " + client.url.Host
 	return tacklr.NewTool(tacklr.ToolConfig{
@@ -46,43 +45,35 @@ May pause for execute permission. Returns stdout/stderr. A non-zero exit is stil
 				return "", tacklr.Correctionf(tacklr.ErrInvalid, "run_command: command is required. Pass a bash script, for example ls work")
 			}
 			cc.EmitUpdate("Running " + command)
-			resource, _ := cc.Resource(key, func() (io.Closer, error) { return &warmWorker{}, nil })
-			warm, _ := resource.(*warmWorker)
+			warm, _ := tacklr.Resource(cc, key, func() (*warmWorker, error) { return &warmWorker{}, nil })
 			warm.mu.Lock()
 			defer warm.mu.Unlock()
-			bindings := cc.Bindings()
-			var err error
-			for reused := warm.worker != nil; ; reused = false {
-				if warm.worker == nil {
-					if warm.worker, err = client.Start(ctx, cc.SessionID(), bindings); err != nil {
-						return "", err
-					}
-				}
-				budget := outputCap
-				stdout, stderr := &capped{left: &budget}, &capped{left: &budget}
-				var code int
-				code, err = warm.worker.Run(ctx, command, bindings, stdout, stderr)
-				if _, ran := errors.AsType[*RunError](err); err != nil && !ran {
-					warm.worker = nil
-				}
-				if reused && errors.Is(err, ErrExited) {
-					continue
-				}
-				if err != nil {
+			if warm.worker == nil {
+				var err error
+				if warm.worker, err = client.Start(ctx, cc.SessionID()); err != nil {
 					return "", err
 				}
-				out := stdout.Bytes()
-				if len(out) > 0 && out[len(out)-1] != '\n' {
-					out = append(out, '\n')
-				}
-				return fmt.Sprintf("exit=%d truncated=%v\n--- stdout ---\n%s--- stderr ---\n%s", code, stdout.truncated || stderr.truncated, out, stderr.Bytes()), nil
 			}
+			budget := outputCap
+			stdout, stderr := &capped{left: &budget}, &capped{left: &budget}
+			code, err := warm.worker.Run(ctx, command, cc.Bindings(), stdout, stderr)
+			if err != nil {
+				if _, ran := errors.AsType[*RunError](err); !ran {
+					warm.worker = nil
+				}
+				return "", err
+			}
+			out := stdout.Bytes()
+			if len(out) > 0 && out[len(out)-1] != '\n' {
+				out = append(out, '\n')
+			}
+			return fmt.Sprintf("exit=%d truncated=%v\n--- stdout ---\n%s--- stderr ---\n%s", code, stdout.truncated || stderr.truncated, out, stderr.Bytes()), nil
 		},
 	})
 }
 
 // warmWorker is a session's worker, kept for the session's harness life.
-// mu lets one call use it at a time.
+// mu guards worker, which a call starts or drops.
 type warmWorker struct {
 	mu     sync.Mutex
 	worker *Worker

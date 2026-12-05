@@ -69,44 +69,38 @@ func TitleFirst(hits []ScoredID, query string) []ScoredID {
 
 // Ranking is how a backend fuses ranked lists: reciprocal rank fusion with
 // constant RRFk (0 is 60), after each list is aged by exp(-Decay * age in
-// days) and re-sorted. Decay 0 keeps the lists as ranked. Now is the clock
-// for age (nil is time.Now).
+// days) and re-sorted. Decay 0 keeps the lists as ranked.
 type Ranking struct {
 	RRFk  int
 	Decay float64
-	Now   func() time.Time
 }
 
-// Fuse ages each list by UpdatedAt, fuses them, and returns the hits best
-// first. The lists are changed in place.
-func (r Ranking) Fuse(lists ...[]ScoredID) []ScoredID {
-	age(r, lists, scoredScore, func(h ScoredID) time.Time { return h.UpdatedAt })
+// Fuse ages each list by UpdatedAt as of now, fuses them, and returns the
+// hits best first. The lists are changed in place.
+func (r Ranking) Fuse(now time.Time, lists ...[]ScoredID) []ScoredID {
+	age(r, now, lists, scoredScore, func(h ScoredID) time.Time { return h.UpdatedAt })
 	return rrf(cmp.Or(r.RRFk, defaultRRFk), lists, func(h ScoredID) uuid.UUID { return h.ID }, scoredScore,
 		func(a, b ScoredID) int { return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmpUUID(a.ID, b.ID)) })
 }
 
 // FuseEdges fuses ranked edge lists the same way, best first; decay uses
 // Meta.UpdatedAt.
-func (r Ranking) FuseEdges(lists ...[]EdgeSearchHit) []EdgeSearchHit {
+func (r Ranking) FuseEdges(now time.Time, lists ...[]EdgeSearchHit) []EdgeSearchHit {
 	type edgeKey struct {
 		from, to uuid.UUID
 		rel      string
 	}
 	score := func(h *EdgeSearchHit) *float64 { return &h.Score }
-	age(r, lists, score, func(h EdgeSearchHit) time.Time { return h.Meta.UpdatedAt })
+	age(r, now, lists, score, func(h EdgeSearchHit) time.Time { return h.Meta.UpdatedAt })
 	return rrf(cmp.Or(r.RRFk, defaultRRFk), lists, func(h EdgeSearchHit) edgeKey { return edgeKey{h.FromID, h.ToID, h.RelationType} }, score,
 		func(EdgeSearchHit, EdgeSearchHit) int { return 0 })
 }
 
 // age multiplies each list's scores by exp(-Decay * age in days) and
 // re-sorts it, best first. A zero time does not age.
-func age[T any](r Ranking, lists [][]T, score func(*T) *float64, at func(T) time.Time) {
+func age[T any](r Ranking, now time.Time, lists [][]T, score func(*T) *float64, at func(T) time.Time) {
 	if r.Decay <= 0 {
 		return
-	}
-	now := time.Now()
-	if r.Now != nil {
-		now = r.Now()
 	}
 	for _, list := range lists {
 		for i := range list {

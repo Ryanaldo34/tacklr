@@ -14,7 +14,6 @@ import (
 	"github.com/ryanaldo34/tacklr/brain/storetest"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
 )
 
 // vectors is the host's embedding provider: it embeds every text as one
@@ -76,12 +75,12 @@ const collapsedToken = "unique-collapsed-token"
 // exactly, and the summary says so.
 func TestCommit_collapsesAWindowOverPressureIntoASavedSummary(t *testing.T) {
 	t.Parallel()
-	h := overPressure(t, windowTokens, vectors{}, []testkit.Chunk{text("summary")})
+	h := overPressure(t, windowTokens, vectors{}, []testkit.Chunk{testkit.Text("summary")})
 
 	err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}, newStream(t).out)
 
 	window := h.st.Window
-	if err != nil || len(window) != 4 || !tacklr.IsPlanDocument(window[1]) || !strings.Contains(window[2].Content, "Use the search tool") || window[3].Content != strings.Repeat("f", 100) {
+	if err != nil || len(window) != 4 || !isPlan(window[1]) || !strings.Contains(window[2].Content, "Use the search tool") || window[3].Content != strings.Repeat("f", 100) {
 		t.Fatalf("window = %q %v, want the goal, the plan, a summary that points at search, and the round", contents(window), err)
 	}
 	var found brain.Page
@@ -107,7 +106,7 @@ func TestCommit_aFailureDuringWindowUpkeepFailsTheCommit(t *testing.T) {
 		reply testkit.Chunk
 		fail  string
 	}{
-		{name: "a count", count: failAfter(3), reply: text("summary"), fail: "count tokens"},
+		{name: "a count", count: failAfter(3), reply: testkit.Text("summary"), fail: "count tokens"},
 		{name: "a summary request", count: windowTokens, reply: testkit.Fail(http.StatusBadGateway, "stream failed"), fail: "context compress stream failed"},
 	}
 	for _, tc := range cases {
@@ -138,7 +137,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns := storetest.Namespace(t, "org", "acme")
-	model, _ := scripted(t, []testkit.Chunk{text("the handoff")})
+	model, _ := scripted(t, []testkit.Chunk{testkit.Text("the handoff")})
 	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(context.Context) (string, error) { return token, nil }})
 	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Brain: eng, SearchNamespace: ns, Tools: []*tacklr.Tool{lookup}}
 	h := newHarness(t, "handoff", opts)
@@ -166,7 +165,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 	last, lastErr := runRound(t, h, call("c4", "complete_todo", `{"title":"C"}`))
 
 	if firstErr != nil || !strings.Contains(first.Calls[0].Out.Text(), `now starting "C"`) || len(handedOff) != 4 ||
-		handedOff[0].Content != "goal" || !tacklr.IsPlanDocument(handedOff[1]) || handedOff[2].Content != "the handoff" || !strings.Contains(handedOff[3].Content, "Continue executing") {
+		handedOff[0].Content != "goal" || !isPlan(handedOff[1]) || handedOff[2].Content != "the handoff" || !strings.Contains(handedOff[3].Content, "Continue executing") {
 		t.Fatalf("handoff = %v %q, window %q; want the goal, the plan, the handoff and the nudge", firstErr, first.Calls[0].Out.Text(), contents(handedOff))
 	}
 	if window := h.st.Window; lastErr != nil || !strings.Contains(last.Calls[0].Out.Text(), "All todos completed") || len(window) != 6 {
@@ -219,8 +218,8 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	big := tacklr.NewTool(tacklr.ToolConfig{Name: "big", Handler: func(context.Context) (string, error) {
 		return strings.Repeat("x", 2*window), nil
 	}})
-	thought := testkit.Chunk{Type: session.EventReasoning, Content: "read it all", IsComplete: true}
-	p := &provider{replies: [][]testkit.Chunk{{text("reading")}, {thought, calls(call("b1", "big", "{}"))}, {text("summary")}}}
+	thought := testkit.Reasoning("read it all")
+	p := &provider{replies: [][]testkit.Chunk{{testkit.Text("reading")}, {thought, testkit.Calls(call("b1", "big", "{}"))}, {testkit.Text("summary")}}}
 	model := testkit.CountedHTTPModel(t, p.respond, nil)
 	h := newHarness(t, "uncounted", tacklr.AgentOptions{Model: model, MaxWindowSize: window, Tools: []*tacklr.Tool{big}})
 	prompt(t, h, "go")
@@ -268,10 +267,10 @@ func TestInfer_aRequestOverTheWindowCollapsesItAndAsksOnceMore(t *testing.T) {
 		want    []string
 		fail    error
 	}{
-		{name: "summarized", replies: [][]testkit.Chunk{{text("done")}, {over}, {text("summary")}, {text("fits")}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}},
-		{name: "refused again", replies: [][]testkit.Chunk{{text("done")}, {over}, {text("summary")}, {over}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}, fail: session.ErrContextLength},
-		{name: "only the goal", replies: [][]testkit.Chunk{{over}}, want: []string{"go"}, fail: session.ErrContextLength},
-		{name: "a summary that fails", replies: [][]testkit.Chunk{{text("done")}, {over}, {testkit.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)}}, answer: true, want: []string{"go", "done", "next"}, fail: session.ErrModelRefused},
+		{name: "summarized", replies: [][]testkit.Chunk{{testkit.Text("done")}, {over}, {testkit.Text("summary")}, {testkit.Text("fits")}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}},
+		{name: "refused again", replies: [][]testkit.Chunk{{testkit.Text("done")}, {over}, {testkit.Text("summary")}, {over}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}, fail: tacklr.ErrContextLength},
+		{name: "only the goal", replies: [][]testkit.Chunk{{over}}, want: []string{"go"}, fail: tacklr.ErrContextLength},
+		{name: "a summary that fails", replies: [][]testkit.Chunk{{testkit.Text("done")}, {over}, {testkit.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)}}, answer: true, want: []string{"go", "done", "next"}, fail: tacklr.ErrModelRefused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

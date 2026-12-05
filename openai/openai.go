@@ -9,8 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr/session"
-
 	"github.com/ryanaldo34/tacklr/message"
 
 	"github.com/ryanaldo34/tacklr"
@@ -90,7 +88,7 @@ func (s *Model) WithProviderOnly(slugs ...string) *Model {
 func (s *Model) WithReasoningLevel(level string) *Model {
 	s.reasoning = level
 	// Default summary so Azure OpenAI / OpenAI stream thought deltas as
-	// response.reasoning_summary_text.delta (mapped to session.EventReasoning).
+	// response.reasoning_summary_text.delta (a reasoning Delta).
 	if level != "" && s.reasoningSummary == "" {
 		s.reasoningSummary = "auto"
 	}
@@ -183,7 +181,7 @@ func (s *Model) post(path string, body any) provider.Request {
 // tools as JSON (nil when it has none). Each item is an input type of
 // this package, so both always encode.
 func requestInput(req tacklr.ModelRequest, cache promptCache) (input, tools json.RawMessage) {
-	input, _ = json.Marshal(inputItems(req.Messages, req.SystemPrompt, cache.breakpoints))
+	input, _ = json.Marshal(inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints))
 	if len(req.Tools) > 0 {
 		tools, _ = json.Marshal(functionTools(req.Tools))
 	}
@@ -245,9 +243,9 @@ func (r *reader) handle(ev event) (bool, error) {
 			r.item = item.ID
 		}
 	case "response.output_text.delta":
-		r.delta(session.EventMessage, id, ev.Delta)
+		r.delta(tacklr.DeltaText, id, ev.Delta)
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-		r.delta(session.EventReasoning, id, ev.Delta)
+		r.delta(tacklr.DeltaReasoning, id, ev.Delta)
 	case "response.output_item.done":
 		if err := r.complete(ev.Item); err != nil {
 			return true, err
@@ -274,9 +272,9 @@ func (r *reader) handle(ev event) (bool, error) {
 	return false, nil
 }
 
-func (r *reader) delta(t session.EventType, id, text string) {
+func (r *reader) delta(kind tacklr.DeltaKind, id, text string) {
 	if text != "" {
-		r.emit(tacklr.Delta{Type: t, MessageID: id, Content: text})
+		r.emit(tacklr.Delta{Kind: kind, MessageID: id, Content: text})
 	}
 }
 
@@ -322,7 +320,7 @@ func (r *reader) complete(raw json.RawMessage) error {
 		_ = json.Unmarshal(raw, &msg)
 		// Refusal-only completed message → terminal stop reason, not end_turn.
 		if isRefusalMessage(msg.Content) {
-			return fmt.Errorf("%w: %s", session.ErrModelRefused, refusalText(msg.Content))
+			return fmt.Errorf("%w: %s", tacklr.ErrModelRefused, refusalText(msg.Content))
 		}
 		var text strings.Builder
 		for _, c := range msg.Content {
@@ -444,9 +442,10 @@ func (r *reader) reasoning(raw json.RawMessage) {
 }
 
 // inputItems are the Responses input items of messages after the system
-// prompt. With breakpoints, the system prompt, the plan and the last tool
-// output are cache breakpoints.
-func inputItems(messages []*message.Message, systemPrompt string, breakpoints bool) []any {
+// prompt. With breakpoints, the system prompt, the developer message that
+// ends the cacheable prefix (messages[prefix-1], the plan document) and the
+// last tool output are cache breakpoints.
+func inputItems(messages []*message.Message, prefix int, systemPrompt string, breakpoints bool) []any {
 	// Responses API requires each function_call to be immediately followed by its
 	// function_call_output (same call_id). Parallel tool batches must interleave
 	// call→output, not emit all calls then all outputs.
@@ -498,7 +497,7 @@ func inputItems(messages []*message.Message, systemPrompt string, breakpoints bo
 		}
 	}
 
-	for _, msg := range messages {
+	for i, msg := range messages {
 		if msg == nil {
 			continue
 		}
@@ -514,7 +513,7 @@ func inputItems(messages []*message.Message, systemPrompt string, breakpoints bo
 			items = append(items, marshalRoleContent(string(msg.Role), msg))
 
 		case message.RoleDeveloper:
-			if breakpoints && tacklr.IsPlanDocument(msg) {
+			if breakpoints && i == prefix-1 {
 				items = append(items, multiInputRequest{Role: string(message.RoleDeveloper), Content: cached(msg.Content)})
 			} else {
 				items = append(items, marshalRoleContent(string(message.RoleDeveloper), msg))

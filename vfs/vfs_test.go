@@ -31,8 +31,8 @@ func wordDocument(t *testing.T, body string) []byte {
 	return buf.Bytes()
 }
 
-// TestMountSession_specsNameEachMountByWholeSegments: a tree lists each
-// member's spec at its own point, and SpecAt finds the member that holds a
+// TestMountSession_specsNameEachMountByWholeSegments: each member's spec is
+// at its own point, and SpecAt finds the member that holds a
 // path by whole path segments.
 func TestMountSession_specsNameEachMountByWholeSegments(t *testing.T) {
 	t.Parallel()
@@ -46,12 +46,12 @@ func TestMountSession_specsNameEachMountByWholeSegments(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	specs := ms.Specs()
 	ab, abErr := ms.SpecAt("/workspace/ab/x")
+	work, workErr := ms.SpecAt("/workspace/work")
 	_, shortErr := ms.SpecAt("/workspace/a/file")
 
-	if len(specs) != 2 || specs[0].Point != "/workspace/ab" || !specs[0].ReadOnly || specs[1].Point != "/workspace/work" || specs[1].ReadOnly {
-		t.Fatalf("Specs = %+v, want ab read-only and work writable", specs)
+	if workErr != nil || work.Point != "/workspace/work" || work.ReadOnly || !ab.ReadOnly {
+		t.Fatalf("SpecAt work = %+v %v, ab = %+v, want ab read-only and work writable", work, workErr, ab)
 	}
 	if abErr != nil || ab.Point != "/workspace/ab" || !errors.Is(shortErr, vfs.ErrNotMounted) {
 		t.Fatalf("SpecAt ab = %+v %v, /workspace/a = %v, want ab and not mounted", ab, abErr, shortErr)
@@ -162,12 +162,12 @@ func TestTextDocument_lines(t *testing.T) {
 	}
 }
 
-// A session needs an id, and SpecAt refuses an empty or NUL path. A session
-// with no members lists nothing at / and mounts no other path.
-func TestMountSession_needsAnIDAndRejectsBadPaths(t *testing.T) {
+// SpecAt refuses an empty or NUL path. A session with no members lists
+// nothing at / and mounts no other path.
+func TestMountSession_withNoMembersRejectsBadPaths(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	ms, err := vfs.NewMountSession("s")
+	ms, err := vfs.Tree()(ctx, "s", vfs.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,8 +182,5 @@ func TestMountSession_needsAnIDAndRejectsBadPaths(t *testing.T) {
 	}
 	if _, err := ms.SpecAt("/has\x00x"); !errors.Is(err, vfs.ErrInvalidPath) {
 		t.Fatalf("nul path: %v", err)
-	}
-	if _, err := vfs.NewMountSession(""); err == nil {
-		t.Fatal("empty session id construct")
 	}
 }

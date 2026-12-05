@@ -1,4 +1,4 @@
-package ledger
+package session
 
 // Row is one row of a session's State: one message of the window, the
 // count, one todo, the plan, one user-state key, one permission decision

@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr/session"
-
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
 )
@@ -39,13 +37,13 @@ func classifyProviderFailure(status int, body []byte) error {
 func classifyAPIStatus(apiErr *provider.APIStatusError, errType string) error {
 	lower := strings.ToLower(apiErr.Body + " " + apiErr.Code + " " + errType)
 	if isRefusalSignal(lower) {
-		return fmt.Errorf("%w: %w", session.ErrModelRefused, apiErr)
+		return fmt.Errorf("%w: %w", tacklr.ErrModelRefused, apiErr)
 	}
 	if isContextLengthSignal(lower) {
-		return fmt.Errorf("%w: %w", session.ErrContextLength, apiErr)
+		return fmt.Errorf("%w: %w", tacklr.ErrContextLength, apiErr)
 	}
 	if isMaxTokensSignal(lower) {
-		return fmt.Errorf("%w: %w", session.ErrMaxTokens, apiErr)
+		return fmt.Errorf("%w: %w", tacklr.ErrMaxTokens, apiErr)
 	}
 	return apiErr
 }
@@ -55,10 +53,10 @@ func classifyAPIStatus(apiErr *provider.APIStatusError, errType string) error {
 func classifyIncompleteReason(reason string) error {
 	r := strings.ToLower(strings.TrimSpace(reason))
 	if isMaxTokensSignal(r) {
-		return fmt.Errorf("%w: response incomplete (%s)", session.ErrMaxTokens, reason)
+		return fmt.Errorf("%w: response incomplete (%s)", tacklr.ErrMaxTokens, reason)
 	}
 	if isRefusalSignal(r) {
-		return fmt.Errorf("%w: response incomplete (%s)", session.ErrModelRefused, reason)
+		return fmt.Errorf("%w: response incomplete (%s)", tacklr.ErrModelRefused, reason)
 	}
 	return fmt.Errorf("response incomplete (%s)", reason)
 }

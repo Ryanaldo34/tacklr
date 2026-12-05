@@ -69,7 +69,7 @@ func TestSetup_deploysThatStartTogetherAllSetUpAndALaterOneKeepsTheData(t *testi
 	for range cap(errs) {
 		concurrent = append(concurrent, <-errs)
 	}
-	createErr := s.Create(t.Context(), ledger.Session{ID: "s", Root: "s", Owner: "proc"}, nil)
+	_, createErr := s.Append(t.Context(), ledger.Write{Session: ledger.Session{ID: "s", Root: "s", Owner: "proc"}, Create: true})
 	again := s.Setup(t.Context())
 	_, getErr := s.Session(t.Context(), "s")
 
@@ -79,31 +79,6 @@ func TestSetup_deploysThatStartTogetherAllSetUpAndALaterOneKeepsTheData(t *testi
 	}
 	if createErr != nil || again != nil || getErr != nil {
 		t.Fatalf("create %v, setup again %v, session after it %v; want the session kept", createErr, again, getErr)
-	}
-}
-
-// TestSealedStore_keepsTheLastSealedBytesOfASessionUntilDeleted: the
-// sealed bytes of a session are the last put; a session with none, or
-// whose were deleted, has nil.
-func TestSealedStore_keepsTheLastSealedBytesOfASessionUntilDeleted(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	s := setUp(t, pool(t))
-	ctx := t.Context()
-
-	// Act
-	missing, missingErr := s.GetSealed(ctx, "alice")
-	putErr := errors.Join(s.PutSealed(ctx, "alice", []byte("one")), s.PutSealed(ctx, "alice", []byte("two")))
-	kept, keptErr := s.GetSealed(ctx, "alice")
-	deleteErr := s.DeleteSealed(ctx, "alice")
-	deleted, deletedErr := s.GetSealed(ctx, "alice")
-
-	// Assert
-	if missing != nil || missingErr != nil || deleted != nil || deletedErr != nil || deleteErr != nil {
-		t.Fatalf("before any put %q %v, after delete %v: %q %v; want nil", missing, missingErr, deleteErr, deleted, deletedErr)
-	}
-	if putErr != nil || keptErr != nil || string(kept) != "two" {
-		t.Fatalf("puts %v, get %q %v; want the last bytes", putErr, kept, keptErr)
 	}
 }
 
@@ -132,27 +107,24 @@ func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
 	_, sessionErr := s.Session(ctx, "s")
 	_, readErr := s.Read(ctx, "s", 1, 9)
 	_, stateErr := s.State(ctx, "s", 1)
-	_, appendErr := s.Append(ctx, "s", "proc", nil)
+	_, appendErr := s.Append(ctx, ledger.Write{Session: ledger.Session{ID: "s"}})
+	_, createErr := s.Append(ctx, ledger.Write{Session: ledger.Session{ID: "s", Root: "s"}, Create: true})
 	_, ownedErr := s.Owned(ctx, "proc")
 	_, childrenErr := s.Children(ctx, "s")
-	_, getSealedErr := s.GetSealed(ctx, "s")
 	errs := map[string]error{
-		"setup":      s.Setup(ctx),
-		"create":     s.Create(ctx, ledger.Session{ID: "s", Root: "s"}, nil),
-		"session":    sessionErr,
-		"append":     appendErr,
-		"read":       readErr,
-		"owned":      ownedErr,
-		"children":   childrenErr,
-		"delete":     s.Delete(ctx, "s"),
-		"state":      stateErr,
-		"put sealed": s.PutSealed(ctx, "s", nil),
-		"get sealed": getSealedErr,
-		"del sealed": s.DeleteSealed(ctx, "s"),
+		"setup":    s.Setup(ctx),
+		"create":   createErr,
+		"session":  sessionErr,
+		"append":   appendErr,
+		"read":     readErr,
+		"owned":    ownedErr,
+		"children": childrenErr,
+		"delete":   s.Delete(ctx, "s"),
+		"state":    stateErr,
 	}
 
 	for name, err := range errs {
-		if err == nil || errors.Is(err, session.ErrNotFound) || errors.Is(err, ledger.ErrFenced) {
+		if err == nil || errors.Is(err, session.ErrNotFound) {
 			t.Errorf("%s on a closed pool %v; want the database's error", name, err)
 		}
 	}

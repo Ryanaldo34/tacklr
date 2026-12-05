@@ -73,35 +73,34 @@ func (c *Exa) post(ctx context.Context, op string, req, out any) error {
 	if c.APIKey == "" {
 		return fmt.Errorf("exa: API key is required")
 	}
-	var refused error
 	api := rest.Client{
-		Base:   strings.TrimRight(c.BaseURL, "/") + "/",
-		HTTP:   c.HTTPClient,
-		Header: http.Header{"X-Api-Key": {c.APIKey}, "Accept": {"application/json"}},
-		MapError: func(e *rest.Error) error {
-			body := strings.TrimSpace(string(e.Body))
-			if len(body) > maxErrorBody {
-				body = body[:maxErrorBody] + "…"
-			}
-			failed := fmt.Errorf("exa %s: status %d: %s", op, e.Code, cmp.Or(body, http.StatusText(e.Code)))
-			switch {
-			case strings.Contains(body, "UNSUPPORTED_PUBLICATION") || strings.Contains(strings.ToLower(body), "not supported for category=publication"):
-				refused = tacklr.Correction(failed, "category=publication cannot filter by domain. Omit category, or drop include_domains/exclude_domains, then search again")
-			case e.Code == http.StatusUnauthorized:
-				refused = fmt.Errorf("credentials expired: %w", errors.Join(tacklr.ErrAuthExpired, failed))
-			case e.Code/100 == 4 && e.Code != http.StatusForbidden && e.Code != http.StatusTooManyRequests:
-				refused = tacklr.Correction(failed, "the search provider rejected that request. Simplify filters (omit category or domain lists) and retry")
-			default:
-				refused = fmt.Errorf("the search provider failed: %w", errors.Join(tacklr.ErrFailed, failed))
-			}
-			return refused
-		},
+		Base:     strings.TrimRight(c.BaseURL, "/") + "/",
+		HTTP:     c.HTTPClient,
+		Header:   http.Header{"X-Api-Key": {c.APIKey}, "Accept": {"application/json"}},
+		MapError: func(e *rest.Error) error { return e },
 	}
 	err := api.Call(ctx, http.MethodPost, op, nil, req, out)
-	if err == nil || errors.Is(err, refused) {
-		return err
+	e, replied := errors.AsType[*rest.Error](err)
+	switch {
+	case err == nil:
+		return nil
+	case !replied:
+		return fmt.Errorf("exa %s: the search provider failed: %w", op, errors.Join(tacklr.ErrFailed, err))
 	}
-	return fmt.Errorf("exa %s: the search provider failed: %w", op, errors.Join(tacklr.ErrFailed, err))
+	body := strings.TrimSpace(string(e.Body))
+	if len(body) > maxErrorBody {
+		body = body[:maxErrorBody] + "…"
+	}
+	failed := fmt.Errorf("exa %s: status %d: %s", op, e.Code, cmp.Or(body, http.StatusText(e.Code)))
+	switch {
+	case strings.Contains(body, "UNSUPPORTED_PUBLICATION") || strings.Contains(strings.ToLower(body), "not supported for category=publication"):
+		return tacklr.Correction(failed, "category=publication cannot filter by domain. Omit category, or drop include_domains/exclude_domains, then search again")
+	case e.Code == http.StatusUnauthorized:
+		return fmt.Errorf("credentials expired: %w", errors.Join(tacklr.ErrAuthExpired, failed))
+	case e.Code/100 == 4 && e.Code != http.StatusForbidden && e.Code != http.StatusTooManyRequests:
+		return tacklr.Correction(failed, "the search provider rejected that request. Simplify filters (omit category or domain lists) and retry")
+	}
+	return fmt.Errorf("the search provider failed: %w", errors.Join(tacklr.ErrFailed, failed))
 }
 
 // SearchRequest is the subset of POST /search we use for agent tools.

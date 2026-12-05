@@ -42,7 +42,7 @@ func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *test
 	for _, td := range todos {
 		statuses = append(statuses, td.Status)
 	}
-	if err != nil || r.Calls[0].Out.Text() != "Plan created successfully" || len(window) != 2 || !tacklr.IsPlanDocument(window[1]) || !strings.HasSuffix(window[1].Content, "CoS: ship it") ||
+	if err != nil || r.Calls[0].Out.Text() != "Plan created successfully" || len(window) != 2 || !isPlan(window[1]) || !strings.HasSuffix(window[1].Content, "CoS: ship it") ||
 		!slices.Equal(statuses, []tacklr.TodoStatus{tacklr.TodoStatusCompleted, tacklr.TodoStatusInProgress, tacklr.TodoStatusPending}) {
 		t.Fatalf("create = %v %q, window %q, todos %+v; want the plan after the goal and the first open todo started", err, r.Calls[0].Out.Text(), contents(window), todos)
 	}
@@ -97,7 +97,7 @@ func TestEditPlan_addsAndDeletesTodos(t *testing.T) {
 // document hands off the window with the new document.
 func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t, []testkit.Chunk{text("the handoff")})
+	model, _ := scripted(t, []testkit.Chunk{testkit.Text("the handoff")})
 	h := planned(t, "revise", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"})
 
 	revised, err := runRound(t, h, call("e3", "edit_plan", `{"plan":"new full plan"}`))
@@ -112,7 +112,7 @@ func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 // without running; the other calls of the reply run.
 func TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t, []testkit.Chunk{calls(call("c1", "complete_todo", `{"title":"a"}`), call("l1", "list_plan", "{}"))})
+	model, _ := scripted(t, []testkit.Chunk{testkit.Calls(call("c1", "complete_todo", `{"title":"a"}`), call("l1", "list_plan", "{}"))})
 	h := planned(t, "plan-alone", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"})
 
 	r, err := h.Infer(t.Context(), newStream(t).out)

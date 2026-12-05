@@ -44,19 +44,6 @@ func New() *Store {
 	return &Store{sessions: map[session.ID]*record{}, values: map[session.ID]map[ledger.Hash][]byte{}}
 }
 
-func (s *Store) Create(_ context.Context, sess ledger.Session, entries []ledger.Entry) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.sessions[sess.ID]; ok {
-		return session.ErrExists
-	}
-	sess.Tail = 0
-	r := &record{session: sess}
-	s.sessions[sess.ID] = r
-	s.add(r, entries)
-	return nil
-}
-
 func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -64,25 +51,43 @@ func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error
 	if !ok {
 		return ledger.Session{}, session.ErrNotFound
 	}
-	return r.session, nil
+	out := r.session
+	out.Secrets = bytes.Clone(out.Secrets)
+	return out, nil
 }
 
-func (s *Store) Append(_ context.Context, id session.ID, owner string, entries []ledger.Entry) (session.Seq, error) {
+func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.sessions[id]
-	switch {
-	case !ok:
-		return 0, session.ErrNotFound
-	case owner != r.session.Owner:
-		return 0, ledger.ErrFenced
+	created := map[session.ID]bool{}
+	for _, w := range writes {
+		_, ok := s.sessions[w.Session.ID]
+		ok = ok || created[w.Session.ID]
+		switch {
+		case w.Create && ok:
+			return nil, session.ErrExists
+		case !w.Create && !ok:
+			return nil, session.ErrNotFound
+		}
+		created[w.Session.ID] = created[w.Session.ID] || w.Create
 	}
-	s.add(r, entries)
-	return r.session.Tail, nil
+	tails := make([]session.Seq, len(writes))
+	for i, w := range writes {
+		r := s.sessions[w.Session.ID]
+		if w.Create {
+			sess := w.Session
+			sess.Tail, sess.Secrets = 0, bytes.Clone(sess.Secrets)
+			r = &record{session: sess}
+			s.sessions[sess.ID] = r
+		}
+		s.add(r, w.Entries)
+		tails[i] = r.session.Tail
+	}
+	return tails, nil
 }
 
-// add appends entries to r's log, and their rows to its State. Call
-// it with s.mu held.
+// add appends entries to r's log, their rows to its State and their
+// secrets to its record. Call it with s.mu held.
 func (s *Store) add(r *record, entries []ledger.Entry) {
 	values := s.values[r.session.Root]
 	if values == nil {
@@ -101,7 +106,10 @@ func (s *Store) add(r *record, entries []ledger.Entry) {
 			}
 			r.rows = append(r.rows, v)
 		}
-		e.Seq, e.Value, e.Changes = r.session.Tail, bytes.Clone(e.Value), nil
+		if e.Secrets != nil {
+			r.session.Secrets = bytes.Clone(e.Secrets)
+		}
+		e.Seq, e.Value, e.Changes, e.Secrets = r.session.Tail, bytes.Clone(e.Value), nil, nil
 		r.entries = append(r.entries, e)
 	}
 }
@@ -127,7 +135,7 @@ func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq, kin
 	return out, nil
 }
 
-func (s *Store) State(_ context.Context, id session.ID, at session.Seq) ([]ledger.Row, error) {
+func (s *Store) State(_ context.Context, id session.ID, at session.Seq) ([]session.Row, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
@@ -144,10 +152,10 @@ func (s *Store) State(_ context.Context, id session.ID, at session.Seq) ([]ledge
 	rows := slices.SortedFunc(maps.Keys(newest), func(a, b row) int {
 		return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.key, b.key))
 	})
-	out := make([]ledger.Row, 0, len(rows))
+	out := make([]session.Row, 0, len(rows))
 	for _, row := range rows {
 		if h := newest[row]; h != (ledger.Hash{}) {
-			out = append(out, ledger.Row{Kind: row.kind, Key: row.key, Value: bytes.Clone(s.values[r.session.Root][h])})
+			out = append(out, session.Row{Kind: row.kind, Key: row.key, Value: bytes.Clone(s.values[r.session.Root][h])})
 		}
 	}
 	return out, nil

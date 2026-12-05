@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -49,8 +50,9 @@ type MCPTool struct {
 	Description string
 	// Schema is the tool's JSON Schema for its arguments.
 	Schema map[string]any
-	// Call runs the tool on the server and returns its text result.
-	Call func(ctx context.Context, args map[string]any) (string, error)
+	// Call runs the tool on the server with the arguments the model sent,
+	// as JSON, and returns its text result.
+	Call func(ctx context.Context, args json.RawMessage) (string, error)
 }
 
 // MCPServer is one MCP server a session connects to, which the session's
@@ -75,9 +77,9 @@ type MCPServer struct {
 	Args []string `json:"args,omitempty"`
 
 	// Env are explicit environment variables set when launching the server.
-	// Host process variables are inherited only through host-only policy.
-	// They are credentials: the engine seals them with the session's
-	// secrets, never in its log.
+	// Host process variables are inherited only as the host's MCP client
+	// allows. They are credentials: the engine seals them with the
+	// session's secrets, never in its log.
 	Env []MCPEnv `json:"env,omitempty"`
 
 	// URL is the endpoint URL (http and sse transports).
@@ -87,14 +89,6 @@ type MCPServer struct {
 	// sse transports). Authorization and other credentials are carried here,
 	// and sealed with the session's secrets like Env.
 	Headers []MCPHeader `json:"headers,omitempty"`
-
-	// HostEnv is a host-only allowlist of environment variable names inherited
-	// by a stdio subprocess. It is never decoded from JSON.
-	HostEnv []string `json:"-"`
-
-	// InheritHostEnv is a host-only trusted escape hatch. Client-supplied JSON
-	// cannot enable full process environment inheritance.
-	InheritHostEnv bool `json:"-"`
 }
 
 // Validate rejects incomplete transports and unsafe environment/header names.

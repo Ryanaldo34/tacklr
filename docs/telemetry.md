@@ -104,4 +104,4 @@ The engine records a turn's metrics with its span: a turn a run goes on with aft
 
 ## For contributors
 
-Package `telemetry` depends only on the OpenTelemetry API. `telemetry/export` installs the SDK and the exporters in a program. Start spans only with the package's starters (`StartTurn`, `StartModelSpan`, `StartToolSpan`, `StartHandoffSpan`), and carry a trace across a boundary with `telemetry.Inject` and `Carrier.Context`. `TestEngine_aTurnIsOneTraceThroughEverySystemItTouches` in `engine` checks the whole trace.
+Package `telemetry` depends only on the OpenTelemetry API. `telemetry/export` installs the SDK and the exporters in a program. Start the model and tool spans with the package's starters (`StartModelSpan` with a `ModelCall`, `StartToolSpan` with a `Tool`), which take the session and the agent as fields, and carry a trace across a boundary with `telemetry.Inject` and `Carrier.Context`. `TestEngine_aTurnIsOneTraceThroughEverySystemItTouches` in `engine` checks the whole trace.

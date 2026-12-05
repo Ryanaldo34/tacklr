@@ -3,15 +3,22 @@
 package mount
 
 import (
+	"errors"
 	"path"
 	"strings"
 	"time"
 )
 
+// ErrAuthExpired is a credential that expired, or that its source
+// refused (an HTTP 401). The sources, the sandbox and the harness share
+// it: a tool call that ends with it parks until the user sends new
+// credentials.
+var ErrAuthExpired = errors.New("auth expired")
+
 // Credential is a session-scoped access token. Never store this on MountSpec
-// or in the ledger. A prompt or a resume may carry it to the engine, which
-// keeps it in the session's SealedSecrets; backends must not persist it
-// with recipes.
+// or in the ledger's log. A prompt or a resume may carry it to the engine,
+// which keeps it sealed with the session's secrets; backends must not
+// persist it with recipes.
 type Credential struct {
 	Token     string    `json:"token,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt,omitempty"`

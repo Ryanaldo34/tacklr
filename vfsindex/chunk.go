@@ -29,13 +29,10 @@ type ChunkSizes struct {
 	Max int
 }
 
-// DefaultChunkSizes suits current embedding models (about 500 tokens a chunk).
-var DefaultChunkSizes = ChunkSizes{Min: 1 << 10, Avg: 2 << 10, Max: 8 << 10}
-
-// withDefaults fills zero sizes from DefaultChunkSizes and checks the order.
+// withDefaults fills zero sizes from the defaults, which suit current
+// embedding models (about 500 tokens a chunk), and checks the order.
 func (c ChunkSizes) withDefaults() (ChunkSizes, error) {
-	d := DefaultChunkSizes
-	c = ChunkSizes{Min: cmp.Or(c.Min, d.Min), Avg: cmp.Or(c.Avg, d.Avg), Max: cmp.Or(c.Max, d.Max)}
+	c = ChunkSizes{Min: cmp.Or(c.Min, 1<<10), Avg: cmp.Or(c.Avg, 2<<10), Max: cmp.Or(c.Max, 8<<10)}
 	if c.Min <= 0 || c.Min >= c.Avg || c.Avg > c.Max || c.Max < utf8.UTFMax {
 		return ChunkSizes{}, fmt.Errorf("vfsindex: chunk sizes need Min < Avg <= Max and Max >= %d, got %d, %d, %d", utf8.UTFMax, c.Min, c.Avg, c.Max)
 	}

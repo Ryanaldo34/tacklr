@@ -67,29 +67,50 @@ type TokenUsage struct {
 	CacheWrite int
 }
 
+// ModelCall is the static identity of one model request's span: its
+// model, its phase, and the session and agent that made it.
+type ModelCall struct {
+	Model   ModelIdentity
+	Phase   string
+	Session string
+	Agent   string
+}
+
 // ModelSpan is an in-flight chat span. Call End once.
 type ModelSpan struct {
 	ctx     context.Context
 	span    trace.Span
-	id      ModelIdentity
-	phase   string
+	call    ModelCall
 	started time.Time
 }
 
-// StartModelSpan starts the chat span of one model request of id for
-// phase (the GenAI semantic conventions' client span, chat {model}).
-func StartModelSpan(ctx context.Context, id ModelIdentity, phase string) (context.Context, *ModelSpan) {
-	attrs := append(Identity(ctx),
+// StartModelSpan starts the chat span of the model request c (the GenAI
+// semantic conventions' client span, chat {model}).
+func StartModelSpan(ctx context.Context, c ModelCall) (context.Context, *ModelSpan) {
+	attrs := append(identity(c.Session, c.Agent),
 		attribute.String(AttrGenAIOperationName, OperationChat),
-		attribute.String(AttrGenAIProviderName, id.provider()),
-		attribute.String(AttrModelPhase, phase),
+		attribute.String(AttrGenAIProviderName, c.Model.provider()),
+		attribute.String(AttrModelPhase, c.Phase),
 	)
-	if id.Model != "" {
-		attrs = append(attrs, attribute.String(AttrGenAIRequestModel, id.Model))
+	if c.Model.Model != "" {
+		attrs = append(attrs, attribute.String(AttrGenAIRequestModel, c.Model.Model))
 	}
 	started := time.Now()
-	ctx, span := Tracer().Start(ctx, SpanName(OperationChat, id.Model), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
-	return ctx, &ModelSpan{ctx: ctx, span: span, id: id, phase: phase, started: started}
+	ctx, span := Tracer().Start(ctx, SpanName(OperationChat, c.Model.Model), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
+	return ctx, &ModelSpan{ctx: ctx, span: span, call: c, started: started}
+}
+
+// identity is the static attributes every span of a session carries: its
+// conversation id and its agent, when it has them.
+func identity(session, agent string) []attribute.KeyValue {
+	var attrs []attribute.KeyValue
+	if session != "" {
+		attrs = append(attrs, attribute.String(AttrGenAIConversationID, session))
+	}
+	if agent != "" {
+		attrs = append(attrs, attribute.String(AttrGenAIAgentName, agent))
+	}
+	return attrs
 }
 
 // End ends the chat span with its outcome and, on failure, error.type (a
@@ -132,10 +153,10 @@ func (m *ModelSpan) End(err error, usage TokenUsage) {
 	m.span.End()
 	labels := []attribute.KeyValue{
 		attribute.String(AttrGenAIOperationName, OperationChat),
-		attribute.String(AttrGenAIProviderName, m.id.provider()),
-		attribute.String(AttrGenAIRequestModel, m.id.Model),
-		attribute.String(LabelAgent, AgentFromContext(m.ctx)),
-		attribute.String(LabelModelPhase, m.phase),
+		attribute.String(AttrGenAIProviderName, m.call.Model.provider()),
+		attribute.String(AttrGenAIRequestModel, m.call.Model.Model),
+		attribute.String(LabelAgent, m.call.Agent),
+		attribute.String(LabelModelPhase, m.call.Phase),
 	}
 	if errType != "" {
 		labels = append(labels, attribute.String(LabelErrorType, errType))
