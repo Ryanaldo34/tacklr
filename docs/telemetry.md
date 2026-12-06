@@ -35,6 +35,7 @@ flowchart TB
 | `invoke_agent {agent}` | INTERNAL | The engine's run of the session | `gen_ai.operation.name` invoke_agent, `gen_ai.agent.name`, `gen_ai.conversation.id`, `tacklr.turn.kind`, `tacklr.session.parent` | `tacklr.outcome` (ok, parked, expired, cancelled, error), `error.type` |
 | `chat {model}` | CLIENT | Step | `gen_ai.operation.name` chat, `gen_ai.provider.name`, `gen_ai.request.model`, `tacklr.model.phase` | `gen_ai.usage.*`, `error.type`, `http.response.status_code`, `tacklr.error.code` |
 | `execute_tool {tool}` | INTERNAL | Step | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `tacklr.tool.namespace` | `tacklr.outcome`, `error.type`, `tacklr.tool.instruction` (run, ask, deny: what its middleware decided), `tacklr.tool.rewritten` (an `After` changed its result) |
+| `run_job {tool}` | INTERNAL | A job a call queued, in the span of the turn that queued it or ran it again | `gen_ai.conversation.id`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `tacklr.job.key` | `tacklr.outcome` (ok, error, cancelled) |
 | `tacklr.context.handoff` | INTERNAL | Step | the session and agent | `tacklr.outcome` (ok, fallback, error) |
 
 The span of your backend's call is the turn's parent: the turn's `invoke_agent` span is its child. A turn that parks ends its `invoke_agent` span with outcome `parked`, and one that waits for the user's credentials with outcome `expired`. The resume is a second `invoke_agent` span in the same trace, with a link to the span of the `Resume` call that answered it. A tool call that asks its user ends its `execute_tool` span with outcome `parked`, and one whose user credentials expired with outcome `expired`.
@@ -47,7 +48,8 @@ There are no other spans besides Postgres's. A step has no span of its own: its 
 |-----|------------------------|
 | Your backend → session | `engine.Wake.Trace`: the engine writes the context of each call into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it |
 | Turn → its steps | The engine keeps the turn's trace in the session's state, across a park and a crash. Each step runs in the turn's span; a run that goes on with a turn after a crash starts a `continue` span linked to the span it lost |
-| Turn → specialist or job | The child's first wake, its task, carries the turn's context, and starts the child's turn in it |
+| Turn → specialist | The child's first wake, its task, carries the turn's context, and starts the child's turn in it |
+| Turn → job | The job's `run_job` span starts in the turn's span; its end, a wake to the session, carries the job's context |
 | Step → model provider, MCP server | `telemetry.Transport` writes the `traceparent` header on each request (both model clients and MCP over HTTP use it), so a gateway or an MCP server continues the trace. It starts no span: `chat` and `execute_tool` are the client spans |
 | Step → Postgres | A CLIENT span for each statement, batch and copy under the step's trace (the OpenTelemetry database conventions), on a pool configured with `ledger/postgres.Configure` or `brain/postgres.Configure` |
 

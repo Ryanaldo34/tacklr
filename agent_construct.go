@@ -41,8 +41,8 @@ type AgentOptions struct {
 	// servers (package mcp). It is required when there are MCP servers.
 	MCP        session.MCPClient
 	MCPConfigs []session.MCPServer
-	// Specialists are the jobs a session may start: model specialists and
-	// Run funcs, by name.
+	// Specialists are the agents a session may start with
+	// spawn_specialist, by name.
 	Specialists []*Specialist
 	// MCPMiddleware is the middleware of each of MCPConfigs' servers, by
 	// its name: each tool of the server runs it (see Middleware). A name
@@ -85,8 +85,8 @@ type AgentOptions struct {
 	// harness and when it deletes the session's messages. The scope's
 	// Namespace and Principals replace SearchNamespace and SearchPrincipals
 	// for that session. Use it when one agent serves many tenants or users.
-	// A job's session id is {parent}/j/{name}/{unique}, so the host can
-	// give a job its parent's scope. An error fails the step
+	// A specialist's session id is {parent}/j/{name}/{unique}, so the
+	// host can give a specialist its parent's scope. An error fails the step
 	// that asked.
 	SessionScope func(ctx context.Context, sessionID string) (brain.Scope, error)
 }
@@ -101,9 +101,6 @@ type Turn struct {
 	// MCP are the session's own MCP servers, with their credentials,
 	// besides the agent's.
 	MCP []session.MCPServer
-	// MaxJobs is how many jobs the session may run at once (zero: no
-	// limit).
-	MaxJobs int
 }
 
 // Agent is AgentOptions checked and built once, for every session a
@@ -121,8 +118,7 @@ type Agent struct {
 }
 
 // specialist is a specialist of the tree and the options its sessions run
-// with: a model specialist's own on the agent's world, and for a Run
-// specialist the agent's without its tools and specialists.
+// with: its own on the agent's world.
 type specialist struct {
 	*Specialist
 	opts AgentOptions
@@ -190,24 +186,18 @@ func (a *Agent) add(base AgentOptions, specs []*Specialist) error {
 			return errors.New("tacklr: Specialist must not be nil")
 		case spec.Name == "":
 			return errors.New("tacklr: Specialist.Name is required")
-		case (spec.Model == nil) == (spec.Run == nil):
-			return fmt.Errorf("tacklr: Specialist %s needs exactly one of Model and Run", spec.Name)
 		}
 		if _, ok := a.specialists[spec.Name]; ok {
 			return fmt.Errorf("tacklr: duplicate Specialist name %s", spec.Name)
 		}
-		so := a.opts
-		so.SystemPrompt, so.Tools, so.Specialists = "", nil, nil
-		if spec.Model != nil {
-			so = base
-			so.SystemPrompt, so.Model, so.Tools, so.Specialists = spec.Instructions, spec.Model, slices.Clone(spec.Tools), spec.Specialists
-			err := so.Validate()
-			if err == nil {
-				so, err = sized(so)
-			}
-			if err != nil {
-				return fmt.Errorf("specialist %s: %w", spec.Name, err)
-			}
+		so := base
+		so.SystemPrompt, so.Model, so.Tools, so.Specialists = spec.Instructions, spec.Model, slices.Clone(spec.Tools), spec.Specialists
+		err := so.Validate()
+		if err == nil {
+			so, err = sized(so)
+		}
+		if err != nil {
+			return fmt.Errorf("specialist %s: %w", spec.Name, err)
 		}
 		a.specialists[spec.Name] = specialist{Specialist: spec, opts: so}
 		if err := a.add(base, spec.Specialists); err != nil {
@@ -246,13 +236,12 @@ func (a *Agent) Check(specialist string, servers []session.MCPServer) error {
 // error. Check the turn first.
 func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 	opts := a.opts
-	var run func(ctx context.Context, task string) (string, error)
 	if turn.Specialist != "" {
 		spec, ok := a.specialists[turn.Specialist]
 		if !ok {
 			return nil, fmt.Errorf("%w: specialist %q", ErrNotFound, turn.Specialist)
 		}
-		opts, run = spec.opts, spec.Run
+		opts = spec.opts
 	}
 	opts.MCPConfigs = slices.Concat(opts.MCPConfigs, turn.MCP)
 	scope, err := opts.sessionScope(ctx, turn.ID)
@@ -264,7 +253,6 @@ func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 		opts:           opts,
 		turn:           turn,
 		agent:          a.Label(turn.Specialist),
-		run:            run,
 		scope:          brain.Scope{Namespace: scope.Namespace.Clone(), Principals: slices.Clone(scope.Principals)},
 		tools:          a.tools(opts, scope, turn.ID),
 		skillSummaries: a.skills,
@@ -290,7 +278,8 @@ func NewHarness(ctx context.Context, opts AgentOptions, turn Turn) (*Harness, er
 
 // tools are the tools of a harness of opts for session id with scope: the
 // host's, read_skill when the agent has skills, the plan tools, the brain
-// tools when it has a brain, and the job tools when it has specialists.
+// tools when it has a brain, spawn_specialist when it has specialists,
+// and list_children and cancel_child, for its jobs and specialists.
 func (a *Agent) tools(opts AgentOptions, scope brain.Scope, id string) []*Tool {
 	tools := slices.Clone(opts.Tools)
 	if len(a.skills) > 0 {
@@ -301,9 +290,9 @@ func (a *Agent) tools(opts AgentOptions, scope brain.Scope, id string) []*Tool {
 		tools = append(tools, newBrainTools(opts.Brain, scope, id, opts.BrainWriteKinds)...)
 	}
 	if len(opts.Specialists) > 0 {
-		tools = append(tools, spawnTool(), listChildrenTool(), cancelChildTool())
+		tools = append(tools, spawnTool())
 	}
-	return tools
+	return append(tools, listChildrenTool(), cancelChildTool())
 }
 
 // sessionScope is the brain scope of session id: the one SessionScope

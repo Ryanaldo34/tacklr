@@ -13,7 +13,8 @@ import (
 
 // Effect is the record of one side effect of a call, by its key: the
 // value it ended with as JSON, or its terminal error; while it runs
-// again, how many of its attempts failed.
+// again, how many of its attempts failed. A job the call queued is one of
+// its side effects, by the job's key: its record is the job's end.
 type Effect struct {
 	Key    string          `json:"key"`
 	Value  json.RawMessage `json:"value,omitempty"`
@@ -38,8 +39,8 @@ func (e *EffectError) Is(target error) bool {
 	return i >= 0 && kinds[i].err == target
 }
 
-// Effects are a call's side effects as its session's log holds them, by
-// key, and Record, which logs one before SideEffect goes on: a side
+// Effects are the side effects of a call, or of one of its jobs, as its
+// session's log holds them, by key, and Record, which logs one before SideEffect goes on: a side
 // effect that ended, or a failed attempt of one that runs again, with the
 // bindings whose tokens the call renewed so far. Record's error ends the
 // side effect with it, unrecorded. A nil Record logs nothing.
@@ -61,7 +62,7 @@ type Effects struct {
 // used.
 //
 // fn gets the call's context and a key stable across reruns (the
-// session's id, the call's id and key), for an API that takes an
+// session's id, the call's id, a job's key in a job, and key), for an API that takes an
 // idempotency key. retry is how fn runs again when it fails (see Retry):
 // an error of a kind in RetryOn runs it again after a backoff, and each
 // failed attempt is logged, so a rerun goes on with the attempts left. An
@@ -83,7 +84,7 @@ func SideEffect[T any](cc *CallContext, key string, retry Retry, fn func(ctx con
 		}
 		return v, nil
 	}
-	stable := cc.sessionID + "/" + cc.in.Tool.ID + "/" + key
+	stable := cc.scope + "/" + key
 	err = retry.loop(cc.ctx, rec.Failed, func(ctx context.Context) error {
 		var err error
 		v, err = fn(ctx, stable)

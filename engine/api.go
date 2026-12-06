@@ -14,7 +14,7 @@ const (
 	WakeResume = "resume"
 	WakeCancel = "cancel"
 	WakeClose  = "close"
-	// WakeJob is a job's end: its result.
+	// WakeJob is a job's or a specialist's end: its result.
 	WakeJob = "job"
 )
 
@@ -39,8 +39,8 @@ type Identity struct {
 	// Parent is the session the session is a child of: it closes with it.
 	Parent session.ID
 	Mounts []session.MountRecipe
-	// Task says the session is a job a tool started: it runs its first
-	// prompt, its task, then ends, and its parent gets how it ended.
+	// Task says the session is a specialist a call started: it runs its
+	// first prompt, its task, then ends, and its parent gets how it ended.
 	Task bool `json:",omitempty"`
 }
 
@@ -52,10 +52,10 @@ type CreateSession struct {
 	Mounts []session.MountRecipe
 	// Parent, when set, makes the session a child of that session: it
 	// belongs to the parent's tree, which Close and Delete act on. It is
-	// not one of the parent's jobs.
+	// not one of the parent's children that list_children lists.
 	Parent session.ID
-	// Specialist selects one of the agent's specialists: a model
-	// specialist, or a Run func that runs on each prompt.
+	// Specialist selects one of the agent's specialists, which the
+	// session runs.
 	Specialist string
 	// State is host values for the session's user state
 	// (JSON-serializable). The first step writes them into the State;

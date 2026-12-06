@@ -42,17 +42,19 @@ func TestNew_refusesAConfigWithoutItsStoresItsAddressOrAnAgentItCanRun(t *testin
 	}
 }
 
-// TestEngine_aClosedSessionStopsAndClosesItsJobs: a job's session that
-// ended takes no prompt and closes on its own close. A session closed while
-// a job of its runs stops the job, and the job's session ends closed.
+// TestEngine_aClosedSessionStopsAndClosesItsJobs: a specialist's session
+// that ended takes no prompt and closes on its own close. A session closed
+// while a job of its runs stops the job.
 func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	buildStarted, buildStopped := make(chan struct{}), make(chan struct{})
-	startBuild := tacklr.NewTool(tacklr.ToolConfig{Name: "start", Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
-		job, err := cc.Schedule(ctx, tacklr.JobRequest{Name: "build", Task: "b"})
-		return job.ID, err
-	}})
+	startBuild := queue("start", "build", func(ctx context.Context, _ *tacklr.CallContext) (string, error) {
+		close(buildStarted)
+		<-ctx.Done()
+		close(buildStopped)
+		return "", ctx.Err()
+	})
 	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
 		switch testkit.LastMessage(msgs).Content {
 		case "quick":
@@ -65,12 +67,7 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 		return testkit.Fail(http.StatusBadRequest, "model down")
 	})
 	agent := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{startBuild}}
-	agent.Specialists = []*tacklr.Specialist{{Name: "quick", Model: model}, {Name: "build", Run: func(ctx context.Context, _ string) (string, error) {
-		close(buildStarted)
-		<-ctx.Done()
-		close(buildStopped)
-		return "", ctx.Err()
-	}}}
+	agent.Specialists = []*tacklr.Specialist{{Name: "quick", Model: model}}
 	L := memory.New()
 	e := start(t, engine.Config{Agent: agent, Ledger: L, Sealer: sealer(t), Addr: "proc"})
 	ctx := t.Context()
@@ -92,8 +89,8 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 		}
 		return ev.Type == session.EventError
 	})
-	quickID, _, _ := strings.Cut(strings.TrimPrefix(results["sp1"], "Job "), " ")
-	quick, build := session.ID(quickID), session.ID(results["c1"])
+	quickID, _, _ := strings.Cut(strings.TrimPrefix(results["sp1"], "Specialist "), " ")
+	quick := session.ID(quickID)
 	<-buildStarted
 	quickEnded := eventually(func() bool {
 		st, err := e.Status(ctx, quick)
@@ -115,10 +112,6 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 	case <-time.After(time.Minute):
 		t.Fatal("the job did not stop")
 	}
-	buildGone := eventually(func() bool {
-		_, err := e.Status(ctx, build)
-		return errors.Is(err, session.ErrNotFound)
-	})
 	_, gone := e.Status(ctx, id)
 
 	// Assert
@@ -131,8 +124,8 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 	if !errors.Is(promptEnded, session.ErrNotFound) || closeEnded != nil || !errors.Is(quickGone, session.ErrNotFound) {
 		t.Fatalf("a prompt to the ended job %v, its close %v, then %v; want not found, closed, not found", promptEnded, closeEnded, quickGone)
 	}
-	if closeErr != nil || !buildGone || !errors.Is(gone, session.ErrNotFound) {
-		t.Fatalf("close %v, the job closed %v, the session %v; want both closed", closeErr, buildGone, gone)
+	if closeErr != nil || !errors.Is(gone, session.ErrNotFound) {
+		t.Fatalf("close %v, the session %v; want it closed", closeErr, gone)
 	}
 }
 

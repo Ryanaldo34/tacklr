@@ -57,12 +57,14 @@ type sess struct {
 	state *sessionState
 	// st is the session's State, and saved the State as of its last step
 	// entry; ran are the calls of the Tools step it waits on that ended,
-	// by index, and effects the records of the side effects of the open
-	// round's calls, by call id and key, under mu. Only its run, or a
-	// load, touches st and saved.
+	// by index, and records the records of the side effects of the open
+	// round's calls and of the calls with running jobs, by scope and key,
+	// under mu. Only its run, or a load, touches st and saved.
 	st, saved tacklr.State
 	ran       map[int]ran
-	effects   map[string]map[string]tacklr.Effect
+	records   map[effectScope]map[string]tacklr.Effect
+	// jobs stop the jobs of the session that run in this process, by id.
+	jobs map[session.ID]context.CancelFunc
 	// secrets are the session's credentials, which the last request that
 	// brought some left; stale says it brought MCP servers, so the harness
 	// is built again before its next step.
@@ -78,7 +80,7 @@ var errStopped = errors.New("engine: shut down")
 
 // load reads the session from the ledger as of its tail: its state, its
 // State, the calls of the Tools step it waits on that ended, the side
-// effects of its open round's calls, its secrets and its mailbox. Call it with s.mu held.
+// effects it keeps, its secrets and its mailbox. Call it with s.mu held.
 func (s *sess) load(ctx context.Context) error {
 	L := s.e.cfg.Ledger
 	rec, err := L.Session(ctx, s.id)
@@ -92,7 +94,7 @@ func (s *sess) load(ctx context.Context) error {
 	var state *sessionState
 	var own []session.Row
 	done := map[int]ran{}
-	effects := map[string]map[string]tacklr.Effect{}
+	records := map[effectScope]map[string]tacklr.Effect{}
 	for _, row := range rows {
 		switch row.Kind {
 		case rowEngine:
@@ -105,10 +107,7 @@ func (s *sess) load(ctx context.Context) error {
 		case rowEffect:
 			var e callEffect
 			err = json.Unmarshal(row.Value, &e)
-			if effects[e.Call] == nil {
-				effects[e.Call] = map[string]tacklr.Effect{}
-			}
-			effects[e.Call][e.Effect.Key] = e.Effect
+			keepEffect(records, e.effectScope, e.Effect)
 		default:
 			own = append(own, row)
 		}
@@ -139,8 +138,16 @@ func (s *sess) load(ctx context.Context) error {
 		}
 	}
 	s.rec, s.tail, s.recent, s.recentFrom = rec, rec.Tail, nil, rec.Tail+1
-	s.state, s.st, s.saved, s.ran, s.effects, s.mail, s.secrets = state, st, st, done, effects, mail, secrets
+	s.state, s.st, s.saved, s.ran, s.records, s.mail, s.secrets = state, st, st, done, records, mail, secrets
 	return nil
+}
+
+// keepEffect keeps rec, a record of sc, in records: the last of its key.
+func keepEffect(records map[effectScope]map[string]tacklr.Effect, sc effectScope, rec tacklr.Effect) {
+	if records[sc] == nil {
+		records[sc] = map[string]tacklr.Effect{}
+	}
+	records[sc][rec.Key] = rec
 }
 
 // closed reports whether the session was delivered a close: clients no
@@ -150,10 +157,11 @@ func (s *sess) closed() bool {
 	return s.state.Phase == phaseClosed || slices.ContainsFunc(s.state.Held, isClose) || slices.ContainsFunc(s.mail, func(q queued) bool { return isClose(q.Wake) })
 }
 
-// busy reports whether the session has work: wakes, brain writes, or a
-// step that is not a wait for a wake. Call it with s.mu held.
+// busy reports whether the session has work: wakes, brain writes, a
+// step that is not a wait for a wake, or a job that runs in no goroutine
+// (lost). Call it with s.mu held.
 func (s *sess) busy() bool {
-	return len(s.mail) > 0 || len(s.state.Pending) > 0 || s.state.Next.Kind != reqTake || !s.state.Next.Block
+	return len(s.mail) > 0 || len(s.state.Pending) > 0 || s.state.Next.Kind != reqTake || !s.state.Next.Block || len(s.lost()) > 0
 }
 
 // append writes entries after the log's tail, and others to other
@@ -339,6 +347,7 @@ func (s *sess) loop() {
 	s.e.drop(s)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stopJobs()
 	s.closeHarness()
 }
 

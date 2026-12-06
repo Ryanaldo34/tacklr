@@ -103,15 +103,6 @@ func results(evs []session.Event) []string {
 	return out
 }
 
-// schedule is a tool that starts the job name on task, and with wait
-// waits on it.
-func schedule(tool, name string, wait bool) *tacklr.Tool {
-	return tacklr.NewTool(tacklr.ToolConfig{Name: tool, Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
-		job, err := cc.Schedule(ctx, tacklr.JobRequest{Name: name, Task: "q3", Wait: wait})
-		return job.ID, err
-	}})
-}
-
 // TestEngine_aCancelStopsTheStepThatRuns: a cancel stops the model
 // request or the tool that runs, the turn fails as cancelled, and the
 // session runs the next prompt.
@@ -160,97 +151,6 @@ func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 	}
 	if next.Type != session.EventComplete {
 		t.Fatalf("next turn %+v; want it answered", next)
-	}
-}
-
-// TestEngine_theSessionsJobsAreListedWhileTheyRun: a session's running
-// model specialist and Run specialist are its jobs, and its finished turn
-// ends once they did.
-func TestEngine_theSessionsJobsAreListedWhileTheyRun(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	release := make(chan struct{})
-	let := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(let)
-	running := make(chan struct{}, 2)
-	wait := func() {
-		running <- struct{}{}
-		<-release
-	}
-	model := testkit.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
-		switch testkit.LastMessage(msgs).Content {
-		case "child-task":
-			wait()
-			ch <- testkit.Text("child-done")
-		case "go":
-			ch <- testkit.Calls(
-				testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"child-task","block":false}`),
-				testkit.Call("ci1", "start", `{}`),
-			)
-		default:
-			ch <- testkit.Text("waiting")
-		}
-	})
-	a := agent(model, schedule("start", "ci", false))
-	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}, {Name: "ci", Run: func(context.Context, string) (string, error) {
-		wait()
-		return "built", nil
-	}}}
-	e := engineOf(t, a)
-	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
-	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	<-running
-	<-running
-
-	// Act
-	jobs, err := e.Jobs(ctx, id)
-	let()
-	end := last(untilEnd(t, sub))
-
-	// Assert
-	var names []string
-	for _, j := range jobs {
-		names = append(names, j.Name)
-	}
-	if err != nil || !slices.Equal(names, []string{"researcher", "ci"}) {
-		t.Fatalf("jobs %+v %v; want the running specialist and the Run specialist", jobs, err)
-	}
-	if end.Type != session.EventComplete {
-		t.Fatalf("end %+v; want the turn to end once its jobs did", end)
-	}
-}
-
-// TestEngine_aRunSpecialistsSessionRunsItOnEachPrompt: a session of a Run
-// specialist runs it on its prompt and ends its turn with the output, or
-// its failure.
-func TestEngine_aRunSpecialistsSessionRunsItOnEachPrompt(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	a := agent(testkit.ScriptedModel(t, nil))
-	a.Specialists = []*tacklr.Specialist{{Name: "ci", Run: func(_ context.Context, task string) (string, error) {
-		if task == "broken" {
-			return "", errors.New("the build broke")
-		}
-		return "built " + task, nil
-	}}}
-	e := engineOf(t, a)
-	ci := create(t, e, engine.CreateSession{Specialist: "ci"})
-
-	// Act
-	built := last(prompt(t, e, ci, "main"))
-	st, err := e.Status(t.Context(), ci)
-	failed := last(prompt(t, e, ci, "broken"))
-
-	// Assert
-	if built.Type != session.EventComplete || err != nil || st.Result != "built main" || st.Specialist != "ci" {
-		t.Fatalf("end %+v, status %+v %v; want the specialist's output", built, st, err)
-	}
-	if failed.Type != session.EventError || !strings.Contains(failed.Content, "the build broke") {
-		t.Fatalf("the failing turn %+v; want it failed with the error", failed)
 	}
 }
 

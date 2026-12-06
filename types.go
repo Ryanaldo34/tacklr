@@ -168,20 +168,11 @@ func UnsupportedMIMEs(s Model, mimes []string) []string {
 	return bad
 }
 
-// Job is one running job of the current session: a finished one leaves
-// the list when its result arrives, and a specialist child waiting for
-// input still runs. Name is its specialist.
+// Job is one running child of the current session: a job a call queued
+// (CallContext.Queue), Name its key, or a specialist it started, Name the
+// specialist's. A finished one leaves the list when its result arrives,
+// and a specialist waiting for input still runs.
 type Job struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
-}
-
-// JobRequest is Schedule input. Name is a registered specialist.
-type JobRequest struct {
-	Name string
-	Task string
-	// Wait makes the call wait for the job: the job's output is the call's
-	// result. Without it the call goes on, and the output arrives later as
-	// an inbox message.
-	Wait bool
 }

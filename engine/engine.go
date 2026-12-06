@@ -1,16 +1,18 @@
 // Package engine is Tacklr's durable runtime. It runs each session as a
 // goroutine over the session's log in the ledger: every nondeterministic
-// step the session takes (a model request, a tool call, a job, the wakes
-// it takes from its mailbox) is an entry, with the durable events it made,
-// the State rows it changed and the session's state after it, appended in
-// one write with what the step writes to other sessions: the jobs it
-// starts, and the wakes it sends them or its parent. A session that stopped, in a crash or a shutdown, goes on
+// step the session takes (a model request, a tool call, a side effect,
+// a job's end, the wakes it takes from its mailbox) is an entry, with the
+// durable events it made, the State rows it changed and the session's
+// state after it, appended in one write with what the step writes to
+// other sessions: the specialists it starts, and the wakes it sends them
+// or its parent. A session that stopped, in a crash or a shutdown, goes on
 // from the state at its log's tail: nothing is run again but the step that
 // had no entry yet, and a fork from an entry starts from the state there.
 //
 // A session runs only while it has work: when it would wait for a wake,
-// its goroutine ends; the next wake starts it again. A job runs as a child
-// session, with its own log, and its end is a wake to its parent. A step's
+// its goroutine ends; the next wake starts it again. A job a call queued
+// runs in a goroutine of the session's, and a specialist as a child
+// session, with its own log; the end of either is a wake to the session. A step's
 // writes to the agent's brain are data in its entry, carried out once the
 // entry is logged. Events go to subscribers from the log, and the model's
 // deltas only to the subscribers that listen as they stream.
@@ -60,12 +62,8 @@ type Config struct {
 	Addr string
 }
 
-const (
-	// maxToolCalls bounds how many tool calls of one reply run at once.
-	maxToolCalls = 32
-	// maxChildren bounds a session's running jobs.
-	maxChildren = 1000
-)
+// maxToolCalls bounds how many tool calls of one reply run at once.
+const maxToolCalls = 32
 
 // OwnerError is an operation on a session another process owns: Owner is
 // its address. The host routes the operation to that process.
@@ -173,6 +171,7 @@ func (e *Engine) Delete(ctx context.Context, root session.ID) error {
 		s.mu.Lock()
 		if s.rec.Root == root {
 			e.drop(s)
+			s.stopJobs()
 			if !s.running {
 				s.closeHarness()
 			}
@@ -288,9 +287,9 @@ func (e *Engine) drop(s *sess) {
 }
 
 // newSession is the write that creates rec, owned by this process, with
-// its first state, its secrets sealed, and its first wakes. It fails with
-// the Sealer's error.
-func (e *Engine) newSession(ctx context.Context, rec ledger.Session, st *sessionState, sec session.Secrets, wakes ...Wake) (ledger.Write, error) {
+// its first state and State rows, its secrets sealed, and its first
+// wakes. It fails with the Sealer's error.
+func (e *Engine) newSession(ctx context.Context, rec ledger.Session, st *sessionState, sec session.Secrets, rows []session.RowChange, wakes ...Wake) (ledger.Write, error) {
 	rec.Created, rec.Owner = time.Now(), e.cfg.Addr
 	if len(sec.Auth.Bindings) > 0 || sec.MCP != nil {
 		sealed, err := sec.Seal(ctx, e.cfg.Sealer, rec.ID)
@@ -300,7 +299,7 @@ func (e *Engine) newSession(ctx context.Context, rec ledger.Session, st *session
 		rec.Secrets = sealed
 	}
 	state := session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(st)}}
-	w := ledger.Write{Session: rec, Create: true, Entries: []ledger.Entry{{Kind: kindStep, Changes: []session.RowChange{state}}}}
+	w := ledger.Write{Session: rec, Create: true, Entries: []ledger.Entry{{Kind: kindStep, Changes: append(rows, state)}}}
 	for _, wake := range wakes {
 		w.Entries = append(w.Entries, wakeEntry(wake))
 	}
@@ -350,7 +349,7 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 	ident := Identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: req.Mounts}
 	st := newState(id, ident, req.State)
 	st.AutoApprove = req.AutoApprove
-	w, err := e.newSession(ctx, rec, st, session.Secrets{MCP: req.MCPServers})
+	w, err := e.newSession(ctx, rec, st, session.Secrets{MCP: req.MCPServers}, nil)
 	if err == nil {
 		_, err = e.cfg.Ledger.Append(ctx, w)
 	}
@@ -386,8 +385,8 @@ func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
 	return e.send(ctx, id, sec, Wake{Kind: WakeResume, Resume: r})
 }
 
-// Cancel aborts the session's turn and stops its jobs. The session stays
-// open.
+// Cancel aborts the session's turn and stops its jobs and specialists.
+// The session stays open.
 func (e *Engine) Cancel(ctx context.Context, id session.ID) error {
 	return e.send(ctx, id, session.Secrets{}, Wake{Kind: WakeCancel})
 }
@@ -404,7 +403,8 @@ func (e *Engine) send(ctx context.Context, id session.ID, sec session.Secrets, w
 	return s.deliver(ctx, w, sec)
 }
 
-// Close destroys the session: it ends, closes its jobs, forgets the
+// Close destroys the session: it ends, stops its jobs, closes its
+// specialists, forgets the
 // messages it saved and clears its credentials. Its log stays until
 // Delete. Closing a closed session is not an error. It fails with
 // session.ErrNotFound, and with an *OwnerError.
@@ -430,9 +430,10 @@ func (e *Engine) Status(ctx context.Context, id session.ID) (Status, error) {
 	return s.state.status(), nil
 }
 
-// Jobs is the session's running jobs, in start order: the ones its tools
-// list (list_children). A job waiting on its user still runs; read its
-// status with Status. A child a host created with a Parent is not a job.
+// Jobs is the session's running jobs and specialists, in start order:
+// the ones its tools list (list_children). A specialist waiting on its
+// user still runs; read its status with Status. A child a host created
+// with a Parent is not one of them.
 func (e *Engine) Jobs(ctx context.Context, id session.ID) ([]tacklr.Job, error) {
 	s, err := e.open(ctx, id, false)
 	if err != nil {

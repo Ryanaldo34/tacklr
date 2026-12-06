@@ -31,9 +31,6 @@ type Harness struct {
 	turn Turn
 	// agent names the session's agent in telemetry (Agent.Label).
 	agent string
-	// run is a Run specialist's func: the session's replies are its
-	// output on the session's last prompt.
-	run func(ctx context.Context, task string) (string, error)
 	// tools are the agent's tools, the MCP servers' and the built-in ones.
 	tools []*Tool
 	// scope is the host's search namespace and principals.

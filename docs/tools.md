@@ -79,8 +79,7 @@ The string the handler returns is the tool's result, which goes into the context
 | `Plan()` | The session's todos as this call sees them. |
 | `EmitUpdate(text)` | Sends progress to the clients that listen. Progress is not stored. |
 | `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. A call reads its own writes first. Values are stored as JSON, so `StateGet` returns what JSON decodes (a struct comes back as a `map[string]any`). The host sets initial values with `CreateSession.State`, and later with `Prompt.State` or `Resume.State`. |
-| `Schedule(ctx, JobRequest)` | Starts a job: a child session of one of the agent's `Specialists`. With `Wait`, the job's output is the call's result. |
-| `Jobs`, `CancelJob` | List and stop the session's running jobs. |
+| `Queue(key, fn)` | Queues a job: a long-running side effect that runs in the background. See [Jobs](#jobs). |
 | `CurrentToolCallID` | The call's id. A tool runs once, start to finish; it runs again only after a crash before its call was logged. Run its external effects with `SideEffect`, which gives each one a stable key of its own. |
 
 ## Side effects
@@ -116,12 +115,49 @@ send := tacklr.NewTool(tacklr.ToolConfig{
 ```
 
 - **Keys.** The key names the side effect in its call, so give each one its own: a key used twice in one run fails the call. Side effects with keys of their own may run from goroutines at once. A logged outcome no side effect asks for on a rerun is not used.
-- **Idempotency key.** `fn` gets a key stable across reruns (the session's id, the call's id and the key). Pass it to an API that takes an idempotency key.
+- **Idempotency key.** `fn` gets a key stable across reruns (the session's id, the call's id, a job's key in a job, and the key). Pass it to an API that takes an idempotency key.
 - **Values.** The value is logged as JSON; one JSON cannot hold fails the call.
 - **Errors.** `tacklr.Retry` names what follows an error by its kind (`tacklr.KindOf`): an error that wraps `tacklr.ErrNetwork`, or an attempt that ran out of `Timeout`, runs again after a backoff (`RetryOn`, a second doubling up to 30 seconds by default) until `Attempts` ran; one that wraps `tacklr.ErrFailed` (`FailOn`) fails the whole call at once, whatever the tool returns; any other error, and the last attempt's, is terminal and goes to the tool, which decides. A terminal error is logged, and reaches the tool as a `*tacklr.EffectError` with the error's text and kind, on the first run and every rerun alike. Each failed attempt is logged too, so a rerun goes on with the attempts left. A cancel, and the user's credentials expired, end the side effect unlogged: it runs again on the call's next run.
 - **The zero `Retry`** runs `fn` once. Use it for anything that is not safe to repeat.
 
 A tool with no `SideEffect` runs whole again after such a crash.
+
+## Jobs
+
+A job is a long-running side effect a tool's handler queues with `CallContext.Queue`: a build, an export, a crawl. The handler returns at once, and the model goes on with its next reply while the job runs.
+
+```go
+build := tacklr.NewTool(tacklr.ToolConfig{
+	Name: "build",
+	Handler: func(args struct {
+		Target string `json:"target"`
+	}, cc *tacklr.CallContext) (string, error) {
+		job, err := cc.Queue("compile", func(ctx context.Context, jc *tacklr.CallContext) (string, error) {
+			obj, err := tacklr.SideEffect(jc, "make", tacklr.Retry{Attempts: 3}, func(ctx context.Context, key string) (string, error) {
+				return builder.Make(ctx, args.Target, key)
+			})
+			if err != nil {
+				return "", err
+			}
+			return tacklr.SideEffect(jc, "upload", tacklr.Retry{Attempts: 3}, func(ctx context.Context, key string) (string, error) {
+				return store.Upload(ctx, obj, key)
+			})
+		})
+		if err != nil {
+			return "", err
+		}
+		return "Build started as " + job.ID + ".", nil
+	},
+})
+```
+
+- **Start.** `Queue` returns the job's id at once, `{session}/{call}/{key}`. The job starts once the call's result is logged, in the same write.
+- **End.** The job's output, or its error, is logged as a side effect of its call, and arrives in the session as a message: `Job {id} ({key}) completed:` and the output, or `failed:` and the error. The turn does not complete while jobs run.
+- **Keys.** A job's key names it in its call, by the same rule as a side effect's: a key used twice fails the call. Each job gets a `CallContext` of its own, `jc`, whose side effects are the job's: their keys never clash with the handler's.
+- **Restarts.** A restart that stopped a job runs its call's handler again from its logged arguments: its side effects return their records, and its result is dropped, since the call's result is logged already. Its `Queue` of the same key gives the job back, which goes on: its finished side effects return their records, and it runs from the first unfinished one. A job that ended just returns its id. So a handler must queue each of its jobs, with the same key, on every run, by the same rule as its side effects: a job whose key the rerun does not queue fails, naming why, and so does each job whose tool the agent no longer has.
+- **What a job can do.** `jc` reads the session's state; its writes go nowhere. A job cannot queue a job, and cannot ask the user: only a call asks, before it runs. `jc.EmitUpdate` sends progress to the clients that listen.
+- **Credentials.** A job that ends with the user's credentials expired fails with that error, which the model gets, so it can ask the user to reconnect. Tokens a job renewed (`jc.Renewed`) are sealed with the session's credentials.
+- **Stop.** `list_children` lists the session's jobs and `cancel_child` stops one; `Cancel` and `Close` stop them all. A stopped job logs nothing more.
 
 ## Ask the user
 
@@ -201,7 +237,8 @@ The harness adds tools for the features you turn on:
 | You set | Tools |
 |---|---|
 | Always | `create_plan`, `edit_plan`, `list_plan`, `complete_todo`, `ask_user` |
-| `AgentOptions.Specialists` | `spawn_specialist`, `list_children`, `cancel_child` |
+| Always | `list_children`, `cancel_child`, for the session's jobs and specialists |
+| `AgentOptions.Specialists` | `spawn_specialist` |
 | `AgentOptions.Brain` | `search`, `open`, `related`; `save` with `BrainWriteKinds`; `link` when the store has a graph |
 | `sandbox.RunCommand(client)` among `AgentOptions.Tools` | `run_command` |
 | `AgentOptions.Skills` | `read_skill` |

@@ -67,25 +67,30 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 - **A prompt during a turn** waits in the session's mailbox. It enters the window between rounds, never between a tool call and its result, and the running turn answers it.
 - **`Prompt.Auth` and `Prompt.State`** apply at once. New MCP servers apply when the harness is built next.
 - **`Prompt.AutoApprove`**, when set, turns the session's auto-approve on or off at once, for the calls the session runs after it; `CreateSession.AutoApprove` sets it for a new session. Middleware made with `tacklr.UnlessAutoApprove` runs calls without asking while it is on (see [Tools](tools.md#middleware)). The session's log keeps it, so it outlives a restart; `Status.AutoApprove` reports it. A child session does not inherit it.
-- **`Cancel`** stops the turn and the session's children, and drops queued prompts. A commit that is running finishes first. The session stays open for the next prompt.
+- **`Cancel`** stops the turn and the session's jobs and specialists, and drops queued prompts. A commit that is running finishes first. The session stays open for the next prompt.
 - **A subscriber that leaves** cancels nothing. The turn goes on, and a new `Subscribe` follows it again, from a sequence or from now.
-- **`Close`** clears the session's credentials, waits for the running turn, then ends the session: the step that ends it cancels its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
+- **`Close`** clears the session's credentials, waits for the running turn, then ends the session: the step that ends it stops its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
 
 ## Specialists and jobs
 
-A job is a **child session** of one of the agent's `Specialists`, with a log of its own, at `{parent}/j/{specialist}/{unique}`, an id made once when the job starts and logged with it. A specialist has a `Model` (with its own instructions and tools) or a `Run` func that runs on the job's task, never both. The model starts a job with `spawn_specialist`, a tool with `CallContext.Schedule`. `Engine.Jobs` lists a session's running jobs, the same list the model's `list_children` gets; `Status` reports one, and `Cancel` and `Close` reach them too. A session a host creates with a `Parent` belongs to the parent's tree (it closes and is deleted with it) but is not one of its jobs.
+A specialist is a **child session** that runs one of the agent's `Specialists`, with its own model, instructions and tools, and a log of its own at `{parent}/j/{specialist}/{unique}`, an id made once when it starts and logged with it. The model starts one with `spawn_specialist`.
 
-- **Blocking** (`spawn_specialist` with `block`, the default, or `Schedule` with `Wait`): the call waits for the child, and the child's output is the call's result. A model specialist's result is also saved as an `Episode` in the agent's brain.
-- **Not blocking**: the call returns at once. When the child ends, its result enters the parent's window as a new message. The turn does not complete while children run.
+- **Blocking** (`block`, the default): the call waits for the child, and the child's output is the call's result. The result is also saved as an `Episode` in the agent's brain.
+- **Not blocking**: the call returns at once. When the child ends, its result enters the parent's window as a new message.
+- **Fork** (`fork`): the child starts from a copy of the parent's context window and user state as of the spawning step, created in the same write as the step, so the parent's log alone gives the child's start. It does not get the parent's plan or the user's permission answers. Without `fork` it starts from its task alone.
 - **A child that fails** does not fail the parent. The parent gets the failure as the child's result.
 - **An ask in a child** parks the child, not the parent. Resume it on the child's id.
-- A specialist gets its own workspace on its own session id. It does not share the parent's tools: list them on `Specialist.Tools`.
+- A specialist gets the parent's credentials, and its own workspace on its own session id. It does not share the parent's tools: list them on `Specialist.Tools`.
+
+A job is a long-running side effect a tool queues (see [Jobs](tools.md#jobs)). It runs in a goroutine of the session's, not as a child session: its side effects and its end are records of its call, in the session's log, which keeps the call's records until its last job ended. A restart runs the call's tool again to get each unfinished job back, and the job goes on from its first unfinished side effect.
+
+Jobs and specialists end the same way: the end of one no call waits on enters the window as a new message, and the turn does not complete while any runs. `Engine.Jobs` lists a session's running jobs and specialists, the same list the model's `list_children` gets; `cancel_child` stops one, and `Cancel` and `Close` stop them all. A session a host creates with a `Parent` belongs to the parent's tree (it closes and is deleted with it) but is not on that list.
 
 ## Retries and idempotency
 
 A model request, or a count of its tokens, that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx) or a model refusal runs again after a backoff, up to 3 times: `AgentOptions.ModelRetry` changes this (see [Models](models.md#errors)). A tool's error is its call's result; a tool runs its own retries in its side effects (see [Side effects](tools.md#side-effects)).
 
-A step that fails on the ledger or the secret storage is not the step's failure: the session's run stops, waits, reads its log again and goes on, until the store is back.
+A step that fails on the ledger or the secret storage is not the step's failure: the session's run stops, waits, reads its log again and goes on, until the store is back. A job whose side effect or end the ledger refuses runs again the same way, from its records.
 
 A step can run more than once before its entry is appended, for example when the process dies. Model requests and commits change nothing outside the session. A tool call runs again from the top, but each of its side effects that ended returns its logged outcome instead of running again, and one that was retrying goes on with the attempts it has left. Wrap every external effect of a tool in `tacklr.SideEffect`, and pass the key it gets to an API that takes an idempotency key.
 
@@ -94,7 +99,6 @@ A step can run more than once before its entry is appended, for example when the
 | Limit | Value |
 |---|---|
 | Tool calls of one reply that run at once | 32 |
-| Jobs one session runs at once | 1,000 |
 | Attempts of a model request that fails on the network, by default | 3 |
 | Wait between attempts, by default, and before a stopped run loads its log again | 1 second, doubling up to 30 seconds |
 

@@ -199,6 +199,13 @@ func encode(v any) []byte {
 	return raw
 }
 
+// Fork is the State a forked specialist starts from: s's context window
+// and user state values, without the plan, the user's permission answers,
+// the search rests and the window's count, which are the session's own.
+func (s State) Fork() State {
+	return State{Window: s.Window, Values: s.Values}
+}
+
 // withWindow is s with the window msgs and its count.
 func (s State) withWindow(msgs []*message.Message, count requestCount) State {
 	s.Window, s.count = msgs, count

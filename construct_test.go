@@ -57,16 +57,16 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 		"a duplicate MCP server": {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{
 			remote("remote", "https://example.test/a"), remote("remote", "https://example.test/b"),
 		}}, "duplicate MCP server"},
-		"a nil specialist":                    {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{nil}}, "must not be nil"},
-		"a specialist without a name":         {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Model: model}}}, "Name is required"},
-		"a specialist without a model or run": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w"}}}, "exactly one of Model and Run"},
-		"a duplicate specialist":              {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model}, {Name: "w", Model: model}}}, "duplicate Specialist"},
-		"a specialist with a nil tool":        {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model, Tools: []*tacklr.Tool{nil}}}}, "specialist w: tacklr: AgentOptions.Tools[0] is nil"},
+		"a nil specialist":             {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{nil}}, "must not be nil"},
+		"a specialist without a name":  {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Model: model}}}, "Name is required"},
+		"a specialist without a model": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w"}}}, "specialist w: tacklr: AgentOptions.Model is required"},
+		"a duplicate specialist":       {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model}, {Name: "w", Model: model}}}, "duplicate Specialist"},
+		"a specialist with a nil tool": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model, Tools: []*tacklr.Tool{nil}}}}, "specialist w: tacklr: AgentOptions.Tools[0] is nil"},
 		"a nil nested specialist": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{
 			{Name: "lead", Model: model, Specialists: []*tacklr.Specialist{nil}},
 		}}, "specialist lead"},
 		"a nested specialist named as another": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{
-			{Name: "w", Model: model}, {Name: "lead", Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Run: func(context.Context, string) (string, error) { return "", nil }}}},
+			{Name: "w", Model: model}, {Name: "lead", Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model}}},
 		}}, "duplicate Specialist name w"},
 		"a skill directory without SKILL.md": {tacklr.AgentOptions{Model: model, Skills: skills.Dir{Root: broken}}, "initialize skills"},
 	}

@@ -6,16 +6,19 @@ import (
 	"strings"
 )
 
-// JobStart is a child a tool call asks the runtime to start: the
-// specialist Name on Task. The runtime starts and cancels children from the
+// JobStart is a specialist a tool call asks the runtime to start: the
+// specialist Name on Task, with Fork from a copy of the session's context
+// window and user state. The runtime starts and cancels children from the
 // call's outcome.
 type JobStart struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Task string `json:"task"`
+	Fork bool   `json:"fork,omitempty"`
 }
 
-// JobEnd is how a job ended: its output, or with Failed, why it failed.
+// JobEnd is how a job or a specialist ended: its output, or with Failed,
+// why it failed.
 type JobEnd struct {
 	Job
 	Output string `json:"output"`
@@ -24,15 +27,15 @@ type JobEnd struct {
 
 func spawnSpecialist(ctx context.Context, args spawnSpecialistArgs, cc *CallContext) (string, error) {
 	wait := args.Block == nil || *args.Block
-	job, err := cc.Schedule(ctx, JobRequest{Name: args.Specialist, Task: args.TaskDescriptionAndContext, Wait: wait})
+	job, err := cc.spawn(args.Specialist, args.TaskDescriptionAndContext, wait, args.Fork)
 	if err != nil || wait {
 		return "", err
 	}
-	return fmt.Sprintf("Job %s scheduled (name=%s). The result arrives as a later message. Use list_children to inspect, or cancel_child to stop it.", job.ID, job.Name), nil
+	return fmt.Sprintf("Specialist %s started (name=%s). The result arrives as a later message. Use list_children to inspect, or cancel_child to stop it.", job.ID, job.Name), nil
 }
 
 func listChildren(_ context.Context, _ listChildrenArgs, cc *CallContext) (string, error) {
-	jobs := cc.Jobs()
+	jobs := cc.children()
 	if len(jobs) == 0 {
 		return "No jobs.", nil
 	}
@@ -45,8 +48,8 @@ func listChildren(_ context.Context, _ listChildrenArgs, cc *CallContext) (strin
 	return b.String(), nil
 }
 
-func cancelChild(ctx context.Context, args cancelChildArgs, cc *CallContext) (string, error) {
-	if err := cc.CancelJob(ctx, args.ChildID); err != nil {
+func cancelChild(_ context.Context, args cancelChildArgs, cc *CallContext) (string, error) {
+	if err := cc.cancelChild(args.ChildID); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Job %s cancelled and removed.", args.ChildID), nil

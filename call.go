@@ -1,6 +1,7 @@
 package tacklr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -23,17 +24,22 @@ import (
 // once without sharing state. A run reads its own writes first, then the
 // session's State; it writes only here, and Commit applies the writes once
 // the call's round commits. A tool may use it from goroutines; once
-// RunCall returned, its writes and updates go nowhere.
+// RunCall returned, its writes and updates go nowhere. A job's run
+// (Queue) gets one of its own, whose writes go nowhere.
 type CallContext struct {
 	// ctx is the run's context, which side effects run in.
-	ctx         context.Context
-	in          CallIn
-	st          State
-	bindings    []mount.Binding
-	emit        func(session.Event)
-	sessionID   string
+	ctx       context.Context
+	in        CallIn
+	st        State
+	bindings  []mount.Binding
+	emit      func(session.Event)
+	sessionID string
+	// scope is the prefix of the stable keys of the run's side effects
+	// and the ids of its jobs: {session}/{call}, and a job's id for a
+	// job's run, whose key job is.
+	scope       string
+	job         string
 	specialists []*Specialist
-	maxJobs     int
 	resources   *resources
 	effects     Effects
 
@@ -171,62 +177,110 @@ func (cc *CallContext) changePlan(change planChange) (ToolOutcome, error) {
 	return out, nil
 }
 
-// Schedule starts a child session of this session that runs the
-// registered specialist job.Name on job.Task: a model specialist or one
-// with a Run func. Its id, {session}/j/{name}/{unique}, is made once, and
-// logged with the call's outcome. With JobRequest.Wait the call waits and
-// the child's output is its result, without its tool running again;
-// otherwise the output arrives later as an inbox message.
-// Pass the id to Jobs or CancelJob. A request the model can fix fails with
-// a correction.
-func (cc *CallContext) Schedule(_ context.Context, job JobRequest) (Job, error) {
-	name, task := strings.TrimSpace(job.Name), strings.TrimSpace(job.Task)
+// spawn starts a child session of this session that runs the registered
+// specialist name on task: with fork, from a copy of the session's context
+// window and user state as of the call, else from task alone. Its id,
+// {session}/j/{name}/{unique}, is made once, and logged with the call's
+// outcome. With wait the call waits and the child's output is its result,
+// without its tool running again; otherwise the output arrives later as
+// an inbox message. A request the model can fix fails with a correction.
+func (cc *CallContext) spawn(name, task string, wait, fork bool) (Job, error) {
+	name, task = strings.TrimSpace(name), strings.TrimSpace(task)
 	switch {
 	case name == "":
-		return Job{}, Correctionf(ErrInvalid, "a job name is required. Pass a name from the available specialists")
+		return Job{}, Correctionf(ErrInvalid, "a specialist name is required. Pass a name from the available specialists")
 	case !slices.ContainsFunc(cc.specialists, func(s *Specialist) bool { return s.Name == name }):
 		return Job{}, Correctionf(ErrNotFound, "%s is not a registered specialist. Pass a name from the available specialists", name)
 	case task == "":
-		return Job{}, Correctionf(ErrInvalid, "a task is required. Describe the job's goal and constraints")
+		return Job{}, Correctionf(ErrInvalid, "a task is required. Describe the specialist's goal and constraints")
 	}
 	j := Job{ID: fmt.Sprintf("%s/j/%s/%s", cc.sessionID, name, uuid.NewString()), Name: name}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	if n := len(cc.jobs()); cc.maxJobs > 0 && n >= cc.maxJobs {
-		return Job{}, Correctionf(ErrInvalid, "%s: this session already runs %d jobs, the most it may run at once. Wait for one to finish, or stop one with cancel_child", name, n)
-	}
-	cc.out.Starts = append(cc.out.Starts, JobStart{ID: j.ID, Name: name, Task: task})
-	if job.Wait {
+	cc.out.Starts = append(cc.out.Starts, JobStart{ID: j.ID, Name: name, Task: task, Fork: fork})
+	if wait {
 		cc.out.Await = j.ID
 	}
 	return j, nil
 }
 
-// jobs are the session's running jobs and the ones this run started. Call
-// it with cc.mu held.
+// JobRun is the run of a job a call queued (CallContext.Queue), as the
+// runtime runs it in the background: on ctx, with the job's side effects
+// as the session's log holds them, and emit for its progress updates. It
+// returns the job's output, the bindings whose tokens it renewed, and why
+// it failed.
+type JobRun func(ctx context.Context, effects Effects, emit func(session.Event)) (string, []mount.Binding, error)
+
+// Queue queues fn as the job key of the call: a long-running side effect
+// that runs in the background, and returns its id at once, for the tool to
+// return to the model, which goes on with its next reply. The job starts
+// once the call's result is logged, with it; its end (fn's output, or its
+// error) is logged as a side effect of the call and arrives as a message
+// to the session, whose turn waits for it. list_children lists it and
+// cancel_child stops it, as Cancel and Close do.
+//
+// key names the job in its call, as a side effect's key does (a key used
+// twice fails the call). fn gets a CallContext of its own, jc, whose side
+// effects (SideEffect) are the job's: a restart that stopped the job runs
+// the call's tool again from its logged arguments, on the same rule as a
+// side effect's rerun: its side effects return their records, its result
+// is dropped, and the Queue of key gives back fn, which runs again with
+// the job's finished side effects returning their records. A job that
+// ended returns its id without running. A job whose key the tool's rerun
+// does not queue again fails, so a tool queues each of its jobs on every
+// run. jc reads the session's committed state, and its writes go
+// nowhere; it cannot queue jobs or ask the user. A job that ends with the
+// user's credentials expired fails with that error, for the model to ask
+// the user to reconnect.
+func (cc *CallContext) Queue(key string, fn func(ctx context.Context, jc *CallContext) (string, error)) (Job, error) {
+	if cc.job != "" {
+		return Job{}, fmt.Errorf("%w: job %q queued job %q. A job cannot queue jobs", ErrInvalid, cc.job, key)
+	}
+	j := Job{ID: cc.scope + "/" + key, Name: key}
+	rec, err := cc.beginEffect(key)
+	if err != nil || rec.Value != nil || rec.Err != nil {
+		return j, err
+	}
+	run := func(ctx context.Context, effects Effects, emit func(session.Event)) (string, []mount.Binding, error) {
+		jc := &CallContext{ctx: ctx, in: cc.in, st: cc.st, bindings: cc.bindings, emit: emit, sessionID: cc.sessionID, scope: j.ID, job: key, resources: cc.resources, effects: effects}
+		out, err := fn(ctx, jc)
+		return out, jc.seal().Renewed, cmp.Or(jc.failure(), err)
+	}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	cc.out.Queued = append(cc.out.Queued, j)
+	if cc.out.Runs == nil {
+		cc.out.Runs = map[string]JobRun{}
+	}
+	cc.out.Runs[j.ID] = run
+	return j, nil
+}
+
+// jobs are the session's running jobs and the ones this run started or
+// queued. Call it with cc.mu held.
 func (cc *CallContext) jobs() []Job {
 	out := slices.Clone(cc.in.Running)
 	for _, s := range cc.out.Starts {
 		out = append(out, Job{ID: s.ID, Name: s.Name})
 	}
-	return out
+	return append(out, cc.out.Queued...)
 }
 
-// Jobs is the session's running jobs and the ones this run started. A
-// specialist child waiting for input still runs.
-func (cc *CallContext) Jobs() []Job {
+// children is the session's running jobs and specialists, and the ones
+// this run started or queued. A specialist waiting for input still runs.
+func (cc *CallContext) children() []Job {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	return cc.jobs()
 }
 
-// CancelJob stops one job of this session and drops it from Jobs. An id
-// that names no job fails with a correction.
-func (cc *CallContext) CancelJob(_ context.Context, id string) error {
+// cancelChild stops one job or specialist of this session and drops it
+// from children. An id that names none fails with a correction.
+func (cc *CallContext) cancelChild(id string) error {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	if !slices.ContainsFunc(cc.jobs(), func(j Job) bool { return j.ID == id }) {
-		return Correctionf(ErrNotFound, "job %q is unknown. Call list_children and pass an id from that list", id)
+		return Correctionf(ErrNotFound, "%q is none of the session's jobs or specialists. Call list_children and pass an id from that list", id)
 	}
 	cc.out.Cancels = append(cc.out.Cancels, id)
 	return nil

@@ -22,9 +22,9 @@ const (
 	// kindCall is one call of a Tools step that ran: it puts the call's
 	// input and outcome (rowCall) until the step's own entry.
 	kindCall ledger.Kind = "call"
-	// kindEffect is one side effect of a call that ended, or one of its
-	// failed attempts (tacklr.SideEffect): it puts the side effect's
-	// record (rowEffect).
+	// kindEffect is one side effect of a call or of a job it queued that
+	// ended, or one of its failed attempts (tacklr.SideEffect), or a job's
+	// end: it puts the record (rowEffect).
 	kindEffect ledger.Kind = "effect"
 )
 
@@ -36,16 +36,29 @@ const (
 	// (a ran), keyed by its index; the step's own entry deletes them.
 	rowCall = "call"
 	// rowEffect is the record of one side effect of a call of the open
-	// round (a callEffect), keyed by the call's id and the side effect's key;
-	// a step's entry deletes those of the calls that are no longer open.
+	// round or with a running job (a callEffect), keyed by the call's id,
+	// the job's key and the side effect's key; a step's entry deletes
+	// those of the calls that are neither.
 	rowEffect = "effect"
 )
 
-// callEffect is a row of a side effect of a call: the call's id and the
-// side effect's record.
+// effectScope is whose side effects records are: a call's, or with Job
+// the job of the call by that key.
+type effectScope struct {
+	Call string `json:"call"`
+	Job  string `json:"job,omitempty"`
+}
+
+// callEffect is a row of a side effect: its scope and its record.
 type callEffect struct {
-	Call   string        `json:"call"`
+	effectScope
 	Effect tacklr.Effect `json:"effect"`
+}
+
+// effectEntry is the entry that logs rec, a record of sc.
+func effectEntry(sc effectScope, rec tacklr.Effect) ledger.Entry {
+	row := session.Row{Kind: rowEffect, Key: sc.Call + "/" + sc.Job + "/" + rec.Key, Value: encode(callEffect{effectScope: sc, Effect: rec})}
+	return ledger.Entry{Kind: kindEffect, Changes: []session.RowChange{{Row: row}}}
 }
 
 // queued is a wake in the mailbox: the Seq of its entry, and the wake.

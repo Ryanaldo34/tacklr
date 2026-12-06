@@ -63,11 +63,11 @@ With a knowledge store, the messages that leave the window stay searchable for t
 
 ## Specialists and jobs
 
-A **specialist** is another agent that the main agent can start with the `spawn_specialist` tool. It runs as a **child session** with its own model, tools, and instructions, and returns only its answer.
+A **specialist** is another agent that the main agent can start with the `spawn_specialist` tool. It runs as a **child session** with its own model, tools, and instructions, and returns only its answer. It starts from its task alone, or with `fork`, from a copy of the main agent's conversation.
 
-A **job** is long work that is not an agent, such as a data export. A tool starts it with `CallContext.Schedule`, and it also runs as a child session.
+A **job** is long work that is not an agent, such as a data export: a side effect a tool queues with `CallContext.Queue`. It runs in the background in the session's process, and its output arrives as a message.
 
-The main agent can wait for a child's result, or continue and get the result later. See [Sessions in production](session.md#specialists-and-jobs).
+The main agent can wait for a specialist's result, or continue and get the result later. See [Sessions in production](session.md#specialists-and-jobs).
 
 ## Events
 

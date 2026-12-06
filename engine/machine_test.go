@@ -72,8 +72,8 @@ func (p *probe) feed(ins ...input) *probe {
 				p.events = append(p.events, *out.Emit)
 			case out.EndTurn != "":
 				p.spans = append(p.spans, out.EndTurn)
-			case out.Cancel != "":
-				p.cancels = append(p.cancels, out.Cancel)
+			case out.Cancel != nil:
+				p.cancels = append(p.cancels, out.Cancel.ID)
 			case out.Deliver != nil:
 				p.delivered = append(p.delivered, *out.Deliver)
 			case out.Children:

@@ -31,14 +31,14 @@ func (r *Round) Complete() bool {
 	return !slices.ContainsFunc(r.Calls, func(c Call) bool { return !c.Out.Done() })
 }
 
-// Waits reports whether a call waits on a job.
+// Waits reports whether a call waits on a specialist.
 func (r *Round) Waits() bool {
 	return slices.ContainsFunc(r.Calls, func(c Call) bool { return c.Out.Waits() })
 }
 
 // Next is the input of each call of r that runs next, in call order: each
-// call without its result that waits neither on a job that has not ended
-// nor on its user. A nil r has no calls.
+// call without its result that waits neither on a specialist that has not
+// ended nor on its user. A nil r has no calls.
 func (r *Round) Next() []CallIn {
 	if r == nil {
 		return nil
@@ -100,7 +100,7 @@ func (r *Round) Asked(id string, ans session.Answer) (int, error) {
 }
 
 // Record puts the outcome out of a run on in back on its call. A call
-// done with its job's end keeps the writes of the run that waited on it,
+// done with its specialist's end keeps the writes of the run that waited on it,
 // and a call its user answered the instruction of the run that asked.
 func (r *Round) Record(in CallIn, out CallOut) {
 	i := slices.IndexFunc(r.Calls, func(c Call) bool { return c.In.Tool.ID == in.Tool.ID })
@@ -113,8 +113,8 @@ func (r *Round) Record(in CallIn, out CallOut) {
 	r.Calls[i] = Call{In: in, Out: out}
 }
 
-// Deliver gives end to the call of r that waits on its job, which runs
-// next with it (Next). It reports false when no call waits on it.
+// Deliver gives end to the call of r that waits on its specialist, which
+// runs next with it (Next). It reports false when no call waits on it.
 func (r *Round) Deliver(end JobEnd) bool {
 	if r == nil {
 		return false

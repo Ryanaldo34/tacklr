@@ -68,16 +68,17 @@ type effect struct {
 }
 
 // output is what a step does, in order: an event it emits, the start or
-// end of its turn's span with its outcome, or a write to other sessions
-// that goes in its entry's append: start a job, cancel one, tell the
-// parent how the session ended, or close the session's children.
+// end of its turn's span with its outcome, stop a job or a specialist, or
+// a write to other sessions that goes in its entry's append: start a
+// specialist, tell the parent how the session ended, or close the
+// session's children.
 type output struct {
 	Emit     *session.Event
 	Begin    *starting
 	EndTurn  string
 	Err      *session.Failure
 	Start    *tacklr.JobStart
-	Cancel   session.ID
+	Cancel   *jobRef
 	Deliver  *tacklr.JobEnd
 	Children bool
 }
@@ -108,7 +109,7 @@ const (
 	commitInbox commitFor = "inbox"
 )
 
-// starting is a turn that starts: a prompt's (a job's task is its
+// starting is a turn that starts: a prompt's (a specialist's task is its
 // prompt), a resume's, or the running turn a run goes on with
 // (turnContinue). Link is the request that resumed it, or the span of the
 // run that stopped.
@@ -156,14 +157,14 @@ type sessionState struct {
 	Result   string
 	Terminal State
 	Err      *session.Failure `json:",omitempty"`
-	// Jobs are the session's running jobs, in start order: the one record
-	// of their lifecycle.
+	// Jobs are the session's running jobs and specialists, in start
+	// order: the one record of their lifecycle.
 	Jobs []jobRef
 	// Trace is the trace of the turn that runs or is parked: the context
 	// of the request that sent its prompt.
 	Trace telemetry.Carrier
-	// Span is the context of the turn's running span: each step and each
-	// job the turn starts runs in it.
+	// Span is the context of the turn's running span: each step, job and
+	// specialist the turn starts runs in it.
 	Span telemetry.Carrier
 
 	// Next is the step the session waits on.
@@ -190,10 +191,13 @@ func newState(id session.ID, ident Identity, hostState map[string]any) *sessionS
 	return &sessionState{SessionID: id, Identity: ident, HostState: maps.Clone(hostState), Next: request{Kind: reqTake, Block: true}}
 }
 
-// jobRef is one job the session runs.
+// jobRef is one job or specialist the session runs. A job has the call
+// that queued it, whose tool runs again to get the job back after a
+// restart (tacklr.Harness.Replay); its Name is its key.
 type jobRef struct {
 	ID   session.ID
 	Name string
+	Call *message.ToolCall `json:",omitempty"`
 }
 
 // status is the session's status as the state holds it.
@@ -235,8 +239,8 @@ func (t *sessionState) outcome() string {
 	return telemetry.OutcomeOK
 }
 
-// jobEnd is how the task session tells its parent it ended: its result,
-// or why it failed.
+// jobEnd is how the specialist's session tells its parent it ended: its
+// result, or why it failed.
 func (t *sessionState) jobEnd() tacklr.JobEnd {
 	return tacklr.JobEnd{Job: tacklr.Job{ID: string(t.SessionID), Name: t.Specialist}, Output: t.Result, Failed: t.Terminal == Failed}
 }
@@ -302,8 +306,9 @@ func (t *sessionState) more(w Wake) bool {
 
 // between is the session between its turns: it applies the wakes it
 // held while its turn ran; it ends once it is closed, or once its task's
-// turn ended and is not parked, stopping its jobs, and an ended task
-// session tells its parent how it ended. Else it waits for a wake.
+// turn ended and is not parked, stopping its jobs and specialists, and an
+// ended specialist's session tells its parent how it ended. Else it waits
+// for a wake.
 func (t *sessionState) between() request {
 	if len(t.Held) > 0 {
 		w := t.Held[0]
@@ -324,9 +329,9 @@ func (t *sessionState) between() request {
 // apply is what a wake does, by the session's phase: the one place that
 // decides it.
 //
-//   - A job's end is its waiting call's result or, for a background job,
-//     an inbox message.
-//   - A cancel stops the session's jobs; it fails a parked turn or one
+//   - A job's or a specialist's end is its waiting call's result or,
+//     for one no call waits on, an inbox message.
+//   - A cancel stops the session's jobs and specialists; it fails a parked turn or one
 //     that waits for credentials, and the running turn once the wakes
 //     taken with it are applied.
 //   - A prompt sets the session's auto-approve when it brings one, and
@@ -440,10 +445,10 @@ func (t *sessionState) begin(s starting) request {
 }
 
 // loop is the turn's loop: run the open round's calls that may run, wait
-// on their jobs, park while calls only wait on their user, commit the
-// round once each call has its result, and once no round is open take the
-// wakes queued (waiting for one while the finished turn waits on its
-// jobs) and check how the turn goes on.
+// on the specialists they wait on, park while calls only wait on their
+// user, commit the round once each call has its result, and once no round
+// is open take the wakes queued (waiting for one while the finished turn
+// waits on its jobs and specialists) and check how the turn goes on.
 func (t *sessionState) loop() request {
 	rd := t.Round
 	runs := rd.Next()
@@ -465,8 +470,8 @@ func (t *sessionState) loop() request {
 }
 
 // check is how the turn goes on once no round is open: it commits the
-// inbox, ends once the model finished and no job runs, waits on the jobs
-// that do, or asks the model for its next reply.
+// inbox, ends once the model finished and no job or specialist runs,
+// waits on the ones that do, or asks the model for its next reply.
 func (t *sessionState) check() request {
 	switch {
 	case len(t.Inbox) > 0:
@@ -546,8 +551,8 @@ func failure(err error) *session.Failure {
 	return f
 }
 
-// cancel stops the session's jobs and drops what it queued for its turn:
-// the inbox and the host state.
+// cancel stops the session's jobs and specialists and drops what it
+// queued for its turn: the inbox and the host state.
 func (t *sessionState) cancel() {
 	t.cancelJobs()
 	t.Inbox, t.HostState = nil, nil
@@ -567,29 +572,35 @@ func (t *sessionState) emit(ev session.Event) {
 }
 
 // record puts each call that ran back on the open round, raises the ask
-// of each one that asks its user, and starts and cancels the jobs each one
-// asks for.
+// of each one that asks its user, records the specialists each one starts
+// and the jobs it queued, which run already, and stops the ones it
+// cancels.
 func (t *sessionState) record(calls []ran) {
 	for _, c := range calls {
 		t.Round.Record(c.In, c.Out)
 		if ask := c.Out.Ask; ask != nil {
 			t.emit(session.Event{Type: session.EventAsk, MessageID: ask.CallID, Ask: ask})
 		}
-		for _, id := range c.Out.Cancels {
-			if k := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return j.ID == session.ID(id) }); k >= 0 {
-				t.outs = append(t.outs, output{Cancel: t.Jobs[k].ID})
-				t.Jobs = slices.Delete(t.Jobs, k, k+1)
-			}
-		}
 		for _, s := range c.Out.Starts {
 			t.Jobs = append(t.Jobs, jobRef{ID: session.ID(s.ID), Name: s.Name})
 			t.outs = append(t.outs, output{Start: &s})
 		}
+		for _, j := range c.Out.Queued {
+			t.Jobs = append(t.Jobs, jobRef{ID: session.ID(j.ID), Name: j.Name, Call: &c.In.Tool})
+		}
+		for _, id := range c.Out.Cancels {
+			if k := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return j.ID == session.ID(id) }); k >= 0 {
+				ref := t.Jobs[k]
+				t.outs = append(t.outs, output{Cancel: &ref})
+				t.Jobs = slices.Delete(t.Jobs, k, k+1)
+			}
+		}
 	}
 }
 
-// jobEnded records end: the result of the call that waits on the job, or
-// else an inbox message. A job the session no longer runs is dropped.
+// jobEnded records end: the result of the call that waits on the
+// specialist, or else an inbox message. One the session no longer runs is
+// dropped.
 func (t *sessionState) jobEnded(end tacklr.JobEnd) {
 	i := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return string(j.ID) == end.ID })
 	if i < 0 {
@@ -606,15 +617,16 @@ func (t *sessionState) jobEnded(end tacklr.JobEnd) {
 	t.Inbox = append(t.Inbox, &message.Message{Role: message.RoleUser, Content: fmt.Sprintf("Job %s (%s) %s:\n%s", end.ID, end.Name, verb, end.Output)})
 }
 
-// cancelJobs stops every job the session runs and forgets them.
+// cancelJobs stops every job and specialist the session runs and forgets
+// them.
 func (t *sessionState) cancelJobs() {
 	for _, j := range t.Jobs {
-		t.outs = append(t.outs, output{Cancel: j.ID})
+		t.outs = append(t.outs, output{Cancel: &j})
 	}
 	t.Jobs = nil
 }
 
-// jobs are the running jobs, in start order.
+// jobs are the running jobs and specialists, in start order.
 func (t *sessionState) jobs() []tacklr.Job {
 	out := make([]tacklr.Job, len(t.Jobs))
 	for i, j := range t.Jobs {

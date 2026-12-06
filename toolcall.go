@@ -22,23 +22,24 @@ func (c Call) Asking() bool { return !c.Out.Done() && c.Out.Ask != nil && c.In.A
 
 // CallIn is the input of a run of a call, beside the session's State and
 // the turn's mounts: the call, the user's answer to its ask, the end of
-// the job it waits on, the session's running jobs, and whether the
-// session's auto-approve is on (ToolInvocation.AutoApprove).
+// the specialist it waits on, the session's running jobs and specialists,
+// and whether the session's auto-approve is on
+// (ToolInvocation.AutoApprove).
 type CallIn struct {
 	Tool   message.ToolCall `json:"tool"`
 	Answer *session.Answer  `json:"answer,omitempty"`
-	// JobEnd is the end of the job the call waits on: the call is done
-	// with it.
+	// JobEnd is the end of the specialist the call waits on: the call is
+	// done with it.
 	JobEnd      *JobEnd `json:"jobEnd,omitempty"`
 	Running     []Job   `json:"running,omitempty"`
 	AutoApprove bool    `json:"autoApprove,omitempty"`
 }
 
 // CallOut is how a run of a call ended: with its result (Done), asking its
-// user (Ask), or waiting on a job (Await); the instruction its
+// user (Ask), or waiting on a specialist (Await); the instruction its
 // middleware's Before gave it; and what it asks for: the shared state it
-// writes, which Commit applies once the call is done, and the jobs it
-// starts and stops.
+// writes, which Commit applies once the call is done, the specialists it
+// starts, the jobs it queues and the children it stops.
 type CallOut struct {
 	Result      *message.Message `json:"result,omitempty"`
 	Instruction Instruction      `json:"instruction,omitzero"`
@@ -46,8 +47,13 @@ type CallOut struct {
 	Ask         *session.Ask     `json:"ask,omitempty"`
 	Await       string           `json:"await,omitempty"`
 	Starts      []JobStart       `json:"starts,omitempty"`
+	Queued      []Job            `json:"queued,omitempty"`
 	Cancels     []string         `json:"cancels,omitempty"`
 	Writes      callWrites       `json:"writes,omitzero"`
+	// Runs are the runs of the jobs Queued, by id, which the runtime
+	// starts once the call's outcome is logged. They are code: never
+	// logged.
+	Runs map[string]JobRun `json:"-"`
 	// Renewed are the bindings whose tokens the call's source refreshed
 	// (CallContext.Renewed). They are credentials: the engine seals them
 	// with the session's, and never logs them.
@@ -57,7 +63,7 @@ type CallOut struct {
 // Done reports whether the call has its result.
 func (o CallOut) Done() bool { return o.Result != nil }
 
-// Waits reports whether the call waits on a job.
+// Waits reports whether the call waits on a specialist.
 func (o CallOut) Waits() bool { return !o.Done() && o.Await != "" }
 
 // Text is a done call's result text: what its tool-result event carried.

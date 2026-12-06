@@ -49,7 +49,7 @@ func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(s
 
 // commitReplyRound commits a reply and its calls' results to st, applying
 // each done call's writes in call order. A call without its result is
-// cancelled. A model specialist's result a call waited on is kept as an
+// cancelled. A specialist's result a call waited on is kept as an
 // Episode.
 func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit func(session.Event)) (State, []Keep, error) {
 	msgs := slices.Clone(r.Messages)
@@ -66,9 +66,7 @@ func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit
 			emit(session.Event{Type: session.EventPlanUpdate, Data: encode(st.Todos)})
 		}
 		if end := c.In.JobEnd; end != nil && !end.Failed {
-			if i := slices.IndexFunc(a.opts.Specialists, func(s *Specialist) bool { return s.Name == end.Name }); i >= 0 && a.opts.Specialists[i].Model != nil {
-				keeps = append(keeps, a.keepSpecialistResult(end.Output)...)
-			}
+			keeps = append(keeps, a.keepSpecialistResult(end.Output)...)
 		}
 		msgs = append(msgs, c.Out.Result)
 		effect = max(effect, c.Out.Effect)
@@ -82,13 +80,8 @@ func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit
 // have their results. A request the provider refuses as over the context
 // window collapses the window (refit) and is made once more: the State it
 // returns has the collapse, whether the second request succeeds or not,
-// and the brain writes the collapse asks for. A Run specialist's session
-// replies with its Run's output on the window's last prompt.
+// and the brain writes the collapse asks for.
 func (a *Harness) Infer(ctx context.Context, st State, emit func(session.Event)) (*Round, State, []Keep, error) {
-	if a.run != nil {
-		round, err := a.runSpecialist(ctx, st.Window, emit)
-		return round, st, nil, err
-	}
 	round, err := a.infer(ctx, st, emit)
 	if !errors.Is(err, ErrContextLength) {
 		return round, st, nil, err
@@ -99,24 +92,6 @@ func (a *Harness) Infer(ctx context.Context, st State, emit func(session.Event))
 	}
 	round, err = a.infer(ctx, st, emit)
 	return round, st, keeps, err
-}
-
-// runSpecialist is a Run specialist's reply: its Run's output on the last
-// prompt of window, as the round's message and result.
-func (a *Harness) runSpecialist(ctx context.Context, window []*message.Message, emit func(session.Event)) (*Round, error) {
-	var task string
-	for _, m := range window {
-		if m.Role == message.RoleUser {
-			task = m.Content
-		}
-	}
-	out, err := a.run(ctx, task)
-	if err != nil {
-		return nil, err
-	}
-	reply := &message.Message{Role: message.RoleAssistant, Content: out}
-	emit(a.messageEvent(reply))
-	return &Round{Messages: []*message.Message{reply}, Result: out}, nil
 }
 
 func (a *Harness) infer(ctx context.Context, st State, emit func(session.Event)) (*Round, error) {
@@ -159,13 +134,13 @@ func (a *Harness) infer(ctx context.Context, st State, emit func(session.Event))
 
 // RunCall is the Tool step: the run of the call in, on the session's State
 // st with the turn's mounts and their credentials, and with its side
-// effects as the session's log holds them (SideEffect). A call whose job ended
-// (in.JobEnd) is done with the job's output. Any other call runs once it
+// effects as the session's log holds them (SideEffect). A call whose
+// specialist ended (in.JobEnd) is done with its output. Any other call runs once it
 // may (runTool): an ask_user call, or one its middleware asks permission
 // for, asks its user first, and runs again with the answer (in.Answer).
-// The outcome is how the run ended: the call's result, its ask, or the job
-// it waits on; with the instruction its middleware gave it, and what it
-// writes, starts and stops. It changes no State: Commit applies the writes
+// The outcome is how the run ended: the call's result, its ask, or the
+// specialist it waits on; with the instruction its middleware gave it, and
+// what it writes, starts, queues and stops. It changes no State: Commit applies the writes
 // once the call is done. It fails only with ErrAuthExpired, for a tool
 // that ended with the user's credentials expired: the call has no
 // outcome. Once it returns, the run's CallContext changes nothing: a tool
@@ -179,7 +154,7 @@ func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Bindin
 		}
 		return CallOut{Result: a.emitToolResult(emit, tc, end.Output, status)}, nil
 	}
-	cc := &CallContext{in: in, st: st, bindings: bindings, emit: emit, sessionID: a.turn.ID, specialists: a.opts.Specialists, maxJobs: a.turn.MaxJobs, resources: a.resources, effects: effects}
+	cc := a.callContext(in, st, bindings, effects, emit)
 	toolType := telemetry.ToolTypeFunction
 	if tc.Namespace != "" {
 		toolType = telemetry.ToolTypeExtension
@@ -212,6 +187,29 @@ func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Bindin
 	toolSpan.Finish("success", nil)
 	out.Result, out.Effect = a.emitToolResult(emit, tc, outcome.Output, "success"), outcome.Effect
 	return out, nil
+}
+
+// callContext is the CallContext of a run of the call in on st, with the
+// turn's bindings and the call's side effects.
+func (a *Harness) callContext(in CallIn, st State, bindings []mount.Binding, effects Effects, emit func(session.Event)) *CallContext {
+	return &CallContext{in: in, st: st, bindings: bindings, emit: emit, sessionID: a.turn.ID, scope: a.turn.ID + "/" + in.Tool.ID, specialists: a.opts.Specialists, resources: a.resources, effects: effects}
+}
+
+// Replay runs the tool of the call tc again, after a restart stopped jobs
+// it queued (CallContext.Queue), on st with the turn's bindings and the
+// call's side effects as the session's log holds them: its side effects
+// return their records, and its result, writes and events are dropped. It
+// is the runs of the jobs the tool queued, by id; none for a tool the
+// agent no longer has.
+func (a *Harness) Replay(ctx context.Context, st State, bindings []mount.Binding, tc message.ToolCall, effects Effects) map[string]JobRun {
+	tool := a.findTool(tc.Name, tc.Namespace)
+	if tool == nil {
+		return nil
+	}
+	cc := a.callContext(CallIn{Tool: tc}, st, bindings, effects, func(session.Event) {})
+	cc.ctx = ctx
+	_, _ = tool.invoke(ctx, tc.Arguments, cc)
+	return cc.seal().Runs
 }
 
 // runTool runs cc's call once it may, or is the ask it waits on. The
