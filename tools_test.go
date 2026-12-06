@@ -6,16 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 type basicArgs struct {
@@ -206,7 +205,7 @@ type schema struct {
 }
 
 // TestNewTool_panicsOnAnInvalidConfig: a tool without a name, a handler of
-// the wrong shape, or a nil OnCall is a programming error.
+// the wrong shape is a programming error.
 func TestNewTool_panicsOnAnInvalidConfig(t *testing.T) {
 	t.Parallel()
 	ok := func(context.Context) (string, error) { return "", nil }
@@ -221,7 +220,6 @@ func TestNewTool_panicsOnAnInvalidConfig(t *testing.T) {
 		"arguments not a struct":        {tacklr.ToolConfig{Name: "t", Handler: func(context.Context, string) (string, error) { return "", nil }}, "must be a struct"},
 		"too many parameters":           {tacklr.ToolConfig{Name: "t", Handler: func(context.Context, basicArgs, basicArgs, basicArgs) (string, error) { return "", nil }}, "too many parameters"},
 		"a parameter not a CallContext": {tacklr.ToolConfig{Name: "t", Handler: func(context.Context, basicArgs, string) (string, error) { return "", nil }}, "want *CallContext"},
-		"a nil OnCall":                  {tacklr.ToolConfig{Name: "t", Handler: ok, OnCall: []tacklr.OnCallFunc{nil}}, "must not be nil"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -264,10 +262,11 @@ func TestCorrection_isTheModelsToCorrect(t *testing.T) {
 	}
 }
 
-// TestRunCall_aToolsOutcomeIsItsCallsResult: a tool's failure, a tool that
-// is not registered, and an interceptor's change are each the call's
-// result in the window; a tool whose workspace read got a 401 parks the
-// call on auth_expired. A tool's progress updates name the call.
+// TestRunCall_aToolsOutcomeIsItsCallsResult: a tool's failure and a tool
+// that is not registered are each the call's result in the window; a tool
+// that ended with the user's credentials
+// expired fails its run with them, and has no outcome. A tool's progress
+// updates name the call.
 // An outcome that installs the plan document fails its round's Commit when
 // the session has no plan.
 func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
@@ -277,10 +276,8 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 			return "", fmt.Errorf("upstream: the search provider failed: %w", tacklr.ErrFailed)
 		}}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "expired", Handler: func(context.Context) (string, error) {
-			return "", fmt.Errorf("read report.txt: %w", vfs.StatusErr(http.StatusUnauthorized, errors.New("token rejected")))
+			return "", fmt.Errorf("read report.txt: %w", &mount.Expired{Providers: []string{mount.ProviderGoogleDrive}})
 		}}),
-		tacklr.NewTool(tacklr.ToolConfig{Name: "big", Handler: func(context.Context) (string, error) { return "very long output", nil }}),
-		tacklr.NewTool(tacklr.ToolConfig{Name: "needs_call", Handler: func(context.Context, *tacklr.CallContext) (string, error) { return "ran", nil }}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "install", Handler: func(context.Context) (tacklr.ToolOutcome, error) {
 			return tacklr.ToolOutcome{Output: "installed", Effect: tacklr.EffectInstallPlanDocument}, nil
 		}}),
@@ -289,28 +286,15 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 			return "done", nil
 		}}),
 	}
-	capBig := func(ctx context.Context, inv tacklr.ToolInvocation, next tacklr.ToolCallFunc) (tacklr.ToolOutcome, error) {
-		if inv.Tool.Name() == "needs_call" {
-			inv.CallContext = nil
-		}
-		out, err := next(ctx, inv)
-		if inv.Tool.Name() == "big" {
-			out.Output, out.Effect = out.Output[:4], tacklr.EffectHandoff
-		}
-		return out, err
-	}
-	model, _ := scripted(t, []testkit.Chunk{testkit.Text("the handoff")})
-	h := newHarness(t, "outcomes", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tools, ToolInterceptors: []tacklr.ToolInterceptor{capBig}})
+	model, _ := scripted(t)
+	h := newHarness(t, "outcomes", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tools})
 	prompt(t, h, "goal")
 	updates := newStream(t)
 
 	progressed, progressErr := h.RunCall(t.Context(), tacklr.CallIn{Tool: call("p1", "progress", "{}")}, updates.out)
 	failed, failErr := runRound(t, h, call("b1", "boom", "{}"), call("x1", "missing", "{}"))
 	window := h.st.Window
-	parked, parkErr := h.RunCall(t.Context(), tacklr.CallIn{Tool: call("e1", "expired", "{}")}, newStream(t).out)
-	stripped := result(t, h, call("n1", "needs_call", "{}"))
-	capped, cappedErr := runRound(t, h, call("c1", "big", "{}"))
-	after := h.st.Window
+	_, expiredErr := h.RunCall(t.Context(), tacklr.CallIn{Tool: call("e1", "expired", "{}")}, newStream(t).out)
 	_, noPlanErr := runRound(t, h, call("i1", "install", "{}"))
 
 	if evs := updates.events(); progressErr != nil || len(evs) != 2 || evs[0].Type != session.EventToolUpdate || evs[0].Content != "half way" || evs[0].MessageID != "p1" || evs[1].Type != session.EventToolResult || progressed.Text() != "done" {
@@ -320,11 +304,8 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 		!strings.Contains(failed.Calls[1].Out.Text(), "not a registered tool") {
 		t.Fatalf("results %q %v, want the failure and the unknown tool in the window", got, failErr)
 	}
-	if parkErr != nil || parkType(t, parked) != tacklr.TypeAuthExpired || !strings.Contains(stripped, "requires a CallContext") {
-		t.Fatalf("expired = %+v %v, stripped = %q; want an auth_expired park and the missing CallContext named", parked, parkErr, stripped)
-	}
-	if cappedErr != nil || capped.Calls[0].Out.Text() != "very" || !slices.Equal(contents(after), []string{"goal", "the handoff"}) {
-		t.Fatalf("capped = %q %v, window %q; want the cut output and the interceptor's handoff", capped.Calls[0].Out.Text(), cappedErr, contents(after))
+	if exp, ok := errors.AsType[*mount.Expired](expiredErr); !ok || !errors.Is(expiredErr, tacklr.ErrAuthExpired) || exp.Providers[0] != mount.ProviderGoogleDrive {
+		t.Fatalf("expired = %v, want the expired credentials", expiredErr)
 	}
 	if noPlanErr == nil || !strings.Contains(noPlanErr.Error(), "no plan document") {
 		t.Fatalf("install without a plan = %v, want the commit to fail for want of a plan document", noPlanErr)

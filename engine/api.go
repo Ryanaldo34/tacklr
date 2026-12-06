@@ -5,6 +5,7 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Wake kinds of a session's mailbox. A prompt or resume is also the turn-span kind.
@@ -61,6 +62,10 @@ type CreateSession struct {
 	// tools read them with CallContext.StateGet. No tokens or clients.
 	// Child sessions do not inherit this map.
 	State map[string]any
+	// AutoApprove turns the session's auto-approve on: middleware made
+	// with tacklr.UnlessAutoApprove runs its calls without asking. Child
+	// sessions do not inherit it.
+	AutoApprove bool
 }
 
 // Prompt is the input of Engine.Prompt.
@@ -75,20 +80,26 @@ type Prompt struct {
 	// session's user state. JSON-serializable values only. No tokens or
 	// clients.
 	State map[string]any
+	// AutoApprove, when non-nil, turns the session's auto-approve on or
+	// off (CreateSession.AutoApprove) from the calls the session runs
+	// after it.
+	AutoApprove *bool
 }
 
-// Resume is the input of Engine.Resume: answers to parked calls, by
-// interrupt id, and optional credentials.
+// Resume is the input of Engine.Resume: the user's Answer to the ask of
+// the call CallID, and credentials. A Resume without a CallID only brings
+// credentials and state.
 type Resume struct {
-	Responses map[string][]byte
-	Auth      session.AuthContext
+	CallID string
+	Answer session.Answer
+	Auth   session.AuthContext
 	// State is host values the resumed step writes into the session's
 	// user state.
 	State map[string]any
 }
 
 // State is a session's state as its clients and its parent see it. A
-// session parked on its user stays running.
+// session whose turn asks its user stays running.
 type State string
 
 const (
@@ -105,7 +116,12 @@ type Status struct {
 	State      State
 	Specialist string
 	Result     string
-	// Waiting is true while the session is parked for HITL. State stays
-	// running until that interrupt is resolved.
-	Waiting bool
+	// Asks are the asks of the turn's calls that wait on their user. A
+	// session whose turn asks stays running.
+	Asks []session.Ask
+	// Expired is the user credentials the session waits for, when a step
+	// ended with them expired. It stays running.
+	Expired *mount.Expired
+	// AutoApprove is the session's auto-approve.
+	AutoApprove bool
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,9 +67,9 @@ func (c *Exa) Contents(ctx context.Context, req ContentsRequest) (*ContentsRespo
 
 // post sends req to op and decodes the answer into out. An answer Exa
 // refuses as a query the model can fix, including a domain filter on
-// publications, is a tacklr.Correction; a 401 is tacklr.ErrAuthExpired;
-// any other failure, such as a rate limit, a server or network failure or
-// an answer that does not decode, is tacklr.ErrFailed.
+// publications, is a tacklr.Correction; any other failure, such as a
+// refused API key, a rate limit, a server or network failure or an answer
+// that does not decode, is tacklr.ErrFailed.
 func (c *Exa) post(ctx context.Context, op string, req, out any) error {
 	if c.APIKey == "" {
 		return fmt.Errorf("exa: API key is required")
@@ -95,9 +96,7 @@ func (c *Exa) post(ctx context.Context, op string, req, out any) error {
 	switch {
 	case strings.Contains(body, "UNSUPPORTED_PUBLICATION") || strings.Contains(strings.ToLower(body), "not supported for category=publication"):
 		return tacklr.Correction(failed, "category=publication cannot filter by domain. Omit category, or drop include_domains/exclude_domains, then search again")
-	case e.Code == http.StatusUnauthorized:
-		return fmt.Errorf("credentials expired: %w", errors.Join(tacklr.ErrAuthExpired, failed))
-	case e.Code/100 == 4 && e.Code != http.StatusForbidden && e.Code != http.StatusTooManyRequests:
+	case e.Code/100 == 4 && !slices.Contains([]int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests}, e.Code):
 		return tacklr.Correction(failed, "the search provider rejected that request. Simplify filters (omit category or domain lists) and retry")
 	}
 	return fmt.Errorf("the search provider failed: %w", errors.Join(tacklr.ErrFailed, failed))

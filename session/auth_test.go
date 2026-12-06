@@ -105,3 +105,27 @@ func TestAuthContext_withoutSecretsKeepsTheBindingsButNoCredential(t *testing.T)
 		t.Fatalf("the original became %+v, want it as it was", b)
 	}
 }
+
+// TestAuthContext_renewReplacesTheTokenOfItsFolderOrAddsIt: a renewed
+// binding replaces the credential of the binding of its folder, and one of
+// a folder the context has no binding of is added.
+func TestAuthContext_renewReplacesTheTokenOfItsFolderOrAddsIt(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	folder := func(name, token string) mount.Binding {
+		return mount.Binding{Provider: "gdrive", Params: map[string]string{mount.ParamName: name}, Auth: mount.Credential{Token: token}}
+	}
+	auth := session.AuthContext{Bindings: []mount.Binding{folder("docs", "old")}}
+
+	// Act
+	renewed := auth.Renew([]mount.Binding{folder("docs", "new"), folder("specs", "fresh")})
+
+	// Assert
+	var tokens []string
+	for _, b := range renewed.Bindings {
+		tokens = append(tokens, b.Alias()+"="+b.Auth.Token)
+	}
+	if !slices.Equal(tokens, []string{"docs=new", "specs=fresh"}) || auth.Bindings[0].Auth.Token != "old" {
+		t.Fatalf("renewed %v, original %q; want docs renewed and specs added, the original kept", tokens, auth.Bindings[0].Auth.Token)
+	}
+}

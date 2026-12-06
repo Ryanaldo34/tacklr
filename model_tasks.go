@@ -33,7 +33,6 @@ const eventAttrOpenTodos = "todos.open"
 // call tools: the others keep them on the wire, so the request prefix
 // matches a turn's.
 func (a *Harness) call(ctx context.Context, phase string, req ModelRequest, emit func(Delta)) (Reply, error) {
-	seq := a.modelSeq.Add(1)
 	msgs := req.Messages
 	pairs := 0
 	for _, m := range msgs {
@@ -43,7 +42,6 @@ func (a *Harness) call(ctx context.Context, phase string, req ModelRequest, emit
 	}
 	ctx, span := telemetry.StartModelSpan(ctx, telemetry.ModelCall{Model: a.opts.Model.ModelTelemetryIdentity(), Phase: phase, Session: a.turn.ID, Agent: a.agent})
 	telemetry.EmitEvent(ctx, "gen_ai.request",
-		attribute.Int64("seq", seq),
 		attribute.Int("context.messages", len(msgs)),
 		attribute.Int("context.tool_pairs", pairs),
 		attribute.Bool("after_tools", phase == phaseTurn && len(msgs) > 0 && msgs[len(msgs)-1].Role == message.RoleTool),

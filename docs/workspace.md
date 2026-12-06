@@ -58,13 +58,13 @@ err := sessions.Prompt(ctx, id, engine.Prompt{
 
 `mount.ParamName` is the directory name under `/workspace`. A binding with the same name replaces the earlier one, a binding with only a provider and a token refreshes every folder of that provider, and `AuthContext.Drop` removes folders by name or provider. A change applies from that prompt on.
 
-In your supervisor's `Workspace`, build the member from the turn's binding:
+In your supervisor's `Workspace`, build the member from the turn's binding, with its token holder from `req.Holder`:
 
 ```go
 func open(ctx context.Context, id string, req vfs.Request) (*vfs.MountSession, error) {
 	members := []vfs.Member{vfs.At("work", vfs.SessionLocal("/srv/tacklr/work"))}
 	if b, ok := vfs.BindingByName(req.Bindings, "drive"); ok && b.Auth.Token != "" {
-		h := vfs.NewTokenHolder(b.Auth, nil)
+		h := req.Holder(b, refreshDrive)
 		members = append(members, vfs.At("drive", vfs.Drive(h, "", nil)))
 	}
 	return vfs.Tree(members...)(ctx, id, req)
@@ -73,7 +73,9 @@ func open(ctx context.Context, id string, req vfs.Request) (*vfs.MountSession, e
 
 The token is sealed with the session's other credentials in its ledger record. It is never in the session's log entries or its State. The supervisor holds it while the session's worker runs, and it never reaches the VM. See [Sessions in production](session.md#credentials).
 
-A token lasts until it expires: when it does, or Drive or Microsoft 365 refuses it, the call fails, and the client sends a new token with the next prompt. The next `run_command` carries it, and the supervisor opens the tree with it. A supervisor that can get a new token itself, for example from your identity provider, passes a refresh function as the second argument of `vfs.NewTokenHolder`; the holder calls it when the token is near expiry or refused.
+`refreshDrive` is your `vfs.TokenRefreshFunc`, for example one that asks your identity provider; the holder calls it when the token is near expiry or refused. Pass nil if you cannot refresh: the token works until it expires. Tacklr stays not an OAuth client. The supervisor keeps no token across runs: the done of a run carries each token a holder made by `req.Holder` refreshed back to the session, which seals it with its credentials, and the next run's bindings carry it.
+
+When a user's token expires and cannot be refreshed, the source fails with `vfs.ErrAuthExpired`. In the sandbox, the file operation fails with `EKEYEXPIRED`, the supervisor stops the script at the first one, and `run_command` fails with an expired error naming the folders and their providers. The session then waits for credentials: the client sends a new token with a `Prompt` or `Resume`, and the call runs again with it. See [Sessions in production](session.md#credentials).
 
 | Provider | Read-only scopes | Writable scopes | Parameters |
 |---|---|---|---|
@@ -91,7 +93,7 @@ The agent has one tool for files, `run_command`. A session's first call boots it
 - Other types, such as images, read and write as bytes.
 - A write goes to the source when the script closes the file. Nothing is cached between calls, and only the workspace is sure to last from one call to the next.
 
-`run_command` asks the user for permission unless it is in `AgentOptions.AllowTools`. Without a sandbox client, the agent has no file access. To add the tool yourself, add `sandbox.RunCommand(client)` to `AgentOptions.Tools`.
+`run_command` asks no permission on its own. To have the user allow each script, attach the middleware: `sandbox.RunCommand(client).With(tacklr.AskPermission)` (see [Tools](tools.md#middleware)). Without a sandbox client, the agent has no file access. To add the tool yourself, add `sandbox.RunCommand(client)` to `AgentOptions.Tools`.
 
 ## Use the workspace from Go
 
@@ -132,8 +134,10 @@ fmt.Println(doc.Text())
 | `vfs.ErrReadOnly` | The mount is read-only. |
 | `vfs.ErrTooLarge` | The file is over the size limit. |
 | `vfs.ErrNoCodec`, `vfs.ErrNotTextual` | The file's type cannot be read as a document. |
-| `vfs.ErrAuthExpired` | The user's token expired. The client must send a new one. |
+| `vfs.ErrAuthExpired` | The user's token expired and could not be refreshed. The session waits for the client to send a new one. |
 | `vfs.ErrPermission` | The source refused the request. |
+
+Only a user's token is `ErrAuthExpired`. A service credential that S3 or Azure Blob refuses (a 401) is an ordinary error of the call.
 
 ## Write a source
 

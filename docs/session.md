@@ -54,7 +54,7 @@ The engine keeps a session's credentials in memory where it runs, and seals them
 
 The sealed credentials are only these session credentials, such as a user's Google Drive token. Your own service credentials stay in the sources and tools you build.
 
-When a token expires during a turn, the step fails on its first attempt, and the client sends a new token with the next prompt; each later tool call, including the session's warm sandbox worker, uses it. See [Workspace](workspace.md#users-own-folders). The `Env` and `Headers` of the MCP servers in `CreateSession.MCPServers` and `Prompt.MCPServers` are sealed too, beside the tokens; the log never holds them, and the session's harness connects with them. A request with an MCP server that is not valid, or that names a specialist the agent does not have, fails with `tacklr.ErrInvalid`.
+When a user's token expires during a turn and cannot be refreshed, the call that hit it gets no result and the session waits for credentials, a wait its log records: its clients get an `EventExpired` event naming the lapsed providers and folders, and `Status.Expired` shows them. A `Prompt` or `Resume` whose `Auth` covers one of them runs the call again with the new token; each later tool call, including the session's warm sandbox worker, uses it. A token a source refreshed during a call (`CallContext.Renewed`, which `run_command` reports for the supervisor's refreshes) is sealed with the session's credentials in the call's entry, so the session's next calls, and a new worker, start from it. Only user tokens wait: a service credential a source or tool refuses (S3, Azure Blob, an API key) is an ordinary tool error. See [Workspace](workspace.md#users-own-folders). The `Env` and `Headers` of the MCP servers in `CreateSession.MCPServers` and `Prompt.MCPServers` are sealed too, beside the tokens; the log never holds them, and the session's harness connects with them. A request with an MCP server that is not valid, or that names a specialist the agent does not have, fails with `tacklr.ErrInvalid`.
 
 Prompts, tool arguments and results are in the log as they are. Encrypt them at rest in your database if you need to.
 
@@ -66,18 +66,19 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 
 - **A prompt during a turn** waits in the session's mailbox. It enters the window between rounds, never between a tool call and its result, and the running turn answers it.
 - **`Prompt.Auth` and `Prompt.State`** apply at once. New MCP servers apply when the harness is built next.
+- **`Prompt.AutoApprove`**, when set, turns the session's auto-approve on or off at once, for the calls the session runs after it; `CreateSession.AutoApprove` sets it for a new session. Middleware made with `tacklr.UnlessAutoApprove` runs calls without asking while it is on (see [Tools](tools.md#middleware)). The session's log keeps it, so it outlives a restart; `Status.AutoApprove` reports it. A child session does not inherit it.
 - **`Cancel`** stops the turn and the session's children, and drops queued prompts. A commit that is running finishes first. The session stays open for the next prompt.
 - **A subscriber that leaves** cancels nothing. The turn goes on, and a new `Subscribe` follows it again, from a sequence or from now.
 - **`Close`** clears the session's credentials, waits for the running turn, then ends the session: the step that ends it cancels its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
 
 ## Specialists and jobs
 
-A job is a **child session** of one of the agent's `Specialists`, with a log of its own, at `{parent}/j/{specialist}/{call}`. A specialist has a `Model` (with its own instructions and tools) or a `Run` func that runs on the job's task, never both. The model starts a job with `spawn_specialist`, a tool with `CallContext.Schedule`. `Engine.Jobs` lists a session's running jobs, the same list the model's `list_children` gets; `Status` reports one, and `Cancel` and `Close` reach them too. A session a host creates with a `Parent` belongs to the parent's tree (it closes and is deleted with it) but is not one of its jobs.
+A job is a **child session** of one of the agent's `Specialists`, with a log of its own, at `{parent}/j/{specialist}/{unique}`, an id made once when the job starts and logged with it. A specialist has a `Model` (with its own instructions and tools) or a `Run` func that runs on the job's task, never both. The model starts a job with `spawn_specialist`, a tool with `CallContext.Schedule`. `Engine.Jobs` lists a session's running jobs, the same list the model's `list_children` gets; `Status` reports one, and `Cancel` and `Close` reach them too. A session a host creates with a `Parent` belongs to the parent's tree (it closes and is deleted with it) but is not one of its jobs.
 
 - **Blocking** (`spawn_specialist` with `block`, the default, or `Schedule` with `Wait`): the call waits for the child, and the child's output is the call's result. A model specialist's result is also saved as an `Episode` in the agent's brain.
 - **Not blocking**: the call returns at once. When the child ends, its result enters the parent's window as a new message. The turn does not complete while children run.
 - **A child that fails** does not fail the parent. The parent gets the failure as the child's result.
-- **A question in a child** pauses the child, not the parent. Resume it on the child's id.
+- **An ask in a child** parks the child, not the parent. Resume it on the child's id.
 - A specialist gets its own workspace on its own session id. It does not share the parent's tools: list them on `Specialist.Tools`.
 
 ## Retries and idempotency

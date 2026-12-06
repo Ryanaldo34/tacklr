@@ -36,11 +36,7 @@ func jobs(t *testing.T) *harness {
 				return "", err
 			}
 		}
-		var ids []string
-		for _, j := range cc.Jobs() {
-			ids = append(ids, j.ID)
-		}
-		return strings.Join(ids, ","), nil
+		return "both", nil
 	}})
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(brain.KindSpec{Kind: "Fact", IsParent: true}))
 	if err != nil {
@@ -63,9 +59,11 @@ func runJobCall(t *testing.T, h *harness, in tacklr.CallIn, running ...string) t
 	return run(t, h, in)
 }
 
-var (
-	researcher = tacklr.ChildID("jobs", "researcher", "sp1")
-	ciJob      = tacklr.ChildID("jobs", "ci", "b1")
+// The ids of a running researcher job and a running ci job of session
+// "jobs".
+const (
+	researcher = "jobs/j/researcher/1"
+	ciJob      = "jobs/j/ci/1"
 )
 
 // spawn is a spawn_specialist call of researcher.
@@ -74,14 +72,16 @@ func spawn(block string) tacklr.CallIn {
 }
 
 // TestSpawnSpecialist_withoutBlockStartsAJobWhoseResultArrivesLater: a
-// spawn that does not block starts the specialist and is done at once.
+// spawn that does not block starts the specialist, as a job under the
+// session's id, and is done at once.
 func TestSpawnSpecialist_withoutBlockStartsAJobWhoseResultArrivesLater(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
 
 	got := runJobCall(t, h, spawn(`,"block":false`))
 
-	if !strings.Contains(got.Text(), "Job "+researcher+" scheduled") || !slices.Equal(got.Starts, []tacklr.JobStart{{ID: researcher, Name: "researcher", Task: "look"}}) {
+	if len(got.Starts) != 1 || !strings.HasPrefix(got.Starts[0].ID, "jobs/j/researcher/") || !strings.Contains(got.Text(), "Job "+got.Starts[0].ID+" scheduled") ||
+		got.Starts[0].Name != "researcher" || got.Starts[0].Task != "look" {
 		t.Fatalf("spawn = %+v, want a started specialist job", got)
 	}
 }
@@ -94,8 +94,8 @@ func TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist(t *testing.T) {
 
 	waits := runJobCall(t, h, spawn(""))
 
-	if !waits.Waits() || waits.Await != researcher {
-		t.Fatalf("spawn = %+v, want it to wait on %s", waits, researcher)
+	if len(waits.Starts) != 1 || !waits.Waits() || waits.Await != waits.Starts[0].ID {
+		t.Fatalf("spawn = %+v, want it to wait on the job it started", waits)
 	}
 }
 
@@ -157,30 +157,21 @@ func TestCancelChild_stopsARunningJob(t *testing.T) {
 	}
 }
 
-// TestSchedule_startsAJobOnceWithinTheSessionsLimit: a tool's Schedule
-// starts a job, and one that already runs is the same job; two of one
-// call start it once and Jobs lists it, and a session at its limit
-// refuses another.
-func TestSchedule_startsAJobOnceWithinTheSessionsLimit(t *testing.T) {
+// TestSchedule_startsAJobWithinTheSessionsLimit: a tool's Schedule
+// starts a job on its task; a session at its limit, counting the jobs the
+// call started, refuses another.
+func TestSchedule_startsAJobWithinTheSessionsLimit(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
-	build := func(id string) tacklr.CallIn {
-		return tacklr.CallIn{Tool: call(id, "build", `{"name":"ci","task":"test"}`)}
-	}
 
-	scheduled := runJobCall(t, h, build("b1"))
-	again := runJobCall(t, h, build("b1"), ciJob)
+	scheduled := runJobCall(t, h, tacklr.CallIn{Tool: call("b1", "build", `{"name":"ci","task":"test"}`)})
 	twice := runJobCall(t, h, tacklr.CallIn{Tool: call("t1", "twice", "{}")})
-	full := runJobCall(t, h, build("b2"), ciJob)
 
-	if scheduled.Text() != ciJob || len(scheduled.Starts) != 1 || scheduled.Starts[0].Task != "test" || again.Text() != ciJob {
-		t.Fatalf("schedule %+v, again while it runs %+v; want one start", scheduled, again)
+	if len(scheduled.Starts) != 1 || scheduled.Text() != scheduled.Starts[0].ID || scheduled.Starts[0].Task != "test" {
+		t.Fatalf("schedule = %+v, want one start", scheduled)
 	}
-	if want := tacklr.ChildID("jobs", "ci", "t1"); twice.Text() != want || len(twice.Starts) != 1 {
-		t.Fatalf("schedule twice in one call = %+v, want one start of %s that Jobs lists", twice, want)
-	}
-	if !strings.Contains(full.Text(), "already runs 1 jobs") {
-		t.Fatalf("schedule at the limit = %q, want it refused", full.Text())
+	if !strings.Contains(twice.Text(), "already runs 1 jobs") {
+		t.Fatalf("schedule twice at a limit of one = %q, want the second refused", twice.Text())
 	}
 }
 
@@ -232,7 +223,7 @@ func TestCommit_aModelSpecialistsResultIsKeptAsAnEpisode(t *testing.T) {
 	)
 	for i, name := range []string{"researcher", "ci"} {
 		in := r.Calls[i].In
-		in.JobEnd = &tacklr.JobEnd{Job: tacklr.Job{ID: tacklr.ChildID("episodes", name, in.Tool.ID), Name: name}, Output: token + " " + name}
+		in.JobEnd = &tacklr.JobEnd{Job: tacklr.Job{ID: "episodes/j/" + name + "/1", Name: name}, Output: token + " " + name}
 		r.Calls[i] = tacklr.Call{In: in, Out: run(t, h, in)}
 	}
 

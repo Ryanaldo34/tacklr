@@ -200,8 +200,9 @@ func TestWorkspaceRefusesWhatTheTreeCannotDo(t *testing.T) {
 }
 
 func TestErrnoOfAnErrorTheTreeDoesNotNameIsEIO(t *testing.T) {
-	require.Equal(t, linux.EIO, errno(io.ErrUnexpectedEOF))
-	require.Equal(t, linux.ENOTSUP, errno(vfs.ErrNotSupported))
+	w := newWorkspace(t.Context(), vfs.Files{})
+	require.Equal(t, linux.EIO, w.errno("/work", io.ErrUnexpectedEOF))
+	require.Equal(t, linux.ENOTSUP, w.errno("/work", vfs.ErrNotSupported))
 }
 
 func TestWorkspaceOfATreeWithNoMountsIsAnEmptyDirectory(t *testing.T) {

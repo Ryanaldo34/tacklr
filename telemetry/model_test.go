@@ -253,33 +253,40 @@ func TestErrorType_isTheContextsOrTheClassTheErrorNames(t *testing.T) {
 
 // TestToolSpan_recordsTheCallsOutcome: a tool call is an execute_tool
 // span of its name, call id and type, with the session and agent that
-// made it: it ends ok, as an error (whose text is on its tool.failed log), or
-// parked (yield). The tool metrics count each under the agent. An event
-// needs a name.
+// made it, the instruction it ran under and whether an After rewrote its
+// result: it ends ok, as an error (whose text is on its tool.failed log),
+// parked on an ask (whose reason is on its tool.instruction log), or
+// expired on the user's credentials. The tool metrics count each under
+// the agent. An event needs a name.
 func TestToolSpan_recordsTheCallsOutcome(t *testing.T) {
 	o := observe(t)
 	_, okTool := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "grep", CallID: "call-1", Type: telemetry.ToolTypeFunction, Session: "s1", Agent: "agent-1"})
+	okTool.Instruction, okTool.Rewritten = "run", true
 	okTool.Finish("success", nil)
 	_, failedTool := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "read", Namespace: "docs", CallID: "call-2", Type: telemetry.ToolTypeExtension, Session: "s1", Agent: "agent-1"})
 	failedTool.Finish("error", errors.New("boom"))
 	_, parked := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "deploy", CallID: "call-3", Type: telemetry.ToolTypeFunction, Session: "s1", Agent: "agent-1"})
-	parked.Finish("interrupt", nil)
+	parked.Instruction, parked.Reason = "ask", "deploys to production"
+	parked.Finish(telemetry.OutcomeParked, nil)
+	_, expired := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "sync", CallID: "call-4", Type: telemetry.ToolTypeFunction, Session: "s1", Agent: "agent-1"})
+	expired.Finish(telemetry.OutcomeExpired, errors.New("expired"))
 	telemetry.EmitEvent(t.Context(), "")
 
 	session := attribute.String(telemetry.AttrGenAIConversationID, "s1")
-	o.span(t, "execute_tool grep", session, attribute.String(telemetry.AttrGenAIToolCallID, "call-1"), attribute.String(telemetry.AttrOutcome, telemetry.OutcomeOK))
+	o.span(t, "execute_tool grep", session, attribute.String(telemetry.AttrGenAIToolCallID, "call-1"), attribute.String(telemetry.AttrOutcome, telemetry.OutcomeOK), attribute.String(telemetry.AttrToolInstruction, "run"), attribute.Bool(telemetry.AttrToolRewritten, true))
 	if s := o.span(t, "execute_tool read", attribute.String(telemetry.AttrToolNS, "docs"), attribute.String(telemetry.AttrGenAIToolType, telemetry.ToolTypeExtension), attribute.String(telemetry.AttrOutcome, telemetry.OutcomeError)); s.Status().Code != codes.Error {
 		t.Fatalf("failed tool span status = %v, want an error", s.Status())
 	}
-	o.span(t, "execute_tool deploy", attribute.String(telemetry.AttrOutcome, telemetry.OutcomeYield))
+	o.span(t, "execute_tool deploy", attribute.String(telemetry.AttrOutcome, telemetry.OutcomeParked), attribute.String(telemetry.AttrToolInstruction, "ask"))
+	o.span(t, "execute_tool sync", attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
 	agent := attribute.String(telemetry.LabelAgent, "agent-1")
-	for _, status := range []string{"success", "error", "interrupt"} {
+	for _, status := range []string{"success", "error", telemetry.OutcomeParked, telemetry.OutcomeExpired} {
 		if got := o.count(t, telemetry.MetricToolCalls, agent, attribute.String(telemetry.LabelStatus, status)); got != 1 {
 			t.Errorf("%s calls = %d, want 1", status, got)
 		}
 	}
-	if events := strings.Join(o.events.names(), " "); events != telemetry.EventToolFailed+"/WARN" {
-		t.Errorf("events = %v, want only the failed tool's", events)
+	if events := strings.Join(o.events.names(), " "); events != telemetry.EventToolFailed+"/WARN "+telemetry.EventToolInstruction+"/INFO" {
+		t.Errorf("events = %v, want the failed tool's and the ask's reason", events)
 	}
 }
 

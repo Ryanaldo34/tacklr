@@ -50,13 +50,18 @@ const (
 
 // The message types. Open and run come from the client: open names the
 // session, and each run carries the bindings of its own call. One run goes
-// at a time. Ready and done come from the worker. Exit and refused come
-// from the supervisor: refused, before ready, has the status (Code) and the
-// reason (Error) the worker did not start for.
+// at a time. Ready and done come from the worker; the supervisor adds to
+// its done the folders whose credentials expired during the run (Expired)
+// and the bindings whose tokens it refreshed, with their new credentials
+// (Bindings).
+// Stop goes from the supervisor to the worker: it stops the run. Exit and
+// refused come from the supervisor: refused, before ready, has the status
+// (Code) and the reason (Error) the worker did not start for.
 const (
 	TypeOpen    = "open"
 	TypeReady   = "ready"
 	TypeRun     = "run"
+	TypeStop    = "stop"
 	TypeDone    = "done"
 	TypeExit    = "exit"
 	TypeRefused = "refused"
@@ -70,6 +75,7 @@ type Message struct {
 	Bindings []mount.Binding `json:"bindings,omitempty"`
 	Code     *int            `json:"code,omitempty"`
 	Error    string          `json:"error,omitempty"`
+	Expired  []string        `json:"expired,omitempty"`
 	Exit     *Exit           `json:"exit,omitempty"`
 }
 

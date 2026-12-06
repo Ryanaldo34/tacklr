@@ -367,7 +367,9 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 		rec.Root = parent.Root
 	}
 	ident := Identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: req.Mounts}
-	w, err := e.newSession(ctx, rec, newState(id, ident, req.State), session.Secrets{MCP: req.MCPServers})
+	st := newState(id, ident, req.State)
+	st.AutoApprove = req.AutoApprove
+	w, err := e.newSession(ctx, rec, st, session.Secrets{MCP: req.MCPServers})
 	if err == nil {
 		_, err = e.cfg.Ledger.Append(ctx, w)
 	}
@@ -390,7 +392,10 @@ func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
 	return e.send(ctx, id, sec, Wake{Kind: WakePrompt, Prompt: p})
 }
 
-// Resume answers the session's parked call.
+// Resume gives the session the user's answer to the ask of a call of its
+// turn, and credentials. It fails with tacklr.ErrInvalid for an answer to
+// no call that waits on its user, or one that does not answer its ask
+// (tacklr.Round.Asked).
 func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
 	sec := session.Secrets{Auth: r.Auth}
 	if err := e.check("", nil, r.State); err != nil {
@@ -430,7 +435,8 @@ func (e *Engine) Close(ctx context.Context, id session.ID) error {
 	return s.deliver(ctx, Wake{Kind: WakeClose, Trace: telemetry.Inject(ctx)}, session.Secrets{})
 }
 
-// Status is the session's status: running, complete or failed. A child
+// Status is the session's status: running, complete or failed, with the
+// asks its turn waits on, and the credentials it waits for. A session
 // waiting on its user stays running. It reads the session as it is,
 // wherever it runs.
 func (e *Engine) Status(ctx context.Context, id session.ID) (Status, error) {

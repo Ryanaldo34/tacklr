@@ -4,16 +4,31 @@ package mount
 
 import (
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"time"
 )
 
-// ErrAuthExpired is a credential that expired, or that its source
-// refused (an HTTP 401). The sources, the sandbox and the harness share
-// it: a tool call that ends with it parks until the user sends new
-// credentials.
+// ErrAuthExpired is a user's credential that expired, or that its source
+// refused and could not refresh. The sources, the sandbox and the harness
+// share it: a session whose step ends with it waits until the user sends
+// new credentials.
 var ErrAuthExpired = errors.New("auth expired")
+
+// Expired is the user credentials that lapsed: their providers, and the
+// folders under /workspace that hit them. It is ErrAuthExpired, and plain
+// data a session's event and status carry.
+type Expired struct {
+	Providers []string `json:"providers,omitempty"`
+	Folders   []string `json:"folders,omitempty"`
+}
+
+func (e *Expired) Error() string {
+	return fmt.Sprintf("%s: providers %v, folders %v", ErrAuthExpired, e.Providers, e.Folders)
+}
+
+func (e *Expired) Is(target error) bool { return target == ErrAuthExpired }
 
 // Credential is a session-scoped access token. Never store this on MountSpec
 // or in the ledger's log. A prompt or a resume may carry it to the engine,

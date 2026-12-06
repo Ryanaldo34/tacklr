@@ -31,14 +31,11 @@ func TestNew_refusesAConfigWithoutItsStoresItsAddressOrAnAgentItCanRun(t *testin
 	t.Parallel()
 	agent := tacklr.AgentOptions{Model: testkit.ScriptedModel(t, nil), MaxWindowSize: 8192}
 	full := engine.Config{Agent: agent, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"}
-	badTools := agent
-	badTools.AllowTools = []string{"nope"}
 	for name, cfg := range map[string]engine.Config{
-		"no ledger":       {Agent: agent, Sealer: full.Sealer, Addr: full.Addr},
-		"no sealer":       {Agent: agent, Ledger: full.Ledger, Addr: full.Addr},
-		"no address":      {Agent: agent, Ledger: full.Ledger, Sealer: full.Sealer},
-		"no model":        {Ledger: full.Ledger, Sealer: full.Sealer, Addr: full.Addr},
-		"an unknown tool": {Agent: badTools, Ledger: full.Ledger, Sealer: full.Sealer, Addr: full.Addr},
+		"no ledger":  {Agent: agent, Sealer: full.Sealer, Addr: full.Addr},
+		"no sealer":  {Agent: agent, Ledger: full.Ledger, Addr: full.Addr},
+		"no address": {Agent: agent, Ledger: full.Ledger, Sealer: full.Sealer},
+		"no model":   {Ledger: full.Ledger, Sealer: full.Sealer, Addr: full.Addr},
 	} {
 		if _, err := engine.New(t.Context(), cfg); err == nil {
 			t.Errorf("an engine with %s was made", name)
@@ -82,8 +79,6 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	quick := session.ID(tacklr.ChildID(string(id), "quick", "sp1"))
-	build := session.ID(tacklr.ChildID(string(id), "build", "c1"))
 	sub, err := e.Subscribe(ctx, id, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +86,15 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
-	failed := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventError })
+	results := map[string]string{}
+	failed := until(t, sub, func(ev session.Event) bool {
+		if ev.Type == session.EventToolResult {
+			results[ev.MessageID] = ev.Content
+		}
+		return ev.Type == session.EventError
+	})
+	quickID, _, _ := strings.Cut(strings.TrimPrefix(results["sp1"], "Job "), " ")
+	quick, build := session.ID(quickID), session.ID(results["c1"])
 	<-buildStarted
 	quickEnded := eventually(func() bool {
 		st, err := e.Status(ctx, quick)

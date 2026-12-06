@@ -15,15 +15,6 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// permissionDecision is a tool's remembered allow-always or deny-always.
-type permissionDecision int
-
-const (
-	permNone permissionDecision = iota
-	permAllowAlways
-	permDenyAlways
-)
-
 // State is a session's committed state: its context window and what its
 // calls committed: user state (each value as JSON), the plan (its todos and
 // document), the user's permission answers and each search tool's ranked
@@ -41,7 +32,7 @@ type State struct {
 	// survives an append, because that request is a prefix of the next
 	// one; a window that is replaced forgets it.
 	count       requestCount
-	permissions map[string]permissionDecision
+	permissions map[string]session.PermissionOption
 	rests       map[string]brain.Rest
 }
 
@@ -81,7 +72,7 @@ const (
 	rowPlan = "plan"
 	// rowState is one user-state key.
 	rowState = "state"
-	// rowPermission is one tool's permission decision.
+	// rowPermission is one tool's remembered always-answer.
 	rowPermission = "permission"
 	// rowRest is one search rest (search, related).
 	rowRest = "rest"
@@ -94,7 +85,7 @@ func position(n int) string { return fmt.Sprintf("%08d", n) }
 // LoadState is the State whose rows are rows, in kind and key order, as
 // ledger.Store.State gives them.
 func LoadState(rows []session.Row) (State, error) {
-	s := State{Values: map[string]json.RawMessage{}, permissions: map[string]permissionDecision{}, rests: map[string]brain.Rest{}}
+	s := State{Values: map[string]json.RawMessage{}, permissions: map[string]session.PermissionOption{}, rests: map[string]brain.Rest{}}
 	for _, r := range rows {
 		var err error
 		switch r.Kind {
@@ -111,9 +102,9 @@ func LoadState(rows []session.Row) (State, error) {
 		case rowPlan:
 			s.Document = string(r.Value)
 		case rowPermission:
-			var d permissionDecision
-			err = json.Unmarshal(r.Value, &d)
-			s.permissions[r.Key] = d
+			var opt session.PermissionOption
+			err = json.Unmarshal(r.Value, &opt)
+			s.permissions[r.Key] = opt
 		case rowRest:
 			var rest brain.Rest
 			err = json.Unmarshal(r.Value, &rest)
@@ -226,7 +217,7 @@ func (s State) apply(w callWrites) State {
 		}
 	}
 	for _, pw := range w.Permissions {
-		s.permissions[pw.Tool] = pw.Decision
+		s.permissions[pw.Tool] = pw.Option
 	}
 	for _, rw := range w.Rests {
 		s.rests[rw.Key] = rw.Rest

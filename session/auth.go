@@ -79,6 +79,22 @@ func (a AuthContext) Bind(recipes []MountRecipe) []mount.Binding {
 	return out
 }
 
+// Renew is a with the credentials of renewed, bindings whose tokens a
+// source refreshed: each replaces the credential of a's binding of its
+// folder (alias), or is added when a has none.
+func (a AuthContext) Renew(renewed []mount.Binding) AuthContext {
+	out := AuthContext{Drop: a.Drop, Bindings: slices.Clone(a.Bindings)}
+	for _, b := range renewed {
+		i := slices.IndexFunc(out.Bindings, func(o mount.Binding) bool { return o.Alias() == b.Alias() })
+		if i < 0 {
+			out.Bindings = append(out.Bindings, b)
+			continue
+		}
+		out.Bindings[i].Auth = b.Auth
+	}
+	return out
+}
+
 func recipeFromBinding(b mount.Binding, alias string) MountRecipe {
 	params := cloneParams(b.Params)
 	params[mount.ParamName] = alias

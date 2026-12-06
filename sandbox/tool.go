@@ -23,9 +23,13 @@ type runCommandArgs struct {
 // session's first call and keeps warm until the session's harness closes.
 // Each run sends the call's bindings, and the supervisor serves the
 // worker's /workspace from the session's tree opened with them. A call
-// whose worker ends fails, and the next call starts a new worker. The
-// turn's context bounds each call. It asks for execute permission unless
-// the host lists it in AgentOptions.AllowTools.
+// whose worker ends fails, and the next call starts a new worker; a call
+// whose script hit a folder whose credentials expired ends with
+// ErrAuthExpired naming them. The tokens the supervisor refreshed during a
+// run go to the session (CallContext.Renewed), so its next run sends them.
+// The turn's context bounds each call. It asks no permission itself: a
+// host that wants one attaches it, as in
+// RunCommand(client).With(tacklr.AskPermission).
 func RunCommand(client *Client) *tacklr.Tool {
 	key := "sandbox " + client.url.Host
 	return tacklr.NewTool(tacklr.ToolConfig{
@@ -35,10 +39,9 @@ func RunCommand(client *Client) *tacklr.Tool {
 
 The sandbox has bash, coreutils, grep, sed and findutils, and no network. Documents (Word, Google Docs) read as their text and cannot be written. Only the workspace files are sure to last between calls.
 
-May pause for execute permission. Returns stdout/stderr. A non-zero exit is still a successful tool result (exit=N in the output). Fails if no command is given.`,
+Returns stdout/stderr. A non-zero exit is still a successful tool result (exit=N in the output). Fails if no command is given.`,
 		Category: message.ToolCategoryExecute,
 		Access:   tacklr.ToolExecuteAccess,
-		OnCall:   []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall},
 		Handler: func(ctx context.Context, args runCommandArgs, cc *tacklr.CallContext) (string, error) {
 			command := strings.TrimSpace(args.Command)
 			if command == "" {
@@ -56,7 +59,8 @@ May pause for execute permission. Returns stdout/stderr. A non-zero exit is stil
 			}
 			budget := outputCap
 			stdout, stderr := &capped{left: &budget}, &capped{left: &budget}
-			code, err := warm.worker.Run(ctx, command, cc.Bindings(), stdout, stderr)
+			code, renewed, err := warm.worker.Run(ctx, command, cc.Bindings(), stdout, stderr)
+			cc.Renewed(renewed...)
 			if err != nil {
 				if _, ran := errors.AsType[*RunError](err); !ran {
 					warm.worker = nil

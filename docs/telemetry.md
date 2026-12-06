@@ -10,9 +10,9 @@ Tacklr follows the OpenTelemetry conventions: GenAI for the agent, model, and to
 flowchart TB
     prompt["your backend's prompt request<br/>(its span, or the traceparent it got)"]
     answer["your backend's resume request"]
-    turn1["invoke_agent releases<br/>tacklr.turn.kind prompt · outcome yield"]
+    turn1["invoke_agent releases<br/>tacklr.turn.kind prompt · outcome parked"]
     chat1["chat gpt-5-mini · CLIENT"]
-    deploy["execute_tool deploy · outcome yield"]
+    deploy["execute_tool deploy · outcome parked"]
     turn2["invoke_agent releases<br/>kind resume · link → the resume request"]
     search["execute_tool search<br/>gen_ai.tool.type extension"]
     mcp[("MCP server<br/>gets the traceparent")]
@@ -32,12 +32,12 @@ flowchart TB
 
 | Span | Kind | Where | Static attributes | At its end |
 |------|------|-------|-------------------|------------|
-| `invoke_agent {agent}` | INTERNAL | The engine's run of the session | `gen_ai.operation.name` invoke_agent, `gen_ai.agent.name`, `gen_ai.conversation.id`, `tacklr.turn.kind`, `tacklr.session.parent` | `tacklr.outcome` (ok, yield, cancelled, error), `error.type` |
+| `invoke_agent {agent}` | INTERNAL | The engine's run of the session | `gen_ai.operation.name` invoke_agent, `gen_ai.agent.name`, `gen_ai.conversation.id`, `tacklr.turn.kind`, `tacklr.session.parent` | `tacklr.outcome` (ok, parked, expired, cancelled, error), `error.type` |
 | `chat {model}` | CLIENT | Step | `gen_ai.operation.name` chat, `gen_ai.provider.name`, `gen_ai.request.model`, `tacklr.model.phase` | `gen_ai.usage.*`, `error.type`, `http.response.status_code`, `tacklr.error.code` |
-| `execute_tool {tool}` | INTERNAL | Step | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `tacklr.tool.namespace` | `tacklr.outcome`, `error.type` |
+| `execute_tool {tool}` | INTERNAL | Step | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `tacklr.tool.namespace` | `tacklr.outcome`, `error.type`, `tacklr.tool.instruction` (run, ask, deny: what its middleware decided), `tacklr.tool.rewritten` (an `After` changed its result) |
 | `tacklr.context.handoff` | INTERNAL | Step | the session and agent | `tacklr.outcome` (ok, fallback, error) |
 
-The span of your backend's call is the turn's parent: the turn's `invoke_agent` span is its child. A turn that parks ends its `invoke_agent` span with outcome `yield`. The resume is a second `invoke_agent` span in the same trace, with a link to the span of the `Resume` call that answered it.
+The span of your backend's call is the turn's parent: the turn's `invoke_agent` span is its child. A turn that parks ends its `invoke_agent` span with outcome `parked`, and one that waits for the user's credentials with outcome `expired`. The resume is a second `invoke_agent` span in the same trace, with a link to the span of the `Resume` call that answered it. A tool call that asks its user ends its `execute_tool` span with outcome `parked`, and one whose user credentials expired with outcome `expired`.
 
 There are no other spans besides Postgres's. A step has no span of its own: its model requests and tool calls are its spans.
 
@@ -77,11 +77,12 @@ Logs carry what changes within an operation, correlated to its span:
 
 | Log event | Of | Attributes |
 |-----------|----|------------|
-| `turn.started` | `invoke_agent` | the prompt's length, the answers it resumed with |
+| `turn.started` | `invoke_agent` | the prompt's length |
 | `turn.ended` (error) | `invoke_agent` | the error's text |
-| `gen_ai.request` | `chat` | its sequence in the session, the window's messages and tool pairs, whether it follows tool calls |
+| `gen_ai.request` | `chat` | the window's messages and tool pairs, whether it follows tool calls |
 | `provider.failed` (error) | `chat` | the input items, `error.type`, the HTTP status and error code |
 | `tool.failed` (warn) | `execute_tool` | the error's text |
+| `tool.instruction` | `execute_tool` | the reason middleware gave its ask or deny |
 | `tacklr.context.handoff` | the handoff | the open todos |
 | `plan.installed` | the step | the todos and the open todos, or the error |
 
@@ -96,7 +97,7 @@ Tacklr's own diagnostics are `slog` records with their context (`slog.WarnContex
 | `gen_ai.client.operation.duration` | histogram (s) | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `tacklr.model.phase`, `error.type` |
 | `gen_ai.client.token.usage` | histogram ({token}) | the same, `gen_ai.token.type` (input, output, reasoning) |
 | `tacklr.tool.calls`, `tacklr.tool.duration` | counter, histogram (s) | `gen_ai.agent.name`, `gen_ai.tool.name`, `tacklr.tool.namespace`, `status` |
-| `tacklr.interrupt.total` | counter | `gen_ai.agent.name`, `kind` |
+| `tacklr.park.total` | counter | `gen_ai.agent.name`, `kind` (permission, question) |
 | `tacklr.context.handoff.total`, `tacklr.context.compress.total` | counter | `gen_ai.agent.name`, `outcome` |
 | `tacklr.commit.total` | counter | `outcome` |
 

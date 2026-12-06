@@ -115,7 +115,7 @@ func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 // its open call a result before the next request.
 func TestInfer_eachRequestPairsEveryCallWithItsResult(t *testing.T) {
 	t.Parallel()
-	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", OnCall: []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
+	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
 	model, provider := scripted(t)
 	h := newHarness(t, "paired", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, lookup()}})
 	prompt(t, h, "go")
@@ -150,7 +150,7 @@ func TestInfer_eachRequestPairsEveryCallWithItsResult(t *testing.T) {
 // context, or content the model cannot read, fails and changes nothing.
 func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	t.Parallel()
-	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", OnCall: []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
+	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
 	free := tacklr.NewTool(tacklr.ToolConfig{Name: "free", Handler: func(context.Context) (string, error) { return "free-ok", nil }})
 	h := newHarness(t, "cancel-round", tacklr.AgentOptions{Model: testkit.TextHTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, free}})
 	prompt(t, h, "go")
@@ -159,7 +159,7 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	for i := range r.Calls {
 		r.Calls[i].Out, _ = h.RunCall(t.Context(), r.Calls[i].In, out)
 	}
-	parked, complete := r.Parked(), r.Complete()
+	asks, complete := r.Asks(), r.Complete()
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
 	image := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{{
@@ -178,8 +178,8 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	unchanged := contents(h.st.Window)
 	err := h.Commit(t.Context(), in, out)
 
-	if parked != 0 || complete || !errors.Is(failures[0], context.Canceled) || failures[1] == nil || !strings.Contains(failures[1].Error(), "image/png") {
-		t.Fatalf("parked call %d, failed commits = %v; want the gate parked, then the cancel and the unsupported content", parked, failures)
+	if len(asks) != 1 || asks[0].CallID != "g1" || complete || !errors.Is(failures[0], context.Canceled) || failures[1] == nil || !strings.Contains(failures[1].Error(), "image/png") {
+		t.Fatalf("asks %+v, failed commits = %v; want the gate asking, then the cancel and the unsupported content", asks, failures)
 	}
 	if got := contents(h.st.Window); err != nil || !slices.Equal(unchanged, []string{"go"}) ||
 		!slices.Equal(got, []string{"go", "", tacklr.CancelledToolResultContent, "free-ok", "instead"}) {

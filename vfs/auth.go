@@ -30,6 +30,7 @@ type TokenHolder struct {
 	mu          sync.Mutex
 	cred        mount.Credential
 	refresh     TokenRefreshFunc
+	refreshed   func(mount.Credential)
 	refreshing  bool
 	refreshDone chan struct{}
 	refreshErr  error
@@ -123,6 +124,9 @@ func (h *TokenHolder) Refresh(ctx context.Context, stale string) error {
 	h.refreshing = false
 	close(done)
 	h.mu.Unlock()
+	if err == nil && h.refreshed != nil {
+		h.refreshed(cred)
+	}
 	return err
 }
 

@@ -89,6 +89,24 @@ func TestRunEndsWhenBashExits(t *testing.T) {
 	require.NoError(t, <-served)
 }
 
+func TestStopKillsTheRunAndEveryProcessItStarted(t *testing.T) {
+	conn, served := serve(t, runner(t))
+	started := time.Now()
+
+	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
+	run(t, conn, "echo on; (sleep 30; echo late) & sleep 30")
+	f, err := wire.Read(conn)
+	require.NoError(t, err)
+	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
+	_, _, done := readRun(t, conn)
+	require.NoError(t, conn.Close())
+
+	require.Equal(t, "on\n", string(f.Data))
+	require.Equal(t, 128+int(syscall.SIGKILL), *done.Code)
+	require.Less(t, time.Since(started), 10*time.Second)
+	require.NoError(t, <-served)
+}
+
 func TestRunGoesAsTheRunnersUser(t *testing.T) {
 	r := runner(t)
 	r.Credential = &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid()), NoSetGroups: true} //nolint:gosec // IDs fit in 32 bits
@@ -117,7 +135,7 @@ func TestRunReportsABashThatCannotStart(t *testing.T) {
 	require.NoError(t, <-served)
 }
 
-func TestRunFailsWhenTheSupervisorGoesAway(t *testing.T) {
+func TestServeStopsTheRunWhenTheSupervisorGoesAway(t *testing.T) {
 	conn, served := serve(t, runner(t))
 
 	run(t, conn, "yes")
@@ -125,7 +143,7 @@ func TestRunFailsWhenTheSupervisorGoesAway(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 
-	require.Error(t, <-served)
+	require.NoError(t, <-served)
 }
 
 func TestServeFailsOnAFrameItCannotRead(t *testing.T) {

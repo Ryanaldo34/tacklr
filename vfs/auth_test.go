@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -174,4 +175,28 @@ func TestTokenHolder_aRefreshInstallsAValidTokenOrIsExpired(t *testing.T) {
 
 func returns(cred mount.Credential, err error) vfs.TokenRefreshFunc {
 	return func(context.Context) (mount.Credential, error) { return cred, err }
+}
+
+// TestRequest_aHoldersRefreshedTokenGoesToRefreshed: a holder the request
+// made gives the binding with its refreshed token to Refreshed; a request
+// with no Refreshed makes a holder all the same.
+func TestRequest_aHoldersRefreshedTokenGoesToRefreshed(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	binding := mount.Binding{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}, Auth: mount.Credential{Token: "original"}}
+	var got []mount.Binding
+	req := vfs.Request{Refreshed: func(b mount.Binding) { got = append(got, b) }}
+	held := req.Holder(binding, returns(mount.Credential{Token: "refreshed"}, nil))
+	unheard := vfs.Request{}.Holder(binding, returns(mount.Credential{Token: "refreshed"}, nil))
+
+	// Act
+	heldErr := held.Refresh(t.Context(), "original")
+	unheardErr := unheard.Refresh(t.Context(), "original")
+
+	// Assert
+	want := binding
+	want.Auth = mount.Credential{Token: "refreshed"}
+	if heldErr != nil || unheardErr != nil || len(got) != 1 || !reflect.DeepEqual(got[0], want) || unheard.Current().Token != "refreshed" {
+		t.Fatalf("refreshed %+v (%v, %v); want the binding with its new token once", got, heldErr, unheardErr)
+	}
 }

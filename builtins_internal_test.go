@@ -5,41 +5,6 @@ import (
 	"testing"
 )
 
-// TestUserSelection_refusesABadQuestion: a blank question, fewer than two
-// choices, a blank title or a title given twice is the model's to fix.
-func TestUserSelection_refusesABadQuestion(t *testing.T) {
-	t.Parallel()
-	two := []askUserChoiceOption{{Title: "a"}, {Title: "b"}}
-	for want, args := range map[string]askUserChoiceArgs{
-		"question is required":        {Question: " ", Choices: two},
-		"at least 2 choices":          {Question: "q", Choices: two[:1]},
-		"choice 1: title is required": {Question: "q", Choices: []askUserChoiceOption{{Title: "a"}, {Title: " "}}},
-		`duplicate choice title "a"`:  {Question: "q", Choices: []askUserChoiceOption{{Title: "a"}, {Title: " a "}}},
-	} {
-		t.Run(want, func(t *testing.T) {
-			t.Parallel()
-
-			_, err := userSelection(args)
-
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("userSelection = %v, want %q", err, want)
-			}
-		})
-	}
-}
-
-// TestUserSelection_asksWithTrimmedTitles: a good question parks with each
-// choice's title trimmed and its description and recommendation kept.
-func TestUserSelection_asksWithTrimmedTitles(t *testing.T) {
-	t.Parallel()
-
-	got, err := userSelection(askUserChoiceArgs{Question: "Which?", Choices: []askUserChoiceOption{{Title: " Fast ", IsRecommended: true}, {Title: "Careful", Description: "more tests"}}})
-
-	if want := []UserChoice{{Title: "Fast", IsRecommended: true}, {Title: "Careful", Description: "more tests"}}; err != nil || got.Question != "Which?" || len(got.Options) != 2 || got.Options[0] != want[0] || got.Options[1] != want[1] {
-		t.Fatalf("userSelection = %+v %v, want %+v", got, err, want)
-	}
-}
-
 // TestCreatePlanChange_refusesAPlanItCannotInstall: a plan with no
 // document, with no todos, or over an active plan names what is wrong.
 func TestCreatePlanChange_refusesAPlanItCannotInstall(t *testing.T) {

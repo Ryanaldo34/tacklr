@@ -70,7 +70,7 @@ func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.txt"), []byte("b\na\n"), 0o600))
 	var stdout, stderr strings.Builder
 
-	code, runErr := worker.Run(t.Context(), "cd work && sort names.txt | tee sorted.txt; mkdir out && mv sorted.txt out/ && truncate -s 1 names.txt && id -u >&2; exit 3", nil, &stdout, &stderr)
+	code, _, runErr := worker.Run(t.Context(), "cd work && sort names.txt | tee sorted.txt; mkdir out && mv sorted.txt out/ && truncate -s 1 names.txt && id -u >&2; exit 3", nil, &stdout, &stderr)
 
 	require.NoError(t, runErr)
 	require.Equal(t, 3, code)
@@ -90,7 +90,7 @@ func TestSupervisorKillsAGuestThatBreaksTheProtocol(t *testing.T) {
 	require.NoError(t, err)
 	defer worker.Close()
 
-	_, err = worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
+	_, _, err = worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
 
 	require.Equal(t, &sandbox.ExitError{Exit: sandbox.Exit{Code: -1, Signal: "SIGKILL"}}, err)
 }
@@ -103,7 +103,7 @@ func TestRunEndsWithItsContextAndKillsTheWorker(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	_, err = worker.Run(ctx, "sleep 30", nil, io.Discard, io.Discard)
+	_, _, err = worker.Run(ctx, "sleep 30", nil, io.Discard, io.Discard)
 
 	require.ErrorIs(t, err, context.Canceled)
 	require.Eventually(t, gone(pid), 5*time.Second, 10*time.Millisecond)
@@ -115,7 +115,7 @@ func TestRunReportsAScriptTheWorkersRuntimeCouldNotRun(t *testing.T) {
 	require.NoError(t, err)
 	defer worker.Close()
 
-	_, err = worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
+	_, _, err = worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
 
 	require.EqualError(t, err, "sandbox: the worker could not run the script: bash could not start")
 }
@@ -220,6 +220,51 @@ func TestRunCommandRunsOnTheTreeOfItsCallsBindings(t *testing.T) {
 	require.True(t, strings.HasPrefix(missing, "run_command: sandbox: the worker could not run the script: the workspace could not open: "), missing)
 }
 
+func TestRunCommandStopsARunAtAnExpiredCredentialAndNamesItsFolder(t *testing.T) {
+	fx := testdrive.Tree()
+	fx.Fail(testdrive.Fault{Call: "files.list", Status: http.StatusUnauthorized})
+	workspace := func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
+		b, _ := vfs.BindingByName(req.Bindings, "drive")
+		return vfs.Tree(vfs.At("drive", testdrive.Open(t, fx, req.Holder(b, nil))))(ctx, session, req)
+	}
+	client, _ := fake(t, supervisor.Config{Workspace: workspace}, append(ready,
+		readRun(t, "cat drive/readme.txt"), "expired drive/readme.txt", `expect {"type":"stop"}`, `send {"type":"done","code":137}`,
+		"hang")...)
+	call, _ := toolCaller(t, sandbox.RunCommand(client))
+	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-b"}, Auth: mount.Credential{Token: "stale"}}}
+
+	_, err := call(`{"command":"cat drive/readme.txt"}`, drive)
+
+	expired, ok := errors.AsType[*mount.Expired](err)
+	require.True(t, ok, err)
+	require.ErrorIs(t, err, tacklr.ErrAuthExpired)
+	require.Equal(t, &mount.Expired{Providers: []string{mount.ProviderGoogleDrive}, Folders: []string{"drive"}}, expired)
+}
+
+func TestRunReturnsTheTokensTheSupervisorRefreshedDuringIt(t *testing.T) {
+	fx := testdrive.Tree()
+	fx.Fail(testdrive.Fault{Call: "files.get", Status: http.StatusUnauthorized})
+	refresh := func(context.Context) (mount.Credential, error) { return mount.Credential{Token: "refreshed"}, nil }
+	workspace := func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
+		b, _ := vfs.BindingByName(req.Bindings, "drive")
+		return vfs.Tree(vfs.At("drive", testdrive.Open(t, fx, req.Holder(b, refresh))))(ctx, session, req)
+	}
+	client, _ := fake(t, supervisor.Config{Workspace: workspace}, append(ready,
+		readRun(t, "cat drive/readme.txt"), "cat drive/readme.txt hello", `send {"type":"done","code":0}`,
+		"hang")...)
+	worker, err := client.Start(t.Context(), "s")
+	require.NoError(t, err)
+	defer worker.Close()
+	drive := mount.Binding{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-b"}, Auth: mount.Credential{Token: "original"}}
+
+	code, renewed, err := worker.Run(t.Context(), "cat drive/readme.txt", []mount.Binding{drive}, io.Discard, io.Discard)
+
+	require.NoError(t, err)
+	require.Zero(t, code)
+	drive.Auth.Token = "refreshed"
+	require.Equal(t, []mount.Binding{drive}, renewed)
+}
+
 // readRun is the fake guest's step that reads the run of script, as the
 // supervisor sends it on.
 func readRun(t *testing.T, script string) string {
@@ -235,7 +280,7 @@ func TestSupervisorKillsAGuestThatClosesItsConnectionAndDoesNotPowerOff(t *testi
 	require.NoError(t, err)
 	defer worker.Close()
 
-	_, err = worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
+	_, _, err = worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
 
 	require.Equal(t, &sandbox.ExitError{Exit: sandbox.Exit{Code: -1, Signal: "SIGKILL"}}, err)
 }
@@ -296,7 +341,7 @@ func TestRunRefusesBindingsLargerThanAFrame(t *testing.T) {
 	defer worker.Close()
 	huge := []mount.Binding{{Provider: "gdrive", Params: map[string]string{"name": strings.Repeat("x", wire.MaxBody)}}}
 
-	_, err = worker.Run(t.Context(), "true", huge, io.Discard, io.Discard)
+	_, _, err = worker.Run(t.Context(), "true", huge, io.Discard, io.Discard)
 
 	require.ErrorContains(t, err, "is larger than 1048576")
 }
@@ -349,7 +394,7 @@ func TestServeStopsItsWorkersWhenItsContextEnds(t *testing.T) {
 	pid := childPID(t, "firecracker")
 
 	serveErr := host.Stop()
-	_, runErr := worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
+	_, _, runErr := worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
 
 	require.NoError(t, serveErr)
 	require.ErrorIs(t, runErr, io.EOF)
@@ -412,18 +457,20 @@ func workspace(t *testing.T) (string, vfs.OpenVFS) {
 	return dir, vfs.Tree(vfs.At("work", vfs.Local(dir)))
 }
 
-// toolCaller runs tool in a session's harness that allows it, and returns
-// a function that calls it with arguments and the call's bindings, and the
-// harness.
+// toolCaller runs tool in a session's harness, and returns a function
+// that calls it with arguments and the call's bindings, and the harness.
 func toolCaller(t *testing.T, tool *tacklr.Tool) (func(arguments string, bindings []mount.Binding) (string, error), *tacklr.Harness) {
 	t.Helper()
-	opts := tacklr.AgentOptions{Model: testkit.HTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{tool}, AllowTools: []string{tool.Name()}}
+	opts := tacklr.AgentOptions{Model: testkit.HTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{tool}}
 	h, err := tacklr.NewHarness(t.Context(), opts, tacklr.Turn{ID: "sandbox"})
 	require.NoError(t, err)
 	t.Cleanup(h.Close)
 	return func(arguments string, bindings []mount.Binding) (string, error) {
 		c, err := h.RunCall(t.Context(), tacklr.State{}, bindings, tacklr.CallIn{Tool: message.ToolCall{ID: "c1", Name: tool.Name(), Arguments: arguments}}, func(session.Event) {})
-		return c.Text(), err
+		if err != nil {
+			return "", err
+		}
+		return c.Text(), nil
 	}, h
 }
 

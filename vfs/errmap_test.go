@@ -19,11 +19,10 @@ func TestStatusErr_turnsAPIRepliesIntoVFSErrors(t *testing.T) {
 		status int
 		want   error
 	}{
-		"a 401 is expired":            {http.StatusUnauthorized, vfs.ErrAuthExpired},
 		"a 403 is denied":             {http.StatusForbidden, vfs.ErrPermission},
 		"a 404 is not found":          {http.StatusNotFound, vfs.ErrNotExist},
 		"a 409 exists":                {http.StatusConflict, vfs.ErrExist},
-		"another status is the reply": {http.StatusTooManyRequests, reply},
+		"another status is the reply": {http.StatusUnauthorized, reply},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

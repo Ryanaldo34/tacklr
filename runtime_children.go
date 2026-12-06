@@ -6,13 +6,6 @@ import (
 	"strings"
 )
 
-// ChildID is the id of the child session a tool call starts, under its
-// parent's id. It comes from the call, so a parked call that runs again
-// once it is answered names the child it started.
-func ChildID(parent, name, callID string) string {
-	return fmt.Sprintf("%s/j/%s/%s", parent, name, callID)
-}
-
 // JobStart is a child a tool call asks the runtime to start: the
 // specialist Name on Task. The runtime starts and cancels children from the
 // call's outcome.

@@ -9,11 +9,30 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// Request is this turn's user-owned bind list (tokens + params). Host-owned
-// At members ignore it. User-owned backends (Drive, Graph) match Binding
-// params["name"] to the At name.
+// Request is this turn's user-owned bind list (tokens + params).
+// Host-owned At members ignore it. User-owned backends (Drive, Graph)
+// match Binding params["name"] to the At name, and take their token from
+// a holder made by Holder. Refreshed, when set, gets each binding whose
+// token such a holder refreshed, with its new credential: the supervisor
+// sends them back to the session, which keeps them sealed.
 type Request struct {
-	Bindings []mount.Binding
+	Bindings  []mount.Binding
+	Refreshed func(mount.Binding)
+}
+
+// Holder is a holder of b's token that gets new ones from refresh (nil
+// never refreshes) and gives each to Refreshed, as b with its new
+// credential.
+func (r Request) Holder(b mount.Binding, refresh TokenRefreshFunc) *TokenHolder {
+	h := NewTokenHolder(b.Auth, refresh)
+	if r.Refreshed != nil {
+		h.refreshed = func(c mount.Credential) {
+			renewed := b
+			renewed.Auth = c
+			r.Refreshed(renewed)
+		}
+	}
+	return h
 }
 
 // OpenVFS builds a turn-scoped MountSession. Nil OpenVFS means no VFS.

@@ -37,14 +37,13 @@ var (
 )
 
 // StatusErr is the vfs error of an API reply with HTTP status status
-// whose error is err: 401 is ErrAuthExpired, 403 ErrPermission with err's
-// message, 404 ErrNotExist and 409 (a name that is taken) ErrExist. Any
-// other status is err itself. The REST clients and the S3 and Blob
-// adapters map their replies with it.
+// whose error is err: 403 is ErrPermission with err's message, 404
+// ErrNotExist and 409 (a name that is taken) ErrExist. Any other status,
+// a 401 included, is err itself: a user's token that a source refused is
+// ErrAuthExpired from its TokenHolder. The REST clients and the S3 and
+// Blob adapters map their replies with it.
 func StatusErr(status int, err error) error {
 	switch status {
-	case http.StatusUnauthorized:
-		return ErrAuthExpired
 	case http.StatusForbidden:
 		return fmt.Errorf("%w: %w", ErrPermission, err)
 	case http.StatusNotFound:

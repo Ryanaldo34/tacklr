@@ -2,6 +2,7 @@ package session
 
 import (
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // EventType categorizes events sent to the caller.
@@ -14,7 +15,8 @@ const (
 	EventToolResult   EventType = "tool_result"
 	EventComplete     EventType = "complete"
 	EventError        EventType = "error"
-	EventInterrupt    EventType = "yield"
+	EventAsk          EventType = "ask"
+	EventExpired      EventType = "expired"
 	EventToolUpdate   EventType = "tool_update"
 	EventPlanUpdate   EventType = "plan_update"
 )
@@ -35,11 +37,18 @@ type Event struct {
 	Delta bool `json:"delta,omitempty"`
 	// Failure is why the turn failed, on its error event.
 	Failure *Failure `json:"failure,omitempty"`
+	// Ask is what a parked call asks its user, on its ask event.
+	Ask *Ask `json:"ask,omitempty"`
+	// Expired is the user credentials the session waits for, on its
+	// expired event.
+	Expired *mount.Expired `json:"expired,omitempty"`
 }
 
 // Live reports whether ev goes only to the subscribers that listen now and
 // is never stored: a delta, or a tool's progress update.
-func (ev Event) Live() bool { return ev.Delta || ev.Type == EventToolUpdate }
+func (ev Event) Live() bool {
+	return ev.Delta || ev.Type == EventToolUpdate
+}
 
 // Failure is why a turn failed, as plain data that a log and a wire keep:
 // its text, and its kind when a client acts on it.

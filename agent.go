@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/skills"
@@ -41,12 +42,10 @@ type Harness struct {
 	// Nil: it is not kept.
 	mcpCleanup func()
 	resources  *resources
-	toolRunner *toolRunner
+	parks      metric.Int64Counter
 	// cannotCount is set once the model's CountTokens said it cannot
 	// count: requests are then sized from the window's count alone.
 	cannotCount atomic.Bool
-	// modelSeq counts model requests, for model span sequence numbers.
-	modelSeq atomic.Int64
 }
 
 // commitRound appends one complete round to st's window. A round with a
@@ -368,6 +367,7 @@ func (a *Harness) initMCP(ctx context.Context) {
 			description: t.Description,
 			namespace:   t.Server,
 			parameters:  t.Schema,
+			middleware:  a.opts.MCPMiddleware[t.Server],
 			handlerFunc: func(ctx context.Context, args json.RawMessage, _ *CallContext) (ToolOutcome, error) {
 				out, err := t.Call(ctx, args)
 				return ToolOutcome{Output: out}, err

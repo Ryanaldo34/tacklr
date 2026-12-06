@@ -11,8 +11,9 @@ import (
 	"slices"
 	"sync"
 
+	"go.opentelemetry.io/otel/metric"
+
 	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -39,15 +40,10 @@ type AgentOptions struct {
 	// Specialists are the jobs a session may start: model specialists and
 	// Run funcs, by name.
 	Specialists []*Specialist
-	// ToolInterceptors wrap each tool call (outermost first). Built-in
-	// planning lock and OnCall middleware are installed after these.
-	// Hosts cannot omit the planning lock; specialist sessions skip it.
-	ToolInterceptors []ToolInterceptor
-	// AllowTools are tools (by the name the model calls them, namespace__name
-	// for a namespaced tool) that run without a permission prompt. A user's
-	// reject-always still wins. A name that is not one of the agent's tools,
-	// nor of one of its MCPConfigs servers, fails NewAgent.
-	AllowTools []string
+	// MCPMiddleware is the middleware of each of MCPConfigs' servers, by
+	// its name: each tool of the server runs it (see Middleware). A name
+	// that is none of MCPConfigs' fails NewAgent.
+	MCPMiddleware map[string][]Middleware
 	// Skills is where the agent's skills come from (skills.Dir for a local
 	// directory, or the host's own Provider). The system prompt lists each
 	// skill's name and description; read_skill reads one through it. Nil:
@@ -79,8 +75,8 @@ type AgentOptions struct {
 	// harness and when it deletes the session's messages. The scope's
 	// Namespace and Principals replace SearchNamespace and SearchPrincipals
 	// for that session. Use it when one agent serves many tenants or users.
-	// A child session's id starts with its parent's id (ChildID), so the
-	// host can give a child its parent's scope. An error fails the step
+	// A job's session id is {parent}/j/{name}/{unique}, so the host can
+	// give a job its parent's scope. An error fails the step
 	// that asked.
 	SessionScope func(ctx context.Context, sessionID string) (brain.Scope, error)
 }
@@ -110,6 +106,8 @@ type Agent struct {
 	// specialists are every specialist of the agent's tree, by its name,
 	// which is unique in the tree.
 	specialists map[string]specialist
+	// parks counts the calls that ask their user, by the kind of ask.
+	parks metric.Int64Counter
 }
 
 // specialist is a specialist of the tree and the options its sessions run
@@ -123,14 +121,14 @@ type specialist struct {
 // NewAgent checks opts and builds the agent: MaxWindowSize from the model
 // when it is zero, the skills' catalog, and each specialist of the tree.
 // It fails naming the option that is wrong, for a specialist that is not
-// valid or whose name another specialist of the tree has, for an AllowTools
-// name that is not a tool of the agent's, and with the skills provider's
-// error.
+// valid or whose name another specialist of the tree has, and with the
+// skills provider's error.
 func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	a := &Agent{specialists: map[string]specialist{}}
+	parks, _ := telemetry.Meter().Int64Counter("tacklr.park.total", metric.WithDescription("Tool calls that asked their user, by the kind of ask"))
+	a := &Agent{specialists: map[string]specialist{}, parks: parks}
 	if opts.Skills != nil {
 		listed, err := opts.Skills.List(ctx)
 		if err != nil {
@@ -141,13 +139,6 @@ func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
 	var err error
 	if a.opts, err = sized(opts); err != nil {
 		return nil, err
-	}
-	for _, name := range opts.AllowTools {
-		server, _ := message.SplitQualified(name)
-		mcp := server != "" && slices.ContainsFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Name == server })
-		if !mcp && !slices.ContainsFunc(a.tools(a.opts, brain.Scope{}, ""), func(t *Tool) bool { return t.QualifiedName() == name }) {
-			return nil, fmt.Errorf("tacklr: AgentOptions.AllowTools: %q is not a registered tool", name)
-		}
 	}
 	if err := a.add(opts, opts.Specialists); err != nil {
 		return nil, err
@@ -186,10 +177,10 @@ func (a *Agent) add(base AgentOptions, specs []*Specialist) error {
 			return fmt.Errorf("tacklr: duplicate Specialist name %s", spec.Name)
 		}
 		so := a.opts
-		so.SystemPrompt, so.Tools, so.Specialists, so.AllowTools = "", nil, nil, nil
+		so.SystemPrompt, so.Tools, so.Specialists = "", nil, nil
 		if spec.Model != nil {
 			so = base
-			so.SystemPrompt, so.Model, so.Tools, so.Specialists, so.AllowTools = spec.Instructions, spec.Model, slices.Clone(spec.Tools), spec.Specialists, nil
+			so.SystemPrompt, so.Model, so.Tools, so.Specialists = spec.Instructions, spec.Model, slices.Clone(spec.Tools), spec.Specialists
 			err := so.Validate()
 			if err == nil {
 				so, err = sized(so)
@@ -258,12 +249,8 @@ func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 		tools:          a.tools(opts, scope, turn.ID),
 		skillSummaries: a.skills,
 		resources:      &resources{},
+		parks:          a.parks,
 	}
-	chain := slices.Clone(opts.ToolInterceptors)
-	if turn.Specialist == "" {
-		chain = append(chain, h.planningWriteLock)
-	}
-	h.toolRunner = newToolRunner(append(chain, h.onCall)...)
 	h.initMCP(ctx)
 	return h, nil
 }
@@ -289,7 +276,7 @@ func (a *Agent) tools(opts AgentOptions, scope brain.Scope, id string) []*Tool {
 	if len(a.skills) > 0 {
 		tools = append(tools, skillTool(opts.Skills))
 	}
-	tools = append(tools, newCreatePlanTool(), newEditPlanTool(), newCompleteTodoTool(), newListPlanTool(), askUserChoiceTool)
+	tools = append(tools, newCreatePlanTool(), newEditPlanTool(), newCompleteTodoTool(), newListPlanTool(), askUserTool)
 	if opts.Brain != nil {
 		tools = append(tools, newBrainTools(opts.Brain, scope, id, opts.BrainWriteKinds)...)
 	}
@@ -344,8 +331,8 @@ func (a *Agent) ForgetSession(ctx context.Context, id string) error {
 }
 
 // Validate checks the construction contract: a model, a SearchNamespace
-// with Brain, no nil tool, and valid MCP servers named apart. It changes
-// nothing and makes no call.
+// with Brain, no nil tool, valid MCP servers named apart, and
+// MCPMiddleware only for them. It changes nothing and makes no call.
 func (opts AgentOptions) Validate() error {
 	if opts.Model == nil {
 		return fmt.Errorf("tacklr: AgentOptions.Model is required")
@@ -358,6 +345,11 @@ func (opts AgentOptions) Validate() error {
 	for i, tool := range opts.Tools {
 		if tool == nil {
 			return fmt.Errorf("tacklr: AgentOptions.Tools[%d] is nil", i)
+		}
+	}
+	for name := range opts.MCPMiddleware {
+		if !slices.ContainsFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Name == name }) {
+			return fmt.Errorf("tacklr: AgentOptions.MCPMiddleware: %q is none of MCPConfigs' servers", name)
 		}
 	}
 	return validateMCP(opts)
@@ -380,14 +372,6 @@ func validateMCP(opts AgentOptions) error {
 		seen[config.Name] = struct{}{}
 	}
 	return nil
-}
-
-// planningWriteLock blocks write tools until create_plan has set a plan.
-func (a *Harness) planningWriteLock(ctx context.Context, inv ToolInvocation, next ToolCallFunc) (ToolOutcome, error) {
-	if inv.Tool.access.Allows(WritePermission) && len(inv.CallContext.st.Todos) == 0 {
-		return ToolOutcome{}, fmt.Errorf("%w: write tools are locked until create_plan establishes a todo list", ErrToolPermissionDenied)
-	}
-	return next(ctx, inv)
 }
 
 // skillTool is read_skill, which reads a skill of the catalog from p.

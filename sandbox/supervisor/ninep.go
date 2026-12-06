@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"path"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/hugelgupf/p9/fsimpl/readdir"
@@ -29,6 +31,7 @@ var errnos = []struct {
 	err   error
 	errno linux.Errno
 }{
+	{vfs.ErrAuthExpired, linux.EKEYEXPIRED},
 	{vfs.ErrNotExist, linux.ENOENT},
 	{vfs.ErrNotMounted, linux.ENOENT},
 	{vfs.ErrReadOnly, linux.EROFS},
@@ -41,10 +44,14 @@ var errnos = []struct {
 	{vfs.ErrNotSupported, linux.ENOTSUP},
 }
 
-// errno is the errno of a vfs error, or nil.
-func errno(err error) error {
+// errno is the errno of a vfs error of the guest path p, or nil. An
+// expired credential records p's folder (expire).
+func (w *workspace) errno(p string, err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, vfs.ErrAuthExpired) {
+		w.expire(p)
 	}
 	for _, e := range errnos {
 		if errors.Is(err, e.err) {
@@ -52,6 +59,35 @@ func errno(err error) error {
 		}
 	}
 	return linux.EIO
+}
+
+// expire records the folder of the guest path p, its first segment, as
+// one whose credentials expired, and signals expired.
+func (w *workspace) expire(p string) {
+	folder, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !slices.Contains(w.lapsed, folder) {
+		w.lapsed = append(w.lapsed, folder)
+	}
+	select {
+	case w.expired <- struct{}{}:
+	default:
+	}
+}
+
+// takeExpired is the folders whose credentials expired since the last
+// take, and drops their signal.
+func (w *workspace) takeExpired() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case <-w.expired:
+	default:
+	}
+	out := w.lapsed
+	w.lapsed = nil
+	return out
 }
 
 // workspace serves one guest's /workspace over 9P2000.L from its session's
@@ -63,11 +99,17 @@ func errno(err error) error {
 type workspace struct {
 	ctx context.Context
 
-	// mu guards files, paths and writers.
+	// expired gets a signal when a credential expires; the relay then
+	// stops the run.
+	expired chan struct{}
+
+	// mu guards files, paths, writers and lapsed, the folders whose
+	// credentials expired since the last takeExpired.
 	mu      sync.Mutex
 	files   vfs.Files
 	paths   map[string]uint64
 	writers map[string]*writer
+	lapsed  []string
 }
 
 // writer is the open file that the writing fids of one path share.
@@ -78,7 +120,7 @@ type writer struct {
 
 // newWorkspace serves files. ctx is the context of each vfs call.
 func newWorkspace(ctx context.Context, files vfs.Files) *workspace {
-	return &workspace{ctx: ctx, files: files, paths: map[string]uint64{}, writers: map[string]*writer{}}
+	return &workspace{ctx: ctx, files: files, paths: map[string]uint64{}, writers: map[string]*writer{}, expired: make(chan struct{}, 1)}
 }
 
 // serve serves files from now on. A file open already stays on the tree it
@@ -189,7 +231,7 @@ func (n *node) Walk(names []string) ([]p9.QID, p9.File, error) {
 		p = path.Join(p, name)
 		st, err := n.w.stat(p)
 		if err != nil {
-			return nil, nil, errno(err)
+			return nil, nil, n.w.errno(p, err)
 		}
 		qids = append(qids, n.w.qid(p, st.IsDir))
 	}
@@ -203,7 +245,7 @@ func (n *node) StatFS() (p9.FSStat, error) {
 func (n *node) GetAttr(req p9.AttrMask) (p9.QID, p9.AttrMask, p9.Attr, error) {
 	st, err := n.w.stat(n.path)
 	if err != nil {
-		return p9.QID{}, p9.AttrMask{}, p9.Attr{}, errno(err)
+		return p9.QID{}, p9.AttrMask{}, p9.Attr{}, n.w.errno(n.path, err)
 	}
 	attr := p9.Attr{
 		Mode:      p9.ModeRegular | 0o644,
@@ -236,15 +278,15 @@ func (n *node) SetAttr(valid p9.SetAttrMask, attr p9.SetAttr) error {
 	size := int64(min(attr.Size, vfs.MaxReadFileBytes+1)) //nolint:gosec // capped above MaxReadFileBytes
 	open, err := n.w.openWriter(n.path, false)
 	if err != nil {
-		return errno(err)
+		return n.w.errno(n.path, err)
 	}
-	return errno(errors.Join(open.file.Truncate(size), n.w.release(n.path, open)))
+	return n.w.errno(n.path, errors.Join(open.file.Truncate(size), n.w.release(n.path, open)))
 }
 
 func (n *node) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	st, err := n.w.stat(n.path)
 	if err != nil {
-		return p9.QID{}, 0, errno(err)
+		return p9.QID{}, 0, n.w.errno(n.path, err)
 	}
 	qid := n.w.qid(n.path, st.IsDir)
 	switch {
@@ -255,7 +297,7 @@ func (n *node) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	default:
 		n.write, err = n.w.openWriter(n.path, false)
 	}
-	return qid, 0, errno(err)
+	return qid, 0, n.w.errno(n.path, err)
 }
 
 // ReadAt reads from the fid's open file. A directory has no bytes.
@@ -271,21 +313,21 @@ func (n *node) ReadAt(p []byte, offset int64) (int, error) {
 	if errors.Is(err, io.EOF) {
 		return count, io.EOF
 	}
-	return count, errno(err)
+	return count, n.w.errno(n.path, err)
 }
 
 // WriteAt writes to the fid's writer: the p9 package refuses writes to a
 // fid that is not open for writing.
 func (n *node) WriteAt(p []byte, offset int64) (int, error) {
 	count, err := n.write.file.WriteAt(p, offset)
-	return count, errno(err)
+	return count, n.w.errno(n.path, err)
 }
 
 func (n *node) FSync() error {
 	if n.write == nil {
 		return nil
 	}
-	return errno(n.write.file.Sync(n.w.ctx))
+	return n.w.errno(n.path, n.write.file.Sync(n.w.ctx))
 }
 
 // Lock grants every lock: the guest is the only client of its workspace.
@@ -297,7 +339,7 @@ func (n *node) Create(name string, _ p9.OpenFlags, _ p9.FileMode, _ p9.UID, _ p9
 	p := n.child(name)
 	open, err := n.w.openWriter(p, true)
 	if err != nil {
-		return nil, p9.QID{}, 0, errno(err)
+		return nil, p9.QID{}, 0, n.w.errno(p, err)
 	}
 	return &node{w: n.w, path: p, write: open}, n.w.qid(p, false), 0, nil
 }
@@ -305,7 +347,7 @@ func (n *node) Create(name string, _ p9.OpenFlags, _ p9.FileMode, _ p9.UID, _ p9
 func (n *node) Mkdir(name string, _ p9.FileMode, _ p9.UID, _ p9.GID) (p9.QID, error) {
 	p := n.child(name)
 	if err := n.w.tree().Mkdir(n.w.ctx, path.Join(workspaceRoot, p)); err != nil {
-		return p9.QID{}, errno(err)
+		return p9.QID{}, n.w.errno(p, err)
 	}
 	return n.w.qid(p, true), nil
 }
@@ -314,11 +356,11 @@ func (n *node) Mkdir(name string, _ p9.FileMode, _ p9.UID, _ p9.GID) (p9.QID, er
 // workspace: the p9 package passes only the server's own files.
 func (n *node) RenameAt(oldName string, newDir p9.File, newName string) error {
 	to, _ := newDir.(*node)
-	return errno(n.w.tree().Rename(n.w.ctx, path.Join(workspaceRoot, n.child(oldName)), path.Join(workspaceRoot, to.child(newName))))
+	return n.w.errno(n.child(oldName), n.w.tree().Rename(n.w.ctx, path.Join(workspaceRoot, n.child(oldName)), path.Join(workspaceRoot, to.child(newName))))
 }
 
 func (n *node) UnlinkAt(name string, _ uint32) error {
-	return errno(n.w.tree().Remove(n.w.ctx, path.Join(workspaceRoot, n.child(name))))
+	return n.w.errno(n.child(name), n.w.tree().Remove(n.w.ctx, path.Join(workspaceRoot, n.child(name))))
 }
 
 func (n *node) Readdir(offset uint64, count uint32) (p9.Dirents, error) {
@@ -336,9 +378,9 @@ func (n *node) Readdir(offset uint64, count uint32) (p9.Dirents, error) {
 func (n *node) Close() error {
 	switch {
 	case n.read != nil:
-		return errno(n.read.Close(n.w.ctx))
+		return n.w.errno(n.path, n.read.Close(n.w.ctx))
 	case n.write != nil:
-		return errno(n.w.release(n.path, n.write))
+		return n.w.errno(n.path, n.w.release(n.path, n.write))
 	}
 	return nil
 }

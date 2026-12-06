@@ -11,7 +11,7 @@
 //	worker, err := client.Start(ctx, sessionID)
 //	if err != nil { ... }
 //	defer worker.Close()
-//	code, err := worker.Run(ctx, "ls work | wc -l", bindings, &stdout, &stderr)
+//	code, renewed, err := worker.Run(ctx, "ls work | wc -l", bindings, &stdout, &stderr)
 //
 // A worker lives as long as its stream. Close ends the stream, and the
 // supervisor then kills the worker.
@@ -26,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -156,35 +157,48 @@ type Worker struct {
 }
 
 // Run runs script with bash in the worker's /workspace and returns its exit
-// code. The supervisor serves /workspace from the session's tree opened
-// with bindings, the run's own (the turn's mounts and their credentials),
-// and opens it again only when they differ from the last run's. The
+// code, and the bindings whose tokens the supervisor refreshed during the
+// run, with their new credentials. The supervisor serves /workspace from
+// the session's tree opened with bindings, the run's own (the turn's
+// mounts and their credentials), and opens it again only when they differ
+// from the last run's. The
 // script's stdout and stderr go to stdout and stderr as they come, one
 // write at a time. Runs on one worker go one at a time.
 //
 // Run returns an error, and the worker stays up, if script and bindings
-// are larger than a frame (1 MiB). It returns a *RunError if the worker's
+// are larger than a frame (1 MiB). It returns a *mount.Expired naming the
+// folders, and their providers, whose credentials expired during the run,
+// which the supervisor stopped at the first; a *RunError if the worker's
 // runtime could not run the script or the tree could not open with
-// bindings, and an error that is ErrExited if the worker has ended or ends
+// bindings; and an error that is ErrExited if the worker has ended or ends
 // first. A run cannot be stopped part way:
 // if ctx ends first, Run closes the worker and returns ctx.Err(). After any
 // error but a *RunError, the worker is closed.
-func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Binding, stdout, stderr io.Writer) (int, error) {
+func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Binding, stdout, stderr io.Writer) (int, []mount.Binding, error) {
 	w.running.Lock()
 	defer w.running.Unlock()
 	var run bytes.Buffer
 	if err := wire.Write(&run, wire.Message{Type: wire.TypeRun, Script: script, Bindings: bindings}); err != nil {
-		return -1, err
+		return -1, nil, err
 	}
 	_, _ = w.send.Write(run.Bytes())
 	done, err := w.read(ctx, stdout, stderr)
 	if err != nil {
-		return -1, err
+		return -1, nil, err
 	}
-	if done.Error != "" {
-		return -1, &RunError{Message: done.Error}
+	switch {
+	case len(done.Expired) > 0:
+		exp := &mount.Expired{Folders: done.Expired}
+		for _, b := range bindings {
+			if slices.Contains(done.Expired, b.Alias()) && !slices.Contains(exp.Providers, b.Provider) {
+				exp.Providers = append(exp.Providers, b.Provider)
+			}
+		}
+		return -1, done.Bindings, exp
+	case done.Error != "":
+		return -1, done.Bindings, &RunError{Message: done.Error}
 	}
-	return *done.Code, nil
+	return *done.Code, done.Bindings, nil
 }
 
 // Close ends the stream, so the supervisor kills the worker. Call it when

@@ -3,6 +3,7 @@ package sandboxtest
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hugelgupf/p9/linux"
 	"github.com/hugelgupf/p9/p9"
 
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
@@ -29,6 +31,7 @@ const fakeVMName = "firecracker"
 //
 //	connect   connect to the supervisor's control port, as a guest's init
 //	cat PATH TEXT  read PATH of /workspace over 9P2000.L, on the one 9P connection of the VM, and fail unless it is TEXT
+//	expired PATH   read PATH of /workspace as cat does, and fail unless its credentials expired (EKEYEXPIRED)
 //	send JSON write a control frame
 //	raw HEX   write raw bytes
 //	expect JSON  read one frame, and fail unless it is the control message JSON
@@ -82,7 +85,7 @@ func fakeVM() (int, error) {
 			if conn, err = net.Dial("unix", fmt.Sprintf("%s_%d", vsock, wire.ControlPort)); err != nil {
 				return 1, err
 			}
-		case "cat":
+		case "cat", "expired":
 			path, want, _ := strings.Cut(arg, " ")
 			if workspace == nil {
 				if workspace, err = attach(fmt.Sprintf("%s_%d", vsock, wire.WorkspacePort)); err != nil {
@@ -90,10 +93,12 @@ func fakeVM() (int, error) {
 				}
 			}
 			got, err := cat(workspace, path)
-			if err != nil {
+			switch {
+			case verb == "expired" && !errors.Is(err, linux.EKEYEXPIRED):
+				return 1, fmt.Errorf("%s: %w, want EKEYEXPIRED", path, err)
+			case verb == "cat" && err != nil:
 				return 1, err
-			}
-			if got != want {
+			case verb == "cat" && got != want:
 				return 1, fmt.Errorf("%s is %q, want %q", path, got, want)
 			}
 		case "send":

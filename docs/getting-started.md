@@ -36,61 +36,35 @@ A handler that returns an error gives the model the error text, and the model ca
 
 ## Ask the user a question
 
-A tool can pause the session and ask the user to choose. `CallContext.Park` returns an error the first time; return that error and the session waits. When the user answers, the tool runs again and `Park` returns the answer:
+The model asks the user itself, with the built-in `ask_user` tool: a question and, optionally, choices. The call parks and the session waits. The client gets an `EventAsk` event whose `Ask` holds the call's id and the question. Answer it with `Resume`, by the call's id, with a choice's index or the user's own text:
 
 ```go
-type reportArgs struct {
-	Name string `json:"name" desc:"Report name"`
-}
-
-func deleteTool() *tacklr.Tool {
-	return tacklr.NewTool(tacklr.ToolConfig{
-		Name:        "delete_report",
-		Description: "Delete a report after the user confirms.",
-		Handler: func(ctx context.Context, args reportArgs, cc *tacklr.CallContext) (string, error) {
-			answer, err := cc.Park(&tacklr.UserSelectionInterrupt{
-				Question: "Delete " + args.Name + "?",
-				Options:  []tacklr.UserChoice{{Title: "Delete"}, {Title: "Keep"}},
-			})
-			if err != nil {
-				return "", err // the session waits here
-			}
-			if answer.(*tacklr.UserSelectionInterrupt).ConfirmedChoice.Title != "Delete" {
-				return "kept " + args.Name, nil
-			}
-			return "deleted " + args.Name, nil
-		},
-	})
+func answer(ctx context.Context, sessions *engine.Engine, id session.ID, ev session.Event) error {
+	if ev.Ask.Question != nil && len(ev.Ask.Question.Choices) > 0 {
+		choice := 0
+		return sessions.Resume(ctx, id, engine.Resume{CallID: ev.Ask.CallID, Answer: session.Answer{Choice: &choice}})
+	}
+	return sessions.Resume(ctx, id, engine.Resume{CallID: ev.Ask.CallID, Answer: session.Answer{Text: "next Tuesday"}})
 }
 ```
 
-The client gets an `EventInterrupt` event. Answer it with `Resume`, keyed by the event's `MessageID`:
-
-```go
-func confirm(ctx context.Context, sessions *engine.Engine, id session.ID, ev session.Event) error {
-	return sessions.Resume(ctx, id, engine.Resume{
-		Responses: map[string][]byte{ev.MessageID: []byte(`{"selectionIdx":0}`)},
-	})
-}
-```
-
-The other tool calls of the same reply do not run again. When several calls of one reply ask, the session asks them one at a time, in call order. A session can wait for an answer for as long as you need: a waiting session is only its log, and runs no goroutine until the answer comes.
+The answer is the call's result. A `Resume` with an unknown call id, an answer of the wrong kind or a choice out of range returns `tacklr.ErrInvalid` and changes nothing. When several calls of one reply ask, every ask is raised at once and can be answered in any order; the reply's other calls run meanwhile. A session can wait for an answer for as long as you need: a waiting session is only its log, and runs no goroutine until the answer comes.
 
 ## Ask for permission
 
-Tools that change things can ask the user before they run. Give the tool write access and the built-in permission check:
+Tools that change things can ask the user before they run. Give the tool write access, and the `AskPermission` middleware:
 
 ```go
 tacklr.NewTool(tacklr.ToolConfig{
 	Name:        "send_invoice",
 	Description: "Email an invoice to a customer.",
 	Access:      tacklr.ToolWriteAccess,
-	OnCall:      []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall},
+	Middleware:  []tacklr.Middleware{tacklr.AskPermission},
 	Handler:     sendInvoice,
 })
 ```
 
-The user can allow or reject the call, once or always. A tool with write access also runs only after the agent has made a plan with `create_plan`, so the agent decides what to do before it changes anything. To skip the question for a trusted tool, list it in `AgentOptions.AllowTools`. See [Tools](tools.md#permissions).
+The user can allow or reject the call, once or always. A tool with write access also runs only after the agent has made a plan with `create_plan`, so the agent decides what to do before it changes anything. Middleware can also deny a call or rewrite its result, and `tacklr.UnlessAutoApprove` skips the question while the session's auto-approve is on. See [Tools](tools.md#middleware).
 
 ## Add a workspace
 

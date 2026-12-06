@@ -46,13 +46,13 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 		opts tacklr.AgentOptions
 		want string
 	}{
-		"no model":                               {tacklr.AgentOptions{}, "Model is required"},
-		"a model that reports no window":         {tacklr.AgentOptions{Model: model}, "context window"},
-		"an allowed tool that is not registered": {tacklr.AgentOptions{Model: model, AllowTools: []string{"nope"}}, `"nope" is not a registered tool`},
-		"a nil tool":                             {tacklr.AgentOptions{Model: model, Tools: []*tacklr.Tool{nil}}, "Tools[0] is nil"},
-		"a brain without a search namespace":     {tacklr.AgentOptions{Model: model, Brain: noNamespace}, "SearchNamespace is required"},
-		"an invalid MCP transport":               {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{{Name: "stdio"}}}, "stdio"},
-		"MCP servers without a client":           {tacklr.AgentOptions{Model: model, MCPConfigs: []session.MCPServer{remote("remote", "https://example.test")}}, "MCP is required"},
+		"no model":                           {tacklr.AgentOptions{}, "Model is required"},
+		"a model that reports no window":     {tacklr.AgentOptions{Model: model}, "context window"},
+		"middleware of no MCP server":        {tacklr.AgentOptions{Model: model, MCPMiddleware: map[string][]tacklr.Middleware{"kb": nil}}, `"kb" is none of MCPConfigs' servers`},
+		"a nil tool":                         {tacklr.AgentOptions{Model: model, Tools: []*tacklr.Tool{nil}}, "Tools[0] is nil"},
+		"a brain without a search namespace": {tacklr.AgentOptions{Model: model, Brain: noNamespace}, "SearchNamespace is required"},
+		"an invalid MCP transport":           {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{{Name: "stdio"}}}, "stdio"},
+		"MCP servers without a client":       {tacklr.AgentOptions{Model: model, MCPConfigs: []session.MCPServer{remote("remote", "https://example.test")}}, "MCP is required"},
 		"a duplicate MCP server": {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{
 			remote("remote", "https://example.test/a"), remote("remote", "https://example.test/b"),
 		}}, "duplicate MCP server"},
@@ -88,10 +88,6 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 	}
 	if _, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")}); err != nil {
 		t.Fatalf("an agent on a model that reports its window = %v, want it built", err)
-	}
-	mcpAllowed := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{remote("kb", "https://example.test")}, AllowTools: []string{"kb__search"}}
-	if _, err := tacklr.NewAgent(t.Context(), mcpAllowed); err != nil {
-		t.Fatalf("an agent that allows an MCP server's tool = %v, want it built", err)
 	}
 	a, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
 	if err != nil {
@@ -180,7 +176,8 @@ func skillPack(t *testing.T, name, description, instructions string) skills.Dir 
 // order,
 // and the prompt carries the skills catalog, the specialists in name order,
 // the knowledge store and the host's instructions. read_skill reads a
-// skill's body, and an MCP tool runs on its server.
+// skill's body, and an MCP tool runs on its server, with its server's
+// middleware.
 func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	t.Parallel()
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "svc", Version: "v0.0.1"}, nil)
@@ -203,6 +200,10 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 		MCPConfigs: []session.MCPServer{
 			{Name: "svc", Type: session.MCPHTTP, URL: hs.URL},
 		},
+		MCPMiddleware: map[string][]tacklr.Middleware{"svc": {{After: func(_ context.Context, _ tacklr.ToolInvocation, res tacklr.ToolOutcome) (tacklr.ToolOutcome, error) {
+			res.Output += " (checked)"
+			return res, nil
+		}}}},
 		Skills: skillPack(t, "research", "Research carefully", "Verify claims."),
 		Brain:  eng, SearchNamespace: storetest.Namespace(t, "org", "acme"),
 		Specialists: []*tacklr.Specialist{{Name: "writer", Description: "Writes.", Model: model}, {Name: "analyst", Model: model}},
@@ -236,7 +237,7 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	if !strings.Contains(skill[0], "Verify claims.") || !strings.Contains(skill[1], `unknown skill "missing"`) {
 		t.Fatalf("read_skill = %q, want the body, then the unknown name", skill[:2])
 	}
-	if !strings.Contains(ran, "alpha ran") {
-		t.Fatalf("MCP tool = %q, want its server's answer", ran)
+	if !strings.Contains(ran, "alpha ran (checked)") {
+		t.Fatalf("MCP tool = %q, want its server's answer through its middleware", ran)
 	}
 }

@@ -43,22 +43,18 @@ type Runner struct {
 // signal number when a signal ended it. Each chunk of its stdout and
 // stderr goes to output with its frame kind as it comes. The run ends
 // when bash exits: what its background processes write later is dropped.
-// It returns an error if bash cannot start, or the first error of output,
-// which kills bash.
-func (r Runner) Run(script string, output func(kind byte, data []byte) error) (int, error) {
-	ctx, kill := context.WithCancelCause(context.Background())
-	defer kill(nil)
+// When ctx ends, the script and every process it started are killed. It
+// returns an error if bash cannot start, or the first error of output.
+func (r Runner) Run(ctx context.Context, script string, output func(kind byte, data []byte) error) (int, error) {
 	cmd := exec.CommandContext(ctx, r.Bash, "-c", script) //nolint:gosec // G204: running the script is the point
 	cmd.Dir = r.Dir
 	cmd.Env = r.Env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: r.Credential}
-	cmd.Stdout = stream{wire.KindStdout, output, kill}
-	cmd.Stderr = stream{wire.KindStderr, output, kill}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: r.Credential, Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.Stdout = stream{wire.KindStdout, output}
+	cmd.Stderr = stream{wire.KindStderr, output}
 	cmd.WaitDelay = outputDelay
 	err := cmd.Run()
-	if cause := context.Cause(ctx); cause != nil {
-		return -1, cause
-	}
 	exit, exited := errors.AsType[*exec.ExitError](err)
 	switch {
 	case exited:
@@ -72,16 +68,14 @@ func (r Runner) Run(script string, output func(kind byte, data []byte) error) (i
 	return cmd.ProcessState.ExitCode(), err
 }
 
-// stream is one output of a run. An error of output kills the run.
+// stream is one output of a run.
 type stream struct {
 	kind   byte
 	output func(byte, []byte) error
-	kill   context.CancelCauseFunc
 }
 
 func (s stream) Write(p []byte) (int, error) {
 	if err := s.output(s.kind, p); err != nil {
-		s.kill(err)
 		return 0, err
 	}
 	return len(p), nil
@@ -89,8 +83,10 @@ func (s stream) Write(p []byte) (int, error) {
 
 // Serve sends ready, then runs each script the supervisor sends on conn,
 // with runner, and replies done, until the supervisor closes the
-// connection. The supervisor sends only runs, one at a time. Serve returns an error if the connection
-// fails or carries a frame it cannot read.
+// connection, which stops the run that goes on. The supervisor sends runs,
+// one at a time, and may stop the one that goes on. Serve returns once the
+// run ended, with an error if the connection fails or carries a frame it
+// cannot read.
 func Serve(conn io.ReadWriter, runner Runner) error {
 	if err := wire.Write(conn, wire.Message{Type: wire.TypeReady}); err != nil {
 		return err
@@ -101,21 +97,33 @@ func Serve(conn io.ReadWriter, runner Runner) error {
 		defer mu.Unlock()
 		return wire.WriteData(conn, kind, data)
 	}
+	stop := context.CancelFunc(func() {})
+	var runs sync.WaitGroup
+	defer runs.Wait()
 	for {
 		f, err := wire.Read(conn)
 		switch {
-		case errors.Is(err, io.EOF):
-			return nil
 		case err != nil:
+			stop()
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 			return err
-		}
-		code, err := runner.Run(f.Message.Script, output)
-		done := wire.Message{Type: wire.TypeDone, Code: &code}
-		if err != nil {
-			done.Error = err.Error()
-		}
-		if err := wire.Write(conn, done); err != nil {
-			return err
+		case f.Message.Type == wire.TypeStop:
+			stop()
+		case f.Message.Type == wire.TypeRun:
+			var ctx context.Context
+			ctx, stop = context.WithCancel(context.Background())
+			runs.Go(func() {
+				code, err := runner.Run(ctx, f.Message.Script, output)
+				done := wire.Message{Type: wire.TypeDone, Code: &code}
+				if err != nil {
+					done.Error = err.Error()
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				_ = wire.Write(conn, done)
+			})
 		}
 	}
 }

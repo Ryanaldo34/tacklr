@@ -49,10 +49,16 @@ const (
 
 // Tacklr's own attribute keys (static identifiers and closed enums).
 const (
-	AttrToolNS     = "tacklr.tool.namespace"
-	AttrModelPhase = "tacklr.model.phase"
-	AttrOutcome    = "tacklr.outcome"
-	AttrErrorCode  = "tacklr.error.code" // the provider's error code
+	AttrToolNS = "tacklr.tool.namespace"
+	// AttrToolInstruction is the instruction a call ran under: run, ask
+	// or deny.
+	AttrToolInstruction = "tacklr.tool.instruction"
+	// AttrToolRewritten says a Middleware's After changed the call's
+	// result.
+	AttrToolRewritten = "tacklr.tool.rewritten"
+	AttrModelPhase    = "tacklr.model.phase"
+	AttrOutcome       = "tacklr.outcome"
+	AttrErrorCode     = "tacklr.error.code" // the provider's error code
 )
 
 // GenAI provider values (closed enum).
@@ -82,11 +88,15 @@ const (
 // operation, with its dynamic values as attributes.
 const (
 	EventToolFailed = "tool.failed"
+	// EventToolInstruction is the reason middleware gave a call's ask or
+	// deny.
+	EventToolInstruction = "tool.instruction"
 )
 
 // Attribute keys on log events (dynamic values).
 const (
-	EventAttrError = "error"
+	EventAttrError  = "error"
+	EventAttrReason = "reason"
 )
 
 // Area values for the "area" field of Tacklr's slog records: which part of
@@ -102,7 +112,8 @@ const (
 	OutcomeOK        = "ok"
 	OutcomeError     = "error"
 	OutcomeCancelled = "cancelled"
-	OutcomeYield     = "yield"
+	OutcomeParked    = "parked"
+	OutcomeExpired   = "expired"
 )
 
 // Metric names. The model's are the semantic conventions'

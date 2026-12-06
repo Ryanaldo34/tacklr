@@ -2,7 +2,6 @@ package tacklr
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -158,17 +157,18 @@ func (a *Harness) infer(ctx context.Context, st State, emit func(session.Event))
 	return r, nil
 }
 
-// RunCall is the Tool step: one run of the call in, on the session's State
+// RunCall is the Tool step: the run of the call in, on the session's State
 // st with the turn's mounts and their credentials. A call whose job ended
-// (in.JobEnd) is done with the job's output. Any other call's tool runs on
-// in through the interceptor chain, its parks taking in's answers in
-// order, and the outcome is how the run ended: the call's result, its
-// park, or the job it waits on; with what it writes, starts and stops. A
-// tool that ends with ErrAuthExpired parks on AuthExpired. It changes no
-// State: Commit applies the writes once the call is done. It fails only
-// for an answer a park refuses. Once it returns, the run's CallContext
-// changes nothing: a tool goroutine that outlived the run writes and emits
-// nothing.
+// (in.JobEnd) is done with the job's output. Any other call runs once it
+// may (runTool): an ask_user call, or one its middleware asks permission
+// for, asks its user first, and runs again with the answer (in.Answer).
+// The outcome is how the run ended: the call's result, its ask, or the job
+// it waits on; with the instruction its middleware gave it, and what it
+// writes, starts and stops. It changes no State: Commit applies the writes
+// once the call is done. It fails only with ErrAuthExpired, for a tool
+// that ended with the user's credentials expired: the call has no
+// outcome. Once it returns, the run's CallContext changes nothing: a tool
+// goroutine that outlived the run writes and emits nothing.
 func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, emit func(session.Event)) (CallOut, error) {
 	tc := in.Tool
 	if end := in.JobEnd; end != nil {
@@ -184,40 +184,18 @@ func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Bindin
 		toolType = telemetry.ToolTypeExtension
 	}
 	toolCtx, toolSpan := telemetry.StartToolSpan(ctx, telemetry.Tool{Name: tc.Name, Namespace: tc.Namespace, CallID: tc.ID, Type: toolType, Session: a.turn.ID, Agent: a.agent})
-	tool := a.findTool(tc.Name, tc.Namespace)
-	if tool == nil {
-		toolErr := Correctionf(ErrNotFound, "%s: not found. That is not a registered tool. Use a name from the available tools", tc.Name)
-		toolSpan.Finish("error", toolErr)
-		return CallOut{Result: a.emitToolResult(emit, tc, toolErr.Error(), "error")}, nil
-	}
-	outcome, err := a.toolRunner.Run(toolCtx, ToolInvocation{Tool: tool, ArgsJSON: tc.Arguments, CallContext: cc})
-	if _, isParked := errors.AsType[Interrupt](err); err != nil && !isParked && errors.Is(err, ErrAuthExpired) {
-		if perr := cc.ask(&AuthExpired{Tool: tc.Name}); perr != nil {
-			err = perr
-		}
-	}
-	out, answerErr := cc.seal()
-	if answerErr != nil {
-		toolSpan.Finish("error", answerErr)
-		return CallOut{}, answerErr
-	}
-	parked, isParked := errors.AsType[Interrupt](err)
+	outcome, ask, err := a.runTool(toolCtx, cc, toolSpan)
+	out := cc.seal()
 	switch {
-	case isParked:
-		serialized, _ := parked.Serialize()
-		data, _ := json.Marshal(map[string]any{
-			"interruptId": tc.ID,
-			"type":        parked.TypeName(),
-			"data":        json.RawMessage(serialized),
-		})
-		interrupts, _ := telemetry.Meter().Int64Counter("tacklr.interrupt.total", metric.WithDescription("Interrupts raised (human-in-the-loop)"))
-		interrupts.Add(toolCtx, 1, metric.WithAttributes(
-			attribute.String(telemetry.LabelAgent, a.agent),
-			attribute.String("kind", parked.TypeName()),
-		))
-		toolSpan.Finish("interrupt", nil)
-		out.Park = &Park{InterruptID: tc.ID, Data: data}
+	case ask != nil:
+		ask.CallID = tc.ID
+		a.parks.Add(toolCtx, 1, metric.WithAttributes(attribute.String(telemetry.LabelAgent, a.agent), attribute.String("kind", ask.Kind())))
+		toolSpan.Finish(telemetry.OutcomeParked, nil)
+		out.Ask = ask
 		return out, nil
+	case errors.Is(err, ErrAuthExpired):
+		toolSpan.Finish(telemetry.OutcomeExpired, err)
+		return CallOut{Renewed: out.Renewed}, err
 	case err != nil:
 		toolSpan.Finish("error", err)
 		if !errors.Is(err, ErrCorrection) && !errors.Is(err, context.Canceled) {
@@ -232,4 +210,102 @@ func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Bindin
 	toolSpan.Finish("success", nil)
 	out.Result, out.Effect = a.emitToolResult(emit, tc, outcome.Output, "success"), outcome.Effect
 	return out, nil
+}
+
+// runTool runs cc's call once it may, or is the ask it waits on. The
+// harness's rules come first: a call to no tool, and a write before the
+// session has a plan (the planning lock, which specialist sessions skip),
+// fail for the model to correct; ask_user asks its question, and the
+// answer is its output; a tool the user rejected always is denied. Then
+// each Before of the tool's middleware runs and the strongest instruction wins;
+// the user's allow-always for the tool turns an ask into a run. A call
+// its user answered skips them: it runs once allowed, and an
+// always-answer is remembered with the call's writes. The instruction is
+// kept on cc's outcome and span. Once the tool returned its output, each
+// After runs on it, in order.
+func (a *Harness) runTool(ctx context.Context, cc *CallContext, span *telemetry.ToolSpan) (ToolOutcome, *session.Ask, error) {
+	tc := cc.in.Tool
+	tool := a.findTool(tc.Name, tc.Namespace)
+	switch {
+	case tool == nil:
+		return ToolOutcome{}, nil, Correctionf(ErrNotFound, "%s: not found. That is not a registered tool. Use a name from the available tools", tc.Name)
+	case tool == askUserTool:
+		q, err := question(tc.Arguments)
+		switch {
+		case err != nil:
+			return ToolOutcome{}, nil, err
+		case cc.in.Answer == nil:
+			return ToolOutcome{}, &session.Ask{Question: q}, nil
+		case cc.in.Answer.Choice != nil:
+			return ToolOutcome{Output: fmt.Sprintf("The user chose %q", q.Choices[*cc.in.Answer.Choice])}, nil, nil
+		}
+		return ToolOutcome{Output: "The user answered: " + cc.in.Answer.Text}, nil, nil
+	case a.turn.Specialist == "" && tool.access.Allows(WritePermission) && len(cc.st.Todos) == 0:
+		return ToolOutcome{}, nil, Correctionf(ErrToolPermissionDenied, "%s: write tools are locked until create_plan establishes a todo list", tc.Name)
+	}
+	name := tool.QualifiedName()
+	call := ToolInvocation{Tool: name, ID: tc.ID, Arguments: tc.Arguments, State: cc.st, AutoApprove: cc.in.AutoApprove}
+	opt, note := cc.st.permissions[name], ""
+	switch {
+	case cc.in.Answer != nil:
+		span.Instruction = InstructAsk.String()
+		opt, note = cc.in.Answer.Option, cc.in.Answer.Text
+		if opt == session.AllowAlways || opt == session.RejectAlways {
+			cc.out.Writes.Permissions = append(cc.out.Writes.Permissions, permissionWrite{Tool: name, Option: opt})
+		}
+	case opt != session.RejectAlways:
+		var ins Instruction
+		for _, m := range tool.middleware {
+			if m.Before == nil {
+				continue
+			}
+			got, err := m.Before(ctx, call)
+			switch {
+			case err != nil:
+				return ToolOutcome{}, nil, err
+			case got.Kind > ins.Kind:
+				ins = got
+			case got.Kind == ins.Kind && got.Reason != "":
+				ins.Reason = strings.TrimPrefix(ins.Reason+"; "+got.Reason, "; ")
+			}
+		}
+		if ins.Kind == InstructAsk && opt == session.AllowAlways {
+			ins = Instruction{}
+		}
+		cc.out.Instruction, span.Instruction, span.Reason = ins, ins.Kind.String(), ins.Reason
+		switch ins.Kind {
+		case InstructAsk:
+			return ToolOutcome{}, &session.Ask{Permission: &session.PermissionAsk{Tool: name, Title: ResolveToolTitle(tool.displayName, name, tc.Arguments), Reason: ins.Reason}}, nil
+		case InstructDeny:
+			msg := name + " was denied"
+			if ins.Reason != "" {
+				msg += ": " + ins.Reason
+			}
+			return ToolOutcome{}, nil, Correction(ErrToolPermissionDenied, msg+". Do not retry this tool unless the task can proceed another way")
+		}
+	}
+	if opt == session.RejectOnce || opt == session.RejectAlways {
+		msg := fmt.Sprintf("%s was rejected by the user. Do not retry this tool unless the task can proceed another way", name)
+		if note != "" {
+			msg += ". The user said: " + note
+		}
+		return ToolOutcome{}, nil, Correction(ErrToolPermissionDenied, msg)
+	}
+	outcome, err := tool.invoke(ctx, tc.Arguments, cc)
+	if err != nil || cc.out.Await != "" {
+		return outcome, nil, err
+	}
+	call.State = cc.view()
+	for _, m := range tool.middleware {
+		if m.After == nil {
+			continue
+		}
+		next, err := m.After(ctx, call, outcome)
+		if err != nil {
+			return ToolOutcome{}, nil, err
+		}
+		span.Rewritten = span.Rewritten || next != outcome
+		outcome = next
+	}
+	return outcome, nil, nil
 }

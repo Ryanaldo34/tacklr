@@ -232,9 +232,8 @@ func TestWebSearch_failsWithoutARequestOnArgumentsItCannotSend(t *testing.T) {
 }
 
 // TestWebSearch_mapsProviderFailuresToToolErrors: a query Exa rejects asks
-// the model for a correction, an expired key is ErrAuthExpired, a provider
-// that is down, fails, limits the rate or answers what does not decode is
-// ErrFailed, and a client with no key keeps its own error. A failure says
+// the model for a correction, a provider that refuses the key, is down,
+// fails, limits the rate or answers what does not decode is ErrFailed, and a client with no key keeps its own error. A failure says
 // its body, cut to a short length, or else its status.
 func TestWebSearch_mapsProviderFailuresToToolErrors(t *testing.T) {
 	t.Parallel()
@@ -254,7 +253,7 @@ func TestWebSearch_mapsProviderFailuresToToolErrors(t *testing.T) {
 	}{
 		"a query exa rejects":             {answering(http.StatusBadRequest, `{"error":"bad query filters"}`), tacklr.ErrCorrection, "Simplify filters"},
 		"a domain filter on publications": {answering(http.StatusBadRequest, "not supported for category=publication"), tacklr.ErrCorrection, "category=publication cannot filter by domain"},
-		"an expired key":                  {answering(http.StatusUnauthorized, "no"), tacklr.ErrAuthExpired, "credentials expired"},
+		"a refused key":                   {answering(http.StatusUnauthorized, "no"), tacklr.ErrFailed, "status 401: no"},
 		"a rate limit":                    {answering(http.StatusTooManyRequests, `{"error":"rate limited"}`), tacklr.ErrFailed, "search provider failed"},
 		"a provider that does not answer": {down, tacklr.ErrFailed, "connection refused"},
 		"a response that is not json":     {answering(http.StatusOK, "not-json"), tacklr.ErrFailed, "search provider failed"},

@@ -2,11 +2,14 @@ package tacklr
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/session"
 )
 
 type createTodosArgs struct {
@@ -29,64 +32,42 @@ type completeTodoArgs struct {
 	Title string `json:"title" desc:"Exact todo title as stored in the plan list."`
 }
 
-type askUserChoiceOption struct {
-	Title         string `json:"title" desc:"Short label shown to the user"`
-	Description   string `json:"description" desc:"Optional longer explanation"`
-	IsRecommended bool   `json:"is_recommended" desc:"Hint that this is the preferred option"`
+type askUserArgs struct {
+	Question string   `json:"question" desc:"What to ask the user"`
+	Choices  []string `json:"choices,omitempty" desc:"Optional distinct answers to offer. The user may answer in their own words instead."`
 }
 
-type askUserChoiceArgs struct {
-	Question string                `json:"question" desc:"What to ask the user"`
-	Choices  []askUserChoiceOption `json:"choices" desc:"2 or more mutually exclusive options"`
+// askUserTool is ask_user. It has no handler: the harness checks its
+// arguments, parks the call on its question, and the user's answer is the
+// call's result.
+var askUserTool = &Tool{
+	name:        "ask_user",
+	displayName: "Ask: {question}",
+	description: "Ask the user a question and wait for the answer, when you need a decision or information only the user has before continuing. Offer choices when the answer is one of a few options; the user may still answer in their own words. Returns the user's choice or answer. Fails if the question is empty or a choice is empty or repeated.",
+	category:    message.ToolCategoryThink,
+	parameters:  typeToJSONSchema(reflect.TypeFor[askUserArgs](), 0, true),
+	strict:      true,
 }
 
-var askUserChoiceTool = NewTool(ToolConfig{
-	Name:        "ask_user_choice",
-	DisplayName: "Ask: {question}",
-	Description: "Park the turn and ask the user a multiple-choice question when you need a discrete decision before continuing. Returns the selected title (and description when one was given) after the user answers. Fails if the question is empty or fewer than two distinct choice titles are provided.",
-	Category:    message.ToolCategoryThink,
-	Handler: func(ctx context.Context, args askUserChoiceArgs, cc *CallContext) (string, error) {
-		question, err := userSelection(args)
-		if err != nil {
-			return "", err
-		}
-		intr, err := cc.Park(question)
-		if err != nil {
-			return "", err
-		}
-		// Park returns only an answer Return accepted, which sets the choice.
-		usi, _ := intr.(*UserSelectionInterrupt)
-		choice := usi.ConfirmedChoice
-		if choice.Description != "" {
-			return fmt.Sprintf("User selected %q — %s", choice.Title, choice.Description), nil
-		}
-		return fmt.Sprintf("User selected %q", choice.Title), nil
-	},
-})
-
-// userSelection is the question ask_user_choice parks on: args with each
-// title trimmed, or why the model must ask again.
-func userSelection(args askUserChoiceArgs) (*UserSelectionInterrupt, error) {
-	if strings.TrimSpace(args.Question) == "" {
-		return nil, fmt.Errorf("question is required")
+// question is the question of an ask_user call's arguments, with its text
+// and each choice trimmed, or the correction the model must make.
+func question(arguments string) (*session.QuestionAsk, error) {
+	var args askUserArgs
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+		return nil, Correctionf(ErrInvalid, "ask_user: the arguments do not fit the tool's schema (%v). Check the schema and retry with a JSON object", err)
 	}
-	if len(args.Choices) < 2 {
-		return nil, fmt.Errorf("at least 2 choices are required")
+	q := &session.QuestionAsk{Text: strings.TrimSpace(args.Question)}
+	if q.Text == "" {
+		return nil, Correctionf(ErrInvalid, "ask_user: question is required. Pass what to ask the user")
 	}
-	seen := make(map[string]struct{}, len(args.Choices))
-	options := make([]UserChoice, 0, len(args.Choices))
-	for i, c := range args.Choices {
-		title := strings.TrimSpace(c.Title)
-		if title == "" {
-			return nil, fmt.Errorf("choice %d: title is required", i)
+	for _, c := range args.Choices {
+		c = strings.TrimSpace(c)
+		if c == "" || slices.Contains(q.Choices, c) {
+			return nil, Correctionf(ErrInvalid, "ask_user: choice %q is empty or repeated. Pass distinct, non-empty choices", c)
 		}
-		if _, ok := seen[title]; ok {
-			return nil, fmt.Errorf("duplicate choice title %q", title)
-		}
-		seen[title] = struct{}{}
-		options = append(options, UserChoice{Title: title, Description: c.Description, IsRecommended: c.IsRecommended})
+		q.Choices = append(q.Choices, c)
 	}
-	return &UserSelectionInterrupt{Question: args.Question, Options: options}, nil
+	return q, nil
 }
 
 func newCreatePlanTool() *Tool {

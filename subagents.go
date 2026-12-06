@@ -12,8 +12,8 @@ import (
 // Specialist is a child session the agent starts with spawn_specialist, or
 // a tool with CallContext.Schedule: a job. It has a Model or a Run func,
 // exactly one. A model specialist keeps the agent's world (VFS, brain,
-// MCP, interceptors); its fields replace model, instructions, tools and
-// nested Specialists, and it skips the plan lock. A Run specialist runs
+// MCP); its fields replace model, instructions, tools and nested
+// Specialists, and it skips the plan lock. A Run specialist runs
 // Run on its task, and its output is the job's result.
 type Specialist struct {
 	Name        string

@@ -230,7 +230,9 @@ func (s *sess) commit(ctx context.Context, entries []ledger.Entry, creates []led
 // clears them. It starts the session when it does not run; a cancel also
 // stops the step that runs. A wake to a session that ended is not found,
 // except a close; a session closes once it is delivered a close, and takes
-// no wake after it. It fails with the Sealer's error too.
+// no wake after it. A resume's answer must answer an ask the session's
+// turn waits on (tacklr.Round.Asked): it fails with tacklr.ErrInvalid. It
+// fails with the Sealer's error too.
 func (s *sess) deliver(ctx context.Context, w Wake, sec session.Secrets) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -239,6 +241,10 @@ func (s *sess) deliver(ctx context.Context, w Wake, sec session.Secrets) error {
 		return nil
 	case s.state.Ended && w.Kind != WakeClose:
 		return fmt.Errorf("%w: session %s ended", session.ErrNotFound, s.id)
+	case w.Kind == WakeResume && w.Resume.CallID != "":
+		if _, err := s.state.Round.Asked(w.Resume.CallID, w.Resume.Answer); err != nil {
+			return err
+		}
 	}
 	entry := wakeEntry(w)
 	secrets := s.secrets.With(sec)

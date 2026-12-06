@@ -14,7 +14,7 @@ A session is durable. Its runtime records the result of each step, so after a cr
 |---|---|
 | `CreateSession` | Starts a session. `State` sets values that tools read with `CallContext.StateGet`. |
 | `Prompt` | Sends a user message. A prompt sent while a turn runs waits in a queue for that turn to reach a safe point. |
-| `Resume` | Answers the question that a paused turn is waiting for. |
+| `Resume` | Answers an open ask of a parked turn by its call id, or brings new credentials. |
 | `Subscribe` | Streams the session's events from a sequence number. |
 | `Cancel` | Stops the running turn and the session's children. The session stays open. |
 | `Close` | Ends the session and deletes what it saved. |
@@ -24,7 +24,9 @@ A session is durable. Its runtime records the result of each step, so after a cr
 
 A **turn** is the work that one prompt starts: the agent calls the model, runs the tools the model asks for, and repeats until the model answers without a tool call. A turn ends with `EventComplete` or `EventError`.
 
-A turn can **park**: a tool asks the user something and the turn waits for `Resume`. While it waits, `Status` is `running` and `Waiting` is true. The client gets an `EventInterrupt` event with the question.
+A turn can **park**: the harness asks the user for permission before a call its tool's middleware asks for runs (see [Tools](tools.md#middleware)), or the model asks a question with `ask_user`. Only the harness parks, never a tool: a tool runs once, start to finish. All the asks of one reply are raised at once, each as an `EventAsk` event with its typed `Ask`; the reply's other calls run meanwhile. While the turn waits, `Status` is `running` and `Status.Asks` lists the open asks. `Resume` answers one by its call id, and the round goes on when every call has its result.
+
+A turn can also **wait for credentials**: a tool call that ends because the user's token expired (`vfs.ErrAuthExpired`, from Drive or Microsoft Graph, or a sandbox script that hit it) does not fail the turn and gets no result. The step's entry records the wait and what lapsed, so a session that stops comes back waiting; the other calls of the step keep their results. Its clients get one `EventExpired` event naming the providers and folders whose credentials lapsed, and `Status.Expired` shows them. A `Prompt` or `Resume` whose `Auth` covers one of those providers or folders runs the call again with the new token. `Cancel` and `Close` end the wait as usual.
 
 ## Round
 
@@ -71,7 +73,7 @@ The main agent can wait for a child's result, or continue and get the result lat
 
 `Subscribe` sends two kinds of event:
 
-- **Durable events** are stored in the session's log: complete messages and reasoning, tool calls, tool results, plan updates, questions (`EventInterrupt`), and turn ends.
+- **Durable events** are stored in the session's log: complete messages and reasoning, tool calls, tool results, plan updates, asks (`EventAsk`), waits for credentials (`EventExpired`), and turn ends.
 - **Live events** are not stored: pieces of a message as the model writes it (`Event.Delta` is true), and tool progress. They go straight to the clients that listen at that moment.
 
 A turn's error is an `EventError` whose `Failure` holds its text and, for a failure a client acts on, its `Kind`: `session.FailRefused`, `session.FailMaxTokens`, `session.FailContextLength`, or `session.FailCancelled`. `Status.Result` holds the failure's text.

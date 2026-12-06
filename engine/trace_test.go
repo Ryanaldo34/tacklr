@@ -79,7 +79,7 @@ func tracedMCPServer(t *testing.T) (string, <-chan trace.TraceID) {
 func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	t.Parallel()
 	deploy := tacklr.NewTool(tacklr.ToolConfig{
-		Name: "deploy", OnCall: []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall},
+		Name: "deploy", Middleware: []tacklr.Middleware{tacklr.AskPermission},
 		Handler: func(context.Context) (string, error) { return "deployed", nil },
 	})
 	lookup := tacklr.NewTool(tacklr.ToolConfig{
@@ -161,9 +161,9 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 		t.Fatal(err)
 	}
 	promptSpan.End()
-	asked := next(t, sub, session.EventInterrupt)
+	asked := next(t, sub, session.EventAsk)
 	resumeCtx, resumeSpan := telemetry.Tracer().Start(caller, "resume request")
-	if err := sessions.Resume(resumeCtx, id, engine.Resume{Responses: map[string][]byte{asked.MessageID: []byte(`{"optionId":"allow-once"}`)}}); err != nil {
+	if err := sessions.Resume(resumeCtx, id, engine.Resume{CallID: asked.Ask.CallID, Answer: session.Answer{Option: session.AllowOnce}}); err != nil {
 		t.Fatal(err)
 	}
 	resumeSpan.End()
@@ -199,6 +199,12 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 			t.Errorf("span %q has parent %s, which is not in the trace", s.Name(), p)
 		}
 	}
+	asking := slices.ContainsFunc(spans, func(s sdktrace.ReadOnlySpan) bool {
+		return s.Name() == "execute_tool deploy" && slices.Contains(s.Attributes(), attribute.String(telemetry.AttrToolInstruction, "ask"))
+	})
+	if !asking {
+		t.Errorf("no deploy span records the ask its middleware gave")
+	}
 	resumed := slices.ContainsFunc(spans, func(s sdktrace.ReadOnlySpan) bool {
 		return s.Name() == "invoke_agent releases" && len(s.Links()) == 1 && s.Links()[0].SpanContext.SpanID() == resumeSpan.SpanContext().SpanID()
 	})
@@ -229,7 +235,7 @@ func next(t *testing.T, sub *engine.Subscription, kind session.EventType) sessio
 			switch ev.Type {
 			case kind:
 				return ev
-			case session.EventComplete, session.EventError, session.EventInterrupt:
+			case session.EventComplete, session.EventError, session.EventAsk:
 				t.Fatalf("got a %s event (%s), want %s", ev.Type, ev.Content, kind)
 			}
 		case <-time.After(30 * time.Second):

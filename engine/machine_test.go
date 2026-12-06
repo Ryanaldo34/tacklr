@@ -4,14 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // probe is a session's state, its mailbox, every step it asked for, and
@@ -139,8 +140,9 @@ func said(text string) Wake {
 	return Wake{Kind: WakePrompt, Prompt: Prompt{UserMessage: &message.Message{Role: message.RoleUser, Content: text}}}
 }
 
-func answered(id, value string) Wake {
-	return Wake{Kind: WakeResume, Resume: Resume{Responses: map[string][]byte{id: []byte(value)}}}
+// answered is the user's answer text to the question of call id.
+func answered(id, text string) Wake {
+	return Wake{Kind: WakeResume, Resume: Resume{CallID: id, Answer: session.Answer{Text: text}}}
 }
 
 func jobDone(job, out string, failed bool) Wake {
@@ -167,8 +169,9 @@ func done(id string) ran {
 	return ran{In: call(id).In, Out: tacklr.CallOut{Result: &message.Message{Role: message.RoleTool, ToolCallID: id}}}
 }
 
+// parked is call id asking its user a question.
 func parked(id string) ran {
-	return ran{In: call(id).In, Out: tacklr.CallOut{Park: &tacklr.Park{InterruptID: id}}}
+	return ran{In: call(id).In, Out: tacklr.CallOut{Ask: &session.Ask{CallID: id, Question: &session.QuestionAsk{Text: "?"}}}}
 }
 
 func awaiting(id, job string) ran {
@@ -209,86 +212,87 @@ func TestAdvance_aPromptCommitsAsksTheModelAndEndsWithItsAnswer(t *testing.T) {
 	}
 }
 
-// TestAdvance_aParkedTurnWaitsAndGoesOnWithItsAnswer: a turn parks on its
-// call and waits; a prompt meanwhile steers it, the answer runs the call,
-// and the steer is committed before the model's next request.
+// TestAdvance_aParkedTurnWaitsAndGoesOnWithItsAnswer: a turn whose call
+// asks its user raises the ask and parks; a prompt meanwhile steers it,
+// the answer runs the call, and the steer is committed before the model's
+// next request.
 func TestAdvance_aParkedTurnWaitsAndGoesOnWithItsAnswer(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1", "c2"), outcomes(parked("c1"), done("c2")))
-	park, waiting := p.end(), p.st.status()
+	ask, waiting := p.end(), p.st.status()
 
 	// Act
 	p.post(said("steer"), answered("c1", "yes")).to(reqTools)
-	answer := string(p.last.Calls[0].Answers[0])
+	answer := p.last.Calls[0].Answer
 	p.feed(outcomes(done("c1"))).to(reqInfer)
 
 	// Assert
-	if park.Type != session.EventInterrupt || park.MessageID != "c1" || !waiting.Waiting || p.spans[0] != telemetry.OutcomeYield {
-		t.Fatalf("park %+v, status %+v, spans %v; want the turn parked on c1", park, waiting, p.spans)
+	if ask.Type != session.EventAsk || ask.Ask.CallID != "c1" || len(waiting.Asks) != 1 || waiting.Asks[0].CallID != "c1" || p.spans[0] != telemetry.OutcomeParked {
+		t.Fatalf("ask %+v, status %+v, spans %v; want the turn parked on c1", ask, waiting, p.spans)
 	}
 	last := p.commits[len(p.commits)-1]
-	if answer != "yes" || len(last.Users) != 1 || last.Users[0].Content != "steer" {
-		t.Fatalf("the call ran with %q, the last commit %+v; want the answer, then the steer", answer, last)
+	if answer.Text != "yes" || len(last.Users) != 1 || last.Users[0].Content != "steer" {
+		t.Fatalf("the call ran with %+v, the last commit %+v; want the answer, then the steer", answer, last)
 	}
 }
 
-// TestAdvance_eachParkOfAReplyIsAskedInTurn: each call of a reply that
-// parks keeps its park; the turn asks them one at a time, in call order,
-// and an answer runs only the call it answers.
-func TestAdvance_eachParkOfAReplyIsAskedInTurn(t *testing.T) {
+// TestAdvance_theAsksOfAReplyAreRaisedAtOnceAndAnsweredInAnyOrder: every
+// call of a reply that asks raises its ask at once; an answer runs only
+// the call it answers, and the round commits once each call has its
+// result.
+func TestAdvance_theAsksOfAReplyAreRaisedAtOnceAndAnsweredInAnyOrder(t *testing.T) {
 	t.Parallel()
 	// Act
-	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("g1", "g2"), outcomes(parked("g1"), parked("g2"))).post(answered("g1", "y")).to(reqTools)
+	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("g1", "g2"), outcomes(parked("g1"), parked("g2")))
+	raised := len(p.events)
+	p.post(answered("g2", "y")).to(reqTools)
 	first := p.last.Calls
-	p.feed(outcomes(done("g1"))).post(answered("g2", "y")).to(reqTools)
+	p.feed(outcomes(done("g2"))).post(answered("g1", "y")).to(reqTools)
 	second := p.last.Calls
-	p.feed(outcomes(done("g2"))).to(reqInfer)
+	p.feed(outcomes(done("g1"))).to(reqInfer)
 
 	// Assert
-	var parks []string
-	for _, ev := range p.events {
-		if ev.Type == session.EventInterrupt {
-			parks = append(parks, ev.MessageID)
+	var asks []string
+	for _, ev := range p.events[:raised] {
+		if ev.Type == session.EventAsk {
+			asks = append(asks, ev.Ask.CallID)
 		}
 	}
-	if !slices.Equal(parks, []string{"g1", "g2"}) || len(first) != 1 || first[0].Tool.ID != "g1" || len(second) != 1 || second[0].Tool.ID != "g2" {
-		t.Fatalf("parks %v, runs %v then %v; want g1 then g2 asked, each run alone once answered", parks, first, second)
+	if !slices.Equal(asks, []string{"g1", "g2"}) || len(first) != 1 || first[0].Tool.ID != "g2" || len(second) != 1 || second[0].Tool.ID != "g1" {
+		t.Fatalf("asks %v, runs %v then %v; want both asks raised, then each call run alone once answered", asks, first, second)
 	}
 }
 
-// TestAdvance_aResumeWhileTheTurnRunsWaitsForItsPark: a resume that comes
-// while the turn runs is held, and answers the park once the turn parks.
-func TestAdvance_aResumeWhileTheTurnRunsWaitsForItsPark(t *testing.T) {
+// TestAdvance_anAnswerWhileTheTurnRunsRunsItsCall: an answer that comes
+// while the turn runs, waiting on another call's job, runs the call it
+// answers at once.
+func TestAdvance_anAnswerWhileTheTurnRunsRunsItsCall(t *testing.T) {
 	t.Parallel()
 	// Act
-	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), outcomes(done("c1"))).post(answered("c2", "early")).to(reqInfer)
-	held := len(p.st.Held)
-	p.feed(reply("c2"), outcomes(parked("c2"))).to(reqTools)
+	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1", "c2"), outcomes(parked("c1"), awaiting("c2", "j1"))).post(answered("c1", "early")).to(reqTools)
 
 	// Assert
-	if held != 1 || string(p.last.Calls[0].Answers[0]) != "early" {
-		t.Fatalf("%d wakes held, then %+v; want the resume held, then c2 run with its answer", held, p.last)
+	if len(p.last.Calls) != 1 || p.last.Calls[0].Answer.Text != "early" {
+		t.Fatalf("ran %+v; want c1 run with its answer", p.last.Calls)
 	}
 }
 
-// TestAdvance_anAnswerToNoParkedCallFailsTheTurn: an answer in place of
-// the parked call's, beside it, to a session that is not parked, or with
-// no id fails the turn.
-func TestAdvance_anAnswerToNoParkedCallFailsTheTurn(t *testing.T) {
+// TestAdvance_aResumeWithoutAnAnswerBringsItsCredentials: a resume that
+// answers no ask applies its credentials and state to the session in any
+// phase, and runs no turn.
+func TestAdvance_aResumeWithoutAnAnswerBringsItsCredentials(t *testing.T) {
 	t.Parallel()
-	parkedOn := func(w Wake) *probe {
-		return drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), outcomes(parked("c1"))).post(w).settle()
-	}
-	both := Wake{Kind: WakeResume, Resume: Resume{Responses: map[string][]byte{"c1": nil, "nope": nil}}}
-	for name, p := range map[string]*probe{
-		"in place of the parked call's":   parkedOn(answered("nope", "y")),
-		"beside the parked call's":        parkedOn(both),
-		"to a session that is not parked": drive(fresh(), answered("nope", "y")).settle(),
-		"without an id":                   drive(fresh(), answered("", "y")).settle(),
-	} {
-		if end := p.end(); end.Type != session.EventError || !strings.Contains(failText(end), "no tool call id found for interrupt") {
-			t.Errorf("%s: end %+v; want the turn failed on the unknown answer", name, end)
+	auth := Wake{Kind: WakeResume, Resume: Resume{Auth: session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive"}}}}, State: map[string]any{"k": "v"}}}
+
+	// Act
+	idle := drive(fresh(), auth).settle()
+	parkedTurn := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), outcomes(parked("c1"))).post(auth).settle()
+
+	// Assert
+	for name, p := range map[string]*probe{"idle": idle, "parked": parkedTurn} {
+		if len(p.st.Mounts) != 1 || p.st.Mounts[0].Alias != "drive" || p.st.HostState["k"] != "v" || p.last.Kind != reqTake {
+			t.Errorf("%s: mounts %+v, state %v, then %s; want the drive mounted, the state queued and a wait", name, p.st.Mounts, p.st.HostState, p.last.Kind)
 		}
 	}
 }
@@ -442,7 +446,7 @@ func TestAdvance_theHostsStateGoesWithItsTurn(t *testing.T) {
 	// Arrange
 	stateful := said("go")
 	stateful.Prompt.State = map[string]any{"k": "prompt"}
-	resume := answered("c1", "")
+	resume := answered("c1", "y")
 	resume.Resume.State = map[string]any{"k": "resume"}
 
 	// Act
@@ -493,9 +497,9 @@ func TestStatus_namesTheSessionsSpecialistAndHowItsTurnEnded(t *testing.T) {
 		outcome string
 	}{
 		"a parked specialist": {
-			sessionState{SessionID: "s", Identity: Identity{Specialist: "r", Parent: "p"}, Phase: phaseParked},
-			Status{ID: "s", Parent: "p", Specialist: "r", State: Running, Waiting: true},
-			telemetry.OutcomeYield,
+			sessionState{SessionID: "s", Identity: Identity{Specialist: "r", Parent: "p"}, Phase: phaseParked, Round: &tacklr.Round{Calls: []tacklr.Call{{In: parked("c1").In, Out: parked("c1").Out}}}},
+			Status{ID: "s", Parent: "p", Specialist: "r", State: Running, Asks: []session.Ask{*parked("c1").Out.Ask}},
+			telemetry.OutcomeParked,
 		},
 		"a job that failed": {
 			sessionState{SessionID: "s", Identity: Identity{Specialist: "ci"}, Terminal: Failed, Err: &session.Failure{Text: "broke"}},
@@ -513,7 +517,7 @@ func TestStatus_namesTheSessionsSpecialistAndHowItsTurnEnded(t *testing.T) {
 			telemetry.OutcomeOK,
 		},
 	} {
-		if status, outcome := tc.state.status(), tc.state.outcome(); status != tc.status || outcome != tc.outcome {
+		if status, outcome := tc.state.status(), tc.state.outcome(); !reflect.DeepEqual(status, tc.status) || outcome != tc.outcome {
 			t.Errorf("%s: status %+v, outcome %q; want %+v, %q", name, status, outcome, tc.status, tc.outcome)
 		}
 	}

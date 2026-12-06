@@ -134,8 +134,7 @@ func TestBrainTools_saveSearchOpenAndRelatedServeOneSession(t *testing.T) {
 // TestRunCall_aSearchCursorCarriesToTheNextStepThroughCommit: a search
 // leaves the rest of its results as the session's cursor; the round's
 // Commit keeps the cursor, and the next step's search with more continues
-// it. A host interceptor that asks for each
-// page in one call continues the call's own cursor.
+// it.
 func TestRunCall_aSearchCursorCarriesToTheNextStepThroughCommit(t *testing.T) {
 	t.Parallel()
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithConfig(brain.EngineConfig{DefaultLimit: 1}))
@@ -148,24 +147,10 @@ func TestRunCall_aSearchCursorCarriesToTheNextStepThroughCommit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// pageAll gives a search every page of its results in one result.
-	pageAll := func(ctx context.Context, inv tacklr.ToolInvocation, next tacklr.ToolCallFunc) (tacklr.ToolOutcome, error) {
-		out, err := next(ctx, inv)
-		all := out.Output
-		for err == nil && strings.Contains(out.Output, `"more": true`) {
-			inv.ArgsJSON = `{"more":true}`
-			out, err = next(ctx, inv)
-			all += out.Output
-		}
-		out.Output = all
-		return out, err
-	}
 	model, _ := scripted(t)
 	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 100000, Brain: eng, SearchNamespace: ns}
 	h := newHarness(t, "cursor", opts)
 	prompt(t, h, "go")
-	opts.ToolInterceptors = []tacklr.ToolInterceptor{pageAll}
-	paged := result(t, newHarness(t, "cursor-pages", opts), call("s4", "search", `{"query":"cursor"}`))
 	out := newStream(t).out
 	r := round(call("s1", "search", `{"query":"cursor"}`))
 
@@ -175,9 +160,6 @@ func TestRunCall_aSearchCursorCarriesToTheNextStepThroughCommit(t *testing.T) {
 
 	if err != nil || commitErr != nil || !strings.Contains(more, "cursor") || strings.Contains(more, "no more results") {
 		t.Fatalf("search %v, commit %v, more %q; want the next step to continue the committed cursor", err, commitErr, more)
-	}
-	if !containsAll(paged, "cursor one", "cursor two") {
-		t.Fatalf("every page in one call = %q, want both facts", paged)
 	}
 }
 
@@ -316,7 +298,7 @@ func TestNewHarness_aSpecialistSharesTheBrainAndSkipsThePlanLock(t *testing.T) {
 		MaxWindowSize: 100000, Model: model, Brain: eng, SearchNamespace: ns, BrainWriteKinds: []string{"Note"},
 		Specialists: []*tacklr.Specialist{{Name: "lead", Model: model, Specialists: []*tacklr.Specialist{{Name: "researcher", Model: model}}}},
 	}
-	worker := harnessFor(t, parent, tacklr.Turn{ID: tacklr.ChildID("parent", "researcher", "spawn_tc1"), Specialist: "researcher"})
+	worker := harnessFor(t, parent, tacklr.Turn{ID: "parent/j/researcher/1", Specialist: "researcher"})
 
 	opened := result(t, worker, call("o", "open", `{"ref":"`+doc.ID.String()+`"}`))
 	found := result(t, worker, call("s", "search", `{"query":"worker-visible"}`))

@@ -36,13 +36,10 @@ func TestLoadState_theRowsEachStepChangedLoadAsTheSessionsState(t *testing.T) {
 		}
 	}
 	note := tacklr.NewTool(tacklr.ToolConfig{Name: "note", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		if _, err := cc.Park(choice()); err != nil {
-			return "", err
-		}
 		cc.StateDelete("old")
 		return "noted", cc.StateSet("k", "after")
 	}})
-	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", OnCall: []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall}, Handler: func(context.Context) (string, error) { return "ok", nil }})
+	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "ok", nil }})
 	model, _ := counted(t, windowTokens, []testkit.Chunk{testkit.Calls(call("g1", "gate", "{}"), call("s1", "search", `{"query":"fact"}`), call("n1", "note", "{}"))})
 	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 100000, Brain: eng, SearchNamespace: ns, Tools: []*tacklr.Tool{gate, note}}
 	L := memory.New()
@@ -74,9 +71,9 @@ func TestLoadState_theRowsEachStepChangedLoadAsTheSessionsState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Calls[0].Out = run(t, h, answered(r.Calls[0].In, `{"optionId":"allow-always"}`))
+	r.Calls[0].Out = run(t, h, answered(r.Calls[0].In, session.Answer{Option: session.AllowAlways}))
 	r.Calls[1].Out = run(t, h, r.Calls[1].In)
-	r.Calls[2].Out = run(t, h, answered(r.Calls[2].In, `{"selectionIdx":0}`))
+	r.Calls[2].Out = run(t, h, r.Calls[2].In)
 	if err := h.Commit(ctx, tacklr.CommitIn{State: map[string]any{"tier": "pro", "old": true}, Round: r}, newStream(t).out); err != nil {
 		t.Fatal(err)
 	}

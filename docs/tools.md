@@ -32,7 +32,6 @@ Put the tool on `AgentOptions.Tools`. The closure is the tool's client for every
 | `Access` | `ToolReadAccess`, `ToolWriteAccess`, `ToolExecuteAccess`, or a mix. A tool with write access runs only after the agent has a plan. |
 | `Timeout` | The longest one call may run. Zero, the default, sets no limit. The model gets an error and can retry with a smaller request. |
 | `AllowParallel` | Whether a call may run with the other calls of the same reply. Nil means yes. Set `new(false)` and a call in a reply with other calls fails without running, so the model makes it alone. The plan tools set it. |
-| `OnCall` | Checks that run before the handler and can ask the user. See [Permissions](#permissions). |
 | `Handler` | The function. |
 
 The handler's optional parameters are a `context.Context`, an arguments struct, and a `*tacklr.CallContext`, in that order. It returns a string and an error.
@@ -66,7 +65,7 @@ The string the handler returns is the tool's result, which goes into the context
 - **An error** gives the model the error's text, and the model can try again.
 - **A correction** tells the model how to fix its call: `return "", tacklr.Correction(err, "Use a date in YYYY-MM-DD format.")`.
 - **A large result** stays whole when it fits. When a round is too large for the window, its largest results are cut, and the cut result tells the model to run a narrower command or query for the rest.
-- **Interceptors.** `AgentOptions.ToolInterceptors` wrap every tool call. An interceptor can log, time, or shorten a result.
+- **Middleware.** An `After` can redact, shorten or rewrite every tool's result. See [Middleware](#middleware).
 
 ## CallContext
 
@@ -76,46 +75,84 @@ The string the handler returns is the tool's result, which goes into the context
 |---|---|
 | `SessionID()` | The id of the session the call runs in. |
 | `Bindings()` | The turn's mounts with their credentials, the same ones the workspace gets. A tool that calls a connected source itself takes its token from here. |
+| `Renewed(bindings...)` | Gives the session the tokens the call's source refreshed. The session seals them with its credentials, never in its log, and its later calls get them. |
 | `Plan()` | The session's todos as this call sees them. |
 | `EmitUpdate(text)` | Sends progress to the clients that listen. Progress is not stored. |
-| `Park(interrupt)` | Pauses the session to ask the user. See [Ask the user](#ask-the-user). |
 | `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. A call reads its own writes first. Values are stored as JSON, so `StateGet` returns what JSON decodes (a struct comes back as a `map[string]any`). The host sets initial values with `CreateSession.State`, and later with `Prompt.State` or `Resume.State`. |
 | `Schedule(ctx, JobRequest)` | Starts a job: a child session of one of the agent's `Specialists`. With `Wait`, the job's output is the call's result. |
 | `Jobs`, `CancelJob` | List and stop the session's running jobs. |
-| `CurrentToolCallID` | The call's id. Use it as the idempotency key for a side effect, because a step can run again after a crash. |
+| `CurrentToolCallID` | The call's id. A tool runs once, start to finish; it runs again only after a crash before its call was logged. Use the id as the idempotency key for a side effect. |
 
 ## Ask the user
 
-`Park` pauses the session with a question. It returns an error the first time; return that error from the handler. When the user answers, the runtime runs the tool again, and `Park` returns the answer. A tool may ask several questions: the n-th `Park` of a run gets the n-th answer.
+Only the harness pauses a call to ask the user; a tool never does. It asks in two cases: a permission, before a call its middleware asks for (see [Middleware](#middleware)), and a question, when the model calls the built-in `ask_user` tool with a question and, optionally, choices.
+
+The harness checks `ask_user`'s arguments: a blank question, or an empty or repeated choice, is a correction the model gets. Otherwise the call parks. The client gets an `EventAsk` event whose `Ask` holds the call's id and the question, and answers with `Resume`: a `Choice`, the index of one of the choices, or `Text`, an answer of the user's own. The answer is the call's result.
+
+All the asks of one reply are raised at once, and the reply's other calls run meanwhile. `Resume` answers any open ask by its call id, in any order; the round goes on when every call has its result. `Status.Asks` lists the open asks.
+
+## Middleware
+
+Middleware decides what happens to a tool's calls: whether they run, ask the user first, or are denied, and what their result is. It belongs to the tool, not the agent: give each tool the middleware meant for it. A tool with no middleware just runs its handler. Middleware never calls the tool; it tells the harness what to do:
 
 ```go
-answer, err := cc.Park(&tacklr.UserSelectionInterrupt{
-	Question: "Which environment?",
-	Options:  []tacklr.UserChoice{{Title: "staging"}, {Title: "production"}},
-})
-if err != nil {
-	return "", err
+type Middleware struct {
+	Before func(ctx context.Context, call tacklr.ToolInvocation) (tacklr.Instruction, error)
+	After  func(ctx context.Context, call tacklr.ToolInvocation, result tacklr.ToolOutcome) (tacklr.ToolOutcome, error)
 }
-env := answer.(*tacklr.UserSelectionInterrupt).ConfirmedChoice.Title
 ```
 
-Code before `Park` runs again when the tool runs again, so do side effects after it. Each run starts with no state writes: the writes of the call's last run are the ones that commit. A tool can define its own question type: implement `tacklr.Interrupt`.
+`ToolInvocation` holds the tool's name as the model calls it (`namespace__name` for a namespaced tool), the call's id and JSON arguments, the session's `State` as the call sees it, and whether the session's auto-approve is on.
 
-The model can also ask the user itself, with the built-in `ask_user_choice` tool.
+**Before** runs before the tool. It returns one of three instructions:
 
-## Permissions
+| Instruction | Effect |
+|---|---|
+| `tacklr.Instruction{}` (the zero value) | Run the tool. |
+| `tacklr.Ask(reason)` | Park the call and ask the user. The ask's `Permission` holds the tool, the call's title and the reason. |
+| `tacklr.Deny(reason)` | Fail the call with the reason, as a correction for the model. The user is not asked. |
 
-`tacklr.ToolPermissionOnCall` asks the user before the tool runs:
+Every `Before` of the tool runs, and the strongest instruction wins: deny, then ask, then run. The order of the list does not matter. A `Before` error fails the call; the model gets the error's text. The instruction is logged with the call, so after the user answers, the call runs without `Before` running again.
+
+The user answers a permission ask with `session.AllowOnce`, `AllowAlways`, `RejectOnce` or `RejectAlways`. An allowed call runs once. A rejected call is a correction for the model; the answer's `Text` is a note from the user that the model gets with it. An "always" answer applies to the tool for the rest of the session: after "allow always", an ask runs without asking, but a deny still wins; after "reject always", the call is rejected and no `Before` runs.
+
+**After** runs once the tool returned its output, before the call's result is logged. The `After`s run in list order, each on the previous one's result, and the log holds the last. An `After` can redact or rewrite the output, change its window effect, or return a `tacklr.Correction` to make the result a correction. An error fails the call. A call whose tool did not return an output (denied, asking, failed, or waiting on a job) has no `After`, and an `After` cannot ask the user.
+
+Where middleware goes:
+
+| Tool | Attach with |
+|---|---|
+| Your own tool | `ToolConfig.Middleware` |
+| A tool another package builds (`sandbox.RunCommand`, the web tools, ...) | `tool.With(m...)`, which returns a copy with `m` after the tool's own middleware. The tool it copies is unchanged. |
+| An MCP server's tools | `AgentOptions.MCPMiddleware[server]`: every tool of the server runs it. A server name that is none of `AgentOptions.MCPConfigs` fails `NewAgent`. A session's own MCP servers get none. |
+
+Built-in middleware:
+
+| Middleware | Effect |
+|---|---|
+| `tacklr.AskPermission` | Ask the user before each call. |
+| `tacklr.UnlessAutoApprove(m)` | `m`'s instruction, unless the session's auto-approve is on: then the call runs. |
 
 ```go
-OnCall: []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall},
+agent.Tools = append(agent.Tools,
+	sandbox.RunCommand(client).With(tacklr.UnlessAutoApprove(tacklr.AskPermission)),
+)
 ```
 
-The user can allow or reject the call, once or always. An "always" answer applies to the tool for the rest of the session.
+For an ask with a reason, or a rule of your own, write a `Before`:
 
-- `AgentOptions.AllowTools` lists tools that run without the question, by the name the model calls them. A user's "reject always" still wins.
-- A tool with write access (`ToolWriteAccess`) runs only after the agent has made a plan with `create_plan`. You cannot turn this off. Specialists skip it.
-- `run_command` asks for permission in the same way.
+```go
+noProd := tacklr.Middleware{Before: func(_ context.Context, call tacklr.ToolInvocation) (tacklr.Instruction, error) {
+	if strings.Contains(call.Arguments, "prod") {
+		return tacklr.Deny("production is off limits"), nil
+	}
+	return tacklr.Ask("it deploys"), nil
+}}
+```
+
+The session's auto-approve is off until `CreateSession.AutoApprove` or `Prompt.AutoApprove` turns it on. See [Sessions](session.md).
+
+The harness's own rules come before middleware: a call to a tool that does not exist is a correction, `ask_user` asks its question, and a tool with write access (`ToolWriteAccess`) runs only after the agent has made a plan with `create_plan`. You cannot turn the plan rule off. Specialists skip it.
 
 ## Built-in tools
 
@@ -123,7 +160,7 @@ The harness adds tools for the features you turn on:
 
 | You set | Tools |
 |---|---|
-| Always | `create_plan`, `edit_plan`, `list_plan`, `complete_todo`, `ask_user_choice` |
+| Always | `create_plan`, `edit_plan`, `list_plan`, `complete_todo`, `ask_user` |
 | `AgentOptions.Specialists` | `spawn_specialist`, `list_children`, `cancel_child` |
 | `AgentOptions.Brain` | `search`, `open`, `related`; `save` with `BrainWriteKinds`; `link` when the store has a graph |
 | `sandbox.RunCommand(client)` among `AgentOptions.Tools` | `run_command` |

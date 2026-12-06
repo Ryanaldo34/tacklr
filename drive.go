@@ -3,8 +3,10 @@ package tacklr
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/session"
 )
 
 // Round is one model reply and its calls, in call order: its messages
@@ -24,13 +26,6 @@ type Round struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
-// Parked is the index of the first call, in call order, that waits on its
-// park, or -1. When several calls of a reply park, each keeps its park and
-// the user answers them one at a time, in call order.
-func (r *Round) Parked() int {
-	return slices.IndexFunc(r.Calls, func(c Call) bool { return c.Out.Parked() })
-}
-
 // Complete reports whether each call has its result.
 func (r *Round) Complete() bool {
 	return !slices.ContainsFunc(r.Calls, func(c Call) bool { return !c.Out.Done() })
@@ -41,49 +36,79 @@ func (r *Round) Waits() bool {
 	return slices.ContainsFunc(r.Calls, func(c Call) bool { return c.Out.Waits() })
 }
 
-// Next is the input of each call of r that runs next, in call order: the
-// parked call that resume answers, with its answers so far; each call that
-// has not run, unless a call waits on its park unanswered; and each call
-// whose job ended. A nil r has no calls. An answer in resume to no parked
-// call fails with ErrInterruptNotFound.
-func (r *Round) Next(resume map[string][]byte) ([]CallIn, error) {
-	parked, id := -1, ""
-	if r != nil {
-		if parked = r.Parked(); parked >= 0 {
-			id = r.Calls[parked].Out.Park.InterruptID
-		}
-	}
-	for key := range resume {
-		if parked < 0 || key != id {
-			return nil, fmt.Errorf("no tool call id found for interrupt %s: %w", key, ErrInterruptNotFound)
-		}
-	}
+// Next is the input of each call of r that runs next, in call order: each
+// call without its result that waits neither on a job that has not ended
+// nor on its user. A nil r has no calls.
+func (r *Round) Next() []CallIn {
 	if r == nil {
-		return nil, nil
+		return nil
 	}
-	answer, answered := resume[id]
 	var out []CallIn
-	for i, c := range r.Calls {
-		in := c.In
-		switch {
-		case c.Out.Done(), c.Out.Waits() && in.JobEnd == nil:
-			continue
-		case i == parked && answered:
-			in.Answers = append(slices.Clip(in.Answers), answer)
-		case c.Out.Park != nil, parked >= 0 && !answered && !c.Out.Waits():
+	for _, c := range r.Calls {
+		if c.Out.Done() || c.Out.Waits() && c.In.JobEnd == nil || c.Asking() {
 			continue
 		}
-		out = append(out, in)
+		out = append(out, c.In)
 	}
-	return out, nil
+	return out
+}
+
+// Asks are the asks of r's calls that wait on their user, in call order.
+func (r *Round) Asks() []session.Ask {
+	if r == nil {
+		return nil
+	}
+	var out []session.Ask
+	for _, c := range r.Calls {
+		if c.Asking() {
+			out = append(out, *c.Out.Ask)
+		}
+	}
+	return out
+}
+
+// Asked is the index of the call of r whose ask ans answers: a call that
+// waits on its user to answer id. It fails with ErrInvalid for an id no
+// call of r waits on, an option for a question, a question's answer with
+// neither a choice nor text, a choice that is none of the question's, and
+// a permission's answer that is not a PermissionOption.
+func (r *Round) Asked(id string, ans session.Answer) (int, error) {
+	i := -1
+	if r != nil {
+		i = slices.IndexFunc(r.Calls, func(c Call) bool { return c.Asking() && c.Out.Ask.CallID == id })
+	}
+	if i < 0 {
+		return -1, fmt.Errorf("%w: no tool call %q waits for an answer", ErrInvalid, id)
+	}
+	if q := r.Calls[i].Out.Ask.Question; q != nil {
+		switch c := ans.Choice; {
+		case ans.Option != "":
+			return -1, fmt.Errorf("%w: tool call %q asks a question, not permission", ErrInvalid, id)
+		case c == nil && strings.TrimSpace(ans.Text) == "":
+			return -1, fmt.Errorf("%w: tool call %q needs a choice or text", ErrInvalid, id)
+		case c != nil && (*c < 0 || *c >= len(q.Choices)):
+			return -1, fmt.Errorf("%w: choice %d of tool call %q is not in [0, %d)", ErrInvalid, *c, id, len(q.Choices))
+		}
+		return i, nil
+	}
+	switch ans.Option {
+	case session.AllowOnce, session.AllowAlways, session.RejectOnce, session.RejectAlways:
+	default:
+		return -1, fmt.Errorf("%w: tool call %q asks permission: option %q is none of allow_once, allow_always, reject_once, reject_always", ErrInvalid, id, ans.Option)
+	}
+	return i, nil
 }
 
 // Record puts the outcome out of a run on in back on its call. A call
-// done with its job's end keeps the writes of the run that waited on it.
+// done with its job's end keeps the writes of the run that waited on it,
+// and a call its user answered the instruction of the run that asked.
 func (r *Round) Record(in CallIn, out CallOut) {
 	i := slices.IndexFunc(r.Calls, func(c Call) bool { return c.In.Tool.ID == in.Tool.ID })
 	if in.JobEnd != nil {
 		out.Writes = r.Calls[i].Out.Writes
+	}
+	if in.Answer != nil {
+		out.Instruction = r.Calls[i].Out.Instruction
 	}
 	r.Calls[i] = Call{In: in, Out: out}
 }

@@ -53,8 +53,9 @@ type Tool struct {
 	// alone is true for a tool whose calls run alone in their reply's
 	// round (ToolConfig.AllowParallel false).
 	alone bool
-	// onCall is the pre-invoke middleware stack. Each constructor may park.
-	onCall []OnCallFunc
+	// middleware is what the harness runs around each call
+	// (ToolConfig.Middleware).
+	middleware []Middleware
 
 	handlerFunc func(ctx context.Context, args json.RawMessage, cc *CallContext) (ToolOutcome, error)
 	parameters  map[string]any
@@ -63,6 +64,15 @@ type Tool struct {
 
 // Name is the programmatic tool name presented to the model.
 func (t *Tool) Name() string { return t.name }
+
+// With is a copy of t whose calls also run m, after its own middleware:
+// a host attaches middleware to a tool another package built. t is not
+// changed.
+func (t *Tool) With(m ...Middleware) *Tool {
+	c := *t
+	c.middleware = slices.Concat(t.middleware, m)
+	return &c
+}
 
 // QualifiedName is the name the model calls the tool by: namespace__name
 // for a namespaced tool, else its name.
@@ -86,18 +96,15 @@ type ToolConfig struct {
 	// allow it, in a reply with more than one call, fails without running,
 	// for the model to make it alone.
 	AllowParallel *bool
-	// OnCall is the pre-invoke middleware stack. Each constructor may park.
-	// Return nil from a constructor to skip that layer.
-	OnCall []OnCallFunc
+	// Middleware decides what the harness does with each call: run it,
+	// ask its user first, or deny it, and what its result is (see
+	// Middleware). None: each call runs its handler.
+	Middleware []Middleware
 
 	// Handler is a Go function. Close over clients in the constructor that calls NewTool.
 	// Optional parameters: context.Context, an args struct, CallContext.
 	Handler any
 }
-
-// OnCallFunc builds a check that runs before the handler and may park the
-// call. Return nil to skip it.
-type OnCallFunc func(ToolInvocation) Interrupt
 
 var timeType = reflect.TypeOf(time.Time{})
 var harnessRuntimeType = reflect.TypeFor[*CallContext]()
@@ -170,11 +177,8 @@ func NewTool(cfg ToolConfig) *Tool {
 		access:      cfg.Access,
 		timeout:     cfg.Timeout,
 		alone:       cfg.AllowParallel != nil && !*cfg.AllowParallel,
-		onCall:      cfg.OnCall,
+		middleware:  slices.Clone(cfg.Middleware),
 		strict:      true,
-	}
-	if slices.ContainsFunc(cfg.OnCall, func(f OnCallFunc) bool { return f == nil }) {
-		panic(fmt.Sprintf("tool %q: OnCall entries must not be nil", cfg.Name))
 	}
 	if argsType != nil {
 		// A strict schema lists every property as required.
@@ -210,9 +214,6 @@ func NewTool(cfg ToolConfig) *Tool {
 		}
 
 		if hasRuntime {
-			if cc == nil {
-				return ToolOutcome{}, fmt.Errorf("%w: tool %q requires a CallContext", ErrFailed, t.name)
-			}
 			callArgs = append(callArgs, reflect.ValueOf(cc))
 		}
 
@@ -255,8 +256,8 @@ func ResolveToolTitle(displayName, toolName, argsJSON string) string {
 	})
 }
 
-// invoke runs the tool handler. Only the harness tool runner should call this
-// so interceptors, permissions, and effects apply.
+// invoke runs the tool handler. Only the harness calls it, once its rules
+// and its middleware let the call run.
 func (t *Tool) invoke(ctx context.Context, argsJson string, cc *CallContext) (ToolOutcome, error) {
 	res, err := t.invokeRaw(ctx, argsJson, cc)
 	if err != nil {
@@ -472,8 +473,8 @@ const (
 )
 
 // ToolOutcome is a call's result: the model-visible output and the window
-// effect it asks for. A handler may return it (the plan tools do); an
-// interceptor may change it after next returns.
+// effect it asks for. A handler may return it (the plan tools do); a
+// Middleware's After may change it.
 type ToolOutcome struct {
 	Output string
 	// Effect applies once, when the call's round commits.
@@ -515,10 +516,10 @@ func Correctionf(cause error, format string, args ...any) error {
 }
 
 // presentToolError makes a handler's error the model's to correct, named by
-// the tool. A park, a cancel, a correction, and a service failure
-// (ErrFailed) pass through as they are.
+// the tool. A cancel, a correction, and a service failure (ErrFailed)
+// pass through as they are.
 func presentToolError(name string, err error) error {
-	if _, ok := errors.AsType[Interrupt](err); ok || errors.Is(err, context.Canceled) || errors.Is(err, ErrCorrection) || errors.Is(err, ErrFailed) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrCorrection) || errors.Is(err, ErrFailed) {
 		return err
 	}
 	msg := err.Error()

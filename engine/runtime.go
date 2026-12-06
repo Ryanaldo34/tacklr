@@ -47,6 +47,9 @@ type run struct {
 	// brain writes it asked for.
 	events buffer
 	keeps  []tacklr.Keep
+	// renewed are the tokens a call renewed that ended with the user's
+	// credentials expired; s.mu guards it. The step's entry seals them.
+	renewed []mount.Binding
 	// span is the turn's span when this run runs it.
 	span *turnSpan
 }
@@ -86,8 +89,9 @@ func (r *run) exit(err error) {
 
 // write advances the session's state with in, and appends the step's
 // entry after its durable events: with the State rows the step changed,
-// and the state it advanced to, which asks for the brain writes it made.
-// The same write creates the jobs the step starts and logs the wakes it
+// and the state it advanced to, which asks for the brain writes it made,
+// and the session's credentials with the tokens a call that expired
+// renewed, sealed. The same write creates the jobs the step starts and logs the wakes it
 // sends: a cancel to a job, its end to the parent, a close to each child;
 // once it is logged, it starts the sessions it created or woke, and leaves
 // one it cannot read to Recover: its work is in its log. A step that
@@ -139,12 +143,18 @@ func (r *run) write(in input) {
 	}
 	rows = append(rows, session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(s.state)}})
 	ctx := r.stepContext()
+	step := ledger.Entry{Kind: kindStep, Changes: rows}
+	secrets := s.secrets
+	if len(r.renewed) > 0 && err == nil {
+		secrets.Auth = secrets.Auth.Renew(r.renewed)
+		step.Secrets, err = secrets.Seal(ctx, r.e.cfg.Sealer, s.id)
+	}
 	var start []session.ID
 	if err == nil {
-		start, err = s.commit(ctx, append(r.events.take(), ledger.Entry{Kind: kindStep, Changes: rows}), creates, sends)
+		start, err = s.commit(ctx, append(r.events.take(), step), creates, sends)
 	}
 	if err == nil {
-		s.saved, s.ran = s.st, map[int]ran{}
+		s.saved, s.ran, s.secrets, r.renewed = s.st, map[int]ran{}, secrets, nil
 		s.mail = slices.DeleteFunc(s.mail, func(q queued) bool { return q.Seq <= s.state.TakenThrough })
 	}
 	s.mu.Unlock()
@@ -318,7 +328,7 @@ func (r *run) beginTurn(s *starting) {
 	if s.User != nil {
 		promptLen = len(s.User.Content)
 	}
-	telemetry.EmitEvent(ctx, "turn.started", attribute.Int("prompt.length", promptLen), attribute.Int("resumes", len(s.Resume)))
+	telemetry.EmitEvent(ctx, "turn.started", attribute.Int("prompt.length", promptLen))
 	r.span = &turnSpan{ctx: ctx, span: span, labels: []attribute.KeyValue{attribute.String(telemetry.LabelAgent, agent), attribute.String(attrTurnKind, s.Kind)}, started: time.Now()}
 	active, _ := telemetry.Meter().Int64UpDownCounter("tacklr.turn.active", metric.WithDescription("Agent turns running now"))
 	active.Add(ctx, 1, metric.WithAttributes(r.span.labels...))
@@ -326,8 +336,8 @@ func (r *run) beginTurn(s *starting) {
 }
 
 // endTurn ends the turn's span, when this run runs it, with outcome (ok,
-// error, cancelled, yield) and the failure that ended it, and counts the
-// turn by its outcome.
+// error, cancelled, parked, expired) and the failure that ended it, and
+// counts the turn by its outcome.
 func (r *run) endTurn(outcome string, f *session.Failure) {
 	s := r.span
 	if s == nil {
@@ -460,7 +470,7 @@ func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.
 			s.mu.Lock()
 			_, done := s.ran[i]
 			s.mu.Unlock()
-			if done {
+			if done || ctx.Err() != nil {
 				continue
 			}
 			wg.Go(func() {
@@ -489,7 +499,10 @@ func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.
 
 // runCall runs call i on the session's State with the turn's bindings,
 // and once it ran appends its entry, with its input and outcome as a call
-// row, and its events. It fails for a call the turn cancelled meanwhile,
+// row, and its events; the tokens its tool renewed are sealed with the
+// session's credentials in the same entry. The tokens a call that ended
+// with the user's credentials expired renewed go to the step's entry
+// (renewed), which records the wait. It fails for a call the turn cancelled meanwhile,
 // which reports the cancel, not what its tool returned, and for one whose
 // run failed, which runs again with its step and fails the same way. A
 // failed append stops the run.
@@ -497,20 +510,33 @@ func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.B
 	var b buffer
 	out, err := h.RunCall(ctx, r.s.st, bindings, in, r.emitter(&b))
 	if err := cmp.Or(ctx.Err(), err); err != nil {
+		if errors.Is(err, tacklr.ErrAuthExpired) {
+			r.s.mu.Lock()
+			r.renewed = append(r.renewed, out.Renewed...)
+			r.s.mu.Unlock()
+		}
 		return err
 	}
 	c := ran{In: in, Out: out}
-	row := session.RowChange{Row: session.Row{Kind: rowCall, Key: strconv.Itoa(i), Value: encode(c)}}
+	entry := ledger.Entry{Kind: kindCall, Changes: []session.RowChange{{Row: session.Row{Kind: rowCall, Key: strconv.Itoa(i), Value: encode(c)}}}}
 	s := r.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.append(ctx, append(b.take(), ledger.Entry{Kind: kindCall, Changes: []session.RowChange{row}})); err != nil {
+	secrets := s.secrets
+	if len(out.Renewed) > 0 {
+		secrets.Auth = secrets.Auth.Renew(out.Renewed)
+		entry.Secrets, err = secrets.Seal(ctx, r.e.cfg.Sealer, s.id)
+	}
+	if err == nil {
+		_, err = s.append(ctx, append(b.take(), entry))
+	}
+	if err != nil {
 		r.stopped = cmp.Or(r.stopped, err)
 		if s.stepCancel != nil {
 			s.stepCancel()
 		}
 		return err
 	}
-	s.ran[i] = c
+	s.ran[i], s.secrets = c, secrets
 	return nil
 }
