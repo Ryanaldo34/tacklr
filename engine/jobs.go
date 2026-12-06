@@ -3,8 +3,10 @@ package engine
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -15,7 +17,6 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Attributes of a job's span.
@@ -27,39 +28,20 @@ const (
 // effects are the records of the side effects of sc, and their Record,
 // which logs one through add and keeps it once it is logged. Call it with
 // s.mu held.
-func (s *sess) effects(sc effectScope, add func(ctx context.Context, entries []ledger.Entry, renewed []mount.Binding, appended func()) error) tacklr.Effects {
-	return tacklr.Effects{Recorded: maps.Clone(s.records[sc]), Record: func(ctx context.Context, rec tacklr.Effect, renewed []mount.Binding) error {
-		return add(ctx, []ledger.Entry{effectEntry(sc, rec)}, renewed, func() { keepEffect(s.records, sc, rec) })
+func (s *sess) effects(sc effectScope, add func(ctx context.Context, entries []ledger.Entry, appended func()) error) tacklr.Effects {
+	return tacklr.Effects{Recorded: maps.Clone(s.records[sc]), Record: func(ctx context.Context, rec tacklr.Effect) error {
+		return add(ctx, []ledger.Entry{effectEntry(sc, rec)}, func() { keepEffect(s.records, sc, rec) })
 	}}
 }
 
-// appendSealed appends entries, with the tokens renewed renewed sealed
-// with the session's credentials in the last, and keeps the credentials.
-// It fails with the Sealer's error and the ledger's. Call it with s.mu
-// held.
-func (s *sess) appendSealed(ctx context.Context, entries []ledger.Entry, renewed []mount.Binding) error {
-	secrets := s.secrets
-	var err error
-	if len(renewed) > 0 {
-		secrets.Auth = secrets.Auth.Renew(renewed)
-		entries[len(entries)-1].Secrets, err = secrets.Seal(ctx, s.e.cfg.Sealer, s.id)
-	}
-	if err == nil {
-		_, err = s.append(ctx, entries)
-	}
-	if err != nil {
-		return err
-	}
-	s.secrets = secrets
-	return nil
-}
-
-// lost are the session's jobs that run in no goroutine of this process
-// and have not ended: a restart stopped them. Call it with s.mu held.
+// lost are the session's jobs that run in no goroutine of this process,
+// have not ended and wait for no credentials: a restart stopped them, or
+// the credentials they waited for were renewed. Call it with s.mu held.
 func (s *sess) lost() []jobRef {
 	var out []jobRef
 	for _, j := range s.state.Jobs {
-		if j.Call == nil || s.jobs[j.ID] != nil {
+		lapsed := slices.ContainsFunc(s.mail, func(q queued) bool { return q.Wake.Kind == wakeLapsed && q.Wake.Job.ID == string(j.ID) })
+		if j.Call == nil || j.Expired != nil || lapsed || s.jobs[j.ID] != nil {
 			continue
 		}
 		if end := s.records[effectScope{Call: j.Call.ID}][j.Name]; end.Value == nil && end.Err == nil {
@@ -102,8 +84,8 @@ func (r *run) resume() {
 		run := runs[string(j.ID)]
 		if run == nil {
 			why := cmp.Or(err, fmt.Errorf("job %s did not run again after a restart: the tool of call %s did not queue %q when it ran again. A tool must queue each of its jobs, with the same key, on every run", j.ID, j.Call.ID, j.Name))
-			run = func(context.Context, tacklr.Effects, func(session.Event)) (string, []mount.Binding, error) {
-				return "", nil, why
+			run = func(context.Context, tacklr.Effects, func(session.Event)) (string, error) {
+				return "", why
 			}
 		}
 		s.startJob(j, run)
@@ -137,16 +119,18 @@ func (s *sess) startJob(ref jobRef, run tacklr.JobRun) {
 
 // runJob is one run of job ref: run, on the job's side effects as the
 // session's log holds them, then its end (endJob). A cancel ends it with
-// nothing logged. It fails with the ledger's error.
+// nothing logged. A job whose credentials lapsed logs its lapse to the
+// session, and waits for them: the session runs it again once they are
+// renewed. It fails with the ledger's error.
 func (s *sess) runJob(ctx context.Context, ref jobRef, run tacklr.JobRun) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	var failed error
 	s.mu.Lock()
-	effects := s.effects(effectScope{Call: ref.Call.ID, Job: ref.Name}, func(ctx context.Context, entries []ledger.Entry, renewed []mount.Binding, appended func()) error {
+	effects := s.effects(effectScope{Call: ref.Call.ID, Job: ref.Name}, func(ctx context.Context, entries []ledger.Entry, appended func()) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if err := s.appendSealed(ctx, entries, renewed); err != nil {
+		if _, err := s.append(ctx, entries); err != nil {
 			failed = cmp.Or(failed, err)
 			stop()
 			return err
@@ -155,36 +139,50 @@ func (s *sess) runJob(ctx context.Context, ref jobRef, run tacklr.JobRun) error 
 		return nil
 	})
 	s.mu.Unlock()
-	out, renewed, err := run(ctx, effects, s.publish)
+	out, err := run(ctx, effects, s.publish)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if stopped := cmp.Or(failed, ctx.Err()); stopped != nil {
 		return stopped
 	}
 	outcome := telemetry.OutcomeOK
-	if err != nil {
+	switch {
+	case errors.Is(err, tacklr.ErrAuthExpired):
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
+		return s.wakeFromJob(ctx, ref, Wake{Kind: wakeLapsed, Job: tacklr.JobEnd{Job: tacklr.Job{ID: string(ref.ID), Name: ref.Name}}, Expired: expiredOf(err), Trace: telemetry.Inject(ctx)})
+	case err != nil:
 		outcome = telemetry.OutcomeError
 		trace.SpanFromContext(ctx).SetStatus(codes.Error, err.Error())
 	}
 	trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
-	return s.endJob(ctx, ref, out, renewed, err)
+	return s.endJob(ctx, ref, out, err)
 }
 
 // endJob logs the end of job ref, its output or err, as the record of its
-// call's side effect by its key, with its wake to the session and the
-// tokens it renewed, in one append; the session then takes the wake. It
-// fails with the ledger's error. Call it with s.mu held.
-func (s *sess) endJob(ctx context.Context, ref jobRef, out string, renewed []mount.Binding, err error) error {
+// call's side effect by its key, with its wake to the session, in one
+// append; the session then takes the wake. It fails with the ledger's
+// error. Call it with s.mu held.
+func (s *sess) endJob(ctx context.Context, ref jobRef, out string, err error) error {
 	rec, end := tacklr.Effect{Key: ref.Name, Value: encode(out)}, tacklr.JobEnd{Job: tacklr.Job{ID: string(ref.ID), Name: ref.Name}, Output: out}
 	if err != nil {
 		rec.Value, rec.Err = nil, &tacklr.EffectError{Text: err.Error(), Kind: tacklr.KindOf(err)}
 		end.Output, end.Failed = err.Error(), true
 	}
-	sc, w := effectScope{Call: ref.Call.ID}, Wake{Kind: WakeJob, Job: end, Trace: telemetry.Inject(ctx)}
-	if err := s.appendSealed(ctx, []ledger.Entry{effectEntry(sc, rec), wakeEntry(w)}, renewed); err != nil {
+	sc := effectScope{Call: ref.Call.ID}
+	if err := s.wakeFromJob(ctx, ref, Wake{Kind: WakeJob, Job: end, Trace: telemetry.Inject(ctx)}, effectEntry(sc, rec)); err != nil {
 		return err
 	}
 	keepEffect(s.records, sc, rec)
+	return nil
+}
+
+// wakeFromJob logs entries and w, job ref's wake to the session, in one
+// append, and ends the job here; the session then takes the wake. It
+// fails with the ledger's error. Call it with s.mu held.
+func (s *sess) wakeFromJob(ctx context.Context, ref jobRef, w Wake, entries ...ledger.Entry) error {
+	if _, err := s.append(ctx, append(entries, wakeEntry(w))); err != nil {
+		return err
+	}
 	delete(s.jobs, ref.ID)
 	s.queue(s.tail, w)
 	return nil

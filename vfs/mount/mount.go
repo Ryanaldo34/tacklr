@@ -1,8 +1,10 @@
 // Package mount is how a host names a cloud folder for a session to mount:
-// the binding, its credential, and the parameter names providers read.
+// the binding, the credentials of its user, and the parameter names
+// providers read.
 package mount
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path"
@@ -12,41 +14,51 @@ import (
 
 // ErrAuthExpired is a user's credential that expired, or that its source
 // refused and could not refresh. The sources, the sandbox and the harness
-// share it: a session whose step ends with it waits until the user sends
-// new credentials.
+// share it: a session whose step ends with it waits until the host renews
+// the credentials.
 var ErrAuthExpired = errors.New("auth expired")
 
-// Expired is the user credentials that lapsed: their providers, and the
-// folders under /workspace that hit them. It is ErrAuthExpired, and plain
-// data a session's event and status carry.
+// Expired is the user credentials that lapsed, by name (Credential.Name).
+// It is ErrAuthExpired, and plain data a session's event and status carry.
 type Expired struct {
-	Providers []string `json:"providers,omitempty"`
-	Folders   []string `json:"folders,omitempty"`
+	Credentials []string `json:"credentials,omitempty"`
 }
 
 func (e *Expired) Error() string {
-	return fmt.Sprintf("%s: providers %v, folders %v", ErrAuthExpired, e.Providers, e.Folders)
+	return fmt.Sprintf("%s: credentials %v", ErrAuthExpired, e.Credentials)
 }
 
 func (e *Expired) Is(target error) bool { return target == ErrAuthExpired }
 
-// Credential is a session-scoped access token. Never store this on MountSpec
-// or in the ledger's log. A prompt or a resume may carry it to the engine,
-// which keeps it sealed with the session's secrets; backends must not
-// persist it with recipes.
+// Credential is one access token of a session's user: Name is how
+// Credentials finds it (a folder's is its binding's name, Alias, so two
+// folders of one provider are two accounts; an MCP server's is
+// mcp:<server>), and Provider is who issued it, for
+// telemetry. Tacklr never stores or logs one.
 type Credential struct {
-	Token     string    `json:"token,omitempty"`
-	ExpiresAt time.Time `json:"expiresAt,omitempty"`
+	Name, Provider, Token string
+	ExpiresAt             time.Time
+}
+
+// Credentials is the host's source of its users' credentials, by the id of
+// a session tree's root: a specialist's session and a job use their root's.
+// Get is the credential name, ErrAuthExpired when the user has none.
+// Refresh is a new credential for stale, which a source refused or which
+// expires soon; ErrAuthExpired when the user must reconnect. Any other
+// error is transient.
+type Credentials interface {
+	Get(ctx context.Context, session, name string) (Credential, error)
+	Refresh(ctx context.Context, session string, stale Credential) (Credential, error)
 }
 
 // Binding is one user-owned cloud folder under /workspace/<alias>.
-// Alias is params["name"] or a leftover single-segment Point (not /workspace).
-// Provider is the bind kind (gdrive, msgraph). Writable is opt-in; the Go
-// zero value stays read-only.
+// Alias is params["name"] or a leftover single-segment Point (not
+// /workspace), and the name of the folder's credential. Provider is the
+// bind kind (gdrive, msgraph). Writable is opt-in; the Go zero value stays
+// read-only. It holds no secret.
 type Binding struct {
 	Provider string            `json:"provider"`
 	Point    string            `json:"point,omitempty"`
-	Auth     Credential        `json:"auth,omitempty"`
 	Params   map[string]string `json:"params,omitempty"`
 	Writable bool              `json:"writable,omitempty"`
 }

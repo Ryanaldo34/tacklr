@@ -132,8 +132,9 @@ In production the engine keeps its logs in Postgres, and your backend serves you
 - **The engine** runs each session that has work in a goroutine, and logs its steps in the ledger. A runtime that restarts calls `Recover` and goes on with the sessions it owned from their logs.
 
 ```go
-// ledgerpg is github.com/ryanaldo34/tacklr/ledger/postgres.
-func runtime(ctx context.Context, pool *pgxpool.Pool, key []byte, agent tacklr.AgentOptions) (*engine.Engine, error) {
+// ledgerpg is github.com/ryanaldo34/tacklr/ledger/postgres. tokens is your
+// store of your users' tokens, as a mount.Credentials (see Sessions in production).
+func runtime(ctx context.Context, pool *pgxpool.Pool, tokens mount.Credentials, agent tacklr.AgentOptions) (*engine.Engine, error) {
 	ledger, err := ledgerpg.New(pool, ledgerpg.Options{})
 	if err == nil {
 		err = ledger.Setup(ctx) // creates the tables that do not exist
@@ -141,11 +142,7 @@ func runtime(ctx context.Context, pool *pgxpool.Pool, key []byte, agent tacklr.A
 	if err != nil {
 		return nil, err
 	}
-	sealer, err := session.NewAESGCM(key) // a 32-byte key, or your own session.Sealer over a KMS
-	if err != nil {
-		return nil, err
-	}
-	e, err := engine.New(ctx, engine.Config{Agent: agent, Ledger: ledger, Sealer: sealer, Addr: "runtime-1"})
+	e, err := engine.New(ctx, engine.Config{Agent: agent, Ledger: ledger, Credentials: tokens, Addr: "runtime-1"})
 	if err != nil {
 		return nil, err
 	}

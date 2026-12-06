@@ -26,11 +26,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
+	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -105,17 +105,18 @@ func NewClient(address string, config *tls.Config) *Client {
 	}
 }
 
-// Start starts a worker for session and returns when it is ready. The
-// worker's /workspace is empty until its first run. ctx limits only the
+// Start starts a worker for session, of the tree whose root is root,
+// whose credentials the supervisor's tree uses, and returns when it is
+// ready. The worker's /workspace is empty until its first run. ctx limits only the
 // wait. The worker lives until Close, or until it ends.
 //
 // Start returns a *RefusedError if the supervisor refuses the worker, an
 // *ExitError if the worker ends before it is ready, and ctx.Err() if ctx
 // ends first.
-func (c *Client) Start(ctx context.Context, session string) (*Worker, error) {
+func (c *Client) Start(ctx context.Context, session, root string) (*Worker, error) {
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	var open bytes.Buffer
-	_ = wire.Write(&open, wire.Message{Type: wire.TypeOpen, Session: session})
+	_ = wire.Write(&open, wire.Message{Type: wire.TypeOpen, Session: session, Root: root})
 	requests, send := io.Pipe()
 	request := (&http.Request{
 		Method: http.MethodPost,
@@ -157,48 +158,40 @@ type Worker struct {
 }
 
 // Run runs script with bash in the worker's /workspace and returns its exit
-// code, and the bindings whose tokens the supervisor refreshed during the
-// run, with their new credentials. The supervisor serves /workspace from
-// the session's tree opened with bindings, the run's own (the turn's
-// mounts and their credentials), and opens it again only when they differ
-// from the last run's. The
+// code. The supervisor serves /workspace from the session's tree opened
+// with bindings, the run's own (the turn's mounts, which hold no secret),
+// and opens it again only when they differ from the last run's. The
 // script's stdout and stderr go to stdout and stderr as they come, one
 // write at a time. Runs on one worker go one at a time.
 //
 // Run returns an error, and the worker stays up, if script and bindings
 // are larger than a frame (1 MiB). It returns a *mount.Expired naming the
-// folders, and their providers, whose credentials expired during the run,
+// credentials that lapsed during the run, the names of their folders,
 // which the supervisor stopped at the first; a *RunError if the worker's
 // runtime could not run the script or the tree could not open with
 // bindings; and an error that is ErrExited if the worker has ended or ends
 // first. A run cannot be stopped part way:
 // if ctx ends first, Run closes the worker and returns ctx.Err(). After any
 // error but a *RunError, the worker is closed.
-func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Binding, stdout, stderr io.Writer) (int, []mount.Binding, error) {
+func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Binding, stdout, stderr io.Writer) (int, error) {
 	w.running.Lock()
 	defer w.running.Unlock()
 	var run bytes.Buffer
-	if err := wire.Write(&run, wire.Message{Type: wire.TypeRun, Script: script, Bindings: bindings}); err != nil {
-		return -1, nil, err
+	if err := wire.Write(&run, wire.Message{Type: wire.TypeRun, Script: script, Bindings: bindings, Trace: telemetry.Inject(ctx)}); err != nil {
+		return -1, err
 	}
 	_, _ = w.send.Write(run.Bytes())
 	done, err := w.read(ctx, stdout, stderr)
 	if err != nil {
-		return -1, nil, err
+		return -1, err
 	}
 	switch {
 	case len(done.Expired) > 0:
-		exp := &mount.Expired{Folders: done.Expired}
-		for _, b := range bindings {
-			if slices.Contains(done.Expired, b.Alias()) && !slices.Contains(exp.Providers, b.Provider) {
-				exp.Providers = append(exp.Providers, b.Provider)
-			}
-		}
-		return -1, done.Bindings, exp
+		return -1, &mount.Expired{Credentials: done.Expired}
 	case done.Error != "":
-		return -1, done.Bindings, &RunError{Message: done.Error}
+		return -1, &RunError{Message: done.Error}
 	}
-	return *done.Code, done.Bindings, nil
+	return *done.Code, nil
 }
 
 // Close ends the stream, so the supervisor kills the worker. Call it when

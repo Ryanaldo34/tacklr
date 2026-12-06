@@ -1,0 +1,80 @@
+// Package testcreds is an in-memory mount.Credentials, the host's source
+// of its users' credentials, for tests.
+package testcreds
+
+import (
+	"context"
+	"sync"
+
+	"github.com/ryanaldo34/tacklr/vfs/mount"
+)
+
+// Call is one call a Store took: its op (get or refresh), the session it
+// named and the credential's name.
+type Call struct {
+	Op, Session, Name string
+}
+
+// Store keeps one credential per name for every session, and the
+// credentials the next refreshes of a name give, in order. A refresh of a
+// token the Store replaced already gives the one it holds. A name with no
+// credential, or none left to refresh to, is mount.ErrAuthExpired.
+type Store struct {
+	mu    sync.Mutex
+	creds map[string]mount.Credential
+	next  map[string][]mount.Credential
+	calls []Call
+}
+
+// New is a Store with creds.
+func New(creds ...mount.Credential) *Store {
+	s := &Store{creds: map[string]mount.Credential{}, next: map[string][]mount.Credential{}}
+	for _, c := range creds {
+		s.creds[c.Name] = c
+	}
+	return s
+}
+
+// Renews makes c what the next refresh of its name gives, after the ones
+// it gives already.
+func (s *Store) Renews(c mount.Credential) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.next[c.Name] = append(s.next[c.Name], c)
+}
+
+// Calls are the calls the Store took, in order.
+func (s *Store) Calls() []Call {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Call(nil), s.calls...)
+}
+
+// Get implements mount.Credentials.
+func (s *Store) Get(_ context.Context, session, name string) (mount.Credential, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, Call{Op: "get", Session: session, Name: name})
+	c, ok := s.creds[name]
+	if !ok {
+		return mount.Credential{}, &mount.Expired{Credentials: []string{name}}
+	}
+	return c, nil
+}
+
+// Refresh implements mount.Credentials.
+func (s *Store) Refresh(_ context.Context, session string, stale mount.Credential) (mount.Credential, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, Call{Op: "refresh", Session: session, Name: stale.Name})
+	if c, ok := s.creds[stale.Name]; ok && stale.Token != "" && c.Token != stale.Token {
+		return c, nil
+	}
+	next := s.next[stale.Name]
+	if len(next) == 0 {
+		return mount.Credential{}, &mount.Expired{Credentials: []string{stale.Name}}
+	}
+	s.next[stale.Name] = next[1:]
+	s.creds[stale.Name] = next[0]
+	return next[0], nil
+}

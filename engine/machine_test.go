@@ -76,7 +76,7 @@ func (p *probe) feed(ins ...input) *probe {
 				p.cancels = append(p.cancels, out.Cancel.ID)
 			case out.Deliver != nil:
 				p.delivered = append(p.delivered, *out.Deliver)
-			case out.Children:
+			case out.Children != nil && out.Children.Kind == WakeClose:
 				p.closes++
 			}
 		}

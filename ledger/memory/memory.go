@@ -51,9 +51,7 @@ func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error
 	if !ok {
 		return ledger.Session{}, session.ErrNotFound
 	}
-	out := r.session
-	out.Secrets = bytes.Clone(out.Secrets)
-	return out, nil
+	return r.session, nil
 }
 
 func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq, error) {
@@ -76,7 +74,7 @@ func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq
 		r := s.sessions[w.Session.ID]
 		if w.Create {
 			sess := w.Session
-			sess.Tail, sess.Secrets = 0, bytes.Clone(sess.Secrets)
+			sess.Tail = 0
 			r = &record{session: sess}
 			s.sessions[sess.ID] = r
 		}
@@ -86,8 +84,7 @@ func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq
 	return tails, nil
 }
 
-// add appends entries to r's log, their rows to its State and their
-// secrets to its record. Call it with s.mu held.
+// add appends entries to r's log and their rows to its State. Call it with s.mu held.
 func (s *Store) add(r *record, entries []ledger.Entry) {
 	values := s.values[r.session.Root]
 	if values == nil {
@@ -106,10 +103,7 @@ func (s *Store) add(r *record, entries []ledger.Entry) {
 			}
 			r.rows = append(r.rows, v)
 		}
-		if e.Secrets != nil {
-			r.session.Secrets = bytes.Clone(e.Secrets)
-		}
-		e.Seq, e.Value, e.Changes, e.Secrets = r.session.Tail, bytes.Clone(e.Value), nil, nil
+		e.Seq, e.Value, e.Changes = r.session.Tail, bytes.Clone(e.Value), nil
 		r.entries = append(r.entries, e)
 	}
 }

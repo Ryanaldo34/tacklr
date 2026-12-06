@@ -17,17 +17,18 @@ import (
 // turnView is what the probe tool saw of its call.
 type turnView struct {
 	Session  string          `json:"session"`
+	Root     string          `json:"root"`
 	Bindings []mount.Binding `json:"bindings"`
 	Plan     []tacklr.Todo   `json:"plan"`
 }
 
-// probe is a read tool that reports its call's session, credentials and
-// plan, then changes its copy of the credentials.
+// probe is a read tool that reports its call's session, its root, its
+// mounts and plan, then changes its copy of the mounts.
 func probe() *tacklr.Tool {
 	return tacklr.NewTool(tacklr.ToolConfig{
 		Name: "probe", Description: "Report the turn.", Access: tacklr.ToolReadAccess,
 		Handler: func(_ context.Context, _ struct{}, cc *tacklr.CallContext) (string, error) {
-			v := turnView{Session: cc.SessionID(), Bindings: cc.Bindings(), Plan: cc.Plan()}
+			v := turnView{Session: cc.SessionID(), Root: cc.RootID(), Bindings: cc.Bindings(), Plan: cc.Plan()}
 			raw, _ := json.Marshal(v)
 			for _, b := range v.Bindings {
 				b.Params[mount.ParamName] = "changed"
@@ -37,14 +38,14 @@ func probe() *tacklr.Tool {
 	})
 }
 
-// TestCallContext_givesAToolItsSessionCredentialsAndPlan: a tool reads the
-// session's id, the turn's credentialed mounts and the committed plan. Its
-// copy of the mounts is its own: changing it changes no later call's.
-func TestCallContext_givesAToolItsSessionCredentialsAndPlan(t *testing.T) {
+// TestCallContext_givesAToolItsSessionMountsAndPlan: a tool reads the
+// session's id and its root's, the turn's mounts and the committed plan.
+// Its copy of the mounts is its own: changing it changes no later call's.
+func TestCallContext_givesAToolItsSessionMountsAndPlan(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
-	bindings := []mount.Binding{{Provider: "google", Auth: mount.Credential{Token: "at-1"}, Params: map[string]string{mount.ParamName: "mail"}}}
-	h := harnessFor(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{probe()}}, tacklr.Turn{ID: "sess-7"})
+	bindings := []mount.Binding{{Provider: "google", Params: map[string]string{mount.ParamName: "mail"}}}
+	h := harnessFor(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{probe()}}, tacklr.Turn{ID: "sess-7", Root: "sess-1"})
 	prompt(t, h, "goal")
 	if _, err := runRound(t, h, call("plan", "create_plan", `{"plan":"ship","todos":[{"title":"read mail","status":"in_progress","description":"find the deal"}]}`)); err != nil {
 		t.Fatal(err)
@@ -61,11 +62,11 @@ func TestCallContext_givesAToolItsSessionCredentialsAndPlan(t *testing.T) {
 		}
 	}
 
-	if first.Session != "sess-7" {
-		t.Errorf("session = %q, want sess-7", first.Session)
+	if first.Session != "sess-7" || first.Root != "sess-1" {
+		t.Errorf("session = %q of %q, want sess-7 of sess-1", first.Session, first.Root)
 	}
-	if len(first.Bindings) != 1 || first.Bindings[0].Auth.Token != "at-1" || first.Bindings[0].Alias() != "mail" {
-		t.Errorf("bindings = %+v, want the turn's mail credential", first.Bindings)
+	if len(first.Bindings) != 1 || first.Bindings[0].Provider != "google" || first.Bindings[0].Alias() != "mail" {
+		t.Errorf("bindings = %+v, want the turn's mail folder", first.Bindings)
 	}
 	if len(second.Bindings) != 1 || second.Bindings[0].Alias() != "mail" || bindings[0].Alias() != "mail" {
 		t.Errorf("second call's bindings = %+v, turn's = %+v; want neither changed by the first call", second.Bindings, bindings)

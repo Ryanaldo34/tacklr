@@ -17,6 +17,7 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // AgentOptions is the one agent: NewAgent checks and builds it.
@@ -93,14 +94,18 @@ type AgentOptions struct {
 
 // Turn is the session a harness runs the agent for.
 type Turn struct {
-	// ID is the session's id.
-	ID string
+	// ID is the session's id, and Root the id of the root of its tree:
+	// the session whose credentials it uses (empty: ID).
+	ID, Root string
 	// Specialist is the specialist the session runs, by name; empty runs
 	// the agent itself.
 	Specialist string
-	// MCP are the session's own MCP servers, with their credentials,
-	// besides the agent's.
+	// MCP are the session's own MCP servers, besides the agent's.
 	MCP []session.MCPServer
+	// Credentials is the host's source of its users' credentials: side
+	// effects read them (Attempt.Credential), and an MCP server with a
+	// Credential connects with its own. Nil has none.
+	Credentials mount.Credentials
 }
 
 // Agent is AgentOptions checked and built once, for every session a
@@ -244,6 +249,7 @@ func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 		opts = spec.opts
 	}
 	opts.MCPConfigs = slices.Concat(opts.MCPConfigs, turn.MCP)
+	turn.Root, turn.Credentials = cmp.Or(turn.Root, turn.ID), telemetry.Credentials(turn.Credentials)
 	scope, err := opts.sessionScope(ctx, turn.ID)
 	if err != nil {
 		return nil, err

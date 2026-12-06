@@ -7,7 +7,7 @@
 //     gives the agent its tools, skills and overflow on that tree.
 //   - MountSession — path I/O and ReadText
 //   - Files / OpenFile — the POSIX view a shell sees (the sandbox's 9P server)
-//   - TokenHolder + Binding — session-scoped user-owned credentials (never on MountSpec)
+//   - TokenHolder + Binding — user-owned folders, with tokens from the host's mount.Credentials
 //   - GitRepo + GitToken / GitSSHKey — git clone onto local disk; the agent runs git itself
 //   - MountSpec — mount description (safe to log; one per /workspace/<name>)
 //   - WorkspacePoint — /workspace (the only top-level mount)

@@ -14,7 +14,7 @@ import (
 // run opens the tree again only when its bindings differ from the last.
 func TestProtocolLetsEachSideSendOnlyWhatItMayNow(t *testing.T) {
 	code := 3
-	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Auth: mount.Credential{Token: "t"}}}
+	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive}}
 	output := wire.Frame{Kind: wire.KindStdout, Data: []byte("x")}
 	ctl := func(m wire.Message) wire.Frame { return wire.Frame{Kind: wire.KindControl, Message: m} }
 	done := ctl(wire.Message{Type: wire.TypeDone, Code: &code})

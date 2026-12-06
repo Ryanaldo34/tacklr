@@ -202,7 +202,7 @@ func TestMountIndexer_aCollaboratorErrorFailsTheIndexAndKeepsThePreviousOne(t *t
 			fx.Add("root-b", drive.File{ID: "log", Name: "log.txt", MimeType: "text/plain", Size: int64(len(body))}, []byte(body))
 			fx.Fail(testdrive.Fault{Call: "files.media", ID: "log", Cut: true})
 			ms, err := vfs.Tree(vfs.At("notes", testdrive.Open(t, fx, nil)))(ctx, t.Name(), vfs.Request{Bindings: []mount.Binding{{
-				Provider: "notes", Params: map[string]string{mount.ParamFolderID: "root-b"}, Auth: mount.Credential{Token: "t"},
+				Provider: "notes", Params: map[string]string{mount.ParamFolderID: "root-b"},
 			}}})
 			if err != nil {
 				t.Fatal(err)

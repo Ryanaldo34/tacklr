@@ -13,13 +13,12 @@ pool, err := pgxpool.NewWithConfig(ctx, cfg)
 
 ledger, err := ledgerpg.New(pool, ledgerpg.Options{}) // schema "tacklr"
 err = ledger.Setup(ctx)                                // creates what is missing; run on each deploy
-sealer, err := session.NewAESGCM(key) // 32 bytes, or your own session.Sealer over a KMS
 
 sessions, err := engine.New(ctx, engine.Config{ // checks and builds the agent once
-	Agent:  agent,
-	Ledger: ledger,
-	Sealer: sealer,      // seals each session's credentials in its ledger record
-	Addr:   "runtime-1", // this process, as its sessions' owner
+	Agent:       agent,
+	Ledger:      ledger,
+	Credentials: tokens,      // your mount.Credentials: your users' tokens, which Tacklr never stores
+	Addr:        "runtime-1", // this process, as its sessions' owner
 })
 err = sessions.Recover(ctx) // take back the sessions this address owned
 defer sessions.Shutdown(ctx)
@@ -31,7 +30,7 @@ defer sessions.Shutdown(ctx)
 - **Brain writes are data.** Saving to the agent's brain, and forgetting a closed session's messages, are recorded in the step's entry, then carried out. A crash before they are done carries them out again from the log.
 - **A tool call** appends its own entry when it ends, so a reply whose calls were cut short runs only the calls that did not end.
 - **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life, which the ledger records; a session's children are its owner's too, and only the owner appends to their logs. An engine asked to prompt, resume, cancel, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns.
-- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session first runs, keeps it while the session is in memory, and builds it again only when a prompt brings MCP servers. It closes with the session.
+- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session first runs, keeps it while the session is in memory, and builds it again only when a prompt changes its MCP servers. It closes with the session.
 
 ## Stores
 
@@ -43,18 +42,31 @@ To use your own database, implement the interfaces, and run the shared contract 
 
 ## Credentials
 
-Credentials belong to the work, not to the connection. A client sends them with each prompt:
+Tacklr never stores a credential. Your users' tokens stay in your store, and you give the engine one source of them, a `mount.Credentials`:
+
+```go
+type Credentials interface {
+	Get(ctx context.Context, session, name string) (mount.Credential, error)
+	Refresh(ctx context.Context, session string, stale mount.Credential) (mount.Credential, error)
+}
+```
+
+- **`session`** is the id of the root of the session's tree: a specialist's session and a job use their root's credentials.
+- **`name`** names one credential: a folder's is its name (`mount.ParamName`), so two folders of one provider can be two of the user's accounts; an MCP server's is `mcp:<server>` (`session.MCPCredential`), and a tool's is whatever it asks for.
+- **`Get`** is the current credential, `mount.ErrAuthExpired` when the user has none.
+- **`Refresh`** is a new credential for `stale`, which a source refused or which expires soon; `mount.ErrAuthExpired` when the user must reconnect. Any other error is transient.
+
+Clients send no tokens:
 
 | Field | Carries |
 |---|---|
-| `CreateSession.Mounts` | Recipes for the user's folders: provider, name, and folder ids. No secrets. |
-| `Prompt.Auth`, `Resume.Auth` | Access tokens, and folders to add or drop. |
+| `CreateSession.Mounts` | Recipes for the user's folders: provider, name, and folder ids. |
+| `Prompt.Auth`, `Resume.Auth` | Folders to add or drop. |
+| `CreateSession.MCPServers`, `Prompt.MCPServers` | MCP servers; a server's `Credential` names the header or variable that gets its token. |
 
-The engine keeps a session's credentials in memory where it runs, and seals them with `Config.Sealer`, bound to the session id, into the session's ledger record in the same write as the create or the wake that brought them: a request whose credentials cannot be sealed stores nothing. Tokens are never in the log's entries or the State. A job's session starts with its parent's tokens. `Close` clears them.
+A tool reads a credential in a side effect (`Attempt.Credential`, see [Tools](tools.md#side-effects)), the sandbox supervisor reads the folders' from its own `Credentials` (see [Workspace](workspace.md#users-own-folders)), and the harness reads an MCP server's when it connects. Your own service credentials stay in the sources and tools you build.
 
-The sealed credentials are only these session credentials, such as a user's Google Drive token. Your own service credentials stay in the sources and tools you build.
-
-When a user's token expires during a turn and cannot be refreshed, the call that hit it gets no result and the session waits for credentials, a wait its log records: its clients get an `EventExpired` event naming the lapsed providers and folders, and `Status.Expired` shows them. A `Prompt` or `Resume` whose `Auth` covers one of them runs the call again with the new token; each later tool call, including the session's warm sandbox worker, uses it. A token a source refreshed during a call (`CallContext.Renewed`, which `run_command` reports for the supervisor's refreshes) is sealed with the session's credentials in the call's entry, so the session's next calls, and a new worker, start from it. Only user tokens wait: a service credential a source or tool refuses (S3, Azure Blob, an API key) is an ordinary tool error. See [Workspace](workspace.md#users-own-folders). The `Env` and `Headers` of the MCP servers in `CreateSession.MCPServers` and `Prompt.MCPServers` are sealed too, beside the tokens; the log never holds them, and the session's harness connects with them. A request with an MCP server that is not valid, or that names a specialist the agent does not have, fails with `tacklr.ErrInvalid`.
+When a side effect fails with the user's credentials expired, Tacklr refreshes them once and runs it again at once. When a credential cannot refresh, the call that hit it gets no result and the session waits for it, a wait its log records, so it survives a restart: its clients get an `EventExpired` event naming the lapsed credentials, and `Status.Expired` shows them. A job whose credentials lapse waits the same way while the turn goes on. Once your store holds new tokens, call `Renewed(ctx, id, names...)` on any session of the tree: every session of the tree, the root and its specialists, whose calls or jobs wait for them runs them again, each from where it stopped. A `Prompt` or a `Resume` that ends a wait renews the whole tree the same way; `Cancel` and `Close` end the wait. Only user tokens wait: a service credential a source or tool refuses (S3, Azure Blob, an API key) is an ordinary tool error. A request with an MCP server that is not valid, or that names a specialist the agent does not have, fails with `tacklr.ErrInvalid`.
 
 Prompts, tool arguments and results are in the log as they are. Encrypt them at rest in your database if you need to.
 
@@ -69,7 +81,7 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 - **`Prompt.AutoApprove`**, when set, turns the session's auto-approve on or off at once, for the calls the session runs after it; `CreateSession.AutoApprove` sets it for a new session. Middleware made with `tacklr.UnlessAutoApprove` runs calls without asking while it is on (see [Tools](tools.md#middleware)). The session's log keeps it, so it outlives a restart; `Status.AutoApprove` reports it. A child session does not inherit it.
 - **`Cancel`** stops the turn and the session's jobs and specialists, and drops queued prompts. A commit that is running finishes first. The session stays open for the next prompt.
 - **A subscriber that leaves** cancels nothing. The turn goes on, and a new `Subscribe` follows it again, from a sequence or from now.
-- **`Close`** clears the session's credentials, waits for the running turn, then ends the session: the step that ends it stops its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
+- **`Close`** waits for the running turn, then ends the session: the step that ends it stops its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
 
 ## Specialists and jobs
 
@@ -80,7 +92,7 @@ A specialist is a **child session** that runs one of the agent's `Specialists`, 
 - **Fork** (`fork`): the child starts from a copy of the parent's context window and user state as of the spawning step, created in the same write as the step, so the parent's log alone gives the child's start. It does not get the parent's plan or the user's permission answers. Without `fork` it starts from its task alone.
 - **A child that fails** does not fail the parent. The parent gets the failure as the child's result.
 - **An ask in a child** parks the child, not the parent. Resume it on the child's id.
-- A specialist gets the parent's credentials, and its own workspace on its own session id. It does not share the parent's tools: list them on `Specialist.Tools`.
+- A specialist uses its root session's credentials, and its own workspace on its own session id. It does not share the parent's tools: list them on `Specialist.Tools`.
 
 A job is a long-running side effect a tool queues (see [Jobs](tools.md#jobs)). It runs in a goroutine of the session's, not as a child session: its side effects and its end are records of its call, in the session's log, which keeps the call's records until its last job ended. A restart runs the call's tool again to get each unfinished job back, and the job goes on from its first unfinished side effect.
 

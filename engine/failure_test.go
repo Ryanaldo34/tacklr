@@ -28,7 +28,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	w := newWaiter("wait")
 	e := start(t, engine.Config{
 		Agent:  tacklr.AgentOptions{Model: caller(t, "wait", &requests), MaxWindowSize: 8192, Tools: []*tacklr.Tool{w.tool}},
-		Ledger: L, Sealer: sealer(t), Addr: "proc",
+		Ledger: L, Addr: "proc",
 	})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
@@ -77,7 +77,7 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	var requests atomic.Int32
 	cfg := engine.Config{
 		Agent:  tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192},
-		Ledger: memory.New(), Sealer: sealer(t), Addr: "proc-a",
+		Ledger: memory.New(), Addr: "proc-a",
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
@@ -131,7 +131,7 @@ func TestEngine_aJobGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 			var steps atomic.Int32
 			build := queue("build", "build", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
 				<-armed
-				return tacklr.SideEffect(jc, "step", tacklr.Retry{}, func(context.Context, string) (string, error) {
+				return tacklr.SideEffect(jc, "step", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (string, error) {
 					steps.Add(1)
 					return "built", nil
 				})
@@ -145,7 +145,7 @@ func TestEngine_aJobGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 				}
 				return testkit.Text("waiting")
 			})
-			e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{build}}, Ledger: L, Sealer: sealer(t), Addr: "proc"})
+			e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{build}}, Ledger: L, Addr: "proc"})
 			ctx := t.Context()
 			id := create(t, e, engine.CreateSession{})
 			sub := subscribe(t, e, id)

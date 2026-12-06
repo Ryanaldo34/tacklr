@@ -5,14 +5,15 @@
 // VFS, brain and MCP wiring. Other packages:
 //   - message holds the conversation data (Message, ContentPart, ToolCall).
 //   - session is what the packages share: session ids, Event, the failure
-//     kinds, sealed credentials and MCP server configuration; engine runs
+//     kinds, mount recipes and MCP server configuration; engine runs
 //     sessions and decides each of their steps.
 //   - ledger is the durable record of sessions; ledger/memory and
 //     ledger/postgres are its stores.
 //   - brain owns knowledge retrieval; brain/postgres and brain/helixgraph
 //     are the store and graph adapters.
 //   - vfs owns virtual filesystem mounts and the backend constructors;
-//     vfs/mount holds the mount bindings a client sends.
+//     vfs/mount holds the mount bindings a client sends and the host's
+//     Credentials interface.
 //   - anthropic and openai are the model clients (Claude, and OpenAI-compatible
 //     endpoints); web holds optional host tools.
 //   - mcp owns MCP connection configuration.

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 
 	"github.com/ryanaldo34/tacklr/internal/google/drive"
@@ -140,7 +141,7 @@ func (d *FX) Fail(f Fault) {
 func Open(t testing.TB, fx *FX, holder *vfs.TokenHolder) vfs.Open {
 	t.Helper()
 	if holder == nil {
-		holder = vfs.NewTokenHolder(mount.Credential{Token: "tok"}, nil)
+		holder = vfs.NewTokenHolder(testcreds.New(mount.Credential{Name: mount.ProviderGoogleDrive, Token: "tok"}), "s", mount.ProviderGoogleDrive)
 	}
 	srv := testhttp.New(t, fx)
 	return vfs.Drive(holder, srv.URL+"/", srv.Client())

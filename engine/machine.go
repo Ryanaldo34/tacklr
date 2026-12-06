@@ -27,8 +27,8 @@ const (
 	// calls' asks.
 	phaseParked phase = "parked"
 	// phaseExpired is a session whose turn waits for user credentials
-	// that expired (Expired): a wake that brings new ones runs the calls
-	// that stopped on them again.
+	// that lapsed (Expired): a wake that renews them runs the calls that
+	// stopped on them again.
 	phaseExpired phase = "expired"
 	// phaseClosed is a session that was closed: it takes no more turns.
 	phaseClosed phase = "closed"
@@ -70,8 +70,9 @@ type effect struct {
 // output is what a step does, in order: an event it emits, the start or
 // end of its turn's span with its outcome, stop a job or a specialist, or
 // a write to other sessions that goes in its entry's append: start a
-// specialist, tell the parent how the session ended, or close the
-// session's children.
+// specialist, tell the parent how the session ended, send a wake to each
+// of the session's children (a close, a renewal), or to the root of its
+// tree (a renewal).
 type output struct {
 	Emit     *session.Event
 	Begin    *starting
@@ -80,7 +81,8 @@ type output struct {
 	Start    *tacklr.JobStart
 	Cancel   *jobRef
 	Deliver  *tacklr.JobEnd
-	Children bool
+	Children *Wake
+	Root     *Wake
 }
 
 // input is the result of the step a session asked for: the wakes a take
@@ -148,6 +150,9 @@ type sessionState struct {
 	// Expired is the user credentials the turn waits for in
 	// phaseExpired.
 	Expired *mount.Expired `json:",omitempty"`
+	// MCP are the session's own MCP servers: its creator's, or the last
+	// prompt's that named some.
+	MCP []session.MCPServer `json:",omitempty"`
 	// AutoApprove is the session's auto-approve, which each call it runs
 	// gets (tacklr.CallIn.AutoApprove).
 	AutoApprove bool `json:",omitempty"`
@@ -193,11 +198,13 @@ func newState(id session.ID, ident Identity, hostState map[string]any) *sessionS
 
 // jobRef is one job or specialist the session runs. A job has the call
 // that queued it, whose tool runs again to get the job back after a
-// restart (tacklr.Harness.Replay); its Name is its key.
+// restart (tacklr.Harness.Replay); its Name is its key. Expired is the
+// credentials a job waits for once they lapsed in it.
 type jobRef struct {
-	ID   session.ID
-	Name string
-	Call *message.ToolCall `json:",omitempty"`
+	ID      session.ID
+	Name    string
+	Call    *message.ToolCall `json:",omitempty"`
+	Expired *mount.Expired    `json:",omitempty"`
 }
 
 // status is the session's status as the state holds it.
@@ -209,10 +216,8 @@ func (t *sessionState) status() Status {
 		State:       Running,
 		Result:      t.Result,
 		Asks:        t.Round.Asks(),
+		Expired:     t.expired(),
 		AutoApprove: t.AutoApprove,
-	}
-	if t.Phase == phaseExpired {
-		st.Expired = t.Expired
 	}
 	switch {
 	case t.Terminal != "":
@@ -221,6 +226,30 @@ func (t *sessionState) status() Status {
 		st.State = Complete
 	}
 	return st
+}
+
+// expired is the credentials the session waits for: its turn's, and its
+// jobs', each once; nil when it waits for none.
+func (t *sessionState) expired() *mount.Expired {
+	var all []*mount.Expired
+	if t.Phase == phaseExpired {
+		all = append(all, t.Expired)
+	}
+	for _, j := range t.Jobs {
+		if j.Expired != nil {
+			all = append(all, j.Expired)
+		}
+	}
+	if len(all) == 0 {
+		return nil
+	}
+	out := &mount.Expired{}
+	for _, e := range all {
+		out.Credentials = append(out.Credentials, e.Credentials...)
+	}
+	slices.Sort(out.Credentials)
+	out.Credentials = slices.Compact(out.Credentials)
+	return out
 }
 
 // outcome is how the last turn ended, for its span: parked, waiting for
@@ -337,15 +366,26 @@ func (t *sessionState) between() request {
 //   - A prompt sets the session's auto-approve when it brings one, and
 //     steers a running or parked turn; otherwise it starts a turn.
 //   - A resume gives its answer to the call that asks for it, and runs a
-//     parked turn on with it; its credentials and state apply in any phase.
-//   - A prompt or resume whose credentials cover what a waiting turn's
-//     step stopped on runs that step again (renew).
+//     parked turn on with it; its mounts and state apply in any phase.
+//   - A job's lapse makes the job wait for its credentials.
+//   - A prompt, a resume, and the host's renewal of what a waiting turn's
+//     step or a job stopped on run that step or job again (renews), and
+//     renew the rest of the session's tree (renewTree).
 //   - A close closes the session and cleans up after it. A running turn
 //     holds it until it ends or parks.
 //   - An ended session takes only a close, and a closed one nothing.
 func (t *sessionState) apply(w Wake) request {
 	if t.Phase == phaseClosed || t.Ended && w.Kind != WakeClose {
 		return t.between()
+	}
+	renewed := w.Kind == WakeRenewed || t.Phase == phaseExpired && renews(w, t.Expired)
+	for i, j := range t.Jobs {
+		if j.Expired != nil && renews(w, j.Expired) {
+			t.Jobs[i].Expired, renewed = nil, true
+		}
+	}
+	if renewed {
+		t.renewTree(w)
 	}
 	switch w.Kind {
 	case WakeJob:
@@ -358,9 +398,17 @@ func (t *sessionState) apply(w Wake) request {
 			return t.fail(failure(context.Canceled))
 		}
 		t.cancel()
+	case wakeLapsed:
+		if i := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return string(j.ID) == w.Job.ID }); i >= 0 {
+			t.Jobs[i].Expired = w.Expired
+			t.emit(session.Event{Type: session.EventExpired, Expired: w.Expired})
+		}
 	case WakePrompt:
 		if p := w.Prompt.AutoApprove; p != nil {
 			t.AutoApprove = *p
+		}
+		if w.Prompt.MCPServers != nil {
+			t.MCP = w.Prompt.MCPServers
 		}
 		if t.Phase != phaseIdle {
 			t.steer(w.Prompt)
@@ -382,7 +430,7 @@ func (t *sessionState) apply(w Wake) request {
 	case WakeClose:
 		t.Phase = phaseClosed
 		t.cancelJobs()
-		t.outs = append(t.outs, output{Children: true})
+		t.outs = append(t.outs, output{Children: &Wake{Kind: WakeClose}})
 		t.Pending = append(t.Pending, effect{Forget: true})
 	}
 	switch {
@@ -394,21 +442,30 @@ func (t *sessionState) apply(w Wake) request {
 	return t.between()
 }
 
-// lapse makes the turn wait for the user credentials that expired in a
-// call (err): the call has no result, so it runs again once credentials
-// come. The turn's span ends, and the subscribers get what expired.
-func (t *sessionState) lapse(err error) request {
-	exp, ok := errors.AsType[*mount.Expired](err)
-	if !ok {
-		exp = &mount.Expired{}
+// renewTree renews the rest of the session's tree after w renewed what
+// the session waited for: the host's renewal goes on down to the
+// session's children; a prompt or a resume renews the whole tree from its
+// root, which sends it down.
+func (t *sessionState) renewTree(w Wake) {
+	r := &Wake{Kind: WakeRenewed, Renewed: w.Renewed, Trace: w.Trace}
+	if w.Kind == WakeRenewed || t.Parent == "" {
+		t.outs = append(t.outs, output{Children: r})
+		return
 	}
+	t.outs = append(t.outs, output{Root: r})
+}
+
+// lapse makes the turn wait for the user credentials that lapsed in a
+// call (err): the call has no result, so it runs again once they are
+// renewed. The turn's span ends, and the subscribers get what expired.
+func (t *sessionState) lapse(err error) request {
+	exp := expiredOf(err)
 	t.Expired, t.Phase = exp, phaseExpired
 	t.emit(session.Event{Type: session.EventExpired, Expired: exp})
 	return t.endTurn()
 }
 
-// renew runs the turn on after w brought credentials for what it waited
-// for: a new span of the turn starts, linked to w's request, and the
+// renew runs the turn on after w renewed what it waited for: a new span of the turn starts, linked to w's request, and the
 // round's calls that may run now run.
 func (t *sessionState) renew(w Wake) request {
 	t.Phase, t.Expired = phaseRunning, nil
@@ -416,13 +473,21 @@ func (t *sessionState) renew(w Wake) request {
 	return t.loop()
 }
 
-// renews reports whether w brings credentials for exp: a prompt's or a
-// resume's binding of an expired provider or folder, or any binding when
-// exp names none.
+// expiredOf is the *mount.Expired that names what lapsed in err, or one
+// that names nothing.
+func expiredOf(err error) *mount.Expired {
+	if exp, ok := errors.AsType[*mount.Expired](err); ok {
+		return exp
+	}
+	return &mount.Expired{}
+}
+
+// renews reports whether w ends a wait for exp: any prompt or resume, and
+// the host's renewal of one of exp's credentials, or of any, or of one
+// when exp names none.
 func renews(w Wake, exp *mount.Expired) bool {
-	return slices.ContainsFunc(slices.Concat(w.Prompt.Auth.Bindings, w.Resume.Auth.Bindings), func(b mount.Binding) bool {
-		return len(exp.Providers)+len(exp.Folders) == 0 || slices.Contains(exp.Providers, b.Provider) || slices.Contains(exp.Folders, b.Alias())
-	})
+	return w.Kind == WakePrompt || w.Kind == WakeResume ||
+		w.Kind == WakeRenewed && (len(w.Renewed) == 0 || len(exp.Credentials) == 0 || slices.ContainsFunc(w.Renewed, func(name string) bool { return slices.Contains(exp.Credentials, name) }))
 }
 
 // begin starts the turn s: its span begins, and it commits what it

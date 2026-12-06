@@ -145,13 +145,13 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	// Arrange
 	keys := make(chan string, 2)
 	build := tool("build", func(cc *tacklr.CallContext) (string, error) {
-		_, _ = tacklr.SideEffect(cc, "make", tacklr.Retry{}, func(_ context.Context, key string) (string, error) {
-			keys <- key
+		_, _ = tacklr.SideEffect(cc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+			keys <- at.Key
 			return "prepared", nil
 		})
 		job, err := cc.Queue("compile", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
-			made, _ := tacklr.SideEffect(jc, "make", tacklr.Retry{}, func(_ context.Context, key string) (string, error) {
-				keys <- key
+			made, _ := tacklr.SideEffect(jc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+				keys <- at.Key
 				return "built", nil
 			})
 			_, err := jc.Queue("nested", func(context.Context, *tacklr.CallContext) (string, error) { return "", nil })
@@ -172,7 +172,7 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 
 	// Act
 	out, err := h.Harness.RunCall(t.Context(), h.st, nil, tacklr.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
-	output, _, jobErr := out.Runs["jobs/c1/compile"](t.Context(), jobLog.effects(), newStream(t).out)
+	output, jobErr := out.Runs["jobs/c1/compile"](t.Context(), jobLog.effects(), newStream(t).out)
 	queuedTwice := run(t, h, tacklr.CallIn{Tool: call("c2", "twice", "{}")}).Text()
 
 	// Assert

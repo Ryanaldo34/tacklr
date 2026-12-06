@@ -18,12 +18,11 @@ import (
 // Run runs the contract. open returns an empty Store for one test.
 func Run(t *testing.T, open func(t *testing.T) ledger.Store) {
 	tests := map[string]func(*testing.T, ledger.Store){
-		"a created session holds its owner, its secrets and its first entries":   aCreatedSessionHoldsItsOwnerAndItsFirstEntries,
+		"a created session holds its owner and its first entries":                aCreatedSessionHoldsItsOwnerAndItsFirstEntries,
 		"children are the sessions under a parent":                               childrenAreTheSessionsUnderAParent,
 		"a batch writes every session it names, or none when one is missing":     aBatchWritesEverySessionItNamesOrNone,
 		"a create in a batch that collides fails the whole batch":                aCreateThatCollidesFailsTheWholeBatch,
 		"appends number entries from the tail, and a read takes the kinds asked": appendsNumberEntriesFromTheTail,
-		"an entry's secrets replace the session's":                               anEntrysSecretsReplaceTheSessions,
 		"concurrent appends each get their own seqs":                             concurrentAppendsEachGetTheirOwnSeqs,
 		"a state is the newest value of each row as of an entry":                 aStateIsTheNewestValueOfEachRowAsOfAnEntry,
 		"owned lists the sessions of an address":                                 ownedListsTheSessionsOfAnAddress,
@@ -98,7 +97,7 @@ func rows(entries []session.Row) []string {
 
 func aCreatedSessionHoldsItsOwnerAndItsFirstEntries(t *testing.T, s ledger.Store) {
 	ctx := t.Context()
-	want := ledger.Session{ID: "child", Root: "root", Parent: "root", Created: created, Owner: owner, Secrets: []byte("sealed")}
+	want := ledger.Session{ID: "child", Root: "root", Parent: "root", Created: created, Owner: owner}
 
 	_, err := s.Append(ctx, newSession(want, entry("suspend", `1`), commit(put("state", "k", "v"))))
 	got, getErr := s.Session(ctx, "child")
@@ -111,8 +110,8 @@ func aCreatedSessionHoldsItsOwnerAndItsFirstEntries(t *testing.T, s ledger.Store
 	if got.ID != want.ID || got.Root != want.Root || got.Parent != want.Parent || !got.Created.Equal(created) {
 		t.Fatalf("session %+v; want %+v", got, want)
 	}
-	if got.Tail != 2 || got.Owner != owner || string(got.Secrets) != "sealed" || len(log) != 2 || log[0].Kind != "suspend" {
-		t.Fatalf("tail %d, owner %q, secrets %q, log %+v; want its two entries, owned by %s, with its secrets", got.Tail, got.Owner, got.Secrets, log, owner)
+	if got.Tail != 2 || got.Owner != owner || len(log) != 2 || log[0].Kind != "suspend" {
+		t.Fatalf("tail %d, owner %q, log %+v; want its two entries, owned by %s", got.Tail, got.Owner, log, owner)
 	}
 	if !slices.Equal(rows(rowsAt), []string{"state/k=v"}) {
 		t.Fatalf("state %q; want the first commit's row", rows(rowsAt))
@@ -207,23 +206,6 @@ func appendsNumberEntriesFromTheTail(t *testing.T, s ledger.Store) {
 	}
 	if len(kinds) != 2 || kinds[0].Seq != 1 || kinds[1].Seq != 3 {
 		t.Fatalf("read of two kinds %+v; want entries 1 and 3", kinds)
-	}
-}
-
-func anEntrysSecretsReplaceTheSessions(t *testing.T, s ledger.Store) {
-	ctx := t.Context()
-	create(t, s, "s", "s")
-	sealed, cleared := entry("wake", `{}`), entry("wake", `{}`)
-	sealed.Secrets, cleared.Secrets = []byte("one"), []byte{}
-
-	add(t, s, "s", sealed, entry("wake", `{}`))
-	kept, _ := s.Session(ctx, "s")
-	log, _ := s.Read(ctx, "s", 1, 9)
-	add(t, s, "s", cleared)
-	gone, _ := s.Session(ctx, "s")
-
-	if string(kept.Secrets) != "one" || len(gone.Secrets) != 0 || log[0].Secrets != nil {
-		t.Fatalf("secrets %q, then %q after an empty one, logged %q; want the entry's, then none, never in the log", kept.Secrets, gone.Secrets, log[0].Secrets)
 	}
 }
 

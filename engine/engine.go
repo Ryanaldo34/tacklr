@@ -20,10 +20,11 @@
 // One process owns a session: the one that created it, by its stable
 // address, which the ledger records; a session's tree is all one
 // process's, which alone appends to its logs, and Recover takes its
-// sessions back after a restart. A session's
-// credentials are sealed (Config.Sealer) in its ledger record, written
-// with the create or the wake that brought them. Engine is the API hosts
-// drive sessions with.
+// sessions back after a restart. The engine never stores a credential:
+// the host's Config.Credentials gives its users' tokens, by the root of a
+// session's tree, to the side effects that read them, and a session whose
+// credentials lapsed waits, in its log, until the host renews them
+// (Renewed). Engine is the API hosts drive sessions with.
 package engine
 
 import (
@@ -44,6 +45,7 @@ import (
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Config is what every session of the process runs with.
@@ -53,9 +55,11 @@ type Config struct {
 	Agent tacklr.AgentOptions
 	// Ledger keeps the sessions' logs. It is required.
 	Ledger ledger.Store
-	// Sealer seals each session's credentials, which the ledger keeps
-	// sealed with the session. It is required.
-	Sealer session.Sealer
+	// Credentials is the host's source of its users' credentials, by the
+	// id of a session tree's root: side effects read them
+	// (tacklr.Attempt.Credential), and refresh them when they expire. Nil
+	// has none: a call that needs one waits for it.
+	Credentials mount.Credentials
 	// Addr is this process's stable address: the owner the ledger records
 	// for the sessions it creates, which Recover takes back after a
 	// restart. It is required.
@@ -94,15 +98,12 @@ type Engine struct {
 }
 
 // New returns an engine for cfg, with its agent checked and built
-// (tacklr.NewAgent). It fails without cfg.Ledger, cfg.Sealer or
-// cfg.Addr, and with the agent's error. Call Recover once it can serve,
+// (tacklr.NewAgent). It fails without cfg.Ledger or cfg.Addr, and with the agent's error. Call Recover once it can serve,
 // and Shutdown when the process stops.
 func New(ctx context.Context, cfg Config) (*Engine, error) {
 	switch {
 	case cfg.Ledger == nil:
 		return nil, errors.New("engine: Config.Ledger is required")
-	case cfg.Sealer == nil:
-		return nil, errors.New("engine: Config.Sealer is required")
 	case cfg.Addr == "":
 		return nil, errors.New("engine: Config.Addr is required")
 	}
@@ -287,17 +288,9 @@ func (e *Engine) drop(s *sess) {
 }
 
 // newSession is the write that creates rec, owned by this process, with
-// its first state and State rows, its secrets sealed, and its first
-// wakes. It fails with the Sealer's error.
-func (e *Engine) newSession(ctx context.Context, rec ledger.Session, st *sessionState, sec session.Secrets, rows []session.RowChange, wakes ...Wake) (ledger.Write, error) {
+// its first state and State rows, and its first wakes.
+func (e *Engine) newSession(rec ledger.Session, st *sessionState, rows []session.RowChange, wakes ...Wake) ledger.Write {
 	rec.Created, rec.Owner = time.Now(), e.cfg.Addr
-	if len(sec.Auth.Bindings) > 0 || sec.MCP != nil {
-		sealed, err := sec.Seal(ctx, e.cfg.Sealer, rec.ID)
-		if err != nil {
-			return ledger.Write{}, err
-		}
-		rec.Secrets = sealed
-	}
 	state := session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(st)}}
 	w := ledger.Write{Session: rec, Create: true, Entries: []ledger.Entry{{Kind: kindStep, Changes: append(rows, state)}}}
 	for _, wake := range wakes {
@@ -306,7 +299,7 @@ func (e *Engine) newSession(ctx context.Context, rec ledger.Session, st *session
 	for i := range w.Entries {
 		w.Entries[i].At = rec.Created
 	}
-	return w, nil
+	return w
 }
 
 // check fails with tacklr.ErrInvalid for a request a session cannot run:
@@ -325,11 +318,9 @@ func (e *Engine) check(specialist string, servers []session.MCPServer, state map
 }
 
 // CreateSession creates a session: a child of req.Parent when it is set,
-// which must run in this process. Its MCP servers, with their
-// credentials, are sealed with it. It fails with tacklr.ErrInvalid for a
+// which must run in this process. It fails with tacklr.ErrInvalid for a
 // request it cannot run (check), with session.ErrExists for an id that
-// is taken, with the Sealer's error, and with an *OwnerError for a parent
-// another process owns.
+// is taken, and with an *OwnerError for a parent another process owns.
 func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.ID, error) {
 	if err := e.check(req.Specialist, req.MCPServers, req.State); err != nil {
 		return "", err
@@ -348,64 +339,69 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 	}
 	ident := Identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: req.Mounts}
 	st := newState(id, ident, req.State)
-	st.AutoApprove = req.AutoApprove
-	w, err := e.newSession(ctx, rec, st, session.Secrets{MCP: req.MCPServers}, nil)
-	if err == nil {
-		_, err = e.cfg.Ledger.Append(ctx, w)
-	}
-	if err != nil {
+	st.AutoApprove, st.MCP = req.AutoApprove, req.MCPServers
+	if _, err := e.cfg.Ledger.Append(ctx, e.newSession(rec, st, nil)); err != nil {
 		return "", err
 	}
 	return id, nil
 }
 
 // Prompt delivers a prompt to the session. While a turn runs or is parked
-// it steers it; it does not cancel the model call in flight. Its
-// credentials and its MCP servers are sealed with the session in the
-// same write, and its MCP servers apply from the session's next step.
+// it steers it; it does not cancel the model call in flight. Its MCP
+// servers apply from the session's next step. A session that waits for
+// credentials runs the step that lapsed again.
 func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
-	sec := session.Secrets{Auth: p.Auth, MCP: p.MCPServers}
 	if err := e.check("", p.MCPServers, p.State); err != nil {
 		return err
 	}
-	p.MCPServers, p.Auth = nil, p.Auth.WithoutSecrets()
-	return e.send(ctx, id, sec, Wake{Kind: WakePrompt, Prompt: p})
+	return e.send(ctx, id, Wake{Kind: WakePrompt, Prompt: p})
 }
 
 // Resume gives the session the user's answer to the ask of a call of its
-// turn, and credentials. It fails with tacklr.ErrInvalid for an answer to
-// no call that waits on its user, or one that does not answer its ask
-// (tacklr.Round.Asked).
+// turn, its mounts and state. A session that waits for credentials runs
+// the step that lapsed again. It fails with tacklr.ErrInvalid for an
+// answer to no call that waits on its user, or one that does not answer
+// its ask (tacklr.Round.Asked).
 func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
-	sec := session.Secrets{Auth: r.Auth}
 	if err := e.check("", nil, r.State); err != nil {
 		return err
 	}
-	r.Auth = r.Auth.WithoutSecrets()
-	return e.send(ctx, id, sec, Wake{Kind: WakeResume, Resume: r})
+	return e.send(ctx, id, Wake{Kind: WakeResume, Resume: r})
+}
+
+// Renewed tells the tree of session id that the host's Credentials hold
+// new tokens for the credentials names (none: any): it goes to the tree's
+// root, which sends it down the tree, and every step and job of the tree
+// that waits for one of them runs again, from where it stopped. A session
+// that waits for none ignores it. It fails with session.ErrNotFound and
+// with an *OwnerError.
+func (e *Engine) Renewed(ctx context.Context, id session.ID, names ...string) error {
+	s, err := e.open(ctx, id, true)
+	if err != nil {
+		return err
+	}
+	return e.send(ctx, s.rec.Root, Wake{Kind: WakeRenewed, Renewed: names})
 }
 
 // Cancel aborts the session's turn and stops its jobs and specialists.
 // The session stays open.
 func (e *Engine) Cancel(ctx context.Context, id session.ID) error {
-	return e.send(ctx, id, session.Secrets{}, Wake{Kind: WakeCancel})
+	return e.send(ctx, id, Wake{Kind: WakeCancel})
 }
 
-// send delivers w, in the trace of ctx, to session id, with the
-// credentials sec, which w holds none of. It fails with
-// session.ErrNotFound, with an *OwnerError, and with the Sealer's error.
-func (e *Engine) send(ctx context.Context, id session.ID, sec session.Secrets, w Wake) error {
+// send delivers w, in the trace of ctx, to session id. It fails with
+// session.ErrNotFound and with an *OwnerError.
+func (e *Engine) send(ctx context.Context, id session.ID, w Wake) error {
 	s, err := e.open(ctx, id, true)
 	if err != nil {
 		return err
 	}
 	w.Trace = telemetry.Inject(ctx)
-	return s.deliver(ctx, w, sec)
+	return s.deliver(ctx, w)
 }
 
 // Close destroys the session: it ends, stops its jobs, closes its
-// specialists, forgets the
-// messages it saved and clears its credentials. Its log stays until
+// specialists and forgets the messages it saved. Its log stays until
 // Delete. Closing a closed session is not an error. It fails with
 // session.ErrNotFound, and with an *OwnerError.
 func (e *Engine) Close(ctx context.Context, id session.ID) error {
@@ -413,11 +409,11 @@ func (e *Engine) Close(ctx context.Context, id session.ID) error {
 	if err != nil {
 		return err
 	}
-	return s.deliver(ctx, Wake{Kind: WakeClose, Trace: telemetry.Inject(ctx)}, session.Secrets{})
+	return s.deliver(ctx, Wake{Kind: WakeClose, Trace: telemetry.Inject(ctx)})
 }
 
 // Status is the session's status: running, complete or failed, with the
-// asks its turn waits on, and the credentials it waits for. A session
+// asks its turn waits on, and the credentials it and its jobs wait for. A session
 // waiting on its user stays running. It reads the session as it is,
 // wherever it runs.
 func (e *Engine) Status(ctx context.Context, id session.ID) (Status, error) {

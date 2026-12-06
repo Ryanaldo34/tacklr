@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -78,17 +79,42 @@ type MCPServer struct {
 
 	// Env are explicit environment variables set when launching the server.
 	// Host process variables are inherited only as the host's MCP client
-	// allows. They are credentials: the engine seals them with the
-	// session's secrets, never in its log.
+	// allows. They are logged with the session: no secret goes here
+	// (Credential).
 	Env []MCPEnv `json:"env,omitempty"`
 
 	// URL is the endpoint URL (http and sse transports).
 	URL string `json:"url,omitempty"`
 
 	// Headers are HTTP headers included in requests to the server (http and
-	// sse transports). Authorization and other credentials are carried here,
-	// and sealed with the session's secrets like Env.
+	// sse transports). They are logged with the session like Env.
 	Headers []MCPHeader `json:"headers,omitempty"`
+
+	// Credential, when set, is where the token of the server's credential
+	// goes, which the host's Credentials gives by the name
+	// MCPCredential(Name) when the harness connects: the environment
+	// variable of a stdio server, or the header of an http or sse one,
+	// where Authorization gets "Bearer <token>".
+	Credential string `json:"credential,omitempty"`
+}
+
+// MCPCredential is the name of the credential of MCP server server in the
+// host's Credentials: mcp:<server>.
+func MCPCredential(server string) string { return "mcp:" + server }
+
+// WithToken is c with token where its Credential says: in its
+// environment for a stdio server, else in its headers, where
+// Authorization gets "Bearer <token>". c is not modified.
+func (c MCPServer) WithToken(token string) MCPServer {
+	if c.Type == "" || c.Type == MCPStdio {
+		c.Env = append(slices.Clone(c.Env), MCPEnv{Name: c.Credential, Value: token})
+		return c
+	}
+	if strings.EqualFold(c.Credential, "Authorization") {
+		token = "Bearer " + token
+	}
+	c.Headers = append(slices.Clone(c.Headers), MCPHeader{Name: c.Credential, Value: token})
+	return c
 }
 
 // Validate rejects incomplete transports and unsafe environment/header names.
@@ -113,6 +139,9 @@ func (c MCPServer) Validate() error {
 		if strings.TrimSpace(env.Name) == "" || strings.ContainsAny(env.Name, "=\r\n") {
 			return fmt.Errorf("mcp server %q: invalid environment variable name", c.Name)
 		}
+	}
+	if strings.ContainsAny(c.Credential, "=\r\n") {
+		return fmt.Errorf("mcp server %q: invalid credential name", c.Name)
 	}
 	for _, header := range c.Headers {
 		if strings.TrimSpace(header.Name) == "" || strings.ContainsAny(header.Name, "\r\n") ||

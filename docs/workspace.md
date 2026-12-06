@@ -41,9 +41,9 @@ A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its 
 
 ## Users' own folders
 
-Google Drive and Microsoft 365 folders belong to the user, so your backend sends the user's credentials: it runs OAuth (or takes the user's delegated token from your identity provider) and sends a short-lived access token with a prompt. Tacklr is not an OAuth client.
+Google Drive and Microsoft 365 folders belong to the user. Your backend holds the user's tokens: it runs OAuth (or takes the user's delegated token from your identity provider) and keeps the tokens in its own store. Tacklr is not an OAuth client, and never stores a token.
 
-A binding names the folder and carries its token. Send bindings in `engine.Prompt.Auth` (or `engine.Resume.Auth`):
+A binding names the folder, and holds no secret. Send bindings in `engine.Prompt.Auth` (or `engine.Resume.Auth`):
 
 ```go
 err := sessions.Prompt(ctx, id, engine.Prompt{
@@ -51,31 +51,28 @@ err := sessions.Prompt(ctx, id, engine.Prompt{
 	Auth: session.AuthContext{Bindings: []mount.Binding{{
 		Provider: mount.ProviderGoogleDrive,
 		Params:   map[string]string{mount.ParamName: "drive", mount.ParamFolderID: folderID},
-		Auth:     mount.Credential{Token: accessToken, ExpiresAt: expiry},
 	}}},
 })
 ```
 
-`mount.ParamName` is the directory name under `/workspace`. A binding with the same name replaces the earlier one, a binding with only a provider and a token refreshes every folder of that provider, and `AuthContext.Drop` removes folders by name or provider. A change applies from that prompt on.
+`mount.ParamName` is the directory name under `/workspace`. A binding with the same name replaces the earlier one, and `AuthContext.Drop` removes folders by name or provider. A change applies from that prompt on.
 
-In your supervisor's `Workspace`, build the member from the turn's binding, with its token holder from `req.Holder`:
+The supervisor gets the tokens from your store itself: give it your `mount.Credentials` (see [Sessions in production](session.md#credentials)) in `supervisor.Config.Credentials`. The session runtime sends it only the session's id, the id of its tree's root, and the bindings, so no token travels to the sandbox host, and none reaches the VM. In your supervisor's `Workspace`, build the member from the turn's binding, with a token holder of the request's credentials for the root session, named by the folder's name, so two folders of one provider can be two accounts:
 
 ```go
 func open(ctx context.Context, id string, req vfs.Request) (*vfs.MountSession, error) {
 	members := []vfs.Member{vfs.At("work", vfs.SessionLocal("/srv/tacklr/work"))}
-	if b, ok := vfs.BindingByName(req.Bindings, "drive"); ok && b.Auth.Token != "" {
-		h := req.Holder(b, refreshDrive)
+	if _, ok := vfs.BindingByName(req.Bindings, "drive"); ok {
+		h := vfs.NewTokenHolder(req.Credentials, req.Root, "drive")
 		members = append(members, vfs.At("drive", vfs.Drive(h, "", nil)))
 	}
 	return vfs.Tree(members...)(ctx, id, req)
 }
 ```
 
-The token is sealed with the session's other credentials in its ledger record. It is never in the session's log entries or its State. The supervisor holds it while the session's worker runs, and it never reaches the VM. See [Sessions in production](session.md#credentials).
+The holder gets the token with `Get` on the first request, and refreshes it with `Refresh` a minute before it expires and after the source refuses it, in place: a script that runs on goes on with the new token. Each get and refresh is a span in the trace of the run (see [Telemetry](telemetry.md)).
 
-`refreshDrive` is your `vfs.TokenRefreshFunc`, for example one that asks your identity provider; the holder calls it when the token is near expiry or refused. Pass nil if you cannot refresh: the token works until it expires. Tacklr stays not an OAuth client. The supervisor keeps no token across runs: the done of a run carries each token a holder made by `req.Holder` refreshed back to the session, which seals it with its credentials, and the next run's bindings carry it.
-
-When a user's token expires and cannot be refreshed, the source fails with `vfs.ErrAuthExpired`. In the sandbox, the file operation fails with `EKEYEXPIRED`, the supervisor stops the script at the first one, and `run_command` fails with an expired error naming the folders and their providers. The session then waits for credentials: the client sends a new token with a `Prompt` or `Resume`, and the call runs again with it. See [Sessions in production](session.md#credentials).
+When a token cannot be refreshed (`Refresh` is `mount.ErrAuthExpired`), or the source refuses the refreshed one too, the source fails with `vfs.ErrAuthExpired`. In the sandbox, the file operation fails with `EKEYEXPIRED`, the supervisor stops the script at the first one, and `run_command` fails with a `*mount.Expired` naming the folders. `run_command` never runs a script again on its own: the session waits for the credentials until you call `Engine.Renewed`, or a `Prompt` or `Resume` comes, and the call runs again. See [Sessions in production](session.md#credentials).
 
 | Provider | Read-only scopes | Writable scopes | Parameters |
 |---|---|---|---|
@@ -134,7 +131,7 @@ fmt.Println(doc.Text())
 | `vfs.ErrReadOnly` | The mount is read-only. |
 | `vfs.ErrTooLarge` | The file is over the size limit. |
 | `vfs.ErrNoCodec`, `vfs.ErrNotTextual` | The file's type cannot be read as a document. |
-| `vfs.ErrAuthExpired` | The user's token expired and could not be refreshed. The session waits for the client to send a new one. |
+| `vfs.ErrAuthExpired` | The user's token expired and could not be refreshed. The session waits until the host renews it. |
 | `vfs.ErrPermission` | The source refused the request. |
 
 Only a user's token is `ErrAuthExpired`. A service credential that S3 or Azure Blob refuses (a 401) is an ordinary error of the call.

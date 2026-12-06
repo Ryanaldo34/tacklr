@@ -12,11 +12,13 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/engine"
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // lockedMCPServer is an MCP server over HTTP with one tool, search, that
@@ -47,11 +49,11 @@ func lockedMCPServer(t *testing.T, token string, opened *atomic.Int32) string {
 	return hs.URL
 }
 
-// TestEngine_aSessionsMCPServerGetsItsInlineCredentialsAcrossItsTurns: a
-// session created with an MCP server that needs an inline header connects
-// with it, keeps its connection for its next turn, and its log holds no
-// credential.
-func TestEngine_aSessionsMCPServerGetsItsInlineCredentialsAcrossItsTurns(t *testing.T) {
+// TestEngine_aSessionsMCPServerConnectsWithTheHostsCredentialAcrossItsTurns:
+// an MCP server a prompt brings, which needs a bearer token, connects with
+// the token of its credential in the host's Credentials, keeps its
+// connection for the session's next turn, and its log holds no token.
+func TestEngine_aSessionsMCPServerConnectsWithTheHostsCredentialAcrossItsTurns(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	const token = "kb-secret"
@@ -64,12 +66,15 @@ func TestEngine_aSessionsMCPServerGetsItsInlineCredentialsAcrossItsTurns(t *test
 		return testkit.Calls(message.ToolCall{ID: "s" + testkit.LastMessage(msgs).Content, Name: "search", Namespace: "kb", Arguments: `{}`})
 	})
 	L := memory.New()
-	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}}, Ledger: L, Sealer: sealer(t), Addr: "proc"})
-	server := session.MCPServer{Type: session.MCPHTTP, Name: "kb", URL: url, Headers: []session.MCPHeader{{Name: "Authorization", Value: "Bearer " + token}}}
-	id := create(t, e, engine.CreateSession{MCPServers: []session.MCPServer{server}})
+	creds := testcreds.New(mount.Credential{Name: session.MCPCredential("kb"), Token: token})
+	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}}, Ledger: L, Credentials: creds, Addr: "proc"})
+	server := session.MCPServer{Type: session.MCPHTTP, Name: "kb", URL: url, Credential: "Authorization"}
+	id := create(t, e, engine.CreateSession{})
 
 	// Act
-	first := last(prompt(t, e, id, "1"))
+	first := last(turn(t, e, id, func() error {
+		return e.Prompt(t.Context(), id, engine.Prompt{Text: "1", MCPServers: []session.MCPServer{server}})
+	}))
 	second := last(prompt(t, e, id, "2"))
 
 	// Assert

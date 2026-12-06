@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 
 	"github.com/ryanaldo34/tacklr/internal/testhttp"
@@ -261,7 +262,7 @@ func parseGraphPath(p string) (driveID, itemID, rel, tail string) {
 }
 
 func mustGraph(srv *httptest.Server, account string) vfs.Open {
-	return vfs.Graph(vfs.NewTokenHolder(mount.Credential{Token: "tok"}, nil), srv.URL+"/", srv.Client(), account)
+	return vfs.Graph(vfs.NewTokenHolder(testcreds.New(mount.Credential{Name: mount.ProviderMicrosoft, Token: "tok"}), "s", mount.ProviderMicrosoft), srv.URL+"/", srv.Client(), account)
 }
 
 // mountGraphHTTP mounts the personal drive of srv at /workspace/legal.
@@ -270,7 +271,6 @@ func mountGraphHTTP(t *testing.T, srv *httptest.Server, writable bool) *vfs.Moun
 	ms, err := vfs.Tree(vfs.At("legal", mustGraph(srv, vfs.AccountPersonal)))(t.Context(), "s", vfs.Request{Bindings: []mount.Binding{{
 		Provider: mount.ProviderMicrosoft, Writable: writable,
 		Params: map[string]string{mount.ParamName: "legal"},
-		Auth:   mount.Credential{Token: "tok"},
 	}}})
 	if err != nil {
 		t.Fatal(err)
@@ -292,7 +292,7 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 	noDriveFX.mu.Unlock()
 	open := mustGraph(srv, "")
 	bind := func(params map[string]string) mount.Binding {
-		return mount.Binding{Auth: mount.Credential{Token: "tok"}, Params: params}
+		return mount.Binding{Params: params}
 	}
 	siteMS, err := vfs.Tree(vfs.At("lib", open))(ctx, "s", vfs.Request{Bindings: []mount.Binding{
 		bind(map[string]string{mount.ParamName: "lib", mount.ParamSiteID: "site-1"}),
@@ -407,5 +407,26 @@ func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 				t.Fatalf("err = %v, want ErrPermission", err)
 			}
 		})
+	}
+}
+
+// TestGraph_aTokenRefusedOnceRefreshedIsExpired: a user's token the API
+// refuses is refreshed once from the host's Credentials, and a refusal of
+// the refreshed one too is ErrAuthExpired.
+func TestGraph_aTokenRefusedOnceRefreshedIsExpired(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+	creds := testcreds.New(mount.Credential{Name: mount.ProviderMicrosoft, Token: "old"})
+	creds.Renews(mount.Credential{Name: mount.ProviderMicrosoft, Token: "new"})
+	open := vfs.Graph(vfs.NewTokenHolder(creds, "s", mount.ProviderMicrosoft), srv.URL+"/", srv.Client(), vfs.AccountPersonal)
+
+	_, err := open(t.Context(), "s", mount.Binding{})
+
+	want := []testcreds.Call{{Op: "get", Session: "s", Name: mount.ProviderMicrosoft}, {Op: "refresh", Session: "s", Name: mount.ProviderMicrosoft}}
+	if !errors.Is(err, vfs.ErrAuthExpired) || !slices.Equal(creds.Calls(), want) {
+		t.Fatalf("open = %v after %+v, want ErrAuthExpired after one refresh", err, creds.Calls())
 	}
 }

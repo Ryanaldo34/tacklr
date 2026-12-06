@@ -21,9 +21,10 @@ const (
 	// KindCancelled is a cancelled context: it ends a retry, and nothing
 	// records it.
 	KindCancelled ErrorKind = "cancelled"
-	// KindAuthExpired is ErrAuthExpired: it ends a retry, and nothing
-	// records it, so the call runs again once the user renewed the
-	// credentials.
+	// KindAuthExpired is ErrAuthExpired: a side effect whose RetryOn has
+	// it refreshes the credentials and runs again at once (SideEffect).
+	// Else it ends a retry, and nothing records it, so the call runs
+	// again once the host renewed the credentials.
 	KindAuthExpired ErrorKind = "auth_expired"
 	// KindCorrection is ErrCorrection: an error the model fixes.
 	KindCorrection ErrorKind = "correction"
@@ -83,7 +84,7 @@ type Retry struct {
 	// of it failed with KindNetwork.
 	Timeout time.Duration
 	// RetryOn are the kinds of errors that run the work again; nil is
-	// KindNetwork.
+	// KindNetwork and KindAuthExpired.
 	RetryOn []ErrorKind
 	// FailOn are the kinds of errors that fail a side effect's whole call
 	// at once; nil is KindFailed.
@@ -105,14 +106,18 @@ const (
 	verdictStop
 )
 
+// retryOn is RetryOn, or its default.
+func (r Retry) retryOn() []ErrorKind {
+	if r.RetryOn == nil {
+		return []ErrorKind{KindNetwork, KindAuthExpired}
+	}
+	return r.RetryOn
+}
+
 // next is what follows the failed-th failed attempt, from 1, which
 // failed with an error of kind, and the backoff before the next attempt
 // when it runs again.
 func (r Retry) next(failed int, kind ErrorKind) (verdict, time.Duration) {
-	retryOn := r.RetryOn
-	if retryOn == nil {
-		retryOn = []ErrorKind{KindNetwork}
-	}
 	failOn := r.FailOn
 	if failOn == nil {
 		failOn = []ErrorKind{KindFailed}
@@ -122,7 +127,7 @@ func (r Retry) next(failed int, kind ErrorKind) (verdict, time.Duration) {
 		return verdictStop, 0
 	case slices.Contains(failOn, kind):
 		return verdictFatal, 0
-	case !slices.Contains(retryOn, kind) || failed >= r.Attempts:
+	case !slices.Contains(r.retryOn(), kind) || failed >= r.Attempts:
 		return verdictTerminal, 0
 	}
 	d := r.Backoff

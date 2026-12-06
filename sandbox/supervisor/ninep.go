@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hugelgupf/p9/fsimpl/readdir"
 	"github.com/hugelgupf/p9/fsimpl/templatefs"
@@ -97,7 +98,9 @@ func (w *workspace) takeExpired() []string {
 // last close writes them back. When the p9 server's Handle returns, it has
 // closed every fid the guest left open, which writes each file back.
 type workspace struct {
-	ctx context.Context
+	// ctx is the context of each vfs call: the stream's, in the trace of
+	// the run that goes on (inRun).
+	ctx atomic.Pointer[context.Context]
 
 	// expired gets a signal when a credential expires; the relay then
 	// stops the run.
@@ -118,9 +121,22 @@ type writer struct {
 	refs int
 }
 
-// newWorkspace serves files. ctx is the context of each vfs call.
+// newWorkspace serves files. ctx is the context of each vfs call until a
+// run's (inRun).
 func newWorkspace(ctx context.Context, files vfs.Files) *workspace {
-	return &workspace{ctx: ctx, files: files, paths: map[string]uint64{}, writers: map[string]*writer{}, expired: make(chan struct{}, 1)}
+	w := &workspace{files: files, paths: map[string]uint64{}, writers: map[string]*writer{}, expired: make(chan struct{}, 1)}
+	w.inRun(ctx)
+	return w
+}
+
+// inRun makes ctx, a run's, the context of each later vfs call.
+func (w *workspace) inRun(ctx context.Context) {
+	w.ctx.Store(&ctx)
+}
+
+// context is the context of a vfs call now.
+func (w *workspace) context() context.Context {
+	return *w.ctx.Load()
 }
 
 // serve serves files from now on. A file open already stays on the tree it
@@ -161,7 +177,7 @@ func (w *workspace) qid(p string, dir bool) p9.QID {
 // stat is the vfs stat of the guest path p, with the size of its writer
 // when one is open.
 func (w *workspace) stat(p string) (vfs.FileInfo, error) {
-	st, err := w.tree().Stat(w.ctx, path.Join(workspaceRoot, p))
+	st, err := w.tree().Stat(w.context(), path.Join(workspaceRoot, p))
 	if err != nil {
 		return vfs.FileInfo{}, err
 	}
@@ -181,7 +197,7 @@ func (w *workspace) openWriter(p string, create bool) (*writer, error) {
 		open.refs++
 		return open, nil
 	}
-	file, err := w.files.Open(w.ctx, path.Join(workspaceRoot, p), vfs.OpenMode{Write: true, Create: create})
+	file, err := w.files.Open(w.context(), path.Join(workspaceRoot, p), vfs.OpenMode{Write: true, Create: create})
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +219,7 @@ func (w *workspace) release(p string, open *writer) error {
 	if !last {
 		return nil
 	}
-	return open.file.Close(w.ctx)
+	return open.file.Close(w.context())
 }
 
 // node is one fid of /workspace: a path, and what the fid opened.
@@ -291,9 +307,9 @@ func (n *node) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	qid := n.w.qid(n.path, st.IsDir)
 	switch {
 	case st.IsDir:
-		n.entries, err = n.w.tree().ReadDir(n.w.ctx, path.Join(workspaceRoot, n.path))
+		n.entries, err = n.w.tree().ReadDir(n.w.context(), path.Join(workspaceRoot, n.path))
 	case mode.Mode() == p9.ReadOnly:
-		n.read, err = n.w.tree().Open(n.w.ctx, path.Join(workspaceRoot, n.path), vfs.OpenMode{})
+		n.read, err = n.w.tree().Open(n.w.context(), path.Join(workspaceRoot, n.path), vfs.OpenMode{})
 	default:
 		n.write, err = n.w.openWriter(n.path, false)
 	}
@@ -327,7 +343,7 @@ func (n *node) FSync() error {
 	if n.write == nil {
 		return nil
 	}
-	return n.w.errno(n.path, n.write.file.Sync(n.w.ctx))
+	return n.w.errno(n.path, n.write.file.Sync(n.w.context()))
 }
 
 // Lock grants every lock: the guest is the only client of its workspace.
@@ -346,7 +362,7 @@ func (n *node) Create(name string, _ p9.OpenFlags, _ p9.FileMode, _ p9.UID, _ p9
 
 func (n *node) Mkdir(name string, _ p9.FileMode, _ p9.UID, _ p9.GID) (p9.QID, error) {
 	p := n.child(name)
-	if err := n.w.tree().Mkdir(n.w.ctx, path.Join(workspaceRoot, p)); err != nil {
+	if err := n.w.tree().Mkdir(n.w.context(), path.Join(workspaceRoot, p)); err != nil {
 		return p9.QID{}, n.w.errno(p, err)
 	}
 	return n.w.qid(p, true), nil
@@ -356,11 +372,11 @@ func (n *node) Mkdir(name string, _ p9.FileMode, _ p9.UID, _ p9.GID) (p9.QID, er
 // workspace: the p9 package passes only the server's own files.
 func (n *node) RenameAt(oldName string, newDir p9.File, newName string) error {
 	to, _ := newDir.(*node)
-	return n.w.errno(n.child(oldName), n.w.tree().Rename(n.w.ctx, path.Join(workspaceRoot, n.child(oldName)), path.Join(workspaceRoot, to.child(newName))))
+	return n.w.errno(n.child(oldName), n.w.tree().Rename(n.w.context(), path.Join(workspaceRoot, n.child(oldName)), path.Join(workspaceRoot, to.child(newName))))
 }
 
 func (n *node) UnlinkAt(name string, _ uint32) error {
-	return n.w.errno(n.child(name), n.w.tree().Remove(n.w.ctx, path.Join(workspaceRoot, n.child(name))))
+	return n.w.errno(n.child(name), n.w.tree().Remove(n.w.context(), path.Join(workspaceRoot, n.child(name))))
 }
 
 func (n *node) Readdir(offset uint64, count uint32) (p9.Dirents, error) {
@@ -378,7 +394,7 @@ func (n *node) Readdir(offset uint64, count uint32) (p9.Dirents, error) {
 func (n *node) Close() error {
 	switch {
 	case n.read != nil:
-		return n.w.errno(n.path, n.read.Close(n.w.ctx))
+		return n.w.errno(n.path, n.read.Close(n.w.context()))
 	case n.write != nil:
 		return n.w.errno(n.path, n.w.release(n.path, n.write))
 	}

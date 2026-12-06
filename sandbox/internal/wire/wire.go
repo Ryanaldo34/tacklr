@@ -49,11 +49,11 @@ const (
 )
 
 // The message types. Open and run come from the client: open names the
-// session, and each run carries the bindings of its own call. One run goes
-// at a time. Ready and done come from the worker; the supervisor adds to
-// its done the folders whose credentials expired during the run (Expired)
-// and the bindings whose tokens it refreshed, with their new credentials
-// (Bindings).
+// session and the root of its tree, and each run carries the bindings
+// of its own call, which hold no secret, and its trace context (Trace,
+// W3C). One run goes at a time. Ready
+// and done come from the worker; the supervisor adds to its done the
+// folders whose credentials lapsed during the run (Expired).
 // Stop goes from the supervisor to the worker: it stops the run. Exit and
 // refused come from the supervisor: refused, before ready, has the status
 // (Code) and the reason (Error) the worker did not start for.
@@ -69,14 +69,16 @@ const (
 
 // Message is one control message. Only the fields of its Type are set.
 type Message struct {
-	Type     string          `json:"type"`
-	Script   string          `json:"script,omitempty"`
-	Session  string          `json:"session,omitempty"`
-	Bindings []mount.Binding `json:"bindings,omitempty"`
-	Code     *int            `json:"code,omitempty"`
-	Error    string          `json:"error,omitempty"`
-	Expired  []string        `json:"expired,omitempty"`
-	Exit     *Exit           `json:"exit,omitempty"`
+	Type     string            `json:"type"`
+	Script   string            `json:"script,omitempty"`
+	Session  string            `json:"session,omitempty"`
+	Root     string            `json:"root,omitempty"`
+	Bindings []mount.Binding   `json:"bindings,omitempty"`
+	Trace    map[string]string `json:"trace,omitempty"`
+	Code     *int              `json:"code,omitempty"`
+	Error    string            `json:"error,omitempty"`
+	Expired  []string          `json:"expired,omitempty"`
+	Exit     *Exit             `json:"exit,omitempty"`
 }
 
 // Frame is one frame: a control message, or output bytes of a run.

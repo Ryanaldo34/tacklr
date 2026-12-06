@@ -14,8 +14,13 @@
 // /workspace is empty until the first run. Each run carries the bindings
 // of its call: when they differ from the last run's, the supervisor opens
 // the session's tree with them (Config.Workspace) before it sends the run
-// on, and the run and every later 9P request see the new tree. A 9P
-// request whose folder's credentials expired fails with EKEYEXPIRED: the
+// on, and the run and every later 9P request see the new tree. The tree's
+// folders take their tokens from the supervisor's own Config.Credentials
+// (each get and refresh a span in the trace the run carries),
+// for the root of the session's tree the client names, and refresh them
+// in place, so a run
+// goes on through an expiry; no token travels on the stream. A 9P request
+// whose folder's credentials lapsed fails with EKEYEXPIRED: the
 // supervisor stops the run, and its done names the folders.
 //
 // The guest is not trusted. The supervisor reads at most wire.MaxBody per
@@ -48,6 +53,7 @@ import (
 	"github.com/hugelgupf/p9/p9"
 
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
+	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -91,12 +97,14 @@ type Config struct {
 	Authorize func(client *x509.Certificate) error
 	// Workspace opens a session's tree for its workers: the host's tree, as
 	// its session runtime builds it, with the bindings the client sends with
-	// each run. The supervisor serves the guest's /workspace from it; the
-	// guest never holds a credential. A host that refreshes a token itself
-	// makes its holder with Request.Holder and its refresh: the run's done
-	// carries each refreshed token back to the client. Nil is an empty
-	// tree.
+	// each run and Credentials (vfs.Request). A user's folder takes its
+	// token from a vfs.TokenHolder of the request's Credentials, by its
+	// binding's Provider. The supervisor serves the guest's /workspace from
+	// it; the guest never holds a credential. Nil is an empty tree.
 	Workspace vfs.OpenVFS
+	// Credentials is the host's source of its users' credentials, by the
+	// root of the session's tree a client names. Nil has none.
+	Credentials mount.Credentials
 	// BootTimeout is the time a VM has to boot and connect. After it, the
 	// supervisor kills the VM. Zero is 10 seconds.
 	BootTimeout time.Duration
@@ -145,6 +153,7 @@ func New(config Config) (*Supervisor, error) {
 	serverTLS := config.TLS.Clone()
 	serverTLS.MinVersion = tls.VersionTLS13
 	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
+	config.Credentials = telemetry.Credentials(config.Credentials)
 	return &Supervisor{config: config, machine: m, tls: serverTLS}, nil
 }
 
@@ -225,30 +234,22 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeExit, Exit: p.exit()}})
 		return
 	}
-	s.relay(r, send, p, ws, open.Message.Session)
+	s.relay(r, send, p, ws, open.Message.Session, open.Message.Root)
 }
 
 // relay moves frames between the client's stream r and the guest until
 // one of them ends. Before it sends on a run whose bindings the tree must
 // open with, it opens the tree with them and serves ws from it; if the
-// tree cannot open, the run is done with that error. The first expired
-// credential of a run stops it. A run's done names the folders whose
-// credentials expired, and carries the bindings whose tokens the tree's
-// holders refreshed since the last done, in order.
-func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, ws *workspace, session string) {
+// tree cannot open, the run is done with that error. The first lapsed
+// credential of a run stops it, and the run's done names the folders
+// whose credentials lapsed.
+func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, ws *workspace, session, root string) {
 	done := make(chan struct{})
 	defer close(done)
 	client := receive(r.Body, done)
 	worker := receive(p.conn, done)
 	var stopTimeout <-chan time.Time
 	var stream protocol
-	var refreshedMu sync.Mutex
-	var refreshed []mount.Binding
-	refresh := func(b mount.Binding) {
-		refreshedMu.Lock()
-		defer refreshedMu.Unlock()
-		refreshed = append(refreshed, b)
-	}
 	for {
 		select {
 		case c := <-client:
@@ -257,8 +258,10 @@ func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, w
 				return
 			}
 			bindings := c.frame.Message.Bindings
+			ctx := telemetry.Carrier(c.frame.Message.Trace).Context(r.Context())
+			ws.inRun(ctx)
 			if reopen {
-				ms, err := s.config.Workspace(r.Context(), session, vfs.Request{Bindings: bindings, Refreshed: refresh})
+				ms, err := s.config.Workspace(ctx, session, vfs.Request{Bindings: bindings, Credentials: s.config.Credentials, Root: root})
 				if err != nil {
 					code := -1
 					send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeDone, Code: &code, Error: "the workspace could not open: " + err.Error()}})
@@ -282,9 +285,6 @@ func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, w
 			}
 			if forward.Message.Type == wire.TypeDone {
 				forward.Message.Expired = ws.takeExpired()
-				refreshedMu.Lock()
-				forward.Message.Bindings, refreshed = refreshed, nil
-				refreshedMu.Unlock()
 			}
 			send(forward)
 		case <-ws.expired:

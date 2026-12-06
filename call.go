@@ -19,7 +19,7 @@ import (
 )
 
 // CallContext is what a tool call's tool gets for its run: the session's
-// id and plan, the turn's credentials, progress events, the session's user
+// id and plan, the turn's mounts, progress events, the session's user
 // state, and the session's jobs. Each call gets its own, so calls run at
 // once without sharing state. A run reads its own writes first, then the
 // session's State; it writes only here, and Commit applies the writes once
@@ -34,6 +34,10 @@ type CallContext struct {
 	bindings  []mount.Binding
 	emit      func(session.Event)
 	sessionID string
+	// root is the id of the root of the session's tree, whose credentials
+	// creds gives.
+	root  string
+	creds mount.Credentials
 	// scope is the prefix of the stable keys of the run's side effects
 	// and the ids of its jobs: {session}/{call}, and a job's id for a
 	// job's run, whose key job is.
@@ -85,10 +89,17 @@ func (cc *CallContext) SessionID() string {
 	return cc.sessionID
 }
 
-// Bindings are the turn's mounts with their credentials: the ones the
-// workspace mounts, including those it leaves unmounted. A tool that calls a
-// connected source itself takes the source's token from here. Each call gets
-// its own copy.
+// RootID is the id of the root of the session's tree: the session whose
+// credentials and workspace the call's session uses (a specialist's are
+// its root's).
+func (cc *CallContext) RootID() string {
+	return cc.root
+}
+
+// Bindings are the turn's mounts: the user's folders the workspace
+// mounts, which hold no secret. A tool reads a folder's token in a side
+// effect (Attempt.Credential, by its provider). Each call gets its own
+// copy.
 func (cc *CallContext) Bindings() []mount.Binding {
 	out := make([]mount.Binding, len(cc.bindings))
 	for i, b := range cc.bindings {
@@ -96,15 +107,6 @@ func (cc *CallContext) Bindings() []mount.Binding {
 		out[i] = b
 	}
 	return out
-}
-
-// Renewed gives the session the bindings whose tokens the call's source
-// refreshed, with their new credentials. The session keeps them sealed
-// with its credentials, never in its log, and its later calls get them.
-func (cc *CallContext) Renewed(bindings ...mount.Binding) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	cc.out.Renewed = append(cc.out.Renewed, bindings...)
 }
 
 // Plan is the session's plan as the call sees it: the committed todos with
@@ -207,9 +209,8 @@ func (cc *CallContext) spawn(name, task string, wait, fork bool) (Job, error) {
 // JobRun is the run of a job a call queued (CallContext.Queue), as the
 // runtime runs it in the background: on ctx, with the job's side effects
 // as the session's log holds them, and emit for its progress updates. It
-// returns the job's output, the bindings whose tokens it renewed, and why
-// it failed.
-type JobRun func(ctx context.Context, effects Effects, emit func(session.Event)) (string, []mount.Binding, error)
+// returns the job's output, and why it failed.
+type JobRun func(ctx context.Context, effects Effects, emit func(session.Event)) (string, error)
 
 // Queue queues fn as the job key of the call: a long-running side effect
 // that runs in the background, and returns its id at once, for the tool to
@@ -229,9 +230,9 @@ type JobRun func(ctx context.Context, effects Effects, emit func(session.Event))
 // ended returns its id without running. A job whose key the tool's rerun
 // does not queue again fails, so a tool queues each of its jobs on every
 // run. jc reads the session's committed state, and its writes go
-// nowhere; it cannot queue jobs or ask the user. A job that ends with the
-// user's credentials expired fails with that error, for the model to ask
-// the user to reconnect.
+// nowhere; it cannot queue jobs or ask the user. A job whose side effect
+// ends with credentials that lapsed (SideEffect) waits, as a call does,
+// until the host renews them, then runs again.
 func (cc *CallContext) Queue(key string, fn func(ctx context.Context, jc *CallContext) (string, error)) (Job, error) {
 	if cc.job != "" {
 		return Job{}, fmt.Errorf("%w: job %q queued job %q. A job cannot queue jobs", ErrInvalid, cc.job, key)
@@ -241,10 +242,11 @@ func (cc *CallContext) Queue(key string, fn func(ctx context.Context, jc *CallCo
 	if err != nil || rec.Value != nil || rec.Err != nil {
 		return j, err
 	}
-	run := func(ctx context.Context, effects Effects, emit func(session.Event)) (string, []mount.Binding, error) {
-		jc := &CallContext{ctx: ctx, in: cc.in, st: cc.st, bindings: cc.bindings, emit: emit, sessionID: cc.sessionID, scope: j.ID, job: key, resources: cc.resources, effects: effects}
+	run := func(ctx context.Context, effects Effects, emit func(session.Event)) (string, error) {
+		jc := &CallContext{ctx: ctx, in: cc.in, st: cc.st, bindings: cc.bindings, emit: emit, sessionID: cc.sessionID, root: cc.root, creds: cc.creds, scope: j.ID, job: key, resources: cc.resources, effects: effects}
 		out, err := fn(ctx, jc)
-		return out, jc.seal().Renewed, cmp.Or(jc.failure(), err)
+		jc.seal()
+		return out, cmp.Or(jc.failure(), err)
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()

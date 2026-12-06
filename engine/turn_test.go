@@ -14,6 +14,7 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine"
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/message"
@@ -29,7 +30,7 @@ func agent(model tacklr.Model, tools ...*tacklr.Tool) tacklr.AgentOptions {
 // engineOf is an engine over a memory ledger that runs a.
 func engineOf(t *testing.T, a tacklr.AgentOptions) *engine.Engine {
 	t.Helper()
-	return start(t, engine.Config{Agent: a, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"})
+	return start(t, engine.Config{Agent: a, Ledger: memory.New(), Addr: "proc"})
 }
 
 func create(t *testing.T, e *engine.Engine, req engine.CreateSession) session.ID {
@@ -185,28 +186,63 @@ func TestEngine_aTurnTheHarnessRefusesFails(t *testing.T) {
 	}
 }
 
-// TestEngine_aToolSeesItsSessionAndThePromptsCredentials: a tool sees its
-// session and the credentials its prompt came with.
-func TestEngine_aToolSeesItsSessionAndThePromptsCredentials(t *testing.T) {
+// TestEngine_aToolSeesItsSessionAndThePromptsMounts: a tool sees its
+// session, the root of its tree, and the folders its prompt mounts.
+func TestEngine_aToolSeesItsSessionAndThePromptsMounts(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	creds := tacklr.NewTool(tacklr.ToolConfig{Name: "creds", Access: tacklr.ToolReadAccess, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+	mounts := tacklr.NewTool(tacklr.ToolConfig{Name: "mounts", Access: tacklr.ToolReadAccess, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		var got []string
 		for _, b := range cc.Bindings() {
-			got = append(got, b.Alias()+":"+b.Auth.Token)
+			got = append(got, b.Alias()+":"+b.Provider)
 		}
-		return cc.SessionID() + " " + strings.Join(got, ","), nil
+		return cc.SessionID() + " " + cc.RootID() + " " + strings.Join(got, ","), nil
 	}})
-	e := engineOf(t, agent(testkit.ScriptedModel(t, testkit.CallThenAnswer("creds", `{}`)), creds))
+	e := engineOf(t, agent(testkit.ScriptedModel(t, testkit.CallThenAnswer("mounts", `{}`)), mounts))
 	id := create(t, e, engine.CreateSession{})
-	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}, Auth: mount.Credential{Token: "tok"}}}}
+	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
 
 	// Act
 	evs := turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{Text: "read", Auth: auth}) })
 
 	// Assert
-	if got := results(evs); !slices.Equal(got, []string{string(id) + " docs:tok"}) {
-		t.Fatalf("tool results %q (end %+v); want the session and the prompt's Drive credential", got, last(evs))
+	if got := results(evs); !slices.Equal(got, []string{string(id) + " " + string(id) + " docs:gdrive"}) {
+		t.Fatalf("tool results %q (end %+v); want the session, its root and the prompt's Drive folder", got, last(evs))
+	}
+}
+
+// TestEngine_aSpecialistReadsItsRootsCredentials: a specialist's side
+// effect reads the credentials of the root of its session's tree.
+func TestEngine_aSpecialistReadsItsRootsCredentials(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	whoami := tacklr.NewTool(tacklr.ToolConfig{Name: "whoami", Access: tacklr.ToolReadAccess, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		return tacklr.SideEffect(cc, "whoami", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+			c, err := at.Credential("crm")
+			return c.Token, err
+		})
+	}})
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
+		switch last := testkit.LastMessage(msgs); {
+		case last.Role == message.RoleTool:
+			return testkit.Text("done")
+		case last.Content == "look":
+			return testkit.Calls(testkit.Call("w1", "whoami", `{}`))
+		}
+		return testkit.Calls(testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":true}`))
+	})
+	a := agent(model)
+	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{whoami}}}
+	creds := testcreds.New(mount.Credential{Name: "crm", Token: "tok"})
+	e := start(t, engine.Config{Agent: a, Ledger: memory.New(), Credentials: creds, Addr: "proc"})
+	id := create(t, e, engine.CreateSession{})
+
+	// Act
+	end := last(prompt(t, e, id, "go"))
+
+	// Assert
+	if end.Type != session.EventComplete || !slices.Equal(creds.Calls(), []testcreds.Call{{Op: "get", Session: string(id), Name: "crm"}}) {
+		t.Fatalf("end %+v, credential calls %+v; want the root's crm read", end, creds.Calls())
 	}
 }
 
@@ -219,7 +255,7 @@ func TestEngine_aPromptsAutoApproveOutlivesARestart(t *testing.T) {
 	// Arrange
 	deploy := tacklr.NewTool(tacklr.ToolConfig{Name: "deploy", Middleware: []tacklr.Middleware{tacklr.UnlessAutoApprove(tacklr.AskPermission)}, Handler: func(context.Context) (string, error) { return "deployed", nil }})
 	a := agent(testkit.ScriptedModel(t, testkit.CallThenAnswer("deploy", `{}`)), deploy)
-	cfg := engine.Config{Agent: a, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"}
+	cfg := engine.Config{Agent: a, Ledger: memory.New(), Addr: "proc"}
 	first := start(t, cfg)
 	ctx := t.Context()
 	id := create(t, first, engine.CreateSession{})
@@ -272,7 +308,7 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	}
 	a := agent(testkit.ScriptedModel(t, func([]*message.Message) testkit.Chunk { return testkit.Text("hi") }))
 	a.Brain, a.SearchNamespace = eng, ns
-	cfg := engine.Config{Agent: a, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"}
+	cfg := engine.Config{Agent: a, Ledger: memory.New(), Addr: "proc"}
 	e := start(t, cfg)
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
@@ -379,90 +415,135 @@ func TestEngine_aSpecialistsResultIsKeptInTheBrain(t *testing.T) {
 }
 
 // expiring is an agent whose model calls read and count at once, then
-// answers done. read logs its visit, a side effect, then reads the docs
-// folder, and fails with expired unless its token is "fresh", once its
-// source renewed the token as "renewed"; reads counts read's runs, visits
-// its visits, and counts count's.
-func expiring(t *testing.T, expired error) (a tacklr.AgentOptions, reads, visits, counts *atomic.Int32) {
+// answers done once a call has a result. read logs its visit, a side
+// effect, then syncs, a side effect that reads credential crm and fails
+// with it expired unless its token is fresh; reads counts read's runs,
+// visits its visits, and counts count's. creds holds crm stale, and
+// refreshes it to nothing until the test renews it.
+func expiring(t *testing.T) (a tacklr.AgentOptions, creds *testcreds.Store, reads, visits, counts *atomic.Int32) {
 	t.Helper()
 	reads, visits, counts = new(atomic.Int32), new(atomic.Int32), new(atomic.Int32)
 	read := tacklr.NewTool(tacklr.ToolConfig{Name: "read", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		reads.Add(1)
-		if _, err := tacklr.SideEffect(cc, "visit", tacklr.Retry{}, func(context.Context, string) (int32, error) { return visits.Add(1), nil }); err != nil {
+		if _, err := tacklr.SideEffect(cc, "visit", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return visits.Add(1), nil }); err != nil {
 			return "", err
 		}
-		if b := cc.Bindings(); b[0].Auth.Token != "fresh" {
-			b[0].Auth.Token = "renewed"
-			cc.Renewed(b[0])
-			return "", expired
-		}
-		return "read", nil
+		return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+			c, err := at.Credential("crm")
+			if err == nil && c.Token != "fresh" {
+				err = fmt.Errorf("crm refused the token: %w", tacklr.ErrAuthExpired)
+			}
+			return "read", err
+		})
 	}})
 	count := tacklr.NewTool(tacklr.ToolConfig{Name: "count", Handler: func(context.Context) (string, error) {
 		counts.Add(1)
 		return "counted", nil
 	}})
 	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		if testkit.LastMessage(msgs).Role == message.RoleTool {
+		if len(testkit.ToolResults(msgs)) > 0 {
 			return testkit.Text("done")
 		}
 		return testkit.Calls(testkit.Call("c1", "read", `{}`), testkit.Call("c2", "count", `{}`))
 	})
-	return agent(model, read, count), reads, visits, counts
+	return agent(model, read, count), testcreds.New(mount.Credential{Name: "crm", Provider: "crm.example", Token: "stale"}), reads, visits, counts
 }
 
-// waitsForCredentials prompts the session with the stale docs token, and
-// returns once the session waits for new credentials, with its expired
-// event.
+// waitsForCredentials prompts the session and returns once it waits for
+// new credentials, with its expired event.
 func waitsForCredentials(t *testing.T, e *engine.Engine, id session.ID) session.Event {
 	t.Helper()
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go", Auth: auth("stale")}); err != nil {
+	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	return until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
 }
 
-// TestEngine_aSessionWaitsForCredentialsThatExpired: a call whose tool
-// ends with the user's credentials expired does not fail the turn: the
-// session logs that it waits for them, and its status shows what. A
-// resume that brings new credentials for the provider runs the call again,
-// which gets back the side effect it logged before the wait; the call
-// that ran keeps its result.
-func TestEngine_aSessionWaitsForCredentialsThatExpired(t *testing.T) {
+// TestEngine_aSessionWaitsForCredentialsThatLapse: a call whose
+// credentials the host cannot refresh does not fail the turn: the session
+// logs that it waits for them, and its status names them. The host's
+// renewal, or a prompt, runs the call again, which gets back the side
+// effect it logged before the wait; the call that ran keeps its result.
+func TestEngine_aSessionWaitsForCredentialsThatLapse(t *testing.T) {
+	t.Parallel()
+	for name, wake := range map[string]func(*engine.Engine, context.Context, session.ID) error{
+		"the host's renewal": func(e *engine.Engine, ctx context.Context, id session.ID) error { return e.Renewed(ctx, id, "crm") },
+		"a prompt": func(e *engine.Engine, ctx context.Context, id session.ID) error {
+			return e.Prompt(ctx, id, engine.Prompt{Text: "again"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// Arrange
+			a, creds, reads, visits, counts := expiring(t)
+			e := start(t, engine.Config{Agent: a, Ledger: memory.New(), Credentials: creds, Addr: "proc"})
+			ctx := t.Context()
+			id := create(t, e, engine.CreateSession{})
+			expired := waitsForCredentials(t, e, id)
+			waiting, statusErr := e.Status(ctx, id)
+			sub := subscribe(t, e, id)
+			creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
+
+			// Act
+			wakeErr := wake(e, ctx, id)
+			end := untilEnd(t, sub)
+
+			// Assert
+			want := &mount.Expired{Credentials: []string{"crm"}}
+			if !reflect.DeepEqual(expired.Expired, want) || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, want) {
+				t.Fatalf("expired %+v, status %+v %v; want crm named, and the session running", expired.Expired, waiting, statusErr)
+			}
+			if wakeErr != nil || last(end).Type != session.EventComplete || !slices.Contains(results(end), "read") || reads.Load() != 2 || visits.Load() != 1 || counts.Load() != 1 {
+				t.Fatalf("wake %v, then %+v, read %d times, visited %d, count %d; want read run again and the turn complete, visit and count run once", wakeErr, last(end), reads.Load(), visits.Load(), counts.Load())
+			}
+		})
+	}
+}
+
+// TestEngine_aCallThatLapsesNamingNoCredentialWaitsForAnyRenewal: a tool
+// that ends with the user's credentials expired, naming none, makes its
+// session wait for any renewal, which runs the call again.
+func TestEngine_aCallThatLapsesNamingNoCredentialWaitsForAnyRenewal(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	want := &mount.Expired{Providers: []string{mount.ProviderGoogleDrive}, Folders: []string{"docs"}}
-	a, reads, visits, counts := expiring(t, want)
-	e := engineOf(t, a)
+	var opens atomic.Int32
+	open := tacklr.NewTool(tacklr.ToolConfig{Name: "open", Handler: func(context.Context) (string, error) {
+		if opens.Add(1) == 1 {
+			return "", mount.ErrAuthExpired
+		}
+		return "opened", nil
+	}})
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
+		if len(testkit.ToolResults(msgs)) > 0 {
+			return testkit.Text("done")
+		}
+		return testkit.Calls(testkit.Call("c1", "open", `{}`))
+	})
+	e := start(t, engine.Config{Agent: agent(model, open), Ledger: memory.New(), Addr: "proc"})
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	expired := waitsForCredentials(t, e, id)
-	waiting, statusErr := e.Status(ctx, id)
 	sub := subscribe(t, e, id)
 
 	// Act
-	resumeErr := e.Resume(ctx, id, engine.Resume{Auth: auth("fresh")})
+	renewErr := e.Renewed(ctx, id, "crm")
 	end := untilEnd(t, sub)
 
 	// Assert
-	if !reflect.DeepEqual(expired.Expired, want) || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, want) {
-		t.Fatalf("expired %+v, status %+v %v; want the drive folder named, and the session running", expired.Expired, waiting, statusErr)
-	}
-	if resumeErr != nil || last(end).Type != session.EventComplete || !slices.Equal(results(end), []string{"read"}) || reads.Load() != 2 || visits.Load() != 1 || counts.Load() != 1 {
-		t.Fatalf("resume %v, then %+v, read %d times, visited %d, count %d; want read run again and the turn complete, visit and count run once", resumeErr, last(end), reads.Load(), visits.Load(), counts.Load())
+	if !reflect.DeepEqual(expired.Expired, &mount.Expired{}) || renewErr != nil || last(end).Type != session.EventComplete || !slices.Contains(results(end), "opened") {
+		t.Fatalf("expired %+v, renewed %v, then %+v; want the call run again and the turn complete", expired.Expired, renewErr, end)
 	}
 }
 
 // TestEngine_aSessionComesBackWaitingForCredentials: a session that waits
 // for credentials when its engine stops waits for them on the engine that
-// recovers it, which runs no step until they come; the token the expired
-// call renewed is sealed with the session.
+// recovers it, which runs no step until the host renews them.
 func TestEngine_aSessionComesBackWaitingForCredentials(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	a, reads, _, _ := expiring(t, fmt.Errorf("read: %w", tacklr.ErrAuthExpired))
-	cfg := engine.Config{Agent: a, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"}
+	a, creds, reads, _, _ := expiring(t)
+	cfg := engine.Config{Agent: a, Ledger: memory.New(), Credentials: creds, Addr: "proc"}
 	first := start(t, cfg)
 	ctx := t.Context()
 	id := create(t, first, engine.CreateSession{})
@@ -475,18 +556,18 @@ func TestEngine_aSessionComesBackWaitingForCredentials(t *testing.T) {
 	second := start(t, cfg)
 	recoverErr := second.Recover(ctx)
 	waiting, statusErr := second.Status(ctx, id)
-	rec, err := cfg.Ledger.Session(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	kept, openErr := session.OpenSecrets(ctx, cfg.Sealer, id, rec.Secrets)
+	readsWhileWaiting := reads.Load()
+	sub := subscribe(t, second, id)
+	creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
+	renewErr := second.Renewed(ctx, id)
+	end := last(untilEnd(t, sub))
 
 	// Assert
-	if recoverErr != nil || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, &mount.Expired{}) || reads.Load() != 1 {
-		t.Fatalf("recover %v, status %+v %v, read %d times; want the session waiting with read run once", recoverErr, waiting, statusErr, reads.Load())
+	if recoverErr != nil || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, &mount.Expired{Credentials: []string{"crm"}}) || readsWhileWaiting != 1 {
+		t.Fatalf("recover %v, status %+v %v, read %d times; want the session waiting with read run once", recoverErr, waiting, statusErr, readsWhileWaiting)
 	}
-	if openErr != nil || len(kept.Auth.Bindings) != 1 || kept.Auth.Bindings[0].Auth.Token != "renewed" {
-		t.Fatalf("sealed %+v %v; want the renewed token kept", kept, openErr)
+	if renewErr != nil || end.Type != session.EventComplete {
+		t.Fatalf("renewed %v, then %+v; want the turn complete", renewErr, end)
 	}
 }
 
@@ -509,8 +590,8 @@ func TestEngine_aCancelOrACloseEndsAWaitForCredentials(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			// Arrange
-			a, _, _, _ := expiring(t, fmt.Errorf("read: %w", tacklr.ErrAuthExpired))
-			e := engineOf(t, a)
+			a, creds, _, _, _ := expiring(t)
+			e := start(t, engine.Config{Agent: a, Ledger: memory.New(), Credentials: creds, Addr: "proc"})
 			ctx := t.Context()
 			id := create(t, e, engine.CreateSession{})
 			waitsForCredentials(t, e, id)
@@ -524,50 +605,5 @@ func TestEngine_aCancelOrACloseEndsAWaitForCredentials(t *testing.T) {
 				t.Fatalf("%s %v, settled %v; want the wait ended", name, stopErr, settled)
 			}
 		})
-	}
-}
-
-// TestEngine_aTokenACallRenewedGoesToTheSessionsNextCalls: the token a
-// call's source refreshed is sealed with the session's credentials, and
-// the session's next call gets it.
-func TestEngine_aTokenACallRenewedGoesToTheSessionsNextCalls(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	var seen []string
-	var mu sync.Mutex
-	syncer := tacklr.NewTool(tacklr.ToolConfig{Name: "sync", AllowParallel: new(false), Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		b := cc.Bindings()[0]
-		mu.Lock()
-		seen = append(seen, b.Auth.Token)
-		mu.Unlock()
-		b.Auth.Token = "renewed"
-		cc.Renewed(b)
-		return "synced", nil
-	}})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		if len(testkit.ToolResults(msgs)) < 2 {
-			return testkit.Calls(testkit.Call(fmt.Sprintf("s%d", len(testkit.ToolResults(msgs))), "sync", `{}`))
-		}
-		return testkit.Text("done")
-	})
-	L, seal := memory.New(), sealer(t)
-	e := start(t, engine.Config{Agent: agent(model, syncer), Ledger: L, Sealer: seal, Addr: "proc"})
-	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
-
-	// Act
-	end := last(turn(t, e, id, func() error { return e.Prompt(ctx, id, engine.Prompt{Text: "go", Auth: auth("original")}) }))
-	rec, err := L.Session(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	kept, openErr := session.OpenSecrets(ctx, seal, id, rec.Secrets)
-
-	// Assert
-	if end.Type != session.EventComplete || !slices.Equal(seen, []string{"original", "renewed"}) {
-		t.Fatalf("end %+v, tokens %v; want the second call to get the renewed token", end, seen)
-	}
-	if openErr != nil || len(kept.Auth.Bindings) != 1 || kept.Auth.Bindings[0].Auth.Token != "renewed" {
-		t.Fatalf("sealed %+v %v; want the renewed token kept", kept, openErr)
 	}
 }

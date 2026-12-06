@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -12,11 +13,13 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/engine"
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // queue is a tool that queues the job key, which runs fn, and returns
@@ -124,17 +127,17 @@ func (r *restartable) agent(t *testing.T) tacklr.AgentOptions {
 	t.Helper()
 	build := tacklr.NewTool(tacklr.ToolConfig{Name: "build", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		n := r.runs.Add(1)
-		if _, err := tacklr.SideEffect(cc, "make", tacklr.Retry{}, func(context.Context, string) (int32, error) { return r.prepared.Add(1), nil }); err != nil {
+		if _, err := tacklr.SideEffect(cc, "make", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return r.prepared.Add(1), nil }); err != nil {
 			return "", err
 		}
 		if _, err := cc.Queue("quick", func(context.Context, *tacklr.CallContext) (string, error) { return "", errors.New("quick broke") }); err != nil {
 			return "", err
 		}
 		job, err := cc.Queue("compile", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
-			if _, err := tacklr.SideEffect(jc, "make", tacklr.Retry{}, func(context.Context, string) (int32, error) { return r.made.Add(1), nil }); err != nil {
+			if _, err := tacklr.SideEffect(jc, "make", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return r.made.Add(1), nil }); err != nil {
 				return "", err
 			}
-			return tacklr.SideEffect(jc, "link", tacklr.Retry{}, func(ctx context.Context, _ string) (string, error) {
+			return tacklr.SideEffect(jc, "link", tacklr.Retry{}, func(ctx context.Context, _ tacklr.Attempt) (string, error) {
 				if r.linked.Add(1) == 1 {
 					close(r.linking)
 					<-ctx.Done()
@@ -189,7 +192,7 @@ func TestEngine_aJobGoesOnAfterARestart(t *testing.T) {
 			// Arrange
 			r := &restartable{linking: make(chan struct{}), holds: tc.holds}
 			L := memory.New()
-			cfg := engine.Config{Agent: r.agent(t), Ledger: L, Sealer: sealer(t), Addr: "proc"}
+			cfg := engine.Config{Agent: r.agent(t), Ledger: L, Addr: "proc"}
 			first := start(t, cfg)
 			ctx := t.Context()
 			id := create(t, first, engine.CreateSession{})
@@ -327,7 +330,7 @@ func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T
 	a := agent(model)
 	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}}
 	L := memory.New()
-	e := start(t, engine.Config{Agent: a, Ledger: L, Sealer: sealer(t), Addr: "proc"})
+	e := start(t, engine.Config{Agent: a, Ledger: L, Addr: "proc"})
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{State: map[string]any{"tier": "pro"}})
 
@@ -361,5 +364,164 @@ func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T
 	}
 	if len(forked.Window) != len(parent.Window) || string(forked.Values["tier"]) != `"pro"` || len(forked.Todos) != 0 || len(parent.Todos) != 1 {
 		t.Fatalf("the forked specialist started from %+v, the parent was at %+v; want the parent's window and state without its plan", forked, parent)
+	}
+}
+
+// TestEngine_aJobWaitsForCredentialsThatLapse: a job's side effect whose
+// credentials the host cannot refresh does not fail the job: the session
+// logs that the job waits for them, and its status names them. Once the
+// host renews them, the job runs again: its side effect refreshes the
+// stale token, and the job's output arrives.
+func TestEngine_aJobWaitsForCredentialsThatLapse(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	var runs atomic.Int32
+	starter := queue("start", "sync", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
+		runs.Add(1)
+		return tacklr.SideEffect(jc, "sync", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+			c, err := at.Credential("crm")
+			if err == nil && c.Token != "fresh" {
+				err = fmt.Errorf("crm refused the token: %w", tacklr.ErrAuthExpired)
+			}
+			return "synced", err
+		})
+	})
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
+		switch last := testkit.LastMessage(msgs); {
+		case last.Content == "go":
+			return testkit.Calls(testkit.Call("s1", "start", `{}`))
+		case strings.Contains(last.Content, "(sync)"):
+			return testkit.Text(last.Content)
+		}
+		return testkit.Text("waiting")
+	})
+	creds := testcreds.New(mount.Credential{Name: "crm", Token: "stale"})
+	e := start(t, engine.Config{Agent: agent(model, starter), Ledger: memory.New(), Credentials: creds, Addr: "proc"})
+	ctx := t.Context()
+	id := create(t, e, engine.CreateSession{})
+	sub := subscribe(t, e, id)
+	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	expired := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
+	waiting, statusErr := e.Status(ctx, id)
+	creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
+
+	// Act
+	renewErr := e.Renewed(ctx, id, "crm")
+	end := last(untilEnd(t, sub))
+	done, doneErr := e.Status(ctx, id)
+
+	// Assert
+	want := &mount.Expired{Credentials: []string{"crm"}}
+	if !reflect.DeepEqual(expired.Expired, want) || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, want) {
+		t.Fatalf("expired %+v, status %+v %v; want crm named, and the session running", expired.Expired, waiting, statusErr)
+	}
+	if renewErr != nil || end.Type != session.EventComplete || doneErr != nil || !strings.HasSuffix(done.Result, "(sync) completed:\nsynced") || done.Expired != nil || runs.Load() != 2 {
+		t.Fatalf("renewed %v, then %+v with %+v after %d runs; want the job run again and its output", renewErr, end, done, runs.Load())
+	}
+}
+
+// TestEngine_oneRenewalResumesEveryWaitOfTheTree: a root whose call, a
+// specialist whose call, and a job, each wait for the same lapsed
+// credential; one renewal of the host's, or one prompt, sent to the
+// specialist, resumes all three from where they stopped: each runs its
+// side effect with the new token once, and the tree completes.
+func TestEngine_oneRenewalResumesEveryWaitOfTheTree(t *testing.T) {
+	t.Parallel()
+	for name, renew := range map[string]func(*engine.Engine, context.Context, session.ID) error{
+		"the host's renewal": func(e *engine.Engine, ctx context.Context, id session.ID) error { return e.Renewed(ctx, id, "crm") },
+		"a prompt": func(e *engine.Engine, ctx context.Context, id session.ID) error {
+			return e.Prompt(ctx, id, engine.Prompt{Text: "again"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			renewTree(t, renew)
+		})
+	}
+}
+
+// renewTree is TestEngine_oneRenewalResumesEveryWaitOfTheTree with renew
+// sent to the specialist.
+func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session.ID) error) {
+	// Arrange
+	var stale, fresh [3]atomic.Int32
+	sync := func(who int) func(context.Context, tacklr.Attempt) (string, error) {
+		return func(_ context.Context, at tacklr.Attempt) (string, error) {
+			c, err := at.Credential("crm")
+			if err == nil && c.Token != "fresh" {
+				stale[who].Add(1)
+				return "", fmt.Errorf("crm refused the token: %w", tacklr.ErrAuthExpired)
+			}
+			fresh[who].Add(1)
+			return "synced", err
+		}
+	}
+	syncTool := func(name string, who int) *tacklr.Tool {
+		return tacklr.NewTool(tacklr.ToolConfig{Name: name, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+			return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, sync(who))
+		}})
+	}
+	starter := queue("start", "sync", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
+		return tacklr.SideEffect(jc, "sync", tacklr.Retry{}, sync(2))
+	})
+	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
+		switch testkit.LastMessage(msgs).Content {
+		case "go":
+			return testkit.Calls(testkit.Call("r1", "read", `{}`), testkit.Call("s1", "start", `{}`),
+				testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":false}`))
+		case "look":
+			return testkit.Calls(testkit.Call("l1", "lookup", `{}`))
+		}
+		return testkit.Text("done")
+	})
+	a := agent(model, syncTool("read", 0), starter)
+	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{syncTool("lookup", 1)}}}
+	L := memory.New()
+	creds := testcreds.New(mount.Credential{Name: "crm", Token: "stale"})
+	e := start(t, engine.Config{Agent: a, Ledger: L, Credentials: creds, Addr: "proc"})
+	ctx := t.Context()
+	id := create(t, e, engine.CreateSession{})
+	sub := subscribe(t, e, id)
+	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	waits := 0
+	until(t, sub, func(ev session.Event) bool {
+		if ev.Type == session.EventExpired {
+			waits++
+		}
+		return waits == 2
+	})
+	var child session.ID
+	waiting := eventually(func() bool {
+		children, err := L.Children(ctx, id)
+		if err != nil || len(children) != 1 {
+			return false
+		}
+		child = children[0]
+		st, err := e.Status(ctx, child)
+		return err == nil && st.Expired != nil
+	})
+	creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
+
+	// Act
+	renewErr := renew(e, ctx, child)
+	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete })
+	done := eventually(func() bool {
+		root, rootErr := e.Status(ctx, id)
+		specialist, specialistErr := e.Status(ctx, child)
+		return rootErr == nil && specialistErr == nil && root.State == engine.Complete && specialist.State == engine.Complete
+	})
+
+	// Assert
+	if !waiting || renewErr != nil || end.Type != session.EventComplete || !done {
+		t.Fatalf("specialist waiting %v, renewed %v, then %+v, tree done %v; want the whole tree complete", waiting, renewErr, end, done)
+	}
+	for who, name := range []string{"the root", "the specialist", "the job"} {
+		if stale[who].Load() == 0 || fresh[who].Load() != 1 {
+			t.Fatalf("%s ran %d times stale, %d fresh; want its wait, then one run with the new token", name, stale[who].Load(), fresh[who].Load())
+		}
 	}
 }

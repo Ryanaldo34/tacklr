@@ -14,7 +14,8 @@ A session is durable. Its runtime records the result of each step, so after a cr
 |---|---|
 | `CreateSession` | Starts a session. `State` sets values that tools read with `CallContext.StateGet`. |
 | `Prompt` | Sends a user message. A prompt sent while a turn runs waits in a queue for that turn to reach a safe point. |
-| `Resume` | Answers an open ask of a parked turn by its call id, or brings new credentials. |
+| `Resume` | Answers an open ask of a parked turn by its call id, or changes its folders. |
+| `Renewed` | Tells a session that waits for credentials that your store holds new ones. |
 | `Subscribe` | Streams the session's events from a sequence number. |
 | `Cancel` | Stops the running turn and the session's children. The session stays open. |
 | `Close` | Ends the session and deletes what it saved. |
@@ -26,7 +27,7 @@ A **turn** is the work that one prompt starts: the agent calls the model, runs t
 
 A turn can **park**: the harness asks the user for permission before a call its tool's middleware asks for runs (see [Tools](tools.md#middleware)), or the model asks a question with `ask_user`. Only the harness parks, never a tool: a tool runs once, start to finish. All the asks of one reply are raised at once, each as an `EventAsk` event with its typed `Ask`; the reply's other calls run meanwhile. While the turn waits, `Status` is `running` and `Status.Asks` lists the open asks. `Resume` answers one by its call id, and the round goes on when every call has its result.
 
-A turn can also **wait for credentials**: a tool call that ends because the user's token expired (`vfs.ErrAuthExpired`, from Drive or Microsoft Graph, or a sandbox script that hit it) does not fail the turn and gets no result. The step's entry records the wait and what lapsed, so a session that stops comes back waiting; the other calls of the step keep their results. Its clients get one `EventExpired` event naming the providers and folders whose credentials lapsed, and `Status.Expired` shows them. A `Prompt` or `Resume` whose `Auth` covers one of those providers or folders runs the call again with the new token. `Cancel` and `Close` end the wait as usual.
+A turn can also **wait for credentials**. Tacklr never stores a token: it reads the user's credentials from your `mount.Credentials`, and refreshes one that expires with it. A tool call whose credential cannot be refreshed (`mount.ErrAuthExpired`, from a tool's side effect, Drive or Microsoft Graph, or a sandbox script that hit it) does not fail the turn and gets no result. The step's entry records the wait and what lapsed, so a session that stops comes back waiting; the other calls of the step keep their results. Its clients get one `EventExpired` event naming the lapsed credentials, and `Status.Expired` shows them. Once your store holds new tokens, `Renewed` runs the call again, and so does a `Prompt` or `Resume`. `Cancel` and `Close` end the wait as usual.
 
 ## Round
 
@@ -85,6 +86,7 @@ A turn's error is an `EventError` whose `Failure` holds its text and, for a fail
 | **Backend** | Your API. It calls the `*engine.Engine`. | None |
 | **Engine** | The sessions, a goroutine for each that has work, in your backend's process. | The State and harness of each session it runs |
 | **Ledger** | Postgres, or memory for tests. | Each session's log, with the State rows each step changed |
-| **Stores** | Postgres, or in-memory stores for tests. | Sealed credentials, knowledge |
+| **Stores** | Postgres, or in-memory stores for tests. | Knowledge |
+| **Credentials** | Your store of your users' tokens, behind `mount.Credentials`. | The tokens, never in Tacklr |
 
 A program links only the adapters it imports.

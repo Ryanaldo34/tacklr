@@ -23,7 +23,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/internal/provider"
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // observed is what the process-wide providers recorded during a test.
@@ -344,5 +346,44 @@ func TestTransport_carriesTheTraceToTheSystemItReaches(t *testing.T) {
 
 	if traced.TraceID() != span.SpanContext().TraceID() || untraced.IsValid() {
 		t.Fatalf("traced = %v, untraced = %v; want the caller's trace, then none", traced.TraceID(), untraced)
+	}
+}
+
+// brokenStore is a host's Credentials whose store cannot be reached.
+type brokenStore struct{}
+
+func (brokenStore) Get(context.Context, string, string) (mount.Credential, error) {
+	return mount.Credential{}, errors.New("the store is down")
+}
+
+func (brokenStore) Refresh(context.Context, string, mount.Credential) (mount.Credential, error) {
+	return mount.Credential{}, errors.New("the store is down")
+}
+
+// TestCredentials_spansEachGetAndRefreshWithItsOutcome: each get and
+// refresh of the host's credentials is a span with the provider and the
+// outcome, and a failure, or a refresh, is a log event; none means none.
+func TestCredentials_spansEachGetAndRefreshWithItsOutcome(t *testing.T) {
+	o := observe(t)
+	drive := mount.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "old"}
+	host := testcreds.New(drive)
+	host.Renews(mount.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "new"})
+	creds, broken := telemetry.Credentials(host), telemetry.Credentials(brokenStore{})
+
+	_, getErr := creds.Get(t.Context(), "s", "drive")
+	refreshed, refreshErr := creds.Refresh(t.Context(), "s", drive)
+	_, lapsedErr := creds.Refresh(t.Context(), "s", refreshed)
+	_, brokenErr := broken.Get(t.Context(), "s", "drive")
+
+	if getErr != nil || refreshErr != nil || !errors.Is(lapsedErr, mount.ErrAuthExpired) || brokenErr == nil || telemetry.Credentials(nil) != nil {
+		t.Fatalf("get %v, refresh %v, lapsed %v, broken %v; want the host's outcomes", getErr, refreshErr, lapsedErr, brokenErr)
+	}
+	gdrive := attribute.String(telemetry.AttrCredentialProvider, mount.ProviderGoogleDrive)
+	o.span(t, telemetry.OperationGetCredential, gdrive, attribute.String(telemetry.AttrOutcome, telemetry.OutcomeOK))
+	o.span(t, telemetry.OperationRefreshCredential, gdrive, attribute.String(telemetry.AttrOutcome, telemetry.OutcomeOK))
+	o.span(t, telemetry.OperationRefreshCredential, gdrive, attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
+	o.span(t, telemetry.OperationGetCredential, attribute.String(telemetry.AttrOutcome, telemetry.OutcomeError))
+	if events := strings.Join(o.events.names(), " "); events != "credential.refreshed/INFO credential.refresh_failed/WARN credential.get_failed/WARN" {
+		t.Errorf("events = %v, want the refresh, then the failures", events)
 	}
 }

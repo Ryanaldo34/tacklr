@@ -22,14 +22,15 @@ type runCommandArgs struct {
 // session's sandboxed worker, which client starts on a sandbox host on the
 // session's first call and keeps warm until the session's harness closes.
 // Each run sends the call's bindings, and the supervisor serves the
-// worker's /workspace from the session's tree opened with them. A call
-// whose worker ends fails, and the next call starts a new worker; a call
-// whose script hit a folder whose credentials expired ends with
-// ErrAuthExpired naming them. The tokens the supervisor refreshed during a
-// run go to the session (CallContext.Renewed), so its next run sends them.
-// Each run is one side effect (tacklr.SideEffect) that never runs again
-// on its own, since its script may have written to the workspace: a call
-// that runs again after a crash gets the logged output back. The turn's
+// worker's /workspace from the session's tree opened with them, with
+// tokens from its own Credentials for the root of the session's tree,
+// which it refreshes in place during a run. A call whose worker ends
+// fails, and the next call starts a new worker; a call whose script hit a
+// folder whose credentials lapsed ends with a *mount.Expired naming them,
+// and its session waits until the host renews them. Each run is one side
+// effect (tacklr.SideEffect) that never runs again on its own, since its
+// script may have written to the workspace: a call that runs again after
+// a crash gets the logged output back. The turn's
 // context bounds each call. It asks no permission itself: a
 // host that wants one attaches it, as in
 // RunCommand(client).With(tacklr.AskPermission).
@@ -51,20 +52,19 @@ Returns stdout/stderr. A non-zero exit is still a successful tool result (exit=N
 				return "", tacklr.Correctionf(tacklr.ErrInvalid, "run_command: command is required. Pass a bash script, for example ls work")
 			}
 			cc.EmitUpdate("Running " + command)
-			return tacklr.SideEffect(cc, "run", tacklr.Retry{}, func(ctx context.Context, _ string) (string, error) {
+			return tacklr.SideEffect(cc, "run", tacklr.Retry{RetryOn: []tacklr.ErrorKind{}}, func(ctx context.Context, _ tacklr.Attempt) (string, error) {
 				warm, _ := tacklr.Resource(cc, key, func() (*warmWorker, error) { return &warmWorker{}, nil })
 				warm.mu.Lock()
 				defer warm.mu.Unlock()
 				if warm.worker == nil {
 					var err error
-					if warm.worker, err = client.Start(ctx, cc.SessionID()); err != nil {
+					if warm.worker, err = client.Start(ctx, cc.SessionID(), cc.RootID()); err != nil {
 						return "", err
 					}
 				}
 				budget := outputCap
 				stdout, stderr := &capped{left: &budget}, &capped{left: &budget}
-				code, renewed, err := warm.worker.Run(ctx, command, cc.Bindings(), stdout, stderr)
-				cc.Renewed(renewed...)
+				code, err := warm.worker.Run(ctx, command, cc.Bindings(), stdout, stderr)
 				if err != nil {
 					if _, ran := errors.AsType[*RunError](err); !ran {
 						warm.worker = nil

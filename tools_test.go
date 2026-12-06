@@ -276,7 +276,7 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 			return "", fmt.Errorf("upstream: the search provider failed: %w", tacklr.ErrFailed)
 		}}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "expired", Handler: func(context.Context) (string, error) {
-			return "", fmt.Errorf("read report.txt: %w", &mount.Expired{Providers: []string{mount.ProviderGoogleDrive}})
+			return "", fmt.Errorf("read report.txt: %w", &mount.Expired{Credentials: []string{"drive"}})
 		}}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "install", Handler: func(context.Context) (tacklr.ToolOutcome, error) {
 			return tacklr.ToolOutcome{Output: "installed", Effect: tacklr.EffectInstallPlanDocument}, nil
@@ -304,7 +304,7 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 		!strings.Contains(failed.Calls[1].Out.Text(), "not a registered tool") {
 		t.Fatalf("results %q %v, want the failure and the unknown tool in the window", got, failErr)
 	}
-	if exp, ok := errors.AsType[*mount.Expired](expiredErr); !ok || !errors.Is(expiredErr, tacklr.ErrAuthExpired) || exp.Providers[0] != mount.ProviderGoogleDrive {
+	if exp, ok := errors.AsType[*mount.Expired](expiredErr); !ok || !errors.Is(expiredErr, tacklr.ErrAuthExpired) || exp.Credentials[0] != "drive" {
 		t.Fatalf("expired = %v, want the expired credentials", expiredErr)
 	}
 	if noPlanErr == nil || !strings.Contains(noPlanErr.Error(), "no plan document") {

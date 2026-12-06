@@ -3,6 +3,7 @@ package tacklr
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -351,13 +352,26 @@ func (a *Harness) emitToolResult(emit func(session.Event), tc message.ToolCall, 
 }
 
 // initMCP connects the MCP servers and appends their tools: each call is
-// one side effect, run again as the server's MCPRetry says. An
-// unreachable server is skipped.
+// one side effect, run again as the server's MCPRetry says. A server with
+// a Credential connects with the token of its credential, which the
+// turn's Credentials gives for the root session; an unreachable server,
+// and one whose credential it cannot get, is skipped.
 func (a *Harness) initMCP(ctx context.Context) {
 	if len(a.opts.MCPConfigs) == 0 {
 		return
 	}
-	tools, closeAll := a.opts.MCP.Connect(ctx, a.opts.MCPConfigs)
+	servers := make([]session.MCPServer, 0, len(a.opts.MCPConfigs))
+	for _, srv := range a.opts.MCPConfigs {
+		if srv.Credential != "" {
+			var err error
+			if srv, err = a.withCredential(ctx, srv); err != nil {
+				slog.WarnContext(ctx, "mcp server skipped: its credential is not there", "area", telemetry.AreaHarness, "server", srv.Name, "error", err)
+				continue
+			}
+		}
+		servers = append(servers, srv)
+	}
+	tools, closeAll := a.opts.MCP.Connect(ctx, servers)
 	a.mcpCleanup = closeAll
 	for _, t := range tools {
 		retry := a.opts.MCPRetry[t.Server]
@@ -368,13 +382,28 @@ func (a *Harness) initMCP(ctx context.Context) {
 			parameters:  t.Schema,
 			middleware:  a.opts.MCPMiddleware[t.Server],
 			handlerFunc: func(_ context.Context, args json.RawMessage, cc *CallContext) (ToolOutcome, error) {
-				out, err := SideEffect(cc, "call", retry, func(ctx context.Context, _ string) (string, error) {
+				out, err := SideEffect(cc, "call", retry, func(ctx context.Context, _ Attempt) (string, error) {
 					return t.Call(ctx, args)
 				})
 				return ToolOutcome{Output: out}, err
 			},
 		})
 	}
+}
+
+// withCredential is srv with the token of its credential, which the
+// turn's Credentials gives for the root session (MCPServer.WithToken). It
+// fails with the Credentials' error, and with ErrAuthExpired without
+// Credentials.
+func (a *Harness) withCredential(ctx context.Context, srv session.MCPServer) (session.MCPServer, error) {
+	if a.turn.Credentials == nil {
+		return srv, ErrAuthExpired
+	}
+	c, err := a.turn.Credentials.Get(ctx, a.turn.Root, session.MCPCredential(srv.Name))
+	if err != nil {
+		return srv, err
+	}
+	return srv.WithToken(c.Token), nil
 }
 
 // Close releases the harness's MCP connections and the resources its

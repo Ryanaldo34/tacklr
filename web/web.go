@@ -66,7 +66,7 @@ func WebSearch(client *Exa) *tacklr.Tool {
 		Handler: func(args webSearchArgs, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("Searching the web…")
 			return runWebSearch(args, func(key string, req SearchRequest) (*SearchResponse, error) {
-				return tacklr.SideEffect(cc, key, exaRetry, func(ctx context.Context, _ string) (*SearchResponse, error) {
+				return tacklr.SideEffect(cc, key, exaRetry, func(ctx context.Context, _ tacklr.Attempt) (*SearchResponse, error) {
 					return client.Search(ctx, req)
 				})
 			})
@@ -358,7 +358,7 @@ func WebFetch(client *Exa) *tacklr.Tool {
 		Handler: func(args webFetchArgs, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("Fetching page content…")
 			return runWebFetch(args, func(req ContentsRequest) (*ContentsResponse, error) {
-				return tacklr.SideEffect(cc, "fetch", exaRetry, func(ctx context.Context, _ string) (*ContentsResponse, error) {
+				return tacklr.SideEffect(cc, "fetch", exaRetry, func(ctx context.Context, _ tacklr.Attempt) (*ContentsResponse, error) {
 					return client.Contents(ctx, req)
 				})
 			})

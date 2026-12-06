@@ -22,7 +22,6 @@ func mountDrive(t *testing.T, api *testdrive.FX, writable bool) *vfs.MountSessio
 	return mountDriveWith(t, testdrive.Open(t, api, nil), mount.Binding{
 		Provider: "gdrive", Writable: writable,
 		Params: map[string]string{mount.ParamFolderID: "root-a"},
-		Auth:   mount.Credential{Token: "t"},
 	})
 }
 

@@ -12,7 +12,7 @@ import (
 // The kinds of a session's log entries.
 const (
 	// kindWake is a wake that reached the session: a prompt, a resume, a
-	// cancel, a close or a job's end.
+	// cancel, a close, a job's end or lapse, or renewed credentials.
 	kindWake ledger.Kind = "wake"
 	// kindEvent is a durable event of the session, for its subscribers.
 	kindEvent ledger.Kind = "event"
@@ -67,14 +67,9 @@ type queued struct {
 	Wake Wake
 }
 
-// wakeEntry is w as an entry of a session's log. A close clears the
-// session's sealed credentials.
+// wakeEntry is w as an entry of a session's log.
 func wakeEntry(w Wake) ledger.Entry {
-	e := ledger.Entry{Kind: kindWake, Value: encode(w)}
-	if w.Kind == WakeClose {
-		e.Secrets = []byte{}
-	}
-	return e
+	return ledger.Entry{Kind: kindWake, Value: encode(w)}
 }
 
 // encode is v as an entry's or a row's value. Every type the engine logs

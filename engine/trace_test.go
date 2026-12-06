@@ -132,7 +132,7 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessions := start(t, engine.Config{Agent: agent, Ledger: ledger, Sealer: sealer(t), Addr: "proc"})
+	sessions := start(t, engine.Config{Agent: agent, Ledger: ledger, Addr: "proc"})
 	// Arrange
 	ctx := t.Context()
 	mcpURL, mcpTraces := tracedMCPServer(t)

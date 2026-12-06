@@ -37,10 +37,12 @@ flowchart TB
 | `execute_tool {tool}` | INTERNAL | Step | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `tacklr.tool.namespace` | `tacklr.outcome`, `error.type`, `tacklr.tool.instruction` (run, ask, deny: what its middleware decided), `tacklr.tool.rewritten` (an `After` changed its result) |
 | `run_job {tool}` | INTERNAL | A job a call queued, in the span of the turn that queued it or ran it again | `gen_ai.conversation.id`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `tacklr.job.key` | `tacklr.outcome` (ok, error, cancelled) |
 | `tacklr.context.handoff` | INTERNAL | Step | the session and agent | `tacklr.outcome` (ok, fallback, error) |
+| `get_credential` | INTERNAL | A read of a user's credential from the host's `mount.Credentials`: a side effect's, an MCP server's connect, or a sandbox folder's on the supervisor, in the span of the work that reads it | | `tacklr.credential.provider`, `tacklr.outcome` (ok, expired: the user has none, error) |
+| `refresh_credential` | INTERNAL | A refresh of one: a side effect's whose credential expired, or a sandbox folder's, in place, during a run | `tacklr.credential.provider` | `tacklr.outcome` (ok, expired: the user must reconnect, error) |
 
 The span of your backend's call is the turn's parent: the turn's `invoke_agent` span is its child. A turn that parks ends its `invoke_agent` span with outcome `parked`, and one that waits for the user's credentials with outcome `expired`. The resume is a second `invoke_agent` span in the same trace, with a link to the span of the `Resume` call that answered it. A tool call that asks its user ends its `execute_tool` span with outcome `parked`, and one whose user credentials expired with outcome `expired`.
 
-There are no other spans besides Postgres's. A step has no span of its own: its model requests and tool calls are its spans.
+There are no other spans besides Postgres's. A token is never in a span or a log. A step has no span of its own: its model requests and tool calls are its spans.
 
 ## How the trace crosses each system
 
@@ -50,6 +52,7 @@ There are no other spans besides Postgres's. A step has no span of its own: its 
 | Turn → its steps | The engine keeps the turn's trace in the session's state, across a park and a crash. Each step runs in the turn's span; a run that goes on with a turn after a crash starts a `continue` span linked to the span it lost |
 | Turn → specialist | The child's first wake, its task, carries the turn's context, and starts the child's turn in it |
 | Turn → job | The job's `run_job` span starts in the turn's span; its end, a wake to the session, carries the job's context |
+| `run_command` → supervisor | Each run carries the call's trace context to the supervisor, which reads and refreshes the folders' credentials in it |
 | Step → model provider, MCP server | `telemetry.Transport` writes the `traceparent` header on each request (both model clients and MCP over HTTP use it), so a gateway or an MCP server continues the trace. It starts no span: `chat` and `execute_tool` are the client spans |
 | Step → Postgres | A CLIENT span for each statement, batch and copy under the step's trace (the OpenTelemetry database conventions), on a pool configured with `ledger/postgres.Configure` or `brain/postgres.Configure` |
 
@@ -85,6 +88,9 @@ Logs carry what changes within an operation, correlated to its span:
 | `provider.failed` (error) | `chat` | the input items, `error.type`, the HTTP status and error code |
 | `tool.failed` (warn) | `execute_tool` | the error's text |
 | `tool.instruction` | `execute_tool` | the reason middleware gave its ask or deny |
+| `credential.refreshed` | `refresh_credential` | `credential.name` |
+| `credential.refresh_failed` (warn) | `refresh_credential` | `credential.name`, the error's text |
+| `credential.get_failed` (warn) | `get_credential` | `credential.name`, the error's text |
 | `tacklr.context.handoff` | the handoff | the open todos |
 | `plan.installed` | the step | the todos and the open todos, or the error |
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -48,9 +49,6 @@ type run struct {
 	// brain writes it asked for.
 	events buffer
 	keeps  []tacklr.Keep
-	// renewed are the tokens a call renewed that ended with the user's
-	// credentials expired; s.mu guards it. The step's entry seals them.
-	renewed []mount.Binding
 	// span is the turn's span when this run runs it.
 	span *turnSpan
 }
@@ -90,9 +88,8 @@ func (r *run) exit(err error) {
 
 // write advances the session's state with in, and appends the step's
 // entry after its durable events: with the State rows the step changed,
-// and the state it advanced to, which asks for the brain writes it made,
-// and the session's credentials with the tokens a call that expired
-// renewed, sealed. The same write creates the specialists the step starts,
+// and the state it advanced to, which asks for the brain writes it made.
+// The same write creates the specialists the step starts,
 // a forked one with a copy of the session's window and user state, and
 // logs the wakes it sends: a cancel to a specialist, its end to the
 // parent, a close to each child; once it is logged, it stops the jobs the
@@ -127,18 +124,19 @@ func (r *run) write(in input) {
 			if out.Start.Fork {
 				rows = tacklr.Rows(tacklr.State{}, s.st.Fork())
 			}
-			w, sealErr := r.e.newSession(r.stepContext(), rec, newState(rec.ID, ident, nil), session.Secrets{Auth: s.secrets.Auth}, rows, task)
-			creates, err = append(creates, w), cmp.Or(err, sealErr)
+			creates = append(creates, r.e.newSession(rec, newState(rec.ID, ident, nil), rows, task))
 		case out.Cancel != nil && out.Cancel.Call != nil:
 			stops = append(stops, out.Cancel.ID)
 		case out.Cancel != nil:
 			sends[out.Cancel.ID] = append(sends[out.Cancel.ID], Wake{Kind: WakeCancel})
 		case out.Deliver != nil:
 			sends[s.state.Parent] = append(sends[s.state.Parent], Wake{Kind: WakeJob, Job: *out.Deliver})
-		default:
+		case out.Root != nil:
+			sends[s.rec.Root] = append(sends[s.rec.Root], *out.Root)
+		case out.Children != nil:
 			children, childrenErr := r.e.cfg.Ledger.Children(r.stepContext(), s.id)
 			for _, c := range children {
-				sends[c] = append(sends[c], Wake{Kind: WakeClose})
+				sends[c] = append(sends[c], *out.Children)
 			}
 			err = cmp.Or(err, childrenErr)
 		}
@@ -165,17 +163,12 @@ func (r *run) write(in input) {
 	rows = append(rows, session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(s.state)}})
 	ctx := r.stepContext()
 	step := ledger.Entry{Kind: kindStep, Changes: rows}
-	secrets := s.secrets
-	if len(r.renewed) > 0 && err == nil {
-		secrets.Auth = secrets.Auth.Renew(r.renewed)
-		step.Secrets, err = secrets.Seal(ctx, r.e.cfg.Sealer, s.id)
-	}
 	var start []session.ID
 	if err == nil {
 		start, err = s.commit(ctx, append(r.events.take(), step), creates, sends)
 	}
 	if err == nil {
-		s.saved, s.ran, s.secrets, r.renewed = s.st, map[int]ran{}, secrets, nil
+		s.saved, s.ran = s.st, map[int]ran{}
 		s.mail = slices.DeleteFunc(s.mail, func(q queued) bool { return q.Seq <= s.state.TakenThrough })
 		for _, sc := range drop {
 			delete(s.records, sc)
@@ -281,22 +274,22 @@ func (r *run) emitter(b *buffer) func(session.Event) {
 	}
 }
 
-// harness is the session's harness, and the turn's mounts with their
-// credentials. The session keeps its harness for its life: it is built
-// again only after a request brought MCP servers.
+// harness is the session's harness, in the session's tree with the
+// host's Credentials, and the turn's mounts. The session keeps its
+// harness for its life: it is built again only once its MCP servers
+// changed.
 func (r *run) harness(ctx context.Context) (*tacklr.Harness, []mount.Binding, error) {
 	s := r.s
 	s.mu.Lock()
-	servers, stale, bindings := s.secrets.MCP, s.stale, s.secrets.Auth.Bind(s.state.Mounts)
-	s.stale = false
+	servers, bindings := s.state.MCP, session.Bind(s.state.Mounts)
 	s.mu.Unlock()
-	if s.h == nil || stale {
+	if s.h == nil || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
 		s.closeHarness()
-		h, err := r.e.agent.Harness(ctx, tacklr.Turn{ID: string(s.id), Specialist: s.state.Specialist, MCP: servers})
+		h, err := r.e.agent.Harness(ctx, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Specialist: s.state.Specialist, MCP: servers, Credentials: r.e.cfg.Credentials})
 		if err != nil {
 			return nil, nil, err
 		}
-		s.h = h
+		s.h, s.mcp = h, servers
 	}
 	return s.h, bindings, nil
 }
@@ -507,10 +500,7 @@ func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.
 // and the records of its side effects, each of which it appends as its
 // own entry as the call goes, and once it ran appends its entry, with its
 // input and outcome as a call row, and its events, and starts the jobs it
-// queued. The tokens its tool renewed go with each entry (appendCall).
-// The tokens a call that ended with the user's credentials expired
-// renewed go to the step's entry (renewed), which records the wait. It
-// fails for a call the turn cancelled meanwhile, which reports the
+// queued. It fails for a call the turn cancelled meanwhile, which reports the
 // cancel, not what its tool returned, and for one whose run failed, which
 // runs again with its step and fails the same way.
 func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.Binding, i int, in tacklr.CallIn) error {
@@ -521,16 +511,11 @@ func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.B
 	var b buffer
 	out, err := h.RunCall(ctx, s.st, bindings, in, effects, r.emitter(&b))
 	if err := cmp.Or(ctx.Err(), err); err != nil {
-		if errors.Is(err, tacklr.ErrAuthExpired) {
-			s.mu.Lock()
-			r.renewed = append(r.renewed, out.Renewed...)
-			s.mu.Unlock()
-		}
 		return err
 	}
 	c := ran{In: in, Out: out}
 	entry := ledger.Entry{Kind: kindCall, Changes: []session.RowChange{{Row: session.Row{Kind: rowCall, Key: strconv.Itoa(i), Value: encode(c)}}}}
-	return r.appendCall(ctx, append(b.take(), entry), out.Renewed, func() {
+	return r.appendCall(ctx, append(b.take(), entry), func() {
 		s.ran[i] = c
 		for _, j := range out.Queued {
 			s.startJob(jobRef{ID: session.ID(j.ID), Name: j.Name, Call: &in.Tool}, out.Runs[j.ID])
@@ -538,15 +523,13 @@ func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.B
 	})
 }
 
-// appendCall appends entries of a call, with the tokens renewed renewed
-// sealed with the session's credentials in the last (appendSealed), and
-// then runs appended, under s.mu. A failed append stops the run, and the
-// step's calls with it.
-func (r *run) appendCall(ctx context.Context, entries []ledger.Entry, renewed []mount.Binding, appended func()) error {
+// appendCall appends entries of a call, then runs appended, under s.mu.
+// A failed append stops the run, and the step's calls with it.
+func (r *run) appendCall(ctx context.Context, entries []ledger.Entry, appended func()) error {
 	s := r.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.appendSealed(ctx, entries, renewed); err != nil {
+	if _, err := s.append(ctx, entries); err != nil {
 		r.stopped = cmp.Or(r.stopped, err)
 		if s.stepCancel != nil {
 			s.stepCancel()

@@ -1,9 +1,11 @@
 package tacklr_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -31,7 +34,7 @@ func (l *effectLog) effects() tacklr.Effects {
 	for _, r := range l.recs {
 		recorded[r.Key] = r
 	}
-	return tacklr.Effects{Recorded: recorded, Record: func(_ context.Context, e tacklr.Effect, _ []mount.Binding) error {
+	return tacklr.Effects{Recorded: recorded, Record: func(_ context.Context, e tacklr.Effect) error {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if l.fail != nil {
@@ -46,8 +49,14 @@ func (l *effectLog) effects() tacklr.Effects {
 // effects log holds, and returns the call's result.
 func runOn(t *testing.T, tool *tacklr.Tool, log *effectLog) (string, error) {
 	t.Helper()
+	return runWith(t, tool, log, nil)
+}
+
+// runWith is runOn in a session of root's tree whose host keeps creds.
+func runWith(t *testing.T, tool *tacklr.Tool, log *effectLog, creds mount.Credentials) (string, error) {
+	t.Helper()
 	model, _ := scripted(t)
-	h := newHarness(t, "effects", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{tool}})
+	h := harnessFor(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{tool}}, tacklr.Turn{ID: "effects", Root: "root", Credentials: creds})
 	out, err := h.Harness.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", tool.Name(), `{}`)}, log.effects(), newStream(t).out)
 	if err != nil {
 		return "", err
@@ -68,13 +77,13 @@ func TestSideEffect_aCallThatRunsAgainGetsItsLoggedOutcomes(t *testing.T) {
 	// Arrange
 	var charges, mails atomic.Int32
 	pay := tool("pay", func(cc *tacklr.CallContext) (string, error) {
-		receipt, err := tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(_ context.Context, key string) (string, error) {
-			return fmt.Sprintf("receipt %d for %s", charges.Add(1), key), nil
+		receipt, err := tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+			return fmt.Sprintf("receipt %d for %s", charges.Add(1), at.Key), nil
 		})
 		if err != nil {
 			return "", err
 		}
-		_, err = tacklr.SideEffect(cc, "mail", tacklr.Retry{}, func(context.Context, string) (struct{}, error) {
+		_, err = tacklr.SideEffect(cc, "mail", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (struct{}, error) {
 			mails.Add(1)
 			return struct{}{}, tacklr.Correction(tacklr.ErrInvalid, "no such address")
 		})
@@ -106,7 +115,7 @@ func TestSideEffect_runsAgainOnTheKindsItRetriesUntilItsAttemptsRanOut(t *testin
 	var sends atomic.Int32
 	retry := tacklr.Retry{Attempts: 3, Backoff: time.Millisecond, MaxBackoff: time.Millisecond, Timeout: 20 * time.Millisecond}
 	send := tool("send", func(cc *tacklr.CallContext) (string, error) {
-		return tacklr.SideEffect(cc, "send", retry, func(ctx context.Context, _ string) (string, error) {
+		return tacklr.SideEffect(cc, "send", retry, func(ctx context.Context, _ tacklr.Attempt) (string, error) {
 			if sends.Add(1) == 1 {
 				<-ctx.Done()
 				return "", ctx.Err()
@@ -142,23 +151,23 @@ func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 		want string
 	}{
 		"a fatal error": {&effectLog{}, func(cc *tacklr.CallContext) {
-			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, string) (int, error) {
+			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) {
 				return 0, fmt.Errorf("card: %w", tacklr.ErrFailed)
 			})
 		}, "card: failed"},
 		"a fatal error in the log": {&effectLog{recs: []tacklr.Effect{{Key: "charge", Err: &tacklr.EffectError{Text: "card declined", Kind: tacklr.KindFailed, Fatal: true}}}}, func(cc *tacklr.CallContext) {
-			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, string) (int, error) { return 1, nil })
+			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 1, nil })
 		}, "card declined"},
 		"a key used twice": {&effectLog{}, func(cc *tacklr.CallContext) {
 			for range 2 {
-				_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, string) (int, error) { return 1, nil })
+				_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 1, nil })
 			}
 		}, `side effect "charge" ran twice`},
 		"a value JSON cannot hold": {&effectLog{}, func(cc *tacklr.CallContext) {
-			_, _ = tacklr.SideEffect(cc, "open", tacklr.Retry{}, func(context.Context, string) (chan int, error) { return nil, nil })
+			_, _ = tacklr.SideEffect(cc, "open", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (chan int, error) { return nil, nil })
 		}, "its value cannot be logged"},
 		"a record that does not decode": {&effectLog{recs: []tacklr.Effect{{Key: "charge", Value: []byte(`"x"`)}}}, func(cc *tacklr.CallContext) {
-			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, string) (int, error) { return 1, nil })
+			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 1, nil })
 		}, "its record is not a int"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -189,9 +198,9 @@ func TestSideEffect_sideEffectsOfACallRunAtOnceByTheirKeys(t *testing.T) {
 		var wg sync.WaitGroup
 		for i := range got {
 			wg.Go(func() {
-				got[i], _ = tacklr.SideEffect(cc, fmt.Sprint("part", i), tacklr.Retry{}, func(_ context.Context, key string) (string, error) {
+				got[i], _ = tacklr.SideEffect(cc, fmt.Sprint("part", i), tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
 					runs.Add(1)
-					return key[strings.LastIndex(key, "/")+1:], nil
+					return at.Key[strings.LastIndex(at.Key, "/")+1:], nil
 				})
 			})
 		}
@@ -234,7 +243,7 @@ func TestSideEffect_anUnloggedEndRunsAgainOnTheCallsNextRun(t *testing.T) {
 			var runs atomic.Int32
 			first := true
 			push := tool("push", func(cc *tacklr.CallContext) (string, error) {
-				return tacklr.SideEffect(cc, "push", tacklr.Retry{}, func(context.Context, string) (string, error) {
+				return tacklr.SideEffect(cc, "push", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (string, error) {
 					runs.Add(1)
 					if first {
 						first = false
@@ -259,4 +268,146 @@ func TestSideEffect_anUnloggedEndRunsAgainOnTheCallsNextRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce: an
+// attempt that fails with the user's credentials expired refreshes, with
+// the host's Credentials of the session's root, the ones a *mount.Expired
+// names, else the ones it read, and runs again at once with the new
+// token, taking none of its Attempts: its record is its value alone.
+func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		expired error
+		want    string
+	}{
+		"an expiry refreshes what the attempt read": {expired: fmt.Errorf("crm: %w", tacklr.ErrAuthExpired), want: "crm"},
+		"the credentials an expiry names win":       {expired: &mount.Expired{Credentials: []string{"mail"}}, want: "mail"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// Arrange
+			creds := testcreds.New(mount.Credential{Name: "crm", Token: "old"}, mount.Credential{Name: "mail", Token: "old"})
+			creds.Renews(mount.Credential{Name: tc.want, Token: "new"})
+			syncs := tool("sync", func(cc *tacklr.CallContext) (string, error) {
+				return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+					c, err := at.Credential(tc.want)
+					if err != nil || c.Token == "old" {
+						return "", cmp.Or(err, tc.expired)
+					}
+					return "synced with " + c.Token, nil
+				})
+			})
+			log := &effectLog{}
+
+			// Act
+			result, err := runWith(t, syncs, log, creds)
+
+			// Assert
+			if err != nil || result != "synced with new" || len(log.recs) != 1 || log.recs[0].Failed != 0 {
+				t.Fatalf("result %q %v, logged %+v; want the new token's run, its value alone", result, err, log.recs)
+			}
+			want := []testcreds.Call{{Op: "get", Session: "root", Name: tc.want}, {Op: "refresh", Session: "root", Name: tc.want}}
+			if !slices.Equal(creds.Calls(), want) {
+				t.Fatalf("calls %+v; want %+v", creds.Calls(), want)
+			}
+		})
+	}
+}
+
+// TestSideEffect_credentialsThatCannotRefreshLapse: a credential the host
+// cannot refresh, one refused again once refreshed, and one with no
+// Credentials end the side effect with a *mount.Expired naming it, logged
+// by nothing, and so does an expiry its Retry does not refresh.
+func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
+	t.Parallel()
+	refused := testcreds.New(mount.Credential{Name: "crm", Token: "old"})
+	refusedAgain := testcreds.New(mount.Credential{Name: "crm", Token: "old"})
+	refusedAgain.Renews(mount.Credential{Name: "crm", Token: "new"})
+	for name, tc := range map[string]struct {
+		creds     mount.Credentials
+		retry     tacklr.Retry
+		refreshes int
+	}{
+		"a refresh the host refuses":       {creds: refused, refreshes: 1},
+		"a refreshed token refused again":  {creds: refusedAgain, refreshes: 1},
+		"a credential the user never had":  {creds: testcreds.New(), refreshes: 1},
+		"no credentials":                   {},
+		"a retry that refreshes no expiry": {creds: testcreds.New(mount.Credential{Name: "crm", Token: "old"}), retry: tacklr.Retry{RetryOn: []tacklr.ErrorKind{}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// Arrange
+			syncs := tool("sync", func(cc *tacklr.CallContext) (string, error) {
+				return tacklr.SideEffect(cc, "sync", tc.retry, func(_ context.Context, at tacklr.Attempt) (string, error) {
+					if _, err := at.Credential("crm"); err != nil {
+						return "", err
+					}
+					return "", &mount.Expired{Credentials: []string{"crm"}}
+				})
+			})
+			log := &effectLog{}
+
+			// Act
+			_, err := runWith(t, syncs, log, tc.creds)
+
+			// Assert
+			exp, ok := errors.AsType[*mount.Expired](err)
+			if !ok || !slices.Equal(exp.Credentials, []string{"crm"}) || len(log.recs) != 0 {
+				t.Fatalf("err %v, logged %+v; want crm lapsed, nothing logged", err, log.recs)
+			}
+			if store, ok := tc.creds.(*testcreds.Store); ok && countOp(store.Calls(), "refresh") != tc.refreshes {
+				t.Fatalf("calls %+v; want %d refreshes", store.Calls(), tc.refreshes)
+			}
+		})
+	}
+}
+
+// unreachable is a host's Credentials whose refresh fails with err.
+type unreachable struct {
+	*testcreds.Store
+	err error
+}
+
+// Refresh fails with the host's error.
+func (u unreachable) Refresh(context.Context, string, mount.Credential) (mount.Credential, error) {
+	return mount.Credential{}, u.err
+}
+
+// TestSideEffect_aRefreshThatFailsIsTheAttemptsError: a refresh that fails
+// for a reason of its own, not the user's lapsed credentials, is the
+// error of the attempt that hit the expiry, which the retry handles.
+func TestSideEffect_aRefreshThatFailsIsTheAttemptsError(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	creds := unreachable{Store: testcreds.New(mount.Credential{Name: "crm", Token: "old"}), err: errors.New("the token store is down")}
+	syncs := tool("sync", func(cc *tacklr.CallContext) (string, error) {
+		_, err := tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+			if _, err := at.Credential("crm"); err != nil {
+				return "", err
+			}
+			return "", mount.ErrAuthExpired
+		})
+		return "", err
+	})
+	log := &effectLog{}
+
+	// Act
+	out, err := runWith(t, syncs, log, creds)
+
+	// Assert
+	if err != nil || out != "sync: the token store is down" || len(log.recs) != 1 || log.recs[0].Err == nil || log.recs[0].Err.Text != "the token store is down" {
+		t.Fatalf("out %q %v, logged %+v; want the store's error logged as the side effect's", out, err, log.recs)
+	}
+}
+
+// countOp is how many of calls are op.
+func countOp(calls []testcreds.Call, op string) int {
+	n := 0
+	for _, c := range calls {
+		if c.Op == op {
+			n++
+		}
+	}
+	return n
 }

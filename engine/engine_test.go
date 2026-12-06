@@ -1,7 +1,6 @@
 package engine_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,16 +25,6 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
-
-// sealer is a sealer with a fixed key.
-func sealer(t *testing.T) session.Sealer {
-	t.Helper()
-	s, err := session.NewAESGCM(bytes.Repeat([]byte{7}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
 
 // start is an engine of cfg, whose retries wait milliseconds, that shuts
 // down with the test.
@@ -188,7 +177,6 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	cfg := engine.Config{
 		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{fast, slow}},
 		Ledger: memory.New(),
-		Sealer: sealer(t),
 		Addr:   "proc-1",
 	}
 	first := start(t, cfg)
@@ -240,20 +228,20 @@ func TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects(t *testi
 	// Arrange
 	var charges, mails atomic.Int32
 	pay := tacklr.NewTool(tacklr.ToolConfig{Name: "pay", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		receipt, err := tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, string) (int32, error) {
+		receipt, err := tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) {
 			return charges.Add(1), nil
 		})
 		if err != nil {
 			return "", err
 		}
-		_, err = tacklr.SideEffect(cc, "mail", tacklr.Retry{Attempts: 2, Backoff: time.Hour}, func(context.Context, string) (struct{}, error) {
+		_, err = tacklr.SideEffect(cc, "mail", tacklr.Retry{Attempts: 2, Backoff: time.Hour}, func(context.Context, tacklr.Attempt) (struct{}, error) {
 			mails.Add(1)
 			return struct{}{}, fmt.Errorf("mail: %w", tacklr.ErrNetwork)
 		})
 		return fmt.Sprintf("receipt %d, %v", receipt, err), nil
 	}})
 	var requests atomic.Int32
-	cfg := engine.Config{Agent: agent(caller(t, "pay", &requests), pay), Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"}
+	cfg := engine.Config{Agent: agent(caller(t, "pay", &requests), pay), Ledger: memory.New(), Addr: "proc"}
 	first := start(t, cfg)
 	ctx := t.Context()
 	id := create(t, first, engine.CreateSession{})
@@ -332,7 +320,7 @@ func TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest(t *testing.T) {
 	L := memory.New()
 	cfg := engine.Config{
 		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup}},
-		Ledger: L, Sealer: sealer(t), Addr: "proc-1",
+		Ledger: L, Addr: "proc-1",
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
@@ -387,7 +375,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	L := memory.New()
 	cfg := engine.Config{
 		Agent:  tacklr.AgentOptions{Model: caller(t, "slow", &requests), MaxWindowSize: 8192, Tools: []*tacklr.Tool{slow}},
-		Ledger: L, Sealer: sealer(t), Addr: "proc",
+		Ledger: L, Addr: "proc",
 	}
 	first := start(t, cfg)
 	ctx := t.Context()
@@ -431,7 +419,7 @@ func TestEngine_aSessionDeletedWhileItRunsStops(t *testing.T) {
 	agent := tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192, SessionScope: func(ctx context.Context, id string) (brain.Scope, error) {
 		return brain.Scope{}, L.Delete(ctx, session.ID(id))
 	}}
-	e := start(t, engine.Config{Agent: agent, Ledger: L, Sealer: sealer(t), Addr: "proc"})
+	e := start(t, engine.Config{Agent: agent, Ledger: L, Addr: "proc"})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
@@ -471,7 +459,7 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	echo := tacklr.NewTool(tacklr.ToolConfig{Name: "echo", Handler: func(context.Context) (string, error) { return "ok", nil }})
 	e := start(t, engine.Config{
 		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 1 << 20, Tools: []*tacklr.Tool{echo}},
-		Ledger: memory.New(), Sealer: sealer(t), Addr: "proc",
+		Ledger: memory.New(), Addr: "proc",
 	})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
@@ -519,7 +507,7 @@ func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
 	model := testkit.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- testkit.Chunk) {
 		ch <- testkit.Text("hel", "lo")
 	})
-	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"})
+	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Addr: "proc"})
 	id, err := e.CreateSession(t.Context(), engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)

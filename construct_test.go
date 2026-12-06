@@ -16,12 +16,14 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // TestNewHarness_refusesAnInvalidConfiguration: each broken option fails
@@ -240,5 +242,45 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	}
 	if !strings.Contains(ran, "alpha ran (checked)") {
 		t.Fatalf("MCP tool = %q, want its server's answer through its middleware", ran)
+	}
+}
+
+// TestHarness_anMCPServerConnectsWithItsCredential: an MCP server with a
+// Credential connects with the token the host's Credentials gives for
+// the root session; one whose credential the host does not have, or a
+// host with no Credentials, is skipped.
+func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "kb", Version: "v0.0.1"}, nil)
+	mcpsdk.AddTool(srv, &mcpsdk.Tool{Name: "search"}, func(context.Context, *mcpsdk.CallToolRequest, struct{}) (*mcpsdk.CallToolResult, struct{}, error) {
+		return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "found"}}}, struct{}{}, nil
+	})
+	handler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer kb-secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(hs.Close)
+	model, _ := scripted(t)
+	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: hs.URL, Credential: "Authorization"}}}
+	search := message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: "{}"}
+	got := map[string]string{}
+
+	// Act
+	for name, creds := range map[string]mount.Credentials{
+		"the host's credential": testcreds.New(mount.Credential{Name: session.MCPCredential("kb"), Token: "kb-secret"}),
+		"no such credential":    testcreds.New(),
+		"no credentials":        nil,
+	} {
+		got[name] = result(t, harnessFor(t, opts, tacklr.Turn{ID: "s", Root: "s", Credentials: creds}), search)
+	}
+
+	// Assert
+	if got["the host's credential"] != "found" || !strings.Contains(got["no such credential"], "not a registered tool") || !strings.Contains(got["no credentials"], "not a registered tool") {
+		t.Fatalf("results %q; want found with the credential, the server skipped without", got)
 	}
 }

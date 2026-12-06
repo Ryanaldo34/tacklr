@@ -133,7 +133,7 @@ func (a *Harness) infer(ctx context.Context, st State, emit func(session.Event))
 }
 
 // RunCall is the Tool step: the run of the call in, on the session's State
-// st with the turn's mounts and their credentials, and with its side
+// st with the turn's mounts, and with its side
 // effects as the session's log holds them (SideEffect). A call whose
 // specialist ended (in.JobEnd) is done with its output. Any other call runs once it
 // may (runTool): an ask_user call, or one its middleware asks permission
@@ -142,8 +142,7 @@ func (a *Harness) infer(ctx context.Context, st State, emit func(session.Event))
 // specialist it waits on; with the instruction its middleware gave it, and
 // what it writes, starts, queues and stops. It changes no State: Commit applies the writes
 // once the call is done. It fails only with ErrAuthExpired, for a tool
-// that ended with the user's credentials expired: the call has no
-// outcome. Once it returns, the run's CallContext changes nothing: a tool
+// that ended with the user's credentials lapsed: the call has no outcome. Once it returns, the run's CallContext changes nothing: a tool
 // goroutine that outlived the run writes, emits and records nothing.
 func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, effects Effects, emit func(session.Event)) (CallOut, error) {
 	tc := in.Tool
@@ -172,7 +171,7 @@ func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Bindin
 		return out, nil
 	case errors.Is(err, ErrAuthExpired):
 		toolSpan.Finish(telemetry.OutcomeExpired, err)
-		return CallOut{Renewed: out.Renewed}, err
+		return CallOut{}, err
 	case err != nil:
 		toolSpan.Finish("error", err)
 		if !errors.Is(err, ErrCorrection) && !errors.Is(err, context.Canceled) {
@@ -192,7 +191,7 @@ func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Bindin
 // callContext is the CallContext of a run of the call in on st, with the
 // turn's bindings and the call's side effects.
 func (a *Harness) callContext(in CallIn, st State, bindings []mount.Binding, effects Effects, emit func(session.Event)) *CallContext {
-	return &CallContext{in: in, st: st, bindings: bindings, emit: emit, sessionID: a.turn.ID, scope: a.turn.ID + "/" + in.Tool.ID, specialists: a.opts.Specialists, resources: a.resources, effects: effects}
+	return &CallContext{in: in, st: st, bindings: bindings, emit: emit, sessionID: a.turn.ID, root: a.turn.Root, creds: a.turn.Credentials, scope: a.turn.ID + "/" + in.Tool.ID, specialists: a.opts.Specialists, resources: a.resources, effects: effects}
 }
 
 // Replay runs the tool of the call tc again, after a restart stopped jobs

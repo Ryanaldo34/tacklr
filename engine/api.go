@@ -16,14 +16,23 @@ const (
 	WakeClose  = "close"
 	// WakeJob is a job's or a specialist's end: its result.
 	WakeJob = "job"
+	// WakeRenewed is the host's word that it renewed credentials
+	// (Engine.Renewed).
+	WakeRenewed = "renewed"
+	// wakeLapsed is a job whose credentials lapsed: it waits for them.
+	wakeLapsed = "lapsed"
 )
 
-// Wake is one mailbox event. Job is set when Kind is WakeJob.
+// Wake is one mailbox event. Job is set when Kind is WakeJob, and names
+// the job when it is wakeLapsed, with Expired; Renewed is set when it is
+// WakeRenewed.
 type Wake struct {
-	Kind   string
-	Prompt Prompt
-	Resume Resume
-	Job    tacklr.JobEnd
+	Kind    string
+	Prompt  Prompt
+	Resume  Resume
+	Job     tacklr.JobEnd
+	Renewed []string       `json:",omitempty"`
+	Expired *mount.Expired `json:",omitempty"`
 	// Trace is the trace context of the request that sent the wake (the
 	// client's span), so the turn it starts or resumes is part of that
 	// request's trace. The engine sets it from its context.
@@ -31,7 +40,7 @@ type Wake struct {
 }
 
 // Identity is who a session is and what it mounts. Its mounts hold no
-// credentials: each turn applies its own.
+// credentials: the host's Credentials gives them.
 type Identity struct {
 	// Specialist is the agent's specialist the session runs; empty runs
 	// the agent.
@@ -48,7 +57,7 @@ type Identity struct {
 type CreateSession struct {
 	SessionID  session.ID
 	MCPServers []session.MCPServer
-	// Mounts seeds the session recipe cache (no secrets). Tokens arrive on Prompt.
+	// Mounts seeds the session recipe cache.
 	Mounts []session.MountRecipe
 	// Parent, when set, makes the session a child of that session: it
 	// belongs to the parent's tree, which Close and Delete act on. It is
@@ -75,7 +84,8 @@ type Prompt struct {
 	// MCPServers, when non-nil, replaces the session's MCP servers from its
 	// next step.
 	MCPServers []session.MCPServer
-	Auth       session.AuthContext
+	// Auth is the user's folders the session mounts from its next step.
+	Auth session.AuthContext
 	// State is host values the turn's first step writes into the
 	// session's user state. JSON-serializable values only. No tokens or
 	// clients.
@@ -87,8 +97,8 @@ type Prompt struct {
 }
 
 // Resume is the input of Engine.Resume: the user's Answer to the ask of
-// the call CallID, and credentials. A Resume without a CallID only brings
-// credentials and state.
+// the call CallID, mounts and state. A Resume without a CallID only
+// brings mounts and state.
 type Resume struct {
 	CallID string
 	Answer session.Answer
@@ -120,7 +130,7 @@ type Status struct {
 	// session whose turn asks stays running.
 	Asks []session.Ask
 	// Expired is the user credentials the session waits for, when a step
-	// ended with them expired. It stays running.
+	// or a job ended with them lapsed. It stays running.
 	Expired *mount.Expired
 	// AutoApprove is the session's auto-approve.
 	AutoApprove bool

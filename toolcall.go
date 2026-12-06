@@ -6,7 +6,6 @@ import (
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Call is one tool call of a round: the input of its next run and what its
@@ -54,10 +53,6 @@ type CallOut struct {
 	// starts once the call's outcome is logged. They are code: never
 	// logged.
 	Runs map[string]JobRun `json:"-"`
-	// Renewed are the bindings whose tokens the call's source refreshed
-	// (CallContext.Renewed). They are credentials: the engine seals them
-	// with the session's, and never logs them.
-	Renewed []mount.Binding `json:"-"`
 }
 
 // Done reports whether the call has its result.

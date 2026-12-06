@@ -74,8 +74,8 @@ The string the handler returns is the tool's result, which goes into the context
 | Method | Does |
 |---|---|
 | `SessionID()` | The id of the session the call runs in. |
-| `Bindings()` | The turn's mounts with their credentials, the same ones the workspace gets. A tool that calls a connected source itself takes its token from here. |
-| `Renewed(bindings...)` | Gives the session the tokens the call's source refreshed. The session seals them with its credentials, never in its log, and its later calls get them. |
+| `RootID()` | The id of the root of the session's tree, whose credentials the call uses. |
+| `Bindings()` | The turn's mounts, the same ones the workspace gets. They hold no secret: a tool reads a token in a side effect (`Attempt.Credential`). |
 | `Plan()` | The session's todos as this call sees them. |
 | `EmitUpdate(text)` | Sends progress to the clients that listen. Progress is not stored. |
 | `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. A call reads its own writes first. Values are stored as JSON, so `StateGet` returns what JSON decodes (a struct comes back as a `map[string]any`). The host sets initial values with `CreateSession.State`, and later with `Prompt.State` or `Resume.State`. |
@@ -87,7 +87,7 @@ The string the handler returns is the tool's result, which goes into the context
 A tool's call runs again from the top when the process crashed before its result was logged. Wrap each external effect of a tool (the send, the charge, the fetch) in `tacklr.SideEffect`, so it runs once for the call:
 
 ```go
-func SideEffect[T any](cc *tacklr.CallContext, key string, retry tacklr.Retry, fn func(ctx context.Context, key string) (T, error)) (T, error)
+func SideEffect[T any](cc *tacklr.CallContext, key string, retry tacklr.Retry, fn func(ctx context.Context, at tacklr.Attempt) (T, error)) (T, error)
 ```
 
 Once `fn` ended, its outcome, the value or the terminal error, is logged before `SideEffect` returns. When the call runs again, each `SideEffect` whose key has a logged outcome returns it without running `fn`; one with none runs. Wrap only the external effect: keep the rest of the tool in its body, and make the body do the same between side effects on each run, since a rerun goes through it again.
@@ -103,8 +103,8 @@ send := tacklr.NewTool(tacklr.ToolConfig{
 		if !strings.Contains(args.To, "@") {
 			return "", tacklr.Correctionf(tacklr.ErrInvalid, "%q is not an email address", args.To)
 		}
-		id, err := tacklr.SideEffect(cc, "send", tacklr.Retry{Attempts: 3}, func(ctx context.Context, key string) (string, error) {
-			return mailer.Send(ctx, args.To, args.Subject, args.Body, key)
+		id, err := tacklr.SideEffect(cc, "send", tacklr.Retry{Attempts: 3}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
+			return mailer.Send(ctx, args.To, args.Subject, args.Body, at.Key)
 		})
 		if err != nil {
 			return "", err
@@ -115,9 +115,11 @@ send := tacklr.NewTool(tacklr.ToolConfig{
 ```
 
 - **Keys.** The key names the side effect in its call, so give each one its own: a key used twice in one run fails the call. Side effects with keys of their own may run from goroutines at once. A logged outcome no side effect asks for on a rerun is not used.
-- **Idempotency key.** `fn` gets a key stable across reruns (the session's id, the call's id, a job's key in a job, and the key). Pass it to an API that takes an idempotency key.
+- **Idempotency key.** `at.Key` is stable across reruns (the session's id, the call's id, a job's key in a job, and the key). Pass it to an API that takes an idempotency key.
+- **Credentials.** `at.Credential(name)` reads the user's credential `name` from the host's `mount.Credentials`, for the root of the session's tree (see [Sessions in production](session.md#credentials)). Read it in each attempt, never outside the side effect, so a retry gets the refreshed one.
 - **Values.** The value is logged as JSON; one JSON cannot hold fails the call.
-- **Errors.** `tacklr.Retry` names what follows an error by its kind (`tacklr.KindOf`): an error that wraps `tacklr.ErrNetwork`, or an attempt that ran out of `Timeout`, runs again after a backoff (`RetryOn`, a second doubling up to 30 seconds by default) until `Attempts` ran; one that wraps `tacklr.ErrFailed` (`FailOn`) fails the whole call at once, whatever the tool returns; any other error, and the last attempt's, is terminal and goes to the tool, which decides. A terminal error is logged, and reaches the tool as a `*tacklr.EffectError` with the error's text and kind, on the first run and every rerun alike. Each failed attempt is logged too, so a rerun goes on with the attempts left. A cancel, and the user's credentials expired, end the side effect unlogged: it runs again on the call's next run.
+- **Errors.** `tacklr.Retry` names what follows an error by its kind (`tacklr.KindOf`): an error that wraps `tacklr.ErrNetwork`, or an attempt that ran out of `Timeout`, runs again after a backoff (`RetryOn`, a second doubling up to 30 seconds by default) until `Attempts` ran; one that wraps `tacklr.ErrFailed` (`FailOn`) fails the whole call at once, whatever the tool returns; any other error, and the last attempt's, is terminal and goes to the tool, which decides. A terminal error is logged, and reaches the tool as a `*tacklr.EffectError` with the error's text and kind, on the first run and every rerun alike. Each failed attempt is logged too, so a rerun goes on with the attempts left. A cancel ends the side effect unlogged: it runs again on the call's next run.
+- **Expired credentials.** By default `RetryOn` holds `tacklr.KindAuthExpired` too. An error that wraps `mount.ErrAuthExpired` refreshes the credentials it names (a `*mount.Expired`), or else the ones the attempt read, each once, and runs `fn` again at once, without using up `Attempts`. When they cannot refresh, the side effect ends unlogged, and the call gets no result: the session waits for the credentials until the host renews them, and the call runs again (see [Sessions in production](session.md#credentials)). Leave `KindAuthExpired` out of `RetryOn` to never run `fn` again for it; the call still waits.
 - **The zero `Retry`** runs `fn` once. Use it for anything that is not safe to repeat.
 
 A tool with no `SideEffect` runs whole again after such a crash.
@@ -133,14 +135,14 @@ build := tacklr.NewTool(tacklr.ToolConfig{
 		Target string `json:"target"`
 	}, cc *tacklr.CallContext) (string, error) {
 		job, err := cc.Queue("compile", func(ctx context.Context, jc *tacklr.CallContext) (string, error) {
-			obj, err := tacklr.SideEffect(jc, "make", tacklr.Retry{Attempts: 3}, func(ctx context.Context, key string) (string, error) {
-				return builder.Make(ctx, args.Target, key)
+			obj, err := tacklr.SideEffect(jc, "make", tacklr.Retry{Attempts: 3}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
+				return builder.Make(ctx, args.Target, at.Key)
 			})
 			if err != nil {
 				return "", err
 			}
-			return tacklr.SideEffect(jc, "upload", tacklr.Retry{Attempts: 3}, func(ctx context.Context, key string) (string, error) {
-				return store.Upload(ctx, obj, key)
+			return tacklr.SideEffect(jc, "upload", tacklr.Retry{Attempts: 3}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
+				return store.Upload(ctx, obj, at.Key)
 			})
 		})
 		if err != nil {
@@ -156,7 +158,7 @@ build := tacklr.NewTool(tacklr.ToolConfig{
 - **Keys.** A job's key names it in its call, by the same rule as a side effect's: a key used twice fails the call. Each job gets a `CallContext` of its own, `jc`, whose side effects are the job's: their keys never clash with the handler's.
 - **Restarts.** A restart that stopped a job runs its call's handler again from its logged arguments: its side effects return their records, and its result is dropped, since the call's result is logged already. Its `Queue` of the same key gives the job back, which goes on: its finished side effects return their records, and it runs from the first unfinished one. A job that ended just returns its id. So a handler must queue each of its jobs, with the same key, on every run, by the same rule as its side effects: a job whose key the rerun does not queue fails, naming why, and so does each job whose tool the agent no longer has.
 - **What a job can do.** `jc` reads the session's state; its writes go nowhere. A job cannot queue a job, and cannot ask the user: only a call asks, before it runs. `jc.EmitUpdate` sends progress to the clients that listen.
-- **Credentials.** A job that ends with the user's credentials expired fails with that error, which the model gets, so it can ask the user to reconnect. Tokens a job renewed (`jc.Renewed`) are sealed with the session's credentials.
+- **Credentials.** A job's side effects refresh credentials as a call's do. A job whose credentials cannot refresh does not end: it waits, `Status.Expired` names them, and the job runs again once the host renews them (`Engine.Renewed`) or a prompt or resume comes, while the turn goes on.
 - **Stop.** `list_children` lists the session's jobs and `cancel_child` stops one; `Cancel` and `Close` stop them all. A stopped job logs nothing more.
 
 ## Ask the user
@@ -265,7 +267,7 @@ agent.MCPConfigs = []session.MCPServer{
 
 Each server's tools are namespaced by its name (`github__create_issue`). A server connects when the session's harness is built. Your backend can also name servers for a session, in `CreateSession.MCPServers` or `Prompt.MCPServers`.
 
-For a session's servers, the engine seals the credentials in `Env` and `Headers` with the session's other secrets and never logs them; the session's harness connects with them, and keeps the connection for the session's life. A server that is not valid fails the request with `tacklr.ErrInvalid`. A stdio server gets only the host variables `HOME`, `LANG`, `LC_ALL`, `PATH` and `TMPDIR`, plus those you name in `mcp.Client.HostEnv`, or all of them with `mcp.Client.InheritHostEnv`.
+A server's config holds no secret. Name its token's place in `Credential`: an `Env` variable for a stdio server, or a header for an HTTP or SSE one (`Authorization` gets `Bearer <token>`). When the harness connects, it reads the credential `mcp:<server>` (`session.MCPCredential`) from the host's `mount.Credentials` for the root of the session's tree, and puts its token there; a server whose credential cannot be read is not connected. The session's log holds the servers as they are, and the harness keeps the connection for the session's life, and connects again when a prompt changes the servers. A server that is not valid fails the request with `tacklr.ErrInvalid`. A stdio server gets only the host variables `HOME`, `LANG`, `LC_ALL`, `PATH` and `TMPDIR`, plus those you name in `mcp.Client.HostEnv`, or all of them with `mcp.Client.InheritHostEnv`.
 
 ## Skills
 

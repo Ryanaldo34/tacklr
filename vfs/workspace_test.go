@@ -22,8 +22,8 @@ func TestWorkspace_listsAndReadsEachDriveFolderAtItsName(t *testing.T) {
 		vfs.At("contracts", open),
 		vfs.At("notes", open),
 	)(ctx, "sess-ws", vfs.Request{Bindings: []mount.Binding{
-		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "contracts", mount.ParamFolderID: "root-a"}, Auth: mount.Credential{Token: "tok"}},
-		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "notes", mount.ParamFolderID: "root-b"}, Auth: mount.Credential{Token: "tok"}},
+		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "contracts", mount.ParamFolderID: "root-a"}},
+		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "notes", mount.ParamFolderID: "root-b"}},
 	}})
 	if err != nil {
 		t.Fatal(err)

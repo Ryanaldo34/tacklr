@@ -85,8 +85,7 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_sessions (
 	parent     text NOT NULL,
 	created_at timestamptz NOT NULL,
 	tail       bigint NOT NULL DEFAULT 0,
-	owner      text NOT NULL,
-	secrets    bytea
+	owner      text NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ledger_sessions_root ON {s}.ledger_sessions (root);
 CREATE INDEX IF NOT EXISTS ledger_sessions_owner ON {s}.ledger_sessions (owner);
@@ -122,9 +121,9 @@ func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, err
 	sess := ledger.Session{ID: id}
 	var tail uint64
 	err := s.pool.QueryRow(ctx, s.sql(`
-		SELECT root, parent, created_at, tail, owner, secrets
+		SELECT root, parent, created_at, tail, owner
 		FROM {s}.ledger_sessions WHERE id = $1`), id).
-		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner, &sess.Secrets)
+		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ledger.Session{}, session.ErrNotFound
 	}
@@ -142,9 +141,9 @@ func (s *Store) Append(ctx context.Context, writes ...ledger.Write) ([]session.S
 			var err error
 			if w.Create {
 				_, err = q.Exec(ctx, s.sql(`
-					INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner, secrets)
-					VALUES ($1, $2, $3, $4, $5, $6)`),
-					w.Session.ID, w.Session.Root, w.Session.Parent, w.Session.Created, w.Session.Owner, w.Session.Secrets)
+					INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner)
+					VALUES ($1, $2, $3, $4, $5)`),
+					w.Session.ID, w.Session.Root, w.Session.Parent, w.Session.Created, w.Session.Owner)
 				if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" {
 					err = session.ErrExists
 				}
@@ -184,12 +183,8 @@ func (s *Store) append(ctx context.Context, q querier, id session.ID, entries []
 	var rowAt []int64
 	var rowKinds, rowKeys []string
 	var rowHashes, hashes, data [][]byte
-	var secrets []byte
 	for i, e := range entries {
 		kinds[i], values[i], ats[i] = string(e.Kind), e.Value, e.At
-		if e.Secrets != nil {
-			secrets = e.Secrets
-		}
 		for _, c := range e.Changes {
 			var hash []byte
 			if !c.Delete {
@@ -203,25 +198,25 @@ func (s *Store) append(ctx context.Context, q querier, id session.ID, entries []
 	var tail *uint64
 	err := q.QueryRow(ctx, s.sql(`
 		WITH moved AS (
-			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($3::text[]), secrets = coalesce($2::bytea, secrets)
+			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($2::text[])
 			WHERE id = $1
-			RETURNING root, tail - cardinality($3::text[]) AS base, tail
+			RETURNING root, tail - cardinality($2::text[]) AS base, tail
 		), added AS (
 			INSERT INTO {s}.ledger_entries (session_id, seq, kind, value, at)
 			SELECT $1, m.base + e.n, e.kind, e.value, e.at
-			FROM moved m, unnest($3::text[], $4::bytea[], $5::timestamptz[]) WITH ORDINALITY AS e (kind, value, at, n)
+			FROM moved m, unnest($2::text[], $3::bytea[], $4::timestamptz[]) WITH ORDINALITY AS e (kind, value, at, n)
 		), rows AS (
 			INSERT INTO {s}.ledger_rows (session_id, kind, key, seq, hash)
 			SELECT $1, r.kind, r.key, m.base + r.n, r.hash
-			FROM moved m, unnest($6::bigint[], $7::text[], $8::text[], $9::bytea[]) AS r (n, kind, key, hash)
+			FROM moved m, unnest($5::bigint[], $6::text[], $7::text[], $8::bytea[]) AS r (n, kind, key, hash)
 		), stored AS (
 			INSERT INTO {s}.ledger_values (root, hash, data)
 			SELECT m.root, v.hash, v.data
-			FROM moved m, unnest($10::bytea[], $11::bytea[]) AS v (hash, data)
+			FROM moved m, unnest($9::bytea[], $10::bytea[]) AS v (hash, data)
 			ON CONFLICT DO NOTHING
 		)
 		SELECT (SELECT tail FROM moved)`),
-		id, secrets, kinds, values, ats,
+		id, kinds, values, ats,
 		rowAt, rowKinds, rowKeys, rowHashes, hashes, data).Scan(&tail)
 	switch {
 	case err != nil:
