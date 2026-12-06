@@ -207,7 +207,7 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 // with its op, principals, session and object ids.
 func TestStore_auditEventsArePersisted(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store, pool := testDB(t)
 	eng, err := brain.NewEngine(store, brain.WithAudit(store.Record))
 	if err != nil {

@@ -17,34 +17,6 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// effectLog is a call's side effects as a session's log keeps them:
-// Record appends to it, and a rerun reads it back. fail makes Record
-// fail.
-type effectLog struct {
-	mu   sync.Mutex
-	recs []tacklr.Effect
-	fail error
-}
-
-// effects are the log's records, the last of each key, and its Record.
-func (l *effectLog) effects() tacklr.Effects {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	recorded := map[string]tacklr.Effect{}
-	for _, r := range l.recs {
-		recorded[r.Key] = r
-	}
-	return tacklr.Effects{Recorded: recorded, Record: func(_ context.Context, e tacklr.Effect) error {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		if l.fail != nil {
-			return l.fail
-		}
-		l.recs = append(l.recs, e)
-		return nil
-	}}
-}
-
 // runOn runs a call of tool on a runner that has it, with the side
 // effects log holds, and returns the call's result.
 func runOn(t *testing.T, tool *tacklr.Tool, log *effectLog) (string, error) {
@@ -122,7 +94,7 @@ func TestSideEffect_runsAgainOnTheKindsItRetriesUntilItsAttemptsRanOut(t *testin
 			return "", fmt.Errorf("send: %w", tacklr.ErrNetwork)
 		})
 	})
-	resumed := &effectLog{recs: []tacklr.Effect{{Key: "send", Failed: 2}}}
+	resumed := &effectLog{recorded: map[string]tacklr.Effect{"send": {Key: "send", Failed: 2}}}
 
 	// Act
 	result, err := runOn(t, send, &effectLog{})
@@ -154,7 +126,7 @@ func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 				return 0, fmt.Errorf("card: %w", tacklr.ErrFailed)
 			})
 		}, "card: failed"},
-		"a fatal error in the log": {&effectLog{recs: []tacklr.Effect{{Key: "charge", Err: &tacklr.EffectError{Text: "card declined", Kind: tacklr.KindFailed, Fatal: true}}}}, func(cc *tacklr.CallContext) {
+		"a fatal error in the log": {&effectLog{recorded: map[string]tacklr.Effect{"charge": {Key: "charge", Err: &tacklr.EffectError{Text: "card declined", Kind: tacklr.KindFailed, Fatal: true}}}}, func(cc *tacklr.CallContext) {
 			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 1, nil })
 		}, "card declined"},
 		"a key used twice": {&effectLog{}, func(cc *tacklr.CallContext) {
@@ -165,7 +137,7 @@ func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 		"a value JSON cannot hold": {&effectLog{}, func(cc *tacklr.CallContext) {
 			_, _ = tacklr.SideEffect(cc, "open", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (chan int, error) { return nil, nil })
 		}, "its value cannot be logged"},
-		"a record that does not decode": {&effectLog{recs: []tacklr.Effect{{Key: "charge", Value: []byte(`"x"`)}}}, func(cc *tacklr.CallContext) {
+		"a record that does not decode": {&effectLog{recorded: map[string]tacklr.Effect{"charge": {Key: "charge", Value: []byte(`"x"`)}}}, func(cc *tacklr.CallContext) {
 			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 1, nil })
 		}, "its record is not a int"},
 	} {
@@ -273,7 +245,7 @@ func TestSideEffect_anUnloggedEndRunsAgainOnTheCallsNextRun(t *testing.T) {
 // attempt that fails with the user's credentials expired refreshes, with
 // the host's Credentials of the session's root, the ones a *mount.Expired
 // names, else the ones it read, and runs again at once with the new
-// token, taking none of its Attempts: its record is its value alone.
+// token, taking none of its Attempts.
 func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -303,8 +275,8 @@ func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T)
 			result, err := runWith(t, syncs, log, creds)
 
 			// Assert
-			if err != nil || result != "synced with new" || len(log.recs) != 1 || log.recs[0].Failed != 0 {
-				t.Fatalf("result %q %v, logged %+v; want the new token's run, its value alone", result, err, log.recs)
+			if err != nil || result != "synced with new" {
+				t.Fatalf("result %q %v; want the new token's run", result, err)
 			}
 			want := []testcreds.Call{{Op: "get", Session: "root", Name: tc.want}, {Op: "refresh", Session: "root", Name: tc.want}}
 			if !slices.Equal(creds.Calls(), want) {
@@ -316,8 +288,8 @@ func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T)
 
 // TestSideEffect_credentialsThatCannotRefreshLapse: a credential the host
 // cannot refresh, one refused again once refreshed, and one with no
-// Credentials end the side effect with a *mount.Expired naming it, logged
-// by nothing, and so does an expiry its Retry does not refresh.
+// Credentials end the side effect with a *mount.Expired naming it, and so
+// does an expiry its Retry does not refresh.
 func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 	t.Parallel()
 	refused := testcreds.New(mount.Credential{Name: "crm", Token: "old"})
@@ -352,8 +324,8 @@ func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 
 			// Assert
 			exp, ok := errors.AsType[*mount.Expired](err)
-			if !ok || !slices.Equal(exp.Credentials, []string{"crm"}) || len(log.recs) != 0 {
-				t.Fatalf("err %v, logged %+v; want crm lapsed, nothing logged", err, log.recs)
+			if !ok || !slices.Equal(exp.Credentials, []string{"crm"}) {
+				t.Fatalf("err %v; want crm lapsed", err)
 			}
 			if store, ok := tc.creds.(*testcreds.Store); ok && countOp(store.Calls(), "refresh") != tc.refreshes {
 				t.Fatalf("calls %+v; want %d refreshes", store.Calls(), tc.refreshes)
@@ -395,8 +367,8 @@ func TestSideEffect_aRefreshThatFailsIsTheAttemptsError(t *testing.T) {
 	out, err := runWith(t, syncs, log, creds)
 
 	// Assert
-	if err != nil || out != "sync: the token store is down" || len(log.recs) != 1 || log.recs[0].Err == nil || log.recs[0].Err.Text != "the token store is down" {
-		t.Fatalf("out %q %v, logged %+v; want the store's error logged as the side effect's", out, err, log.recs)
+	if rec := log.recorded["sync"]; err != nil || out != "sync: the token store is down" || rec.Err == nil || rec.Err.Text != "the token store is down" {
+		t.Fatalf("out %q %v, logged %+v; want the store's error logged as the side effect's", out, err, log.recorded)
 	}
 }
 

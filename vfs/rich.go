@@ -213,34 +213,13 @@ func parseTSV(text string) ([][]string, error) {
 }
 
 func encodeTSV(rows [][]string) string {
-	if len(rows) == 0 {
-		return ""
-	}
-	n := 0
-	for _, row := range rows {
-		n += len(row)
-		for _, cell := range row {
-			n += len(cell)
-		}
-	}
-	var b strings.Builder
-	b.Grow(n)
+	lines := make([]string, len(rows))
 	for i, row := range rows {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		for j, cell := range row {
-			if j > 0 {
-				b.WriteByte('\t')
-			}
-			b.WriteString(cell)
-		}
+		lines[i] = strings.Join(row, "\t")
 	}
-	return b.String()
+	return strings.Join(lines, "\n")
 }
 
-func sanitizeCell(s string) string {
-	s = strings.ReplaceAll(s, "\t", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	return s
-}
+// cellSpacer turns the tabs and line breaks of a table cell's text into
+// spaces.
+var cellSpacer = strings.NewReplacer("\t", " ", "\n", " ")

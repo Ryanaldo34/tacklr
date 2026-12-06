@@ -166,8 +166,6 @@ func newHTTPModel(tb testing.TB, id string, respond Respond, count func(msgs []*
 	if usage == nil {
 		usage = contentTokens
 	}
-	life, cancelLife := context.WithCancel(context.Background())
-	tb.Cleanup(cancelLife)
 	srv := testhttp.New(tb, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		msgs, tools := decode(body)
@@ -184,7 +182,7 @@ func newHTTPModel(tb testing.TB, id string, respond Respond, count func(msgs []*
 			_ = json.NewEncoder(w).Encode(map[string]int{"input_tokens": n})
 			return
 		}
-		ctx, cancel := context.WithCancel(life)
+		ctx, cancel := context.WithCancel(tb.Context())
 		defer cancel()
 		defer context.AfterFunc(r.Context(), cancel)()
 		ch := make(chan Chunk, 8)
@@ -326,7 +324,8 @@ func content(raw json.RawMessage) (string, []message.ContentPart) {
 		case "input_file":
 			var f wire.InputFile
 			_ = json.Unmarshal(p, &f)
-			out = append(out, message.ContentPart{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: f.FileData, Filename: f.Filename, FileID: f.FileID, MIMEType: message.MIMEFromDataURL(f.FileData)}})
+			mime, _, _ := message.ParseDataURL(f.FileData)
+			out = append(out, message.ContentPart{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: f.FileData, Filename: f.Filename, FileID: f.FileID, MIMEType: mime}})
 		default:
 			var t wire.InputText
 			_ = json.Unmarshal(p, &t)

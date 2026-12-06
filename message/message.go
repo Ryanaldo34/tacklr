@@ -139,7 +139,8 @@ func (m *Message) MIMETypes() []string {
 				continue
 			}
 			if p.ImageURL != nil {
-				add(MIMEFromDataURL(p.ImageURL.URL))
+				mime, _, _ := ParseDataURL(p.ImageURL.URL)
+				add(mime)
 			}
 		case ContentTypeInputFile:
 			if p.FileData != nil {
@@ -165,16 +166,16 @@ func IsTextMIME(mime string) bool {
 	return mime == "" || strings.HasPrefix(mime, "text/")
 }
 
-// MIMEFromDataURL extracts the MIME type from a data: URL, or empty.
-func MIMEFromDataURL(u string) string {
-	u = strings.TrimSpace(u)
-	if !strings.HasPrefix(u, "data:") {
-		return ""
+// ParseDataURL is the MIME type (NormalizeMIME) and the data of a data:
+// URL, and whether the data is base64. Any other URL has none.
+func ParseDataURL(u string) (mime, data string, isBase64 bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(u), "data:")
+	if !ok {
+		return "", "", false
 	}
-	rest := strings.TrimPrefix(u, "data:")
-	rest, _, _ = strings.Cut(rest, ",")
-	rest = strings.TrimSuffix(rest, ";base64")
-	return NormalizeMIME(rest)
+	meta, data, _ := strings.Cut(rest, ",")
+	meta, isBase64 = strings.CutSuffix(meta, ";base64")
+	return NormalizeMIME(meta), data, isBase64
 }
 
 // DataURL builds a data:<mime>;base64,<data> URL. data may already be a data URL.

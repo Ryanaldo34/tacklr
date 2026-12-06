@@ -8,8 +8,11 @@ import (
 	"maps"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/ryanaldo34/tacklr/message"
 )
 
 // Codec decodes raw bytes into a Document IR.
@@ -119,8 +122,7 @@ const octetStream = "application/octet-stream"
 // the type sniffed from sample's bytes (nil: none to sniff), else
 // octet-stream. Every FileInfo.MediaType is this.
 func mediaTypeOf(declared, name string, sample func() []byte) string {
-	t, _, _ := strings.Cut(declared, ";")
-	t = strings.ToLower(strings.TrimSpace(t))
+	t := message.NormalizeMIME(declared)
 	if t != "" && t != octetStream && t != "binary/octet-stream" {
 		return t
 	}
@@ -183,23 +185,16 @@ func isText(mediaType string) bool {
 
 // textMediaTypes is the unique set of extension-map media types TextCodec
 // owns.
-var textMediaTypes = uniqueMediaTypes(extMediaTypes)
-
-func uniqueMediaTypes(m map[string]string) []string {
-	seen := make(map[string]struct{}, len(m))
-	out := make([]string, 0, len(m))
-	for _, mt := range m {
-		if !isText(mt) {
-			continue
+var textMediaTypes = func() []string {
+	var out []string
+	for _, mt := range extMediaTypes {
+		if isText(mt) {
+			out = append(out, mt)
 		}
-		if _, ok := seen[mt]; ok {
-			continue
-		}
-		seen[mt] = struct{}{}
-		out = append(out, mt)
 	}
-	return out
-}
+	slices.Sort(out)
+	return slices.Compact(out)
+}()
 
 func errFileExceeds(limit int) error {
 	return fmt.Errorf("%w (max %d bytes)", ErrTooLarge, limit)

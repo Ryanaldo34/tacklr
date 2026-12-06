@@ -1,6 +1,7 @@
 package tacklr
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -75,8 +76,8 @@ func KindOf(err error) ErrorKind {
 }
 
 // Retry is how a unit of work that fails runs again: a side effect of a
-// tool (SideEffect), a model request (AgentOptions.ModelRetry), or a
-// session's run the engine reloads. It is plain data. An error of a kind
+// tool (SideEffect) or a model request (AgentOptions.ModelRetry). It is
+// plain data. An error of a kind
 // in FailOn is fatal; one of a kind in RetryOn runs the work again after a
 // backoff, until Attempts ran; any other error, and the last attempt's, is
 // terminal. A cancel, and credentials that expired (KindAuthExpired), end
@@ -139,18 +140,19 @@ func (r Retry) next(failed int, kind ErrorKind) (verdict, time.Duration) {
 	case !slices.Contains(r.retryOn(), kind) || failed >= r.Attempts:
 		return verdictTerminal, 0
 	}
-	d := r.Backoff
-	if d <= 0 {
-		d = time.Second
-	}
-	ceiling := r.MaxBackoff
-	if ceiling <= 0 {
-		ceiling = 30 * time.Second
-	}
+	return verdictRetry, r.Wait(failed)
+}
+
+// Wait is the backoff after the failed-th failed attempt, from 1: Backoff
+// (zero: a second), doubled after each further one up to MaxBackoff
+// (zero: 30 seconds).
+func (r Retry) Wait(failed int) time.Duration {
+	d := cmp.Or(max(r.Backoff, 0), time.Second)
+	ceiling := cmp.Or(max(r.MaxBackoff, 0), 30*time.Second)
 	for range failed - 1 {
 		d = min(d*2, ceiling)
 	}
-	return verdictRetry, min(d, ceiling)
+	return min(d, ceiling)
 }
 
 // loop runs attempt until it succeeds or fail ends it. failed is how many

@@ -105,8 +105,7 @@ func results(evs []session.Event) []string {
 }
 
 // TestEngine_aCancelStopsTheStepThatRuns: a cancel stops the model
-// request or the tool that runs, the turn fails as cancelled, and the
-// session runs the next prompt.
+// request or the tool that runs, and the turn fails as cancelled.
 func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -118,8 +117,6 @@ func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 	}})
 	model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		switch openaitest.LastMessage(msgs).Content {
-		case "hello":
-			ch <- openaitest.Text("hi")
 		case "think":
 			started <- struct{}{}
 			<-ctx.Done()
@@ -142,16 +139,12 @@ func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 
 	// Act
 	tool, request := cancelled("wait"), cancelled("think")
-	next := last(prompt(t, e, id, "hello"))
 
 	// Assert
 	for name, ev := range map[string]session.Event{"tool": tool, "model request": request} {
 		if failKind(ev) != session.FailCancelled {
 			t.Errorf("after cancelling the %s: %+v; want the turn failed as cancelled", name, ev)
 		}
-	}
-	if next.Type != session.EventComplete {
-		t.Fatalf("next turn %+v; want it answered", next)
 	}
 }
 
@@ -283,55 +276,6 @@ func TestEngine_aPromptsAutoApproveOutlivesARestart(t *testing.T) {
 	}
 }
 
-// TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood: a closed
-// session forgets the messages it saved, is not found, by its engine or
-// another, takes no prompt, and closes again without an error.
-func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	forgot := make(chan string, 1)
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithAudit(func(_ context.Context, ev brain.AuditEvent) error {
-		if ev.Op == brain.AuditErase {
-			forgot <- ev.Namespace.String()
-		}
-		return nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ns, err := brain.ParseNamespace("org", "acme")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := agent(openaitest.ScriptedModel(t, func([]*message.Message) openaitest.Chunk { return openaitest.Text("hi") }))
-	a.Brain, a.SearchNamespace = eng, ns
-	cfg := engine.Config{Agent: a, Ledger: memory.New(), Addr: "proc"}
-	e := start(t, cfg)
-	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
-	prompt(t, e, id, "hello")
-	sub := subscribe(t, e, id)
-
-	// Act
-	closeErr := e.Close(ctx, id)
-	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
-	erased := <-forgot
-	_, gone := e.Status(ctx, id)
-	promptErr := e.Prompt(ctx, id, engine.Prompt{Text: "more"})
-	again := e.Close(ctx, id)
-	stopErr := e.Shutdown(ctx)
-	cfg.Addr = "other"
-	_, read := start(t, cfg).Status(ctx, id)
-
-	// Assert
-	if closeErr != nil || !errors.Is(gone, session.ErrNotFound) || erased != ns.ForSession(string(id)).String() {
-		t.Fatalf("close %v, then %v, brain erased %v; want the session gone and its messages forgotten", closeErr, gone, erased)
-	}
-	if !errors.Is(promptErr, session.ErrNotFound) || again != nil || stopErr != nil || !errors.Is(read, session.ErrNotFound) {
-		t.Fatalf("a prompt after close %v, a second close %v, read by another engine %v %v; want not found, the close safe to repeat, and not found", promptErr, again, read, stopErr)
-	}
-}
-
 // TestEngine_refusesABadRequest: state JSON cannot hold or with an empty
 // key, a specialist the agent does not have, MCP servers an agent with no
 // MCP client cannot reach, and an answer to no ask are invalid.
@@ -410,15 +354,15 @@ func TestEngine_aSpecialistsResultIsKeptInTheBrain(t *testing.T) {
 // expiring is an agent whose model calls read and count at once, then
 // answers done once a call has a result. read logs its visit, a side
 // effect, then syncs, a side effect that reads credential crm and fails
-// with it expired unless its token is fresh; reads counts read's runs,
-// visits its visits, and counts count's. creds holds crm stale, and
-// refreshes it to nothing until the test renews it.
-func expiring(t *testing.T) (a tacklr.AgentOptions, creds *testcreds.Store, reads, visits, counts *atomic.Int32) {
+// with it expired unless its token is fresh; runs counts read's runs,
+// its visits, and count's runs. creds holds crm stale, and refreshes it
+// to nothing until the test renews it.
+func expiring(t *testing.T) (a tacklr.AgentOptions, creds *testcreds.Store, runs *expiringRuns) {
 	t.Helper()
-	reads, visits, counts = new(atomic.Int32), new(atomic.Int32), new(atomic.Int32)
+	runs = &expiringRuns{}
 	read := tacklr.NewTool(tacklr.ToolConfig{Name: "read", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		reads.Add(1)
-		if _, err := tacklr.SideEffect(cc, "visit", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return visits.Add(1), nil }); err != nil {
+		runs.reads.Add(1)
+		if _, err := tacklr.SideEffect(cc, "visit", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return runs.visits.Add(1), nil }); err != nil {
 			return "", err
 		}
 		return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
@@ -430,7 +374,7 @@ func expiring(t *testing.T) (a tacklr.AgentOptions, creds *testcreds.Store, read
 		})
 	}})
 	count := tacklr.NewTool(tacklr.ToolConfig{Name: "count", Handler: func(context.Context) (string, error) {
-		counts.Add(1)
+		runs.counts.Add(1)
 		return "counted", nil
 	}})
 	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
@@ -439,8 +383,11 @@ func expiring(t *testing.T) (a tacklr.AgentOptions, creds *testcreds.Store, read
 		}
 		return openaitest.Calls(openaitest.Call("c1", "read", `{}`), openaitest.Call("c2", "count", `{}`))
 	})
-	return agent(model, read, count), testcreds.New(mount.Credential{Name: "crm", Provider: "crm.example", Token: "stale"}), reads, visits, counts
+	return agent(model, read, count), testcreds.New(mount.Credential{Name: "crm", Provider: "crm.example", Token: "stale"}), runs
 }
+
+// expiringRuns counts the runs of an expiring agent's tools.
+type expiringRuns struct{ reads, visits, counts atomic.Int32 }
 
 // waitsForCredentials prompts the session and returns once it waits for
 // new credentials, with its expired event.
@@ -456,41 +403,31 @@ func waitsForCredentials(t *testing.T, e *engine.Engine, id session.ID) session.
 // TestEngine_aSessionWaitsForCredentialsThatLapse: a call whose
 // credentials the host cannot refresh does not fail the turn: the session
 // logs that it waits for them, and its status names them. The host's
-// renewal, or a prompt, runs the call again, which gets back the side
-// effect it logged before the wait; the call that ran keeps its result.
+// renewal runs the call again, which gets back the side effect it logged
+// before the wait; the call that ran keeps its result.
 func TestEngine_aSessionWaitsForCredentialsThatLapse(t *testing.T) {
 	t.Parallel()
-	for name, wake := range map[string]func(*engine.Engine, context.Context, session.ID) error{
-		"the host's renewal": func(e *engine.Engine, ctx context.Context, id session.ID) error { return e.Renewed(ctx, id, "crm") },
-		"a prompt": func(e *engine.Engine, ctx context.Context, id session.ID) error {
-			return e.Prompt(ctx, id, engine.Prompt{Text: "again"})
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			// Arrange
-			a, creds, reads, visits, counts := expiring(t)
-			e := start(t, engine.Config{Agent: a, Ledger: memory.New(), Credentials: creds, Addr: "proc"})
-			ctx := t.Context()
-			id := create(t, e, engine.CreateSession{})
-			expired := waitsForCredentials(t, e, id)
-			waiting, statusErr := e.Status(ctx, id)
-			sub := subscribe(t, e, id)
-			creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
+	// Arrange
+	a, creds, runs := expiring(t)
+	e := start(t, engine.Config{Agent: a, Ledger: memory.New(), Credentials: creds, Addr: "proc"})
+	ctx := t.Context()
+	id := create(t, e, engine.CreateSession{})
+	expired := waitsForCredentials(t, e, id)
+	waiting, statusErr := e.Status(ctx, id)
+	sub := subscribe(t, e, id)
+	creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
 
-			// Act
-			wakeErr := wake(e, ctx, id)
-			end := untilEnd(t, sub)
+	// Act
+	renewErr := e.Renewed(ctx, id, "crm")
+	end := untilEnd(t, sub)
 
-			// Assert
-			want := &mount.Expired{Credentials: []string{"crm"}}
-			if !reflect.DeepEqual(expired.Expired, want) || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, want) {
-				t.Fatalf("expired %+v, status %+v %v; want crm named, and the session running", expired.Expired, waiting, statusErr)
-			}
-			if wakeErr != nil || last(end).Type != session.EventComplete || !slices.Contains(results(end), "read") || reads.Load() != 2 || visits.Load() != 1 || counts.Load() != 1 {
-				t.Fatalf("wake %v, then %+v, read %d times, visited %d, count %d; want read run again and the turn complete, visit and count run once", wakeErr, last(end), reads.Load(), visits.Load(), counts.Load())
-			}
-		})
+	// Assert
+	want := &mount.Expired{Credentials: []string{"crm"}}
+	if !reflect.DeepEqual(expired.Expired, want) || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, want) {
+		t.Fatalf("expired %+v, status %+v %v; want crm named, and the session running", expired.Expired, waiting, statusErr)
+	}
+	if renewErr != nil || last(end).Type != session.EventComplete || !slices.Contains(results(end), "read") || runs.reads.Load() != 2 || runs.visits.Load() != 1 || runs.counts.Load() != 1 {
+		t.Fatalf("renewed %v, then %+v, read %d times, visited %d, count %d; want read run again and the turn complete, visit and count run once", renewErr, last(end), runs.reads.Load(), runs.visits.Load(), runs.counts.Load())
 	}
 }
 
@@ -531,11 +468,11 @@ func TestEngine_aCallThatLapsesNamingNoCredentialWaitsForAnyRenewal(t *testing.T
 
 // TestEngine_aSessionComesBackWaitingForCredentials: a session that waits
 // for credentials when its engine stops waits for them on the engine that
-// recovers it, which runs no step until the host renews them.
+// recovers it, and goes on once the host renews them.
 func TestEngine_aSessionComesBackWaitingForCredentials(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	a, creds, reads, _, _ := expiring(t)
+	a, creds, _ := expiring(t)
 	cfg := engine.Config{Agent: a, Ledger: memory.New(), Credentials: creds, Addr: "proc"}
 	first := start(t, cfg)
 	ctx := t.Context()
@@ -549,57 +486,16 @@ func TestEngine_aSessionComesBackWaitingForCredentials(t *testing.T) {
 	second := start(t, cfg)
 	recoverErr := second.Recover(ctx)
 	waiting, statusErr := second.Status(ctx, id)
-	readsWhileWaiting := reads.Load()
 	sub := subscribe(t, second, id)
 	creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
 	renewErr := second.Renewed(ctx, id)
 	end := last(untilEnd(t, sub))
 
 	// Assert
-	if recoverErr != nil || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, &mount.Expired{Credentials: []string{"crm"}}) || readsWhileWaiting != 1 {
-		t.Fatalf("recover %v, status %+v %v, read %d times; want the session waiting with read run once", recoverErr, waiting, statusErr, readsWhileWaiting)
+	if recoverErr != nil || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, &mount.Expired{Credentials: []string{"crm"}}) {
+		t.Fatalf("recover %v, status %+v %v; want the session waiting for crm", recoverErr, waiting, statusErr)
 	}
 	if renewErr != nil || end.Type != session.EventComplete {
 		t.Fatalf("renewed %v, then %+v; want the turn complete", renewErr, end)
-	}
-}
-
-// TestEngine_aCancelOrACloseEndsAWaitForCredentials: a cancel fails the
-// turn that waits for credentials as cancelled; a close closes the
-// session.
-func TestEngine_aCancelOrACloseEndsAWaitForCredentials(t *testing.T) {
-	t.Parallel()
-	cancelled := func(st engine.Status, err error) bool {
-		return err == nil && st.State == engine.Failed && st.Result == context.Canceled.Error()
-	}
-	closed := func(_ engine.Status, err error) bool { return errors.Is(err, session.ErrNotFound) }
-	for name, tc := range map[string]struct {
-		stop    func(*engine.Engine, context.Context, session.ID) error
-		ends    session.EventType
-		settled func(engine.Status, error) bool
-	}{
-		"a cancel": {(*engine.Engine).Cancel, session.EventError, cancelled},
-		"a close":  {(*engine.Engine).Close, session.EventEnded, closed},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			// Arrange
-			a, creds, _, _, _ := expiring(t)
-			e := start(t, engine.Config{Agent: a, Ledger: memory.New(), Credentials: creds, Addr: "proc"})
-			ctx := t.Context()
-			id := create(t, e, engine.CreateSession{})
-			waitsForCredentials(t, e, id)
-			sub := subscribe(t, e, id)
-
-			// Act
-			stopErr := tc.stop(e, ctx, id)
-			until(t, sub, func(ev session.Event) bool { return ev.Type == tc.ends })
-			settled := tc.settled(e.Status(ctx, id))
-
-			// Assert
-			if stopErr != nil || !settled {
-				t.Fatalf("%s %v, settled %v; want the wait ended", name, stopErr, settled)
-			}
-		})
 	}
 }

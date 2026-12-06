@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -22,7 +21,7 @@ import (
 // id, and a call with no id is invalid.
 func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	ns := tenant(t)
 	scope := brain.Scope{Namespace: ns}
@@ -109,7 +108,7 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 // holds another copy, and no kind for an object of an unregistered kind.
 func TestEngine_openTakesTheKindFromTheCatalogOverTheStore(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	if err := store.PutKind(ctx, brain.ObjectKind{Kind: "Deal", Description: "store copy", IsParent: true}); err != nil {
 		t.Fatal(err)
@@ -148,7 +147,7 @@ func TestNewEngine_requiresAStoreAndValidKinds(t *testing.T) {
 	_, noStore := brain.NewEngine(nil)
 	_, badKind := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(brain.KindSpec{Kind: ""}), brain.WithKinds(brain.KindSpec{Kind: "Note"}))
 	_, frozen := brain.NewEngine(brain.NewMemoryStore(), freeze, brain.WithKinds(brain.KindSpec{Kind: "Note"}))
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(brain.KindSpec{Kind: "Note"}), brain.WithConfig(brain.EngineConfig{Now: time.Now}))
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(brain.KindSpec{Kind: "Note"}))
 
 	if noStore == nil || badKind == nil || !errors.Is(frozen, brain.ErrInvalid) {
 		t.Errorf("no store %v, bad kind %v, frozen catalog %v, want errors", noStore, badKind, frozen)

@@ -143,6 +143,9 @@ func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
 	if err := a.add(opts, opts.Specialists); err != nil {
 		return nil, err
 	}
+	if err := a.Check("", nil); err != nil {
+		return nil, err
+	}
 	return a, nil
 }
 
@@ -208,7 +211,9 @@ func (a *Agent) Label(specialist string) string {
 
 // options are the options of a session of specialist with its own MCP
 // servers: the specialist's, else the agent's when it is empty. It fails
-// with ErrInvalid for a specialist that is not one of the agent's.
+// with ErrInvalid for a specialist that is not one of the agent's, and
+// for MCP servers that are not valid, share a name, or have no client to
+// connect them.
 func (a *Agent) options(specialist string, servers []session.MCPServer) (AgentOptions, error) {
 	opts, ok := a.opts, true
 	if specialist != "" {
@@ -218,6 +223,19 @@ func (a *Agent) options(specialist string, servers []session.MCPServer) (AgentOp
 		return opts, fmt.Errorf("%w: specialist %q is not one of the agent's", ErrInvalid, specialist)
 	}
 	opts.MCPConfigs = slices.Concat(opts.MCPConfigs, servers)
+	if len(opts.MCPConfigs) > 0 && opts.MCP == nil {
+		return opts, fmt.Errorf("%w: AgentOptions.MCP is required with MCP servers", ErrInvalid)
+	}
+	seen := make(map[string]struct{}, len(opts.MCPConfigs))
+	for _, config := range opts.MCPConfigs {
+		if err := config.Validate(); err != nil {
+			return opts, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if _, ok := seen[config.Name]; ok {
+			return opts, fmt.Errorf("%w: duplicate MCP server name %q", ErrInvalid, config.Name)
+		}
+		seen[config.Name] = struct{}{}
+	}
 	return opts, nil
 }
 
@@ -226,11 +244,8 @@ func (a *Agent) options(specialist string, servers []session.MCPServer) (AgentOp
 // agent), and its own MCP servers, each valid and named apart from each
 // other and from the agent's. It fails with ErrInvalid.
 func (a *Agent) Check(specialist string, servers []session.MCPServer) error {
-	opts, err := a.options(specialist, servers)
-	if err != nil {
-		return err
-	}
-	return validateMCP(opts)
+	_, err := a.options(specialist, servers)
+	return err
 }
 
 // Harness builds the harness of turn's session: a specialist session runs
@@ -312,19 +327,6 @@ func connectMCP(ctx context.Context, opts AgentOptions, turn Turn) ([]*Tool, fun
 	return tools, func() { _ = closeAll() }, nil
 }
 
-// NewHarness builds the harness of opts for turn's session: NewAgent,
-// Agent.Check and Agent.Harness, for a host that runs one session.
-func NewHarness(ctx context.Context, opts AgentOptions, turn Turn) (*Harness, error) {
-	a, err := NewAgent(ctx, opts)
-	if err == nil {
-		err = a.Check(turn.Specialist, turn.MCP)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return a.Harness(ctx, turn)
-}
-
 // tools are the tools of a harness of opts for session id with scope: the
 // host's, read_skill when the agent has skills, the plan tools, the brain
 // tools when it has a brain, spawn_specialist when it has specialists,
@@ -389,8 +391,9 @@ func (a *Agent) ForgetSession(ctx context.Context, id string) error {
 }
 
 // Validate checks the construction contract: a model, a SearchNamespace
-// with Brain, no nil tool, valid MCP servers named apart, and
-// MCPMiddleware and MCPRetry only for them. It changes nothing and makes no call.
+// with Brain, no nil tool, and MCPMiddleware and MCPRetry only for
+// MCPConfigs' servers. It changes nothing and makes no call. NewAgent
+// checks the MCP servers themselves as Agent.Check does.
 func (opts AgentOptions) Validate() error {
 	if opts.Model == nil {
 		return fmt.Errorf("tacklr: AgentOptions.Model is required")
@@ -417,25 +420,6 @@ func (opts AgentOptions) Validate() error {
 		if !known(name) {
 			return fmt.Errorf("tacklr: AgentOptions.MCPRetry: %q is none of MCPConfigs' servers", name)
 		}
-	}
-	return validateMCP(opts)
-}
-
-// validateMCP checks opts' MCP servers: each one valid, their names
-// unique, and a client to connect them. It fails with ErrInvalid.
-func validateMCP(opts AgentOptions) error {
-	if len(opts.MCPConfigs) > 0 && opts.MCP == nil {
-		return fmt.Errorf("%w: AgentOptions.MCP is required with MCP servers", ErrInvalid)
-	}
-	seen := make(map[string]struct{}, len(opts.MCPConfigs))
-	for _, config := range opts.MCPConfigs {
-		if err := config.Validate(); err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalid, err)
-		}
-		if _, ok := seen[config.Name]; ok {
-			return fmt.Errorf("%w: duplicate MCP server name %q", ErrInvalid, config.Name)
-		}
-		seen[config.Name] = struct{}{}
 	}
 	return nil
 }

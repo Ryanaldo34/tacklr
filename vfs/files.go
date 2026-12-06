@@ -1,9 +1,9 @@
 package vfs
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"io"
 	"sync"
 )
 
@@ -153,14 +153,7 @@ func (o *OpenFile) ReadAt(p []byte, off int64) (int, error) {
 	if o.bin != nil {
 		return o.bin.ReadAt(p, off)
 	}
-	if off >= int64(len(o.body)) {
-		return 0, io.EOF
-	}
-	n := copy(p, o.body[off:])
-	if n < len(p) {
-		return n, io.EOF
-	}
-	return n, nil
+	return bytes.NewReader(o.body).ReadAt(p, off)
 }
 
 // WriteAt writes p at off, or at the end in append mode. The file may grow

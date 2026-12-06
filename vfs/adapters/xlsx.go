@@ -301,12 +301,7 @@ func parseSheetXML(r io.Reader, ss []string) ([][]vfs.Cell, error) {
 					cell.Input = vv
 					cell.Value = vv
 				}
-				if r > maxR {
-					maxR = r
-				}
-				if c > maxC {
-					maxC = c
-				}
+				maxR, maxC = max(maxR, r), max(maxC, c)
 				placedCells = append(placedCells, placed{r: r, c: c, cell: cell})
 				cur.alive = false
 			}

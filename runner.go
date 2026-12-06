@@ -155,16 +155,18 @@ func (r *ToolRunner) callContext(ctx context.Context, in CallIn, st State, bindi
 
 // Replay runs the tool of the call tc again, after a restart stopped jobs
 // it queued (CallContext.Queue), on st with the turn's bindings and the
-// call's side effects as the session's log holds them: its side effects
-// return their records, and its result, writes and events are dropped. It
-// is the runs of the jobs the tool queued, by id; none for a tool the
-// agent no longer has.
-func (r *ToolRunner) Replay(ctx context.Context, st State, bindings []mount.Binding, tc message.ToolCall, effects Effects) map[string]JobRun {
+// records of the call's side effects as the session's log holds them:
+// each side effect returns its record, one without a record fails with
+// ErrInvalid without running, and the tool's result, writes and events
+// are dropped. It is the runs of the jobs the tool queued, by id; none for
+// a tool the agent no longer has.
+func (r *ToolRunner) Replay(ctx context.Context, st State, bindings []mount.Binding, tc message.ToolCall, recorded map[string]Effect) map[string]JobRun {
 	tool := r.findTool(tc)
 	if tool == nil {
 		return nil
 	}
-	cc := r.callContext(ctx, CallIn{Tool: tc}, st, bindings, effects, func(session.Event) {})
+	cc := r.callContext(ctx, CallIn{Tool: tc}, st, bindings, Effects{Recorded: recorded}, func(session.Event) {})
+	cc.replay = true
 	_, _ = tool.handler(ctx, []byte(tc.Arguments), cc)
 	return cc.runs
 }

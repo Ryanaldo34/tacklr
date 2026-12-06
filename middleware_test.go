@@ -45,13 +45,11 @@ func TestMiddleware_anAskParksTheCallBeforeItsToolAndAnAllowRunsItOnce(t *testin
 		return tacklr.Ask("it writes files")
 	})
 	h := runner(t, change("mutate", &runs, ask))
-	r := round(call("m1", "mutate", `{"path":"/a"}`))
-	in := r.Calls[0].In
-
-	parked := run(t, h, tacklr.State{}, in)
+	r := round(t, h, tacklr.State{}, call("m1", "mutate", `{"path":"/a"}`))
+	in, parked := r.Calls[0].In, r.Calls[0].Out
 	ranWhenParked := runs.Load()
 	allowed := answered(in, session.Answer{Option: session.AllowOnce})
-	r.Record(in, parked)
+
 	r.Record(allowed, run(t, h, tacklr.State{}, allowed))
 	again := run(t, h, tacklr.State{}, tacklr.CallIn{Tool: call("m2", "mutate", `{"path":"/b"}`)})
 

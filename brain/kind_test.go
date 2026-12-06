@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -151,7 +150,7 @@ func TestFilterPlan_catalogRules(t *testing.T) {
 // catalog against more migrations.
 func TestSearch_catalogRestrictsKindsAndFreezesIt(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	scope := brain.Scope{Namespace: tenant(t)}
 	docID, orphanID := uuid.New(), uuid.New()
@@ -190,7 +189,7 @@ func TestSearch_catalogRestrictsKindsAndFreezesIt(t *testing.T) {
 // writes kinds, and a search freezes the catalog.
 func TestApplyKinds_migrationAddAndModify(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	eng, err := brain.NewEngine(store)
 	if err != nil {
@@ -280,7 +279,7 @@ func TestApplyKinds_migrationAddAndModify(t *testing.T) {
 // keeps the catalog.
 func TestApplyKinds_invalidBatchFailsClosed(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	eng, err := brain.NewEngine(store)
 	if err != nil {

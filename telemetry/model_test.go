@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
@@ -43,12 +45,12 @@ func observe(t *testing.T) observed {
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(o.spans))
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(o.metrics))
 	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(o.events)))
-	telemetry.SetTracerProvider(tp)
+	otel.SetTracerProvider(tp)
 	telemetry.SetMeterProvider(mp)
 	otel.SetLoggerProvider(lp)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 	t.Cleanup(func() {
-		telemetry.SetTracerProvider(nil)
+		otel.SetTracerProvider(tracenoop.NewTracerProvider())
 		telemetry.SetMeterProvider(nil)
 		otel.SetLoggerProvider(lognoop.NewLoggerProvider())
 		_ = tp.Shutdown(context.Background())
@@ -80,7 +82,7 @@ func (r *eventRecorder) ForceFlush(context.Context) error { return nil }
 func (r *eventRecorder) names() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]string(nil), r.events...)
+	return slices.Clone(r.events)
 }
 
 // count is the sum of the int64 counter name over the data points that
@@ -298,7 +300,7 @@ func TestCarrier_continuesOrLinksTheSpanItCarries(t *testing.T) {
 
 	carrier, none := telemetry.Inject(ctx), telemetry.Inject(t.Context())
 	link, linked := carrier.Link()
-	_, child := telemetry.Tracer().Start(carrier.Context(context.Background()), "turn")
+	_, child := telemetry.Tracer().Start(carrier.Context(t.Context()), "turn")
 	_, unlinked := none.Link()
 
 	parent := child.(sdktrace.ReadOnlySpan).Parent()

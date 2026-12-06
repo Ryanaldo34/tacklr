@@ -19,7 +19,7 @@ import (
 // empty scope is ErrInvalid.
 func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +54,7 @@ func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
 // under another tenant's record fails; a narrower namespace is saved.
 func TestEngine_putKeepsObjectsInsideTheCallersScope(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -96,7 +96,7 @@ func TestEngine_putKeepsObjectsInsideTheCallersScope(t *testing.T) {
 // object ids and the count.
 func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	var events []brain.AuditEvent
 	record := func(_ context.Context, ev brain.AuditEvent) error {
 		events = append(events, ev)
@@ -159,7 +159,7 @@ func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 // log fails, every served read and write returns its error.
 func TestEngine_aFailedAuditRecordFailsEveryServedReadAndWrite(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	var down atomic.Bool
 	record := func(context.Context, brain.AuditEvent) error {
 		if down.Load() {

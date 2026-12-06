@@ -20,7 +20,7 @@ func TestEngine_aWriteCancelledWhileEmbeddingStoresNothing(t *testing.T) {
 	msgs := []brain.SessionMessage{{ID: uuid.New(), Role: "user", SearchText: "one"}, {ID: uuid.New(), Role: "user", SearchText: "two"}, {ID: uuid.New(), Role: "user", SearchText: "three"}}
 	parts := []brain.Object{{Kind: "Chunk", Content: "one"}, {Kind: "Chunk", Content: "two"}, {Kind: "Chunk", Content: "three"}}
 	run := func(write func(context.Context, *brain.Engine) error) (int, error) {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		emb := embedFunc(func(_ context.Context, texts []string) ([][]float32, error) {
 			cancel()
@@ -31,7 +31,7 @@ func TestEngine_aWriteCancelledWhileEmbeddingStoresNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 		err = write(ctx, eng)
-		page, _, searchErr := eng.Search(context.Background(), scope, brain.SearchRequest{Query: "one two three"})
+		page, _, searchErr := eng.Search(t.Context(), scope, brain.SearchRequest{Query: "one two three"})
 		if searchErr != nil {
 			t.Fatal(searchErr)
 		}

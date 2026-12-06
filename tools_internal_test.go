@@ -19,13 +19,14 @@ type schema struct {
 	Required             []string          `json:"required"`
 	Items                *schema           `json:"items"`
 	AdditionalProperties any               `json:"additionalProperties"`
+	ContentEncoding      string            `json:"contentEncoding"`
 }
 
 // TestNewTool_describesItsArgumentsAsAStrictSchema: a tool is offered by
 // its qualified name, strict, and its arguments' schema names each field
 // with its type, description and enum, lists every field as required,
 // makes an optional field nullable, flattens an embedded struct, treats a
-// time as a string, and stops a recursive type at a fixed depth. A tool
+// time as a string and bytes as base64, and stops a recursive type at a fixed depth. A tool
 // without arguments takes an empty object.
 func TestNewTool_describesItsArgumentsAsAStrictSchema(t *testing.T) {
 	t.Parallel()
@@ -46,6 +47,7 @@ func TestNewTool_describesItsArgumentsAsAStrictSchema(t *testing.T) {
 		Items    []string       `json:"items"`
 		Lookup   map[string]int `json:"lookup"`
 		When     time.Time      `json:"when"`
+		Data     []byte         `json:"data"`
 		Tree     node           `json:"tree"`
 	}
 	get := NewTool(ToolConfig{Name: "get", Description: "Get it", Handler: func(context.Context, args) (string, error) { return "", nil }}).def()
@@ -64,13 +66,14 @@ func TestNewTool_describesItsArgumentsAsAStrictSchema(t *testing.T) {
 	if get.Name != "get" || get.Description != "Get it" || !get.Strict || greet.Name != "ado__greet" {
 		t.Fatalf("tools %+v and %+v, want get and ado__greet, strict", get, greet)
 	}
-	want := []string{"Plain", "field_name", "items", "lookup", "optional", "tree", "value", "when"}
+	want := []string{"Plain", "data", "field_name", "items", "lookup", "optional", "tree", "value", "when"}
 	if got := slices.Sorted(maps.Keys(p.Properties)); !slices.Equal(got, want) || !slices.Equal(slices.Sorted(slices.Values(p.Required)), want) || p.AdditionalProperties != false {
 		t.Fatalf("properties %v, required %v, want %v for both", got, p.Required, want)
 	}
 	props := p.Properties
 	if f := props["field_name"]; f.Type != "string" || f.Description != "A field" || !slices.Equal(f.Enum, []string{"a", "b", "c"}) ||
 		fmt.Sprint(props["optional"].Type) != "[string null]" || props["Plain"].Type != "boolean" || props["when"].Type != "string" ||
+		props["data"].Type != "string" || props["data"].ContentEncoding != "base64" ||
 		props["items"].Items.Type != "string" || props["lookup"].AdditionalProperties.(map[string]any)["type"] != "integer" ||
 		props["tree"].Properties["weight"].Type != "number" {
 		t.Fatalf("properties = %+v", props)

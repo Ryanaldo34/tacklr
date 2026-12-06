@@ -43,13 +43,24 @@ func (e *EffectError) Is(target error) bool {
 }
 
 // Effects are the side effects of a call, or of one of its jobs, as its
-// session's log holds them, by key, and Record, which logs one before
-// SideEffect goes on: a side effect that ended, or a failed attempt of one
-// that runs again. Record's error ends the side effect with it,
-// unrecorded. A nil Record logs nothing.
+// session's log holds them, by key (KeepEffect), and Record, which logs
+// one before SideEffect goes on: a side effect that ended, or a failed
+// attempt of one that runs again. Record is required; its error ends the
+// side effect with it, unrecorded.
 type Effects struct {
 	Recorded map[string]Effect
 	Record   func(ctx context.Context, e Effect) error
+}
+
+// KeepEffect is recorded with rec as the record of its key, the one a
+// rerun gets: of the records logged for a key, the last wins. A nil
+// recorded is a new map.
+func KeepEffect(recorded map[string]Effect, rec Effect) map[string]Effect {
+	if recorded == nil {
+		recorded = map[string]Effect{}
+	}
+	recorded[rec.Key] = rec
+	return recorded
 }
 
 // Attempt is one attempt of a side effect: its stable key, and the
@@ -180,6 +191,8 @@ func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx conte
 			return v, cc.fail(fmt.Errorf("side effect %q: its record is not a %T: %w", key, v, err))
 		}
 		return v, nil
+	case cc.replay:
+		return v, fmt.Errorf("%w: side effect %q of call %s has no record to replay. A tool must run the same side effects on every run", ErrInvalid, key, cc.callID)
 	}
 	stable := cc.scope + "/" + key
 	run := &credentialRun{creds: cc.creds, session: cc.root, fresh: map[string]mount.Credential{}}
@@ -219,7 +232,7 @@ func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx conte
 	if err != nil {
 		return v, cc.fail(fmt.Errorf("side effect %q: its value cannot be logged: %w", key, err))
 	}
-	return v, cc.record(cc.ctx, Effect{Key: key, Value: raw})
+	return v, cc.effects.Record(cc.ctx, Effect{Key: key, Value: raw})
 }
 
 // beginEffect starts side effect key of the run: its record, which has
@@ -264,19 +277,11 @@ func (cc *runContext) failEffect(ctx context.Context, key string, retry Retry, f
 	default:
 		rec.Err = &EffectError{Text: text, Kind: kind, Fatal: v == verdictFatal}
 	}
-	if err := cc.record(ctx, rec); err != nil {
+	if err := cc.effects.Record(ctx, rec); err != nil {
 		return Effect{}, 0, err
 	}
 	if v == verdictFatal {
 		_ = cc.fail(rec.Err)
 	}
 	return rec, wait, nil
-}
-
-// record logs rec.
-func (cc *runContext) record(ctx context.Context, rec Effect) error {
-	if cc.effects.Record == nil {
-		return nil
-	}
-	return cc.effects.Record(ctx, rec)
 }

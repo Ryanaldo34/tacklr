@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -37,7 +36,7 @@ var recorded = tracetest.NewSpanRecorder()
 
 func TestMain(m *testing.M) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
-	telemetry.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
 	m.Run()
 }
 
@@ -224,25 +223,19 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 }
 
 // next reads sub until an event of kind that ends or parks the turn, and
-// returns it; it fails the test on another such event or after 30 seconds.
+// returns it; it fails the test on another such event.
 func next(t *testing.T, sub *engine.Subscription, kind session.EventType) session.Event {
 	t.Helper()
-	for {
-		select {
-		case ev, ok := <-sub.Events():
-			if !ok {
-				t.Fatalf("the events ended before a %s event: %v", kind, sub.Err())
-			}
-			switch ev.Type {
-			case kind:
-				return ev
-			case session.EventComplete, session.EventError, session.EventAsk:
-				t.Fatalf("got a %s event (%s), want %s", ev.Type, ev.Content, kind)
-			}
-		case <-time.After(30 * time.Second):
-			t.Fatalf("no %s event in 30 seconds", kind)
+	for ev := range sub.Events() {
+		switch ev.Type {
+		case kind:
+			return ev
+		case session.EventComplete, session.EventError, session.EventAsk:
+			t.Fatalf("got a %s event (%s), want %s", ev.Type, ev.Content, kind)
 		}
 	}
+	t.Fatalf("the events ended before a %s event: %v", kind, sub.Err())
+	return session.Event{}
 }
 
 // gotTrace reports whether traces has id among what it got so far.

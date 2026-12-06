@@ -30,7 +30,7 @@ const (
 // it with s.mu held.
 func (s *sess) sideEffects(sc effectScope, add func(ctx context.Context, entries []ledger.Entry, appended func()) error) tacklr.Effects {
 	return tacklr.Effects{Recorded: maps.Clone(s.records[sc]), Record: func(ctx context.Context, rec tacklr.Effect) error {
-		return add(ctx, []ledger.Entry{effectEntry(sc, rec)}, func() { keepEffect(s.records, sc, rec) })
+		return add(ctx, []ledger.Entry{effectEntry(sc, rec)}, func() { s.records[sc] = tacklr.KeepEffect(s.records[sc], rec) })
 	}}
 }
 
@@ -40,7 +40,7 @@ func (s *sess) sideEffects(sc effectScope, add func(ctx context.Context, entries
 func (s *sess) lost() []jobRef {
 	var out []jobRef
 	for _, j := range s.state.Jobs {
-		lapsed := slices.ContainsFunc(s.mail, func(q queued) bool { return q.Wake.Kind == wakeLapsed && q.Wake.Job.ID == string(j.ID) })
+		lapsed := slices.ContainsFunc(s.state.Mail, func(q queued) bool { return q.Wake.Kind == wakeLapsed && q.Wake.Job.ID == string(j.ID) })
 		if j.Kind != jobQueued || j.Expired != nil || lapsed || s.jobs[j.ID] != nil {
 			continue
 		}
@@ -73,9 +73,9 @@ func (r *run) resume() {
 	for id, call := range calls {
 		if err == nil {
 			s.mu.Lock()
-			effects := tacklr.Effects{Recorded: maps.Clone(s.records[effectScope{Call: id}])}
+			recorded := maps.Clone(s.records[effectScope{Call: id}])
 			s.mu.Unlock()
-			maps.Copy(runs, h.Replay(ctx, st, bindings, call, effects))
+			maps.Copy(runs, h.Replay(ctx, st, bindings, call, recorded))
 		}
 	}
 	s.mu.Lock()
@@ -111,7 +111,7 @@ func (s *sess) startJob(ref jobRef, run tacklr.JobRun) {
 			attribute.String(attrJobKey, ref.Name),
 		))
 		defer span.End()
-		if err := retry(ctx, s.e.backoff(), func() error { return s.runJob(ctx, ref, run) }); err != nil {
+		if err := retry(ctx, s.e.cfg.Backoff, func() error { return s.runJob(ctx, ref, run) }); err != nil {
 			span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeCancelled))
 		}
 	})
@@ -170,7 +170,7 @@ func (s *sess) endJob(ctx context.Context, ref jobRef, out string, err error) er
 	if err := s.wakeFromJob(ctx, ref, wake{Kind: wakeJob, Job: end, Trace: telemetry.Inject(ctx)}, effectEntry(sc, rec)); err != nil {
 		return err
 	}
-	keepEffect(s.records, sc, rec)
+	s.records[sc] = tacklr.KeepEffect(s.records[sc], rec)
 	return nil
 }
 

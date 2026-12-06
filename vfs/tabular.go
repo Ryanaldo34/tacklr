@@ -189,10 +189,6 @@ func sheetPreview(sh Sheet) string {
 
 // ParseA1 parses A1 or A1:C3 (1-based inclusive).
 func ParseA1(s string) (r1, c1, r2, c2 int, err error) {
-	return parseA1(s)
-}
-
-func parseA1(s string) (r1, c1, r2, c2 int, err error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return 0, 0, 0, 0, fmt.Errorf("%w: empty", ErrInvalidA1)
@@ -266,12 +262,7 @@ func trimSheet(sh *Sheet) {
 	for r, row := range sh.Cells {
 		for c, cell := range row {
 			if !cell.empty() {
-				if r > lastR {
-					lastR = r
-				}
-				if c > lastC {
-					lastC = c
-				}
+				lastR, lastC = max(lastR, r), max(lastC, c)
 			}
 		}
 	}
@@ -283,36 +274,21 @@ func trimSheet(sh *Sheet) {
 	sh.Rows = lastR + 1
 	sh.Cols = lastC + 1
 	sh.Cells = slices.Clip(sh.Cells[:sh.Rows])
-	for i := range sh.Cells {
-		row := sh.Cells[i]
-		if len(row) > sh.Cols {
-			row = row[:sh.Cols]
-		}
-		sh.Cells[i] = slices.Clip(row)
+	for i, row := range sh.Cells {
+		sh.Cells[i] = slices.Clip(row[:min(len(row), sh.Cols)])
 	}
 }
 
 func normalizeSheetShape(sh *Sheet) {
 	cols := sh.Cols
 	for _, row := range sh.Cells {
-		if len(row) > cols {
-			cols = len(row)
-		}
+		cols = max(cols, len(row))
 	}
-	for i := range sh.Cells {
-		extendCells(&sh.Cells[i], cols)
+	for i, row := range sh.Cells {
+		sh.Cells[i] = append(row, make([]Cell, max(cols-len(row), 0))...)
 	}
 	sh.Rows = len(sh.Cells)
 	sh.Cols = cols
-}
-
-func extendCells(row *[]Cell, cols int) {
-	if n := cols - len(*row); n > 0 {
-		*row = slices.Grow(*row, n)
-		old := len(*row)
-		*row = (*row)[:old+n]
-		clear((*row)[old:])
-	}
 }
 
 func cloneSheet(sh Sheet) Sheet {
@@ -326,32 +302,15 @@ func cloneSheet(sh Sheet) Sheet {
 	return out
 }
 
-func writeEscapedToolCell(b *strings.Builder, s string) {
-	if !strings.ContainsAny(s, "\t\n\r\\") {
-		b.WriteString(s)
-		return
-	}
-	for i := range len(s) {
-		switch s[i] {
-		case '\\':
-			b.WriteString(`\\`)
-		case '\t':
-			b.WriteString(`\t`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		default:
-			b.WriteByte(s[i])
-		}
-	}
-}
+// toolCellEscaper escapes the tabs, line breaks and backslashes of a cell
+// in a tool's TSV.
+var toolCellEscaper = strings.NewReplacer(`\`, `\\`, "\t", `\t`, "\n", `\n`, "\r", `\r`)
 
 func writeToolRow(b *strings.Builder, row []Cell) {
 	for i, c := range row {
 		if i > 0 {
 			b.WriteByte('\t')
 		}
-		writeEscapedToolCell(b, c.Display())
+		_, _ = toolCellEscaper.WriteString(b, c.Display())
 	}
 }

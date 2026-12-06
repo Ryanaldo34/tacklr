@@ -4,6 +4,7 @@ package testcreds
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -20,10 +21,12 @@ type Call struct {
 // token the Store replaced already gives the one it holds. A name with no
 // credential, or none left to refresh to, is mount.ErrAuthExpired.
 type Store struct {
-	mu    sync.Mutex
-	creds map[string]mount.Credential
-	next  map[string][]mount.Credential
-	calls []Call
+	mu      sync.Mutex
+	creds   map[string]mount.Credential
+	next    map[string][]mount.Credential
+	calls   []Call
+	err     error
+	release chan struct{}
 }
 
 // New is a Store with creds.
@@ -43,15 +46,47 @@ func (s *Store) Renews(c mount.Credential) {
 	s.next[c.Name] = append(s.next[c.Name], c)
 }
 
+// Fail makes every later call fail with err, the host's source being
+// down. Nil makes them answer again.
+func (s *Store) Fail(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = err
+}
+
+// Hold makes every later call wait until release.
+func (s *Store) Hold() (release func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.release = make(chan struct{})
+	return sync.OnceFunc(func() { close(s.release) })
+}
+
+// wait waits for a Hold's release, and returns the error of Fail.
+func (s *Store) wait() error {
+	s.mu.Lock()
+	release := s.release
+	s.mu.Unlock()
+	if release != nil {
+		<-release
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
 // Calls are the calls the Store took, in order.
 func (s *Store) Calls() []Call {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Call(nil), s.calls...)
+	return slices.Clone(s.calls)
 }
 
 // Get implements mount.Credentials.
 func (s *Store) Get(_ context.Context, session, name string) (mount.Credential, error) {
+	if err := s.wait(); err != nil {
+		return mount.Credential{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, Call{Op: "get", Session: session, Name: name})
@@ -64,6 +99,9 @@ func (s *Store) Get(_ context.Context, session, name string) (mount.Credential, 
 
 // Refresh implements mount.Credentials.
 func (s *Store) Refresh(_ context.Context, session string, stale mount.Credential) (mount.Credential, error) {
+	if err := s.wait(); err != nil {
+		return mount.Credential{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, Call{Op: "refresh", Session: session, Name: stale.Name})

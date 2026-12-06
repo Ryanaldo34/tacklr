@@ -151,13 +151,7 @@ func numberString(x float64) string {
 func gridRangeA1(r *sheets.GridRange) string {
 	r1 := int(r.StartRowIndex) + 1
 	c1 := int(r.StartColumnIndex) + 1
-	r2 := int(r.EndRowIndex)
-	c2 := int(r.EndColumnIndex)
-	if r2 < r1 {
-		r2 = r1
-	}
-	if c2 < c1 {
-		c2 = c1
-	}
+	r2 := max(int(r.EndRowIndex), r1)
+	c2 := max(int(r.EndColumnIndex), c1)
 	return FormatA1(r1, c1) + ":" + FormatA1(r2, c2)
 }

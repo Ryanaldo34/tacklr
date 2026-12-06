@@ -117,15 +117,16 @@ func readSkill(dir, name string) (Skill, error) {
 }
 
 func parse(document string) (Skill, error) {
-	if !strings.HasPrefix(document, "---\n") {
-		return Skill{}, fmt.Errorf("SKILL.md must start with front matter")
+	rest, ok := strings.CutPrefix(document, "---\n")
+	if !ok {
+		return Skill{}, errors.New("SKILL.md must start with front matter")
 	}
-	parts := strings.SplitN(document[4:], "\n---\n", 2)
-	if len(parts) != 2 {
-		return Skill{}, fmt.Errorf("SKILL.md has unterminated front matter")
+	front, body, ok := strings.Cut(rest, "\n---\n")
+	if !ok {
+		return Skill{}, errors.New("SKILL.md has unterminated front matter")
 	}
 	metadata := map[string]string{}
-	for _, line := range strings.Split(parts[0], "\n") {
+	for line := range strings.SplitSeq(front, "\n") {
 		key, value, ok := strings.Cut(line, ":")
 		if ok {
 			metadata[strings.TrimSpace(key)] = strings.TrimSpace(value)
@@ -134,10 +135,10 @@ func parse(document string) (Skill, error) {
 	skill := Skill{
 		Name:         metadata["name"],
 		Description:  metadata["description"],
-		Instructions: strings.TrimSpace(parts[1]),
+		Instructions: strings.TrimSpace(body),
 	}
 	if skill.Name == "" || skill.Description == "" || skill.Instructions == "" {
-		return Skill{}, fmt.Errorf("name, description, and instructions are required")
+		return Skill{}, errors.New("name, description, and instructions are required")
 	}
 	return skill, nil
 }

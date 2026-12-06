@@ -66,7 +66,7 @@ Workspace: vfs.Tree(
 ),
 ```
 
-A member is bound when a binding's name (or provider) is the member's name. `vfs.Tree` gives a bound member a `vfs.TokenHolder` of the supervisor's credentials for the root session, named by the member's name, so two folders of one provider can be two accounts. A Drive or Graph member with no binding in the turn is not mounted.
+A member is bound when a binding's name (or provider) is the member's name. `vfs.Tree` gives a bound member a `mount.TokenHolder` of the supervisor's credentials for the root session, named by the member's name, so two folders of one provider can be two accounts. A Drive or Graph member with no binding in the turn is not mounted.
 
 The holder gets the token with `Get` on the first request, and refreshes it with `Refresh` a minute before it expires and after the source refuses it, in place: a script that runs on goes on with the new token. Each get and refresh is a span in the trace of the run (see [Telemetry](telemetry.md)).
 

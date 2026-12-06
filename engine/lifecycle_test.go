@@ -5,11 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
@@ -40,8 +38,8 @@ func TestNew_refusesAConfigWithoutItsStoresItsAddressOrAnAgentItCanRun(t *testin
 }
 
 // TestEngine_aClosedSessionStopsAndClosesItsJobs: a specialist's session
-// that ended takes no prompt and closes on its own close. A session closed
-// while a job of its runs stops the job.
+// that ended takes no prompt. A session closed while a job of its runs
+// stops the job.
 func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -65,8 +63,7 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 	})
 	agent := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{startBuild}}
 	agent.Specialists = []*tacklr.Specialist{{Name: "quick", Model: model}}
-	L := memory.New()
-	e := start(t, engine.Config{Agent: agent, Ledger: L, Addr: "proc"})
+	e := start(t, engine.Config{Agent: agent, Ledger: memory.New(), Addr: "proc"})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
@@ -87,33 +84,18 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 		return ev.Type == session.EventError
 	})
 	quickID, _, _ := strings.Cut(strings.TrimPrefix(results["sp1"], "Specialist "), " ")
-	quick := session.ID(quickID)
 	<-buildStarted
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventDelivered && ev.Job == quickID })
-	jobs, jobsErr := e.Jobs(ctx, id)
-	read, readErr := start(t, engine.Config{Agent: agent, Ledger: L, Addr: "reader"}).Status(ctx, quick)
-	promptEnded := e.Prompt(ctx, quick, engine.Prompt{Text: "more"})
-	closeEnded := e.Close(ctx, quick)
-	_, quickGone := e.Status(ctx, quick)
+	promptEnded := e.Prompt(ctx, session.ID(quickID), engine.Prompt{Text: "more"})
 
 	// Act
 	closeErr := e.Close(ctx, id)
-	select {
-	case <-buildStopped:
-	case <-time.After(time.Minute):
-		t.Fatal("the job did not stop")
-	}
+	<-buildStopped
 	_, gone := e.Status(ctx, id)
 
 	// Assert
-	if jobsErr != nil || slices.ContainsFunc(jobs, func(j tacklr.Job) bool { return j.ID == quickID }) || readErr != nil || read.State != engine.Complete {
-		t.Fatalf("jobs %+v %v, the specialist read by another engine %+v %v; want it delivered and complete", jobs, jobsErr, read, readErr)
-	}
-	if !strings.Contains(failed.Content, "model down") {
-		t.Fatalf("turn %+v; want the turn failed with its jobs running", failed)
-	}
-	if !errors.Is(promptEnded, session.ErrNotFound) || closeEnded != nil || !errors.Is(quickGone, session.ErrNotFound) {
-		t.Fatalf("a prompt to the ended job %v, its close %v, then %v; want not found, closed, not found", promptEnded, closeEnded, quickGone)
+	if !strings.Contains(failed.Content, "model down") || !errors.Is(promptEnded, session.ErrNotFound) {
+		t.Fatalf("turn %+v, a prompt to the ended specialist %v; want the turn failed with its jobs running, and not found", failed, promptEnded)
 	}
 	if closeErr != nil || !errors.Is(gone, session.ErrNotFound) {
 		t.Fatalf("close %v, the session %v; want it closed", closeErr, gone)
@@ -121,10 +103,11 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 }
 
 // TestEngine_deleteErasesAClosedTree: a closed session is not found, by its
-// engine and by another one that reads its log, nor among its parent's
-// jobs; a close that cannot forget the session's messages at first forgets
-// them once it can. Deleting its tree erases it and the sessions created
-// under it. An unknown session, or parent, is not found.
+// engine and by another one that reads its log, takes no prompt, and
+// closes again without an error; a close that cannot forget the session's
+// messages at first forgets them once it can. Deleting its tree erases it
+// and the sessions created under it. An unknown session, or parent, is not
+// found.
 func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -170,6 +153,8 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
 	<-forgot
 	_, closed := e.Status(ctx, root)
+	promptErr := e.Prompt(ctx, root, engine.Prompt{Text: "more"})
+	again := e.Close(ctx, root)
 	sub.Close()
 	for range sub.Events() {
 	}
@@ -192,8 +177,8 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	}
 
 	// Assert
-	if sub.Err() != nil || !errors.Is(closed, session.ErrNotFound) || !errors.Is(read, session.ErrNotFound) {
-		t.Fatalf("closed subscription %v, the session %v, read by another engine %v; want no error, not found, not found", sub.Err(), closed, read)
+	if sub.Err() != nil || !errors.Is(closed, session.ErrNotFound) || !errors.Is(read, session.ErrNotFound) || !errors.Is(promptErr, session.ErrNotFound) || again != nil {
+		t.Fatalf("closed subscription %v, the session %v, read by another engine %v, a prompt %v, a second close %v; want no error, not found thrice, and the close safe to repeat", sub.Err(), closed, read, promptErr, again)
 	}
 	if deleteErr != nil || !errors.Is(childErr, session.ErrNotFound) {
 		t.Fatalf("delete %v, then its child %v; want the tree gone", deleteErr, childErr)

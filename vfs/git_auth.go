@@ -79,7 +79,8 @@ func (c gitSSHKey) cloneEnv(context.Context, string) ([]string, func(), error) {
 		cleanup()
 		return nil, nil, fmt.Errorf("vfs: git ssh key: %w", err)
 	}
-	ssh := fmt.Sprintf("ssh -F /dev/null -i %q -o IdentitiesOnly=yes -o BatchMode=yes "+
-		"-o StrictHostKeyChecking=yes -o UserKnownHostsFile=%q", key, hosts)
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	ssh := "ssh -F /dev/null -i " + quote(key) + " -o IdentitiesOnly=yes -o BatchMode=yes " +
+		"-o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + quote(hosts)
 	return []string{"GIT_SSH_COMMAND=" + ssh}, cleanup, nil
 }

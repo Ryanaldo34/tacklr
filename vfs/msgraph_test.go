@@ -268,7 +268,7 @@ func mustGraph(srv *httptest.Server, account string) vfs.Open {
 // graphSlot is the slot of member legal bound with b, with a token.
 func graphSlot(b mount.Binding) vfs.Slot {
 	creds := testcreds.New(mount.Credential{Name: "legal", Token: "tok"})
-	return vfs.Slot{Session: "s", Name: "legal", Binding: b, Token: &vfs.TokenHolder{Credentials: creds, Session: "s", Name: "legal"}}
+	return vfs.Slot{Session: "s", Name: "legal", Binding: b, Token: &mount.TokenHolder{Credentials: creds, Session: "s", Name: "legal"}}
 }
 
 // mountGraphHTTP mounts the personal drive of srv at /workspace/legal.
@@ -432,7 +432,7 @@ func TestGraph_aTokenRefusedOnceRefreshedIsExpired(t *testing.T) {
 	creds.Renews(mount.Credential{Name: "legal", Token: "new"})
 	open := vfs.Graph(srv.URL+"/", srv.Client(), vfs.AccountPersonal)
 
-	_, err := open(t.Context(), vfs.Slot{Session: "s", Name: "legal", Token: &vfs.TokenHolder{Credentials: creds, Session: "root", Name: "legal"}})
+	_, err := open(t.Context(), vfs.Slot{Session: "s", Name: "legal", Token: &mount.TokenHolder{Credentials: creds, Session: "root", Name: "legal"}})
 
 	want := []testcreds.Call{{Op: "get", Session: "root", Name: "legal"}, {Op: "refresh", Session: "root", Name: "legal"}}
 	if !errors.Is(err, vfs.ErrAuthExpired) || !slices.Equal(creds.Calls(), want) {

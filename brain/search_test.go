@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +21,7 @@ func docWithParts(t *testing.T, eng *brain.Engine, scope brain.Scope, title stri
 	for i, b := range bodies {
 		parts[i] = brain.Object{Kind: "Chunk", Title: title + " part", Content: b}
 	}
-	doc, err := eng.PutTree(context.Background(), scope, brain.Object{Kind: "Document", Title: title, Properties: props}, brain.Parts(parts...))
+	doc, err := eng.PutTree(t.Context(), scope, brain.Object{Kind: "Document", Title: title, Properties: props}, brain.Parts(parts...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +34,7 @@ func docWithParts(t *testing.T, eng *brain.Engine, scope brain.Scope, title stri
 // filter is invalid.
 func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +89,7 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 // with no text has an empty quote.
 func TestSearch_quotesARecordsBestPartsAroundTheQuery(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithConfig(brain.EngineConfig{EvidenceN: 2, SnippetCap: 60}))
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +130,7 @@ func TestSearch_quotesARecordsBestPartsAroundTheQuery(t *testing.T) {
 // kind's fields.
 func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	open, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +172,7 @@ func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 // that does not parse does not load.
 func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -223,7 +222,7 @@ func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 // graph is unsupported.
 func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
 	if err != nil {

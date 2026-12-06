@@ -117,15 +117,13 @@ func (p *driveProvider) list(ctx context.Context, q string, pageSize int) ([]dri
 	}
 }
 
-func escapeDriveQ(id string) string {
-	id = strings.ReplaceAll(id, `\`, `\\`)
-	return strings.ReplaceAll(id, `'`, `\'`)
-}
+// driveQEscaper escapes a string in a Drive query.
+var driveQEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
 
 // lookupChild is the one child of parentID called name, through its
 // shortcut when follow is set. It lists only the children with that name.
 func (p *driveProvider) lookupChild(ctx context.Context, parentID, name string, follow bool) (drive.File, error) {
-	kids, err := p.list(ctx, fmt.Sprintf("'%s' in parents and name = '%s' and trashed = false", escapeDriveQ(parentID), escapeDriveQ(name)), 100)
+	kids, err := p.list(ctx, fmt.Sprintf("'%s' in parents and name = '%s' and trashed = false", driveQEscaper.Replace(parentID), driveQEscaper.Replace(name)), 100)
 	switch {
 	case err != nil:
 		return drive.File{}, err
@@ -288,7 +286,7 @@ func (p *driveProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, e
 	if f.MimeType != mimeGoogleFolder {
 		return nil, ErrNotDir
 	}
-	kids, err := p.list(ctx, fmt.Sprintf("'%s' in parents and trashed = false", escapeDriveQ(f.ID)), 1000)
+	kids, err := p.list(ctx, fmt.Sprintf("'%s' in parents and trashed = false", driveQEscaper.Replace(f.ID)), 1000)
 	if err != nil {
 		return nil, err
 	}

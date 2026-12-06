@@ -2,6 +2,7 @@ package tacklr
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -118,7 +119,7 @@ func TestEditPlanChange_refusesAnEditThatDoesNotApply(t *testing.T) {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			_, _, _, _, err := editPlanChange(tc.args)(append([]Todo(nil), tc.plan...), "doc")
+			_, _, _, _, err := editPlanChange(tc.args)(slices.Clone(tc.plan), "doc")
 
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("edit = %v, want %q", err, want)
@@ -144,7 +145,7 @@ func TestCompleteTodoChange_refusesATodoItCannotComplete(t *testing.T) {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			_, _, _, _, err := completeTodoChange(completeTodoArgs{Title: tc.title})(append([]Todo(nil), tc.plan...), "doc")
+			_, _, _, _, err := completeTodoChange(completeTodoArgs{Title: tc.title})(slices.Clone(tc.plan), "doc")
 
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("complete = %v, want %q", err, want)

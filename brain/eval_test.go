@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"context"
 	"slices"
 	"sync"
 	"testing"
@@ -19,7 +18,7 @@ import (
 // link in one, so a link leads only on words no record holds.
 func TestEval_fusedSearchLandsEachKindOfResultOnItsQuery(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithGraph(memoryGraph()), brain.WithKinds(
 		brain.KindSpec{Kind: "Deal", IsParent: true, Fields: []brain.FieldSpec{{Name: "stage", Type: brain.FieldTypeString}}},
 		brain.KindSpec{Kind: "Fact", IsParent: true},
@@ -99,7 +98,7 @@ func describe(results []brain.Result) []string {
 // related reads of one engine at the same time all succeed (run with -race).
 func TestEngine_searchAndRelatedAreSafeToRunConcurrently(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)

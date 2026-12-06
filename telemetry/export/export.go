@@ -61,7 +61,7 @@ type Config struct {
 // build, and then installs nothing. It returns the shutdown of the
 // providers it built, which flushes them.
 func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) {
-	s, err := resolve(cfg, os.Getenv)
+	s, err := resolve(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -135,13 +135,14 @@ type settings struct {
 	ratio    float64
 }
 
-// resolve is cfg's settings, with the endpoint and protocol from getenv
-// (OTEL_EXPORTER_OTLP_ENDPOINT and _PROTOCOL) when cfg has none. The
+// resolve is cfg's settings, with the endpoint and protocol from the
+// environment (OTEL_EXPORTER_OTLP_ENDPOINT and _PROTOCOL) when cfg has
+// none. The
 // protocol defaults to gRPC; an endpoint without https:// is insecure; a
 // sample ratio outside (0,1] samples every trace.
-func resolve(cfg Config, getenv func(string) string) (settings, error) {
-	endpoint := strings.TrimSpace(cmp.Or(strings.TrimSpace(cfg.OTLPEndpoint), getenv("OTEL_EXPORTER_OTLP_ENDPOINT")))
-	protocol := strings.ToLower(strings.TrimSpace(cmp.Or(strings.TrimSpace(cfg.Protocol), getenv("OTEL_EXPORTER_OTLP_PROTOCOL"), "grpc")))
+func resolve(cfg Config) (settings, error) {
+	endpoint := strings.TrimSpace(cmp.Or(strings.TrimSpace(cfg.OTLPEndpoint), os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")))
+	protocol := strings.ToLower(strings.TrimSpace(cmp.Or(strings.TrimSpace(cfg.Protocol), os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"), "grpc")))
 	s := settings{
 		http:     protocol == "http" || protocol == "http/protobuf",
 		insecure: cfg.Insecure || !strings.HasPrefix(endpoint, "https://"),

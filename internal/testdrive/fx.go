@@ -100,7 +100,7 @@ func (d *FX) Add(parent string, meta drive.File, body []byte) {
 		meta.Version = 1
 	}
 	meta.MD5Checksum = checksum(meta.MimeType, body)
-	d.nodes[meta.ID] = &Node{Meta: meta, Parent: parent, Body: append([]byte(nil), body...)}
+	d.nodes[meta.ID] = &Node{Meta: meta, Parent: parent, Body: slices.Clone(body)}
 }
 
 // Edit changes the node id with fn, as another Drive client would. It

@@ -213,7 +213,7 @@ func indexClose(s string, from int, delim string) int {
 }
 
 func formatRun(r Run) string {
-	inner := escapeInline(r.Text)
+	inner := inlineEscaper.Replace(r.Text)
 	if r.Marks[MarkItalic] == "true" {
 		inner = "_" + inner + "_"
 	}
@@ -229,21 +229,8 @@ func formatRun(r Run) string {
 	return inner
 }
 
-func escapeInline(s string) string {
-	if !strings.ContainsAny(s, "\\*_~[]") {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s) + 4)
-	for i := range len(s) {
-		switch s[i] {
-		case '\\', '*', '_', '~', '[', ']':
-			b.WriteByte('\\')
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
-}
+// inlineEscaper escapes the characters of inline marks in plain text.
+var inlineEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "[", `\[`, "]", `\]`)
 
 func mergeRuns(in []Run) []Run {
 	if len(in) == 0 {
@@ -254,7 +241,7 @@ func mergeRuns(in []Run) []Run {
 		if r.Text == "" {
 			continue
 		}
-		if n := len(out); n > 0 && marksEqual(out[n-1].Marks, r.Marks) {
+		if n := len(out); n > 0 && maps.Equal(out[n-1].Marks, r.Marks) {
 			out[n-1].Text += r.Text
 			continue
 		}
@@ -288,16 +275,4 @@ func cloneRuns(in []Run) []Run {
 		out[i] = Run{Text: r.Text, Marks: cloneMarks(r.Marks)}
 	}
 	return out
-}
-
-func marksEqual(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
 }

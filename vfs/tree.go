@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -52,7 +51,7 @@ type Slot struct {
 	Session string
 	Name    string
 	Binding mount.Binding
-	Token   *TokenHolder
+	Token   *mount.TokenHolder
 }
 
 // Open opens a Provider for slot. Close over clients in the function. A
@@ -103,7 +102,7 @@ func Tree(members ...Member) OpenVFS {
 				return b.Alias() == m.name || strings.TrimSpace(b.Provider) == m.name
 			}); i >= 0 {
 				slot.Binding = req.Bindings[i]
-				slot.Token = &TokenHolder{Credentials: req.Credentials, Session: req.Root, Name: m.name, Now: time.Now}
+				slot.Token = &mount.TokenHolder{Credentials: req.Credentials, Session: req.Root, Name: m.name}
 				readOnly = !slot.Binding.Writable
 			}
 			p, err := m.open(ctx, slot)

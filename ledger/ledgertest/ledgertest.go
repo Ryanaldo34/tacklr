@@ -3,7 +3,6 @@
 package ledgertest
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -339,7 +338,7 @@ func deleteRemovesTheWholeTree(t *testing.T, s ledger.Store) {
 }
 
 func anUnknownSessionIsNotFound(t *testing.T, s ledger.Store) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	_, getErr := s.Session(ctx, "nope")
 	_, appendErr := s.Append(ctx, to("nope", entry("wake", `{}`)))

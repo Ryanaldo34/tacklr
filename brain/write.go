@@ -66,7 +66,7 @@ func (e *Engine) SoftDelete(ctx context.Context, scope Scope, id uuid.UUID) erro
 			return fmt.Errorf("%w: %w", ErrGraphRemove, err)
 		}
 	}
-	if err := e.store.SoftDelete(ctx, scope, id, e.cfg.Now()); err != nil {
+	if err := e.store.SoftDelete(ctx, scope, id, time.Now().UTC()); err != nil {
 		return err
 	}
 	return e.record(ctx, scope, AuditEvent{Op: AuditDelete, ObjectIDs: []uuid.UUID{id}})
@@ -170,7 +170,7 @@ func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 		return err
 	}
 	meta := req.Meta
-	now := e.cfg.Now()
+	now := time.Now().UTC()
 	meta.CreatedAt, meta.UpdatedAt = cmp.Or(meta.CreatedAt, now), cmp.Or(meta.UpdatedAt, now)
 	meta.Note = strings.TrimSpace(meta.Note)
 	if err := e.graph.Link(ctx, GraphEdge{Namespace: ends[0].Namespace, From: req.From, To: req.To, RelationType: rel, Meta: meta}); err != nil {
@@ -215,7 +215,7 @@ func (e *Engine) prepare(obj Object) (Object, error) {
 	if obj.DeletedAt != nil {
 		return Object{}, fmt.Errorf("%w: put refuses soft-deleted objects; use SoftDelete", ErrInvalid)
 	}
-	now := e.cfg.Now()
+	now := time.Now().UTC()
 	if obj.Properties == nil {
 		obj.Properties = map[string]any{}
 	}

@@ -9,9 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Client calls one API. Base is the API root and ends in "/"; relative
@@ -21,13 +24,11 @@ type Client struct {
 	HTTP *http.Client
 	// Header is sent with every request, such as an API key.
 	Header http.Header
-	// Token is the bearer token a request sends; nil sends none. Its error
-	// ends the call before anything is sent.
-	Token func(ctx context.Context) (string, error)
-	// Refresh replaces stale, a token the API refused with 401, and is
-	// required with Token. The request then goes once more with the new
-	// token. Its error ends the call.
-	Refresh func(ctx context.Context, stale string) error
+	// Token holds the bearer token a request sends; nil sends none. An
+	// error getting it ends the call before anything is sent. A token the
+	// API refuses with 401 is refreshed, and the request goes once more
+	// with the new one; an error refreshing it ends the call.
+	Token *mount.TokenHolder
 	// MapError is the error a call returns for a non-2xx reply.
 	MapError func(*Error) error
 }
@@ -104,11 +105,8 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 	if err != nil {
 		return nil, err
 	}
-	for _, h := range []http.Header{c.Header, header} {
-		for k, v := range h {
-			req.Header[k] = v
-		}
-	}
+	maps.Copy(req.Header, c.Header)
+	maps.Copy(req.Header, header)
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -116,7 +114,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 	for sent := false; ; sent = true {
 		token := ""
 		if c.Token != nil {
-			if token, err = c.Token(ctx); err != nil {
+			if token, err = c.Token.Token(ctx); err != nil {
 				return nil, err
 			}
 			req.Header.Set("Authorization", "Bearer "+token)
@@ -128,7 +126,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 			break
 		}
 		_ = res.Body.Close()
-		if err := c.Refresh(ctx, token); err != nil {
+		if err := c.Token.Refresh(ctx, token); err != nil {
 			return nil, err
 		}
 		if req.GetBody != nil {

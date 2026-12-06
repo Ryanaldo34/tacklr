@@ -56,7 +56,7 @@ func (e *Engine) record(ctx context.Context, scope Scope, ev AuditEvent) error {
 	if e.audit == nil {
 		return nil
 	}
-	ev.Time = e.cfg.Now()
+	ev.Time = time.Now().UTC()
 	ev.Namespace = scope.Namespace.Clone()
 	ev.Principals = scope.Principals
 	ev.SessionID = scope.SessionID

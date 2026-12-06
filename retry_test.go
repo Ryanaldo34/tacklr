@@ -41,10 +41,10 @@ func TestInfer_aModelRequestRunsAgainAsModelRetrySays(t *testing.T) {
 				}
 				provider.respond(ctx, msgs, tools, ch)
 			})
-			h := newHarness(t, "retry", tacklr.AgentOptions{Model: model, ModelRetry: tc.retry, MaxWindowSize: 8192})
-			prompt(t, h, "go")
+			h := harness(t, tacklr.AgentOptions{Model: model, ModelRetry: tc.retry, MaxWindowSize: 8192}, tacklr.Turn{ID: "retry"})
+			st := prompt(t, h, tacklr.State{}, "go")
 
-			round, err := h.Infer(ctx, newStream(t).out)
+			round, _, _, err := h.Infer(ctx, st, newStream(t).out)
 
 			if !errors.Is(err, tc.want) || len(provider.sent()) != tc.requests {
 				t.Fatalf("infer %v after %d requests; want %v after %d", err, len(provider.sent()), tc.want, tc.requests)
@@ -53,5 +53,17 @@ func TestInfer_aModelRequestRunsAgainAsModelRetrySays(t *testing.T) {
 				t.Fatalf("round %+v; want the second reply's", round)
 			}
 		})
+	}
+}
+
+// TestRetry_waitsFromASecondDoublingUpToThirtySeconds: a Retry with no
+// backoff waits a second after the first failed attempt, doubles each
+// wait after that, and waits at most 30 seconds.
+func TestRetry_waitsFromASecondDoublingUpToThirtySeconds(t *testing.T) {
+	t.Parallel()
+	for failed, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 5: 16 * time.Second, 6: 30 * time.Second, 9: 30 * time.Second} {
+		if got := (tacklr.Retry{}).Wait(failed); got != want {
+			t.Errorf("after %d failed attempts: wait %v; want %v", failed, got, want)
+		}
 	}
 }

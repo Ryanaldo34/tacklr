@@ -439,15 +439,7 @@ var pdfModelPrefixes = []string{
 
 func modelHasPrefix(model string, prefixes []string) bool {
 	model = strings.TrimSpace(strings.ToLower(model))
-	if model == "" {
-		return false
-	}
-	for _, p := range prefixes {
-		if strings.HasPrefix(model, p) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(model, p) })
 }
 
 // modelSupportsMIME is the OpenAI-strategy capability matrix for a model id.

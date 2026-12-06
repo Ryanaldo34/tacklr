@@ -34,11 +34,11 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 		openaitest.Text("hel", "lo"),
 		openaitest.Calls(message.ToolCall{ID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
 	})
-	h := newHarness(t, "infer", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
-	prompt(t, h, "go")
+	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}}, tacklr.Turn{ID: "infer"})
+	st := prompt(t, h, tacklr.State{}, "go")
 	s := newStream(t)
 
-	got, err := h.Infer(t.Context(), s.out)
+	got, _, _, err := h.Infer(t.Context(), st, s.out)
 
 	var roles []message.Role
 	for _, m := range got.Messages {
@@ -63,31 +63,6 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 	}
 }
 
-// TestInfer_theRequestAfterARoundCarriesItsResults: once a round commits,
-// the next request carries its call's result, and a reply without calls
-// has its text as its result.
-func TestInfer_theRequestAfterARoundCarriesItsResults(t *testing.T) {
-	t.Parallel()
-	model, provider := scripted(t, []openaitest.Chunk{openaitest.Calls(call("c1", "lookup", `{"q":"x"}`))}, []openaitest.Chunk{openaitest.Text("all done")})
-	h := newHarness(t, "after-round", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
-	prompt(t, h, "go")
-	out := newStream(t).out
-	first, err := h.Infer(t.Context(), out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runRound(t, h, first.Calls[0].In.Tool); err != nil {
-		t.Fatal(err)
-	}
-
-	last, err := h.Infer(t.Context(), out)
-
-	answered := openaitest.LastMessage(provider.sent()[1].msgs)
-	if err != nil || last.Result != "all done" || answered.Role != message.RoleTool || answered.Content != "found" {
-		t.Fatalf("result %q %v after a request that ended with %+v, want the call's result sent and the text as the result", last.Result, err, answered)
-	}
-}
-
 // TestInfer_aCancelWhileTheModelStreamsFailsTheStep: a step whose
 // context ends while the reply streams fails with the cancel.
 func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
@@ -98,15 +73,15 @@ func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 		cancel()
 		<-req.Done()
 	})
-	h := newHarness(t, "cancel", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
-	prompt(t, h, "go")
+	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Turn{ID: "cancel"})
+	st := prompt(t, h, tacklr.State{}, "go")
 
 	// Act
-	_, err := h.Infer(ctx, newStream(t).out)
+	r, _, _, err := h.Infer(ctx, st, newStream(t).out)
 
 	// Assert
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("infer = %v, want the cancel", err)
+	if r != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("infer = %+v %v, want the cancel", r, err)
 	}
 }
 
@@ -118,13 +93,10 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	t.Parallel()
 	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
 	free := tacklr.NewTool(tacklr.ToolConfig{Name: "free", Handler: func(context.Context) (string, error) { return "free-ok", nil }})
-	h := newHarness(t, "cancel-round", tacklr.AgentOptions{Model: openaitest.TextHTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, free}})
-	prompt(t, h, "go")
+	h := harness(t, tacklr.AgentOptions{Model: openaitest.TextHTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, free}}, tacklr.Turn{ID: "cancel-round"})
+	st := prompt(t, h, tacklr.State{}, "go")
 	out := newStream(t).out
-	r := round(call("g1", "gate", "{}"), call("f1", "free", "{}"))
-	for i := range r.Calls {
-		r.Calls[i].Out, _ = h.RunCall(t.Context(), r.Calls[i].In, out)
-	}
+	r := round(t, h.ToolRunner, st, call("g1", "gate", "{}"), call("f1", "free", "{}"))
 	asks, complete := r.Asks(), r.Complete()
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -134,22 +106,22 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	in := tacklr.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}
 
 	var failures []error
+	var unchanged []string
 	for _, c := range []struct {
 		ctx context.Context
 		in  tacklr.CommitIn
 	}{{ended, in}, {t.Context(), tacklr.CommitIn{Users: []*message.Message{image}}}} {
-		err := h.Commit(c.ctx, c.in, out)
-		failures = append(failures, err)
+		failed, _, err := h.Commit(c.ctx, st, c.in, out)
+		failures, unchanged = append(failures, err), append(unchanged, contents(failed.Window)...)
 	}
-	unchanged := contents(h.st.Window)
-	err := h.Commit(t.Context(), in, out)
+	st, _, err := h.Commit(t.Context(), st, in, out)
 
 	if len(asks) != 1 || asks[0].CallID != "g1" || complete || !errors.Is(failures[0], context.Canceled) || failures[1] == nil || !strings.Contains(failures[1].Error(), "image/png") {
 		t.Fatalf("asks %+v, failed commits = %v; want the gate asking, then the cancel and the unsupported content", asks, failures)
 	}
-	if got := contents(h.st.Window); err != nil || !slices.Equal(unchanged, []string{"go"}) ||
+	if got := contents(st.Window); err != nil || !slices.Equal(unchanged, []string{"go", "go"}) ||
 		!slices.Equal(got, []string{"go", "", "cancelled: user interrupted the agent", "free-ok", "instead"}) {
-		t.Fatalf("window %q after failed commits, then %q %v; want the cancelled gate, the free result, then the new prompt", unchanged, got, err)
+		t.Fatalf("windows %q after failed commits, then %q %v; want the State as it was, then the cancelled gate, the free result and the new prompt", unchanged, got, err)
 	}
 }
 
@@ -158,10 +130,10 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 func TestCommit_failsARoundTooLargeWithNoResultToCut(t *testing.T) {
 	t.Parallel()
 	model, _ := counted(t, windowTokens)
-	h := newHarness(t, "too-large", tacklr.AgentOptions{Model: model, MaxWindowSize: 500})
-	prompt(t, h, "go")
+	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 500}, tacklr.Turn{ID: "too-large"})
+	st := prompt(t, h, tacklr.State{}, "go")
 
-	err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)
+	_, _, err := h.Commit(t.Context(), st, tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)
 
 	if err == nil || !strings.Contains(err.Error(), "the round needs") {
 		t.Fatalf("commit = %v, want it refused", err)

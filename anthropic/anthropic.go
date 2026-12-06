@@ -7,6 +7,7 @@ package anthropic
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/provider"
@@ -193,10 +194,5 @@ func isClaude(model string) bool {
 
 func hasPrefix(model string, prefixes []string) bool {
 	name := modelName(model)
-	for _, p := range prefixes {
-		if strings.HasPrefix(name, p) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) })
 }

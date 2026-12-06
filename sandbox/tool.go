@@ -56,7 +56,7 @@ Returns stdout/stderr. A non-zero exit is still a successful tool result (exit=N
 			session, root := cc.SessionID(), cc.RootID()
 			return tacklr.SideEffect(cc, "run", tacklr.Retry{RetryOn: []tacklr.ErrorKind{}}, func(ctx context.Context, _ tacklr.Attempt) (string, error) {
 				warm, _ := tacklr.Resource(cc, key, func() (*warmWorker, error) {
-					return &warmWorker{start: func(ctx context.Context) (*Worker, error) { return client.Start(ctx, session, root) }}, nil
+					return &warmWorker{client: client, session: session, root: root}, nil
 				})
 				return warm.run(ctx, command, cc.Bindings())
 			})
@@ -65,13 +65,14 @@ Returns stdout/stderr. A non-zero exit is still a successful tool result (exit=N
 }
 
 // warmWorker is a session's worker, kept for the session's harness life:
-// its first run starts it, and later runs reuse it. A run whose worker
-// ended or failed drops it, so the next run starts a new one; a *RunError
-// keeps it. mu guards worker.
+// its first run starts it on client for session and root, and later runs
+// reuse it. A run whose worker ended or failed drops it, so the next run
+// starts a new one; a *RunError keeps it. mu guards worker.
 type warmWorker struct {
-	start  func(context.Context) (*Worker, error)
-	mu     sync.Mutex
-	worker *Worker
+	client        *Client
+	session, root string
+	mu            sync.Mutex
+	worker        *Worker
 }
 
 // run runs script on the worker with bindings and returns its result:
@@ -82,7 +83,7 @@ func (w *warmWorker) run(ctx context.Context, script string, bindings []mount.Bi
 	defer w.mu.Unlock()
 	if w.worker == nil {
 		var err error
-		if w.worker, err = w.start(ctx); err != nil {
+		if w.worker, err = w.client.Start(ctx, w.session, w.root); err != nil {
 			return "", err
 		}
 	}

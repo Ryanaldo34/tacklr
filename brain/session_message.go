@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -81,7 +82,7 @@ func (e *Engine) SaveSessionMessages(ctx context.Context, host Namespace, sessio
 		}
 	}
 	scope := Scope{Namespace: host.ForSession(sessionID), SessionID: sessionID}
-	now := e.cfg.Now()
+	now := time.Now().UTC()
 	window := Object{
 		ID: id, Kind: KindSessionWindow,
 		Namespace: scope.Namespace, CreatedAt: now, UpdatedAt: now,

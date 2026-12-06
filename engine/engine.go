@@ -121,11 +121,6 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	return &Engine{cfg: cfg, agent: agent, ctx: run, stop: stop, sessions: map[session.ID]*sess{}}, nil
 }
 
-// backoff is the first wait before a stopped run runs again.
-func (e *Engine) backoff() time.Duration {
-	return cmp.Or(e.cfg.Backoff, time.Second)
-}
-
 // Recover takes back the sessions the ledger records this process as the
 // owner of that have not ended, after a restart: each one with work (wakes
 // it did not take, a step it did not log, brain writes it did not carry

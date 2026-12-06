@@ -7,7 +7,6 @@ package sandboxtest
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -61,23 +60,19 @@ func BuildImage(t *testing.T) Image {
 	}
 }
 
-// Host is a running supervisor.
-type Host struct {
-	Address string
-	// Stop ends Serve and returns its error. It runs at cleanup too.
-	Stop func() error
-}
-
-// Start serves a supervisor on a loopback port with ca's server TLS. A
-// config with no Firecracker boots real VMs of the guest image
-// (BuildImage); one with a Firecracker boots it with no kernel or root
-// file system, for a test that boots no VM. The VMs' log is in the test's
-// output when the test fails.
-func Start(t *testing.T, ca *Authority, config supervisor.Config) Host {
+// Start serves a supervisor on a loopback port with ca's server TLS, until
+// the test ends, and returns its address. A
+// config with no Firecracker boots fake VMs: the test binary, which Main
+// runs as Firecracker. Kernel, /dev/null when empty, picks the fake
+// guest's behavior (KernelNeverConnects, KernelHangsUp,
+// KernelBreaksProtocol). A test that boots real VMs sets the paths of
+// BuildImage. The VMs' log is in the test's output when the test fails.
+func Start(t *testing.T, ca *Authority, config supervisor.Config) string {
 	t.Helper()
 	if config.Firecracker == "" {
-		paths := BuildImage(t)
-		config.Firecracker, config.Kernel, config.Rootfs = paths.Firecracker, paths.Kernel, paths.Rootfs
+		executable, err := os.Executable()
+		require.NoError(t, err)
+		config.Firecracker = executable
 	}
 	config.Kernel = cmp.Or(config.Kernel, "/dev/null")
 	config.Rootfs = cmp.Or(config.Rootfs, "/dev/null")
@@ -93,21 +88,10 @@ func Start(t *testing.T, ca *Authority, config supervisor.Config) Host {
 	require.NoError(t, err)
 	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
-	go func() { served <- sup.Serve(ctx, listener) }()
-	var result error
-	stopped := false
-	stop := func() error {
-		if !stopped {
-			stopped = true
-			cancel()
-			result = <-served
-		}
-		return result
-	}
-	t.Cleanup(func() { require.NoError(t, stop()) })
-	return Host{Address: listener.Addr().String(), Stop: stop}
+	go func() { served <- sup.Serve(t.Context(), listener) }()
+	t.Cleanup(func() { require.NoError(t, <-served) })
+	return listener.Addr().String()
 }
 
 // syncBuffer is a buffer that the VMs write their log to concurrently.

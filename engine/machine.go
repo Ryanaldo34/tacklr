@@ -86,11 +86,10 @@ type output struct {
 	Root     *wake
 }
 
-// input is the result of the step a session asked for: the mailbox a take
-// takes from, or a step's result and error. A Tools step's calls are
-// those that ran; Err is why the others did not.
+// input is the result of the step a session asked for: a step's result
+// and error; a take has none. A Tools step's calls are those that ran;
+// Err is why the others did not.
 type input struct {
-	Mail  []queued
 	Round *tacklr.Round
 	Calls []tacklr.Call
 	Err   error
@@ -121,10 +120,10 @@ type starting struct {
 // goes on with.
 const turnContinue wakeKind = "continue"
 
-// sessionState is a session as data: its phase, the open round, the inbox,
-// its jobs, how its last turn ended, the step it waits on and the brain
-// writes of the last. advance takes each step's result and gives the next
-// step; it does no I/O. Every step's entry in the log holds the state
+// sessionState is a session as data: its phase, its mailbox, the open
+// round, the inbox, its jobs, how its last turn ended, the step it waits
+// on and the brain writes of the last. advance takes each step's result
+// and gives the next step; it does no I/O. Every step's entry in the log holds the state
 // after it (the engine row), so a run starts from the state at the log's
 // tail.
 type sessionState struct {
@@ -173,6 +172,9 @@ type sessionState struct {
 	// TakenThrough is the Seq of the last wake the session took: its
 	// mailbox is the wakes after it.
 	TakenThrough session.Seq `json:"takenThrough,omitempty"`
+	// Mail is the mailbox: the wakes logged after TakenThrough, in Seq
+	// order. The log holds them, so the state's row does not.
+	Mail []queued `json:"-"`
 	// Ended says the session ended: it takes no wake but a close.
 	Ended bool `json:"ended,omitempty"`
 	// Writes are the brain writes of the last step, for the runner.
@@ -278,8 +280,10 @@ func (t *sessionState) jobs() []tacklr.Job {
 
 // advance takes the result of the step the session waits on, asks for
 // the next (Next), and gives what the runner does with the step, in
-// order. The brain writes it asks for are added to Writes.
+// order. A take takes its wakes out of Mail. Writes are the brain writes
+// of this step alone: the runner carried out the last step's before it.
 func (t *sessionState) advance(in input) []output {
+	t.Writes = nil
 	s := &stepper{sessionState: t}
 	t.Next = s.step(in)
 	return s.outs
@@ -313,19 +317,23 @@ func (t *stepper) step(in input) request {
 		return t.loop()
 	}
 	running := t.Phase == phaseRunning
-	var taken []wake
-	for _, q := range in.Mail {
-		taken, t.TakenThrough = append(taken, q.Wake), q.Seq
-		if !running || q.Wake.Kind == wakeCancel {
-			break
-		}
+	n := len(t.Mail)
+	switch i := slices.IndexFunc(t.Mail, func(q queued) bool { return q.Wake.Kind == wakeCancel }); {
+	case !running:
+		n = min(n, 1)
+	case i >= 0:
+		n = i + 1
+	}
+	taken := t.Mail[:n:n]
+	if t.Mail = t.Mail[n:]; n > 0 {
+		t.TakenThrough = taken[n-1].Seq
 	}
 	if !running {
-		return t.apply(taken[0])
+		return t.apply(taken[0].Wake)
 	}
 	cancelled := false
-	for _, w := range taken {
-		switch w.Kind {
+	for _, q := range taken {
+		switch w := q.Wake; w.Kind {
 		case wakeClose:
 			t.Held = append(t.Held, w)
 		default:

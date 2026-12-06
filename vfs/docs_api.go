@@ -95,7 +95,7 @@ func docsTable(t *docs.Table) (text string, rows, cols int) {
 			for len(grid[r]) <= c {
 				grid[r] = append(grid[r], "")
 			}
-			grid[r][c] = sanitizeCell(first)
+			grid[r][c] = cellSpacer.Replace(first)
 			cols = max(cols, c+1)
 		}
 	}
@@ -129,7 +129,7 @@ func docsParagraph(p *docs.Paragraph, attrs func() map[string]string, lists map[
 	if p.ParagraphStyle != nil {
 		named = p.ParagraphStyle.NamedStyleType
 	}
-	switch {
+	switch level, heading := strings.CutPrefix(named, "HEADING_"); {
 	case p.Bullet != nil:
 		nesting := int(p.Bullet.NestingLevel)
 		b.Kind, b.Style.Level = BlockKindListItem, nesting+1
@@ -143,8 +143,8 @@ func docsParagraph(p *docs.Paragraph, attrs func() map[string]string, lists map[
 		if ordered(nesting) || ordered(0) {
 			b.Style.Attributes["list_type"] = "ol"
 		}
-	case strings.HasPrefix(named, "HEADING_"):
-		n, _ := strconv.Atoi(strings.TrimPrefix(named, "HEADING_"))
+	case heading:
+		n, _ := strconv.Atoi(level)
 		b.Kind, b.Style.Level = BlockKindHeading, min(max(n, 1), 6)
 	}
 	return append([]Block{b}, images...)

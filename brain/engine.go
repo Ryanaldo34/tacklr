@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"sync"
-	"time"
 )
 
 // EngineConfig holds engine-owned knobs (not tool arguments). Ranking,
@@ -22,7 +21,6 @@ type EngineConfig struct {
 	FrontierK        int // max records one hop of a graph walk continues from (default 1000)
 	MaxExpandHops    int // max Depth on Related (default 4)
 	MaxResultSetSize int
-	Now              func() time.Time
 }
 
 // DefaultEngineConfig returns the engine defaults. A zero count on
@@ -38,7 +36,6 @@ func DefaultEngineConfig() EngineConfig {
 		FrontierK:        1000,
 		MaxExpandHops:    4,
 		MaxResultSetSize: 1000,
-		Now:              func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -53,9 +50,6 @@ func (c EngineConfig) withDefaults() EngineConfig {
 	c.FrontierK = cmp.Or(c.FrontierK, d.FrontierK)
 	c.MaxExpandHops = cmp.Or(c.MaxExpandHops, d.MaxExpandHops)
 	c.MaxResultSetSize = cmp.Or(c.MaxResultSetSize, d.MaxResultSetSize)
-	if c.Now == nil {
-		c.Now = d.Now
-	}
 	return c
 }
 

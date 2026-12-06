@@ -236,7 +236,8 @@ func (t *Tool) title(args string) string {
 
 // schemaOf is the strict JSON Schema of rt: every property listed as
 // required, a pointer or omitempty field typed T|null, an embedded struct
-// flattened, a time a string. A field's desc and enum tags give its
+// flattened, a time a string and a []byte a base64 string, as
+// encoding/json gives them. A field's desc and enum tags give its
 // description and its choices; json:"-" leaves it out. A type nested past
 // depth 10 is a string.
 func schemaOf(rt reflect.Type, depth int) map[string]any {
@@ -246,6 +247,8 @@ func schemaOf(rt reflect.Type, depth int) map[string]any {
 	switch {
 	case depth > 10 || rt == timeType:
 		return map[string]any{"type": "string"}
+	case rt.Kind() == reflect.Slice && rt.Elem().Kind() == reflect.Uint8:
+		return map[string]any{"type": "string", "contentEncoding": "base64"}
 	case rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array:
 		return map[string]any{"type": "array", "items": schemaOf(rt.Elem(), depth+1)}
 	case rt.Kind() == reflect.Map:
@@ -270,7 +273,7 @@ func schemaOf(rt reflect.Type, depth int) map[string]any {
 		if enum := f.Tag.Get("enum"); enum != "" {
 			schema["enum"] = strings.Split(enum, ",")
 		}
-		if f.Type.Kind() == reflect.Pointer || strings.Contains(opts, "omitempty") {
+		if f.Type.Kind() == reflect.Pointer || slices.Contains(strings.Split(opts, ","), "omitempty") {
 			schema["type"] = []any{schema["type"], "null"}
 		}
 		properties[name] = schema

@@ -65,7 +65,7 @@ func pgLedger(t *testing.T) (*postgres.Store, *pgxpool.Pool, string) {
 // exec runs sql on pool, failing the test when it fails.
 func exec(t *testing.T, pool *pgxpool.Pool, sql string) {
 	t.Helper()
-	if _, err := pool.Exec(context.Background(), sql); err != nil {
+	if _, err := pool.Exec(t.Context(), sql); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -256,20 +256,13 @@ func TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects(t *testi
 // until reads sub until an event done holds for, and returns it.
 func until(t *testing.T, sub *engine.Subscription, done func(session.Event) bool) session.Event {
 	t.Helper()
-	timeout := time.After(time.Minute)
-	for {
-		select {
-		case ev, ok := <-sub.Events():
-			if !ok {
-				t.Fatalf("subscription closed: %v", sub.Err())
-			}
-			if done(ev) {
-				return ev
-			}
-		case <-timeout:
-			t.Fatal("no such event")
+	for ev := range sub.Events() {
+		if done(ev) {
+			return ev
 		}
 	}
+	t.Fatalf("subscription closed: %v", sub.Err())
+	return session.Event{}
 }
 
 // TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest: an engine

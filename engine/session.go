@@ -36,9 +36,6 @@ type sess struct {
 	owned bool
 	rec   ledger.Session
 	tail  session.Seq
-	// mail are the wakes in the log after the state's TakenThrough, in
-	// order.
-	mail []queued
 	// stepCancel stops the step that runs, when it can be cancelled: a
 	// cancel the session is delivered, or its run stopping.
 	stepCancel context.CancelCauseFunc
@@ -112,7 +109,7 @@ func (s *sess) load(ctx context.Context) error {
 		case rowEffect:
 			var e callEffect
 			err = decode(s.id, what, row.Value, &e)
-			keepEffect(records, e.effectScope, e.Effect)
+			records[e.effectScope] = tacklr.KeepEffect(records[e.effectScope], e.Effect)
 		default:
 			own = append(own, row)
 		}
@@ -139,30 +136,23 @@ func (s *sess) load(ctx context.Context) error {
 		}
 	}
 	s.rec, s.tail, s.recent, s.recentFrom = rec, rec.Tail, nil, rec.Tail+1
-	s.state, s.span, s.st, s.saved, s.pending, s.records, s.mail = state, span, st, st, pending, records, mail
+	state.Mail = mail
+	s.state, s.span, s.st, s.saved, s.pending, s.records = state, span, st, st, pending, records
 	return nil
-}
-
-// keepEffect keeps rec, a record of sc, in records: the last of its key.
-func keepEffect(records map[effectScope]map[string]tacklr.Effect, sc effectScope, rec tacklr.Effect) {
-	if records[sc] == nil {
-		records[sc] = map[string]tacklr.Effect{}
-	}
-	records[sc][rec.Key] = rec
 }
 
 // closed reports whether the session was delivered a close: clients no
 // longer find it. Call it with s.mu held.
 func (s *sess) closed() bool {
 	isClose := func(w wake) bool { return w.Kind == wakeClose }
-	return s.state.Phase == phaseClosed || slices.ContainsFunc(s.state.Held, isClose) || slices.ContainsFunc(s.mail, func(q queued) bool { return isClose(q.Wake) })
+	return s.state.Phase == phaseClosed || slices.ContainsFunc(s.state.Held, isClose) || slices.ContainsFunc(s.state.Mail, func(q queued) bool { return isClose(q.Wake) })
 }
 
 // busy reports whether the session has work: wakes, brain writes, a
 // step that is not a wait for a wake, or a job that runs in no goroutine
 // and waits for nothing (lost). Call it with s.mu held.
 func (s *sess) busy() bool {
-	return len(s.mail) > 0 || len(s.state.Writes) > 0 || s.state.Next.Kind != reqTake || !s.state.Next.Block || len(s.lost()) > 0
+	return len(s.state.Mail) > 0 || len(s.state.Writes) > 0 || s.state.Next.Kind != reqTake || !s.state.Next.Block || len(s.lost()) > 0
 }
 
 // evict forgets s once nothing keeps it in memory: no run, subscriber or
@@ -288,7 +278,7 @@ func (s *sess) deliver(ctx context.Context, w wake) error {
 // session when it does not run; a cancel stops the step that runs. Call
 // it with s.mu held.
 func (s *sess) queue(seq session.Seq, w wake) {
-	s.mail = append(s.mail, queued{Seq: seq, Wake: w})
+	s.state.Mail = append(s.state.Mail, queued{Seq: seq, Wake: w})
 	if w.Kind == wakeCancel && s.stepCancel != nil {
 		s.stepCancel(nil)
 	}
@@ -322,7 +312,7 @@ func (s *sess) loop() {
 	ctx, forget := context.WithCancel(s.e.ctx)
 	defer forget()
 	runs := 0
-	err := retry(ctx, s.e.backoff(), func() error {
+	err := retry(ctx, s.e.cfg.Backoff, func() error {
 		if runs++; runs > 1 {
 			s.mu.Lock()
 			err := s.load(ctx)
@@ -361,18 +351,17 @@ func (s *sess) runOnce() error {
 }
 
 // retry runs attempt until it succeeds or ctx ends: after a failure it
-// waits backoff, twice as long after each further one, up to 30 seconds.
-// It returns ctx's error once ctx ends.
+// waits as tacklr.Retry.Wait says for a Retry of backoff, whatever the
+// error. It returns ctx's error once ctx ends.
 func retry(ctx context.Context, backoff time.Duration, attempt func() error) error {
-	for {
+	for failed := 1; ; failed++ {
 		if err := attempt(); err == nil || ctx.Err() != nil {
 			return ctx.Err()
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(tacklr.Retry{Backoff: backoff}.Wait(failed)):
 		}
-		backoff = min(2*backoff, 30*time.Second)
 	}
 }

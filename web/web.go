@@ -41,7 +41,8 @@ Pass a natural-language question. Optionally set include_domains to stay on spec
 
 Default: query only. For a known page URL, use web_fetch instead of searching again.`
 
-// WebSearch is the web_search tool on client.
+// WebSearch is the web_search tool on client. A domain-filtered search
+// Exa rejects or that finds nothing runs again on the open web.
 func WebSearch(client *Exa) *tacklr.Tool {
 	return tacklr.NewTool(tacklr.ToolConfig{
 		Name:        "web_search",
@@ -52,36 +53,26 @@ func WebSearch(client *Exa) *tacklr.Tool {
 		Timeout:     toolTimeout,
 		Handler: func(args searchArgs, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("Searching the web…")
-			return search(args, func(key string, req SearchRequest) (*SearchResponse, error) {
-				return tacklr.SideEffect(cc, key, exaRetry, func(ctx context.Context, _ tacklr.Attempt) (*SearchResponse, error) {
-					return client.Search(ctx, req)
-				})
-			})
+			req, notes, err := searchRequest(args)
+			if err != nil {
+				return "", err
+			}
+			send := func(ctx context.Context, _ tacklr.Attempt) (*SearchResponse, error) { return client.Search(ctx, req) }
+			resp, err := tacklr.SideEffect(cc, "search", exaRetry, send)
+			if len(req.IncludeDomains) > 0 && (errors.Is(err, tacklr.ErrCorrection) || err == nil && len(resp.Results) == 0) {
+				notes = append(notes, "No hits with include_domains; retried on the open web.")
+				req.IncludeDomains = nil
+				resp, err = tacklr.SideEffect(cc, "open", exaRetry, send)
+			}
+			if err != nil {
+				return "", err
+			}
+			return formatSearch(req.Query, resp, notes), nil
 		},
 	})
 }
 
 var siteOperator = regexp.MustCompile(`(?i)\bsite:([^\s]+)`)
-
-// search is web_search's run on args: send sends a request, as the side
-// effect key. A domain-filtered search Exa rejects or that finds nothing
-// runs again on the open web, as the side effect "open".
-func search(args searchArgs, send func(key string, req SearchRequest) (*SearchResponse, error)) (string, error) {
-	req, notes, err := searchRequest(args)
-	if err != nil {
-		return "", err
-	}
-	resp, err := send("search", req)
-	if len(req.IncludeDomains) > 0 && (errors.Is(err, tacklr.ErrCorrection) || err == nil && len(resp.Results) == 0) {
-		notes = append(notes, "No hits with include_domains; retried on the open web.")
-		req.IncludeDomains = nil
-		resp, err = send("open", req)
-	}
-	if err != nil {
-		return "", err
-	}
-	return formatSearch(req.Query, resp, notes), nil
-}
 
 // searchRequest is the request Exa takes for args: site: operators move
 // into include_domains with a note, and the result count takes its
@@ -194,7 +185,9 @@ const fetchDescription = `Read the body of known web page URLs.
 
 Use when you already have URLs from web_search, the user, or a citation. Do not use for open-ended discovery — search first. Prefer 1–3 URLs per call.`
 
-// WebFetch is the web_fetch tool on client.
+// WebFetch is the web_fetch tool on client. It reads each distinct
+// http(s) URL's text, and its highlights on the highlight query when there
+// is one.
 func WebFetch(client *Exa) *tacklr.Tool {
 	return tacklr.NewTool(tacklr.ToolConfig{
 		Name:        "web_fetch",
@@ -205,35 +198,32 @@ func WebFetch(client *Exa) *tacklr.Tool {
 		Timeout:     toolTimeout,
 		Handler: func(args fetchArgs, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("Fetching page content…")
-			return fetch(args, func(req ContentsRequest) (*ContentsResponse, error) {
-				return tacklr.SideEffect(cc, "fetch", exaRetry, func(ctx context.Context, _ tacklr.Attempt) (*ContentsResponse, error) {
-					return client.Contents(ctx, req)
-				})
+			req := ContentsRequest{URLs: fetchURLs(args.URLs), Text: TextOptions{MaxCharacters: fetchTextCap, Verbosity: "compact"}}
+			switch {
+			case len(req.URLs) == 0:
+				return "", fmt.Errorf("at least one http(s) url is required")
+			case len(req.URLs) > fetchMaxURLs:
+				return "", fmt.Errorf("at most %d urls per call; fetch the most relevant pages first", fetchMaxURLs)
+			}
+			if q := strings.TrimSpace(args.HighlightQuery); q != "" {
+				req.Highlights = &HighlightsOptions{Query: q}
+			}
+			resp, err := tacklr.SideEffect(cc, "fetch", exaRetry, func(ctx context.Context, _ tacklr.Attempt) (*ContentsResponse, error) {
+				return client.Contents(ctx, req)
 			})
+			if err != nil {
+				return "", err
+			}
+			return formatFetch(len(req.URLs), resp), nil
 		},
 	})
 }
 
-// fetch is web_fetch's run on args: send sends the request. It reads each
-// distinct http(s) URL's text, and its highlights on the highlight query
-// when there is one.
-func fetch(args fetchArgs, send func(req ContentsRequest) (*ContentsResponse, error)) (string, error) {
-	req := ContentsRequest{URLs: fetchURLs(args.URLs), Text: TextOptions{MaxCharacters: fetchTextCap, Verbosity: "compact"}}
-	switch {
-	case len(req.URLs) == 0:
-		return "", fmt.Errorf("at least one http(s) url is required")
-	case len(req.URLs) > fetchMaxURLs:
-		return "", fmt.Errorf("at most %d urls per call; fetch the most relevant pages first", fetchMaxURLs)
-	}
-	if q := strings.TrimSpace(args.HighlightQuery); q != "" {
-		req.Highlights = &HighlightsOptions{Query: q}
-	}
-	resp, err := send(req)
-	if err != nil {
-		return "", err
-	}
+// formatFetch is the text of resp, Exa's answer for n URLs: each page it
+// read, and the status of each URL it could not read.
+func formatFetch(n int, resp *ContentsResponse) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Web fetch results\nURLs requested: %d\n", len(req.URLs))
+	fmt.Fprintf(&b, "# Web fetch results\nURLs requested: %d\n", n)
 	for _, st := range resp.Statuses {
 		if strings.EqualFold(st.Status, "error") {
 			fmt.Fprintf(&b, "\n## Status: %s\n- Outcome: error (%s)\n", st.ID, cmp.Or(st.Error.Tag, st.Status))
@@ -241,11 +231,11 @@ func fetch(args fetchArgs, send func(req ContentsRequest) (*ContentsResponse, er
 	}
 	if len(resp.Results) == 0 {
 		b.WriteString("\nNo content returned. Check the URLs are publicly reachable, or search again for a better link.")
-		return b.String(), nil
+		return b.String()
 	}
 	fmt.Fprintf(&b, "Pages: %d\n", len(resp.Results))
 	b.WriteString(formatResults(resp.Results))
-	return strings.TrimRight(b.String(), "\n"), nil
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // fetchURLs is each distinct http(s) URL of in, https when it names no

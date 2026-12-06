@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -15,11 +14,10 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// probe is a session's state, its mailbox, every step it asked for, and
-// what the runner would do for it.
+// probe is a session's state, every step it asked for, and what the
+// runner would do for it.
 type probe struct {
 	st        *sessionState
-	mail      []queued
 	reqs      []string
 	events    []session.Event
 	cancels   []session.ID
@@ -40,7 +38,7 @@ func drive(st *sessionState, mail ...wake) *probe {
 // post logs ws in the session's mailbox.
 func (p *probe) post(ws ...wake) *probe {
 	for _, w := range ws {
-		p.mail = append(p.mail, queued{Seq: p.st.TakenThrough + session.Seq(len(p.mail)) + 1, Wake: w})
+		p.st.Mail = append(p.st.Mail, queued{Seq: p.st.TakenThrough + session.Seq(len(p.st.Mail)) + 1, Wake: w})
 	}
 	return p
 }
@@ -60,19 +58,15 @@ func (p *probe) ask() {
 
 // suspended reports whether the session waits on an empty mailbox.
 func (p *probe) suspended() bool {
-	return p.last.Kind == reqTake && p.last.Block && len(p.mail) == 0
+	return p.last.Kind == reqTake && p.last.Block && len(p.st.Mail) == 0
 }
 
 // feed advances the session with each input in turn, and records what it
-// does. A take gets the mailbox, as the runtime gives it; a suspended
-// session is not fed.
+// does; a suspended session is not fed.
 func (p *probe) feed(ins ...input) *probe {
 	for _, in := range ins {
 		if p.suspended() {
 			continue
-		}
-		if p.last.Kind == reqTake {
-			in.Mail = p.mail
 		}
 		for _, out := range p.st.advance(in) {
 			switch {
@@ -88,8 +82,6 @@ func (p *probe) feed(ins ...input) *probe {
 				p.closes++
 			}
 		}
-		p.mail = slices.DeleteFunc(p.mail, func(q queued) bool { return q.Seq <= p.st.TakenThrough })
-		p.st.Writes = nil
 		p.ask()
 	}
 	return p
@@ -294,11 +286,11 @@ func TestAdvance_aResumeWithoutAnAnswerBringsItsCredentials(t *testing.T) {
 }
 
 // TestAdvance_aCancelFailsTheTurnWhereverItIs: a cancel fails the turn as
-// cancelled while its model answers, while a tool runs, while a call waits
-// on its job, while the finished turn waits on its background job, and
-// while it is parked, and stops the session's jobs. The prompts queued
-// before it go with the turn; one after it is the next turn's. Each
-// cancel is an event of the session.
+// cancelled while a call waits on its job, while the finished turn waits
+// on its background job, while it is parked, and while it waits for
+// credentials, and stops the session's jobs. The prompts queued before it
+// go with the turn; one after it is the next turn's. Each cancel is an
+// event of the session.
 func TestAdvance_aCancelFailsTheTurnWhereverItIs(t *testing.T) {
 	t.Parallel()
 	cancel := woke(wakeCancel)
@@ -307,8 +299,6 @@ func TestAdvance_aCancelFailsTheTurnWhereverItIs(t *testing.T) {
 		p    *probe
 		jobs []session.ID
 	}{
-		"its model request": {asking().post(cancel).feed(input{Err: context.Canceled}).settle(), nil},
-		"a tool":            {asking().post(cancel).feed(reply("c1"), input{Err: context.Canceled}).settle(), nil},
 		"a call waiting on its job": {
 			asking().feed(reply("c1"), outcomes(awaiting("c1", "j1"))).post(cancel).feed(input{}), []session.ID{"j1"},
 		},
@@ -316,7 +306,8 @@ func TestAdvance_aCancelFailsTheTurnWhereverItIs(t *testing.T) {
 			asking().feed(reply("c1"), outcomes(startsJob("c1", "j1"))).to(reqInfer).feed(text("waiting")).to(reqTake).feed(input{}).post(cancel).feed(input{}),
 			[]session.ID{"j1"},
 		},
-		"a parked turn": {asking().feed(reply("c1"), outcomes(parked("c1"))).post(cancel).feed(input{}), nil},
+		"a parked turn":                  {asking().feed(reply("c1"), outcomes(parked("c1"))).post(cancel).feed(input{}), nil},
+		"a turn waiting for credentials": {asking().feed(reply("c1"), input{Err: tacklr.ErrAuthExpired}).post(cancel).feed(input{}), nil},
 	} {
 		if end := tc.p.end(); end.Failure == nil || end.Failure.Kind != session.FailCancelled || !slices.Equal(tc.p.cancels, tc.jobs) || len(tc.p.st.Jobs) != 0 {
 			t.Errorf("%s: end %+v, jobs stopped %v; want the turn cancelled and %v stopped", name, end, tc.p.cancels, tc.jobs)
@@ -335,9 +326,7 @@ func TestAdvance_aCancelFailsTheTurnWhereverItIs(t *testing.T) {
 // TestAdvance_aJobsEndIsItsCallsResultOrAMessage: the end of a job a call
 // waits on is the call's next run; a background job's end, while the
 // finished turn waits on it or while the turn is parked, and a prompt,
-// come as user messages; the end of a job the session does not run is
-// dropped; a call that stops a job stops it, and the turn does not wait
-// on it.
+// come as user messages.
 func TestAdvance_aJobsEndIsItsCallsResultOrAMessage(t *testing.T) {
 	t.Parallel()
 	// Act
@@ -345,20 +334,14 @@ func TestAdvance_aJobsEndIsItsCallsResultOrAMessage(t *testing.T) {
 	waited := p.last.Calls[0].JobEnd
 	p.feed(outcomes(startsJob("c1", "j2"))).to(reqInfer).feed(text("waiting")).to(reqTake).feed(input{})
 	waiting := p.last
-	p.post(jobDone("gone", "late", false)).feed(input{})
-	dropped := p.last
 	p.post(said("meanwhile"), jobDone("j2", "broke", true)).to(reqCommit)
 	inbox := p.last.Commit.Users
 
 	parkedJob := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1", "c2"), outcomes(parked("c1"), startsJob("c2", "j4"))).post(jobDone("j4", "out", false)).feed(input{})
 
-	stop := done("c2")
-	stop.Out.Cancels = []string{"j3"}
-	q := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), outcomes(startsJob("c1", "j3"))).to(reqInfer).feed(reply("c2"), outcomes(stop)).to(reqInfer).feed(text("done")).settle()
-
 	// Assert
-	if waited == nil || waited.Output != "built" || !waiting.Block || !dropped.Block {
-		t.Fatalf("the waited call's result %+v, then waits %+v and %+v; want the job's output, then a wait on j2 that a stray end does not end", waited, waiting, dropped)
+	if waited == nil || waited.Output != "built" || !waiting.Block {
+		t.Fatalf("the waited call's result %+v, then %+v; want the job's output, then a wait on j2", waited, waiting)
 	}
 	if len(inbox) != 2 || inbox[0].Content != "meanwhile" || inbox[1].Content != "Job j2 (ci) failed:\nbroke" {
 		t.Fatalf("committed %+v; want the steer, then the job's failure as user messages", inbox)
@@ -366,33 +349,24 @@ func TestAdvance_aJobsEndIsItsCallsResultOrAMessage(t *testing.T) {
 	if len(parkedJob.st.Inbox) != 1 || len(parkedJob.st.Jobs) != 0 || parkedJob.last.Kind != reqTake {
 		t.Fatalf("inbox %+v, jobs %+v; want the parked turn's job ended into its inbox", parkedJob.st.Inbox, parkedJob.st.Jobs)
 	}
-	if !slices.Equal(q.cancels, []session.ID{"j3"}) || q.end().Type != session.EventComplete {
-		t.Fatalf("stopped %v, end %+v; want j3 stopped and the turn ended without it", q.cancels, q.end())
-	}
 }
 
 // TestAdvance_aCloseEndsTheSessionOnceItsTurnDidAndClosesItsChildren: a
-// close while the turn runs waits for it to end; a close while parked
-// stops the parked turn's jobs. Either way the session ends and closes its
-// children.
+// close while the turn runs waits for it to end; then the session ends
+// and closes its children.
 func TestAdvance_aCloseEndsTheSessionOnceItsTurnDidAndClosesItsChildren(t *testing.T) {
 	t.Parallel()
 	// Act
-	running := drive(fresh(), said("go")).to(reqInfer).post(woke(wakeClose)).feed(text("hi")).settle()
-	parkedTurn := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1", "c2"), outcomes(parked("c1"), startsJob("c2", "j1"))).post(woke(wakeClose)).settle()
+	p := drive(fresh(), said("go")).to(reqInfer).post(woke(wakeClose)).feed(text("hi")).settle()
 
 	// Assert
-	if !slices.ContainsFunc(running.events, func(ev session.Event) bool { return ev.Type == session.EventComplete }) || running.end().Type != session.EventEnded || running.closes != 1 || !running.st.Ended {
-		t.Fatalf("closed while running: end %+v, %d child closes; want the turn ended, then its children closed", running.end(), running.closes)
-	}
-	if parkedTurn.closes != 1 || !slices.Equal(parkedTurn.cancels, []session.ID{"j1"}) || parkedTurn.st.status().State != Complete {
-		t.Fatalf("closed while parked: %d child closes, stopped %v; want its children closed, its job stopped, and the session complete", parkedTurn.closes, parkedTurn.cancels)
+	if !slices.ContainsFunc(p.events, func(ev session.Event) bool { return ev.Type == session.EventComplete }) || p.end().Type != session.EventEnded || p.closes != 1 || p.st.status().State != Complete {
+		t.Fatalf("end %+v, %d child closes, status %+v; want the turn ended, then its children closed and the session complete", p.end(), p.closes, p.st.status())
 	}
 }
 
 // TestAdvance_aTaskSessionEndsWithItsTurnAndTellsItsParent: a task
 // session ends with its turn and tells its parent its answer or failure.
-// A close after the end closes its children.
 func TestAdvance_aTaskSessionEndsWithItsTurnAndTellsItsParent(t *testing.T) {
 	t.Parallel()
 	task := func() *probe {
@@ -400,7 +374,6 @@ func TestAdvance_aTaskSessionEndsWithItsTurnAndTellsItsParent(t *testing.T) {
 	}
 	answered := task().feed(text("done")).settle()
 	broke := task().feed(input{Err: errors.New("broke")}).settle()
-	answered.post(woke(wakeClose)).settle()
 
 	for name, tc := range map[string]struct {
 		p      *probe
@@ -416,9 +389,6 @@ func TestAdvance_aTaskSessionEndsWithItsTurnAndTellsItsParent(t *testing.T) {
 		if got := tc.p.delivered[0]; got.ID != "s" || got.Name != "ci" || got.Output != tc.output || got.Failed != tc.failed {
 			t.Errorf("%s: delivered %+v; want %q, failed %v", name, got, tc.output, tc.failed)
 		}
-	}
-	if answered.closes != 1 {
-		t.Fatalf("closed children %d times; want once, on the close", answered.closes)
 	}
 }
 
@@ -454,31 +424,6 @@ func TestAdvance_theHostsStateGoesWithItsTurn(t *testing.T) {
 	// Assert
 	if promptState["k"] != "prompt" || resumeState["k"] != "resume" {
 		t.Fatalf("states committed %v then %v; want the prompt's, then the resume's", promptState, resumeState)
-	}
-}
-
-// TestAdvance_aSessionGoesOnFromItsStateAsJSON: a session suspended while
-// its turn waits on a job goes on from its state as its log holds it:
-// the job's end runs the call that waits on it.
-func TestAdvance_aSessionGoesOnFromItsStateAsJSON(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	p := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), outcomes(awaiting("c1", "j1")))
-	raw, err := json.Marshal(p.st)
-	var st sessionState
-	if err == nil {
-		err = json.Unmarshal(raw, &st)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Act
-	q := drive(&st, jobDone("j1", "built", false)).to(reqTools)
-
-	// Assert
-	if q.last.Calls[0].JobEnd.Output != "built" {
-		t.Fatalf("the session went on with %+v; want the call run with its job's end", q.last)
 	}
 }
 

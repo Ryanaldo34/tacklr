@@ -116,9 +116,9 @@ type Config struct {
 
 // Supervisor starts and watches the workers of one host.
 type Supervisor struct {
-	config Config
-	start  func(context.Context) (*process, error)
-	tls    *tls.Config
+	config  Config
+	machine machine
+	tls     *tls.Config
 }
 
 // New checks config and returns a Supervisor.
@@ -154,7 +154,7 @@ func New(config Config) (*Supervisor, error) {
 	serverTLS.MinVersion = tls.VersionTLS13
 	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
 	config.Credentials = telemetry.Credentials(config.Credentials)
-	return &Supervisor{config: config, start: func(ctx context.Context) (*process, error) { return startProcess(ctx, m) }, tls: serverTLS}, nil
+	return &Supervisor{config: config, machine: m, tls: serverTLS}, nil
 }
 
 // Serve accepts mTLS connections on listener until ctx ends. When ctx
@@ -210,7 +210,7 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	vm, kill := context.WithCancel(r.Context())
 	defer kill()
-	p, err := s.start(vm)
+	p, err := startProcess(vm, s.machine)
 	if err != nil {
 		send(control(wire.ClientMessage{Type: wire.TypeRefused, Status: http.StatusInternalServerError, Error: "the worker could not start"}))
 		return
@@ -270,19 +270,19 @@ type relay struct {
 	stopTimeout time.Duration
 }
 
-// run moves frames between the client and the guest until ctx, the
-// stream's, ends, the client's stream ends or breaks the protocol, or the
-// VM ends, which it sends the exit of. A guest that breaks the protocol is
+// run moves frames between the client and the guest until the client's
+// stream ends or breaks the protocol, or the VM, which ends with ctx, the
+// stream's, ends, which it sends the exit of. A guest that breaks the protocol is
 // killed, and one that closes its connection is killed at the stop
 // timeout. A run opens the tree again, in the run's trace, when its
 // bindings differ from the last that opened it; a tree that cannot open
 // is the run's done, with its error. The first lapsed credential of a run
 // stops it, and the run's done names the folders whose credentials lapsed.
 func (l relay) run(ctx context.Context) {
-	done := make(chan struct{})
-	defer close(done)
-	client := receive[wire.ClientMessage](l.client, done)
-	guest := receive[wire.GuestMessage](l.guest, done)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	client := receive[wire.ClientMessage](ctx, l.client)
+	guest := receive[wire.GuestMessage](ctx, l.guest)
 	var stopping <-chan struct{}
 	endGrace := context.CancelFunc(func() {})
 	defer func() { endGrace() }()
@@ -340,8 +340,6 @@ func (l relay) run(ctx context.Context) {
 		case <-l.vm.ended.Done():
 			l.send(control(wire.ClientMessage{Type: wire.TypeExit, Exit: l.vm.status}))
 			return
-		case <-ctx.Done():
-			return
 		}
 	}
 }
@@ -387,15 +385,15 @@ type received[M wire.Message] struct {
 }
 
 // receive reads frames from r and sends each result on the channel. It
-// stops after the first error, or when done closes.
-func receive[M wire.Message](r io.Reader, done <-chan struct{}) <-chan received[M] {
+// stops after the first error, or when ctx ends.
+func receive[M wire.Message](ctx context.Context, r io.Reader) <-chan received[M] {
 	results := make(chan received[M])
 	go func() {
 		for {
 			f, err := wire.Read[M](r)
 			select {
 			case results <- received[M]{frame: f, err: err}:
-			case <-done:
+			case <-ctx.Done():
 				return
 			}
 			if err != nil {

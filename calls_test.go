@@ -74,10 +74,11 @@ func TestRunCall_callsOfOneReplyRunAtOnceOnOneRunner(t *testing.T) {
 // ErrInvalid.
 func TestRound_anAnswerMustAnswerAnOpenAsk(t *testing.T) {
 	t.Parallel()
-	r := round(call("q", "ask_user", "{}"), call("p", "gate", "{}"), call("d", "gate", "{}"))
-	r.Calls[0].Out.Ask = &session.Ask{CallID: "q", Question: &session.QuestionAsk{Text: "?", Choices: []string{"a"}}}
-	r.Calls[1].Out.Ask = &session.Ask{CallID: "p", Permission: &session.PermissionAsk{Tool: "gate"}}
-	r.Calls[2].Out.Result = &message.Message{Content: "done"}
+	r := &tacklr.Round{Calls: []tacklr.Call{
+		{In: tacklr.CallIn{Tool: call("q", "ask_user", "{}")}, Out: tacklr.CallOut{Ask: &session.Ask{CallID: "q", Question: &session.QuestionAsk{Text: "?", Choices: []string{"a"}}}}},
+		{In: tacklr.CallIn{Tool: call("p", "gate", "{}")}, Out: tacklr.CallOut{Ask: &session.Ask{CallID: "p", Permission: &session.PermissionAsk{Tool: "gate"}}}},
+		{In: tacklr.CallIn{Tool: call("d", "gate", "{}")}, Out: tacklr.CallOut{Result: &message.Message{Content: "done"}}},
+	}}
 	var none *tacklr.Round
 	for name, c := range map[string]struct {
 		r   *tacklr.Round

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -139,7 +140,7 @@ func (e *Engine) reach(ctx context.Context, scope Scope, near Near) (Reached, er
 
 // list pages the records filters match under host, newest first.
 func (e *Engine) list(ctx context.Context, scope, host Scope, filters FilterPlan, limit int) (Page, Rest, error) {
-	hits, err := e.store.Search(ctx, host, RecordSearch{Filters: filters, Limit: e.cfg.MaxResultSetSize, Now: e.cfg.Now()})
+	hits, err := e.store.Search(ctx, host, RecordSearch{Filters: filters, Limit: e.cfg.MaxResultSetSize, Now: time.Now().UTC()})
 	if err != nil {
 		return Page{}, Rest{}, fmt.Errorf("brain: list records: %w", err)
 	}
@@ -156,7 +157,7 @@ func (e *Engine) searchWithin(ctx context.Context, scope, host Scope, within uui
 	obj, err := e.store.Get(ctx, host, within)
 	var hits []ScoredID
 	if err == nil {
-		hits, err = e.store.Search(ctx, host, RecordSearch{Query: text, Filters: filters, Exact: exact, Within: *cmp.Or(obj.ParentID, &obj.ID), Limit: e.cfg.MaxResultSetSize, Now: e.cfg.Now()})
+		hits, err = e.store.Search(ctx, host, RecordSearch{Query: text, Filters: filters, Exact: exact, Within: *cmp.Or(obj.ParentID, &obj.ID), Limit: e.cfg.MaxResultSetSize, Now: time.Now().UTC()})
 	}
 	if err != nil {
 		return Page{}, Rest{}, fmt.Errorf("brain: within %s: %w", within, err)
@@ -185,7 +186,7 @@ func (e *Engine) partRefs(hits []ScoredID, text string) []ref {
 // caller narrowed nothing: filters describe records, and near describes
 // where they are. A graph error is logged and its lists left empty.
 func (e *Engine) searchSources(ctx context.Context, scope, host Scope, text string, exact bool, f Filter, withLinks bool, filters FilterPlan, ids []uuid.UUID) ([][]ref, error) {
-	now := e.cfg.Now()
+	now := time.Now().UTC()
 	sources := make([][]ref, 4)
 	errs := make([]error, 4)
 	var wg sync.WaitGroup

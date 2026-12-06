@@ -258,10 +258,9 @@ func mediaPart(p message.ContentPart) (mediaBlock, bool) {
 
 // base64Block is a block whose source is a base64 data URL.
 func base64Block(kind, dataURL string) (mediaBlock, bool) {
-	meta, data, ok := strings.Cut(strings.TrimPrefix(dataURL, "data:"), ",")
-	mime, isBase64 := strings.CutSuffix(meta, ";base64")
-	if !ok || !isBase64 || data == "" {
+	mime, data, isBase64 := message.ParseDataURL(dataURL)
+	if !isBase64 || data == "" {
 		return mediaBlock{}, false
 	}
-	return mediaBlock{Type: kind, Source: source{Type: "base64", MediaType: message.NormalizeMIME(mime), Data: data}}, true
+	return mediaBlock{Type: kind, Source: source{Type: "base64", MediaType: mime, Data: data}}, true
 }

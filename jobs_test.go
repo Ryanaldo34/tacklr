@@ -15,7 +15,8 @@ import (
 // specialist.
 func jobs(t *testing.T) *tacklr.ToolRunner {
 	t.Helper()
-	return built(t, tacklr.AgentOptions{Specialists: []*tacklr.Specialist{{Name: "researcher", Model: openai.New(nil).WithModel("o3")}}}, tacklr.Turn{ID: "jobs"}).ToolRunner
+	o3 := openai.New(nil).WithModel("o3")
+	return harness(t, tacklr.AgentOptions{Model: o3, Specialists: []*tacklr.Specialist{{Name: "researcher", Model: o3}}}, tacklr.Turn{ID: "jobs"}).ToolRunner
 }
 
 // runJobCall runs in on r with the session's running jobs.
@@ -88,7 +89,7 @@ func TestRunCall_aWaitingCallEndsWithItsSpecialist(t *testing.T) {
 // are none, or lists each running one.
 func TestListChildren_listsTheSessionsRunningJobs(t *testing.T) {
 	t.Parallel()
-	h := built(t, tacklr.AgentOptions{}, tacklr.Turn{ID: "jobs"}).ToolRunner
+	h := harness(t, tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")}, tacklr.Turn{ID: "jobs"}).ToolRunner
 
 	none := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l1", "list_children", "{}")}))
 	listed := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l2", "list_children", "{}")}, "jobs/c1/compile"))
@@ -136,16 +137,19 @@ func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 // TestQueue_aJobIsASideEffectOfItsCall: Queue gives the job's id at once
 // and its run to the runtime; the job's side effects are its own, apart
 // from its call's of the same key; a key the call used already fails it.
-// A replay of the call after a restart gives the job's run back, and a
-// replay of a tool the agent no longer has gives none.
+// A replay of the call after a restart gives the job's run back; a
+// replay of a tool the agent no longer has, or whose side effect has no
+// record, gives none.
 func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	t.Parallel()
 	keys := make(chan string, 2)
 	build := tool("build", func(cc *tacklr.CallContext) (string, error) {
-		_, _ = tacklr.SideEffect(cc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+		if _, err := tacklr.SideEffect(cc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
 			keys <- at.Key
 			return "prepared", nil
-		})
+		}); err != nil {
+			return "", err
+		}
 		job, err := cc.Queue("compile", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
 			return tacklr.SideEffect(jc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
 				keys <- at.Key
@@ -167,8 +171,9 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 
 	out, runs, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
 	output, jobErr := runs["jobs/c1/compile"](t.Context(), jobLog.effects(), newStream(t).out)
-	replayed := r.Replay(t.Context(), tacklr.State{}, nil, call("c1", "build", "{}"), calls.effects())
-	gone := r.Replay(t.Context(), tacklr.State{}, nil, call("c3", "removed", "{}"), calls.effects())
+	replayed := r.Replay(t.Context(), tacklr.State{}, nil, call("c1", "build", "{}"), calls.recorded)
+	gone := r.Replay(t.Context(), tacklr.State{}, nil, call("c3", "removed", "{}"), calls.recorded)
+	unrecorded := r.Replay(t.Context(), tacklr.State{}, nil, call("c4", "build", "{}"), nil)
 	queuedTwice := text(run(t, r, tacklr.State{}, tacklr.CallIn{Tool: call("c2", "twice", "{}")}))
 
 	if err != nil || text(out) != "started jobs/c1/compile" || !slices.Equal(out.Queued, []tacklr.Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
@@ -177,11 +182,11 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	if jobErr != nil || output != "built" {
 		t.Fatalf("job output %q %v; want its side effect's value", output, jobErr)
 	}
-	if got := []string{<-keys, <-keys}; !slices.Equal(got, []string{"jobs/c1/make", "jobs/c1/compile/make"}) || len(calls.recs) != 1 || len(jobLog.recs) != 1 {
-		t.Fatalf("side effect keys %v, logged %v and %v; want the call's and the job's apart", got, calls.recs, jobLog.recs)
+	if got := []string{<-keys, <-keys}; !slices.Equal(got, []string{"jobs/c1/make", "jobs/c1/compile/make"}) || len(calls.recorded) != 1 || len(jobLog.recorded) != 1 {
+		t.Fatalf("side effect keys %v, logged %v and %v; want the call's and the job's apart", got, calls.recorded, jobLog.recorded)
 	}
-	if _, ok := replayed["jobs/c1/compile"]; !ok || len(replayed) != 1 || gone != nil {
-		t.Fatalf("replayed %v, of a removed tool %v; want the job's run again, and none", replayed, gone)
+	if _, ok := replayed["jobs/c1/compile"]; !ok || len(replayed) != 1 || gone != nil || unrecorded != nil {
+		t.Fatalf("replayed %v, of a removed tool %v, without records %v; want the job's run again, then none", replayed, gone, unrecorded)
 	}
 	if !strings.Contains(queuedTwice, `side effect "compile" ran twice`) {
 		t.Fatalf("queued twice: %q; want the call failed", queuedTwice)

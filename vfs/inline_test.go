@@ -8,7 +8,8 @@ import (
 )
 
 // A rich document stores inline marks in their canonical form, merges
-// given runs (empty ones dropped, equal marks joined), and its tables keep
+// given runs (empty ones dropped, equal marks joined, other marks kept
+// apart), and its tables keep
 // their cell marks as text.
 func TestNormalizeInline_setsCanonicalText(t *testing.T) {
 	t.Parallel()
@@ -17,9 +18,10 @@ func TestNormalizeInline_setsCanonicalText(t *testing.T) {
 		{Kind: vfs.BlockKindTable, Text: "A\t**B**"},
 		{Kind: vfs.BlockKindImage, Text: "alt"},
 		{Kind: vfs.BlockKindParagraph, Runs: []vfs.Run{{Text: ""}, {Text: "a"}, {Text: "b"}}},
+		{Kind: vfs.BlockKindParagraph, Runs: []vfs.Run{{Text: "a", Marks: map[string]string{"lang": ""}}, {Text: "b", Marks: map[string]string{"font": ""}}}},
 	})
 
-	para, table, image, runs := doc.Blocks()[0], doc.Blocks()[1], doc.Blocks()[2], doc.Blocks()[3]
+	para, table, image, runs, apart := doc.Blocks()[0], doc.Blocks()[1], doc.Blocks()[2], doc.Blocks()[3], doc.Blocks()[4]
 
 	if para.Text != "Hello _world_" || len(para.Runs) != 2 || para.PlainText() != "Hello world" {
 		t.Fatalf("paragraph = %+v, plain %q", para, para.PlainText())
@@ -32,6 +34,9 @@ func TestNormalizeInline_setsCanonicalText(t *testing.T) {
 	}
 	if runs.Text != "ab" || len(runs.Runs) != 1 {
 		t.Fatalf("merged runs = %+v", runs)
+	}
+	if len(apart.Runs) != 2 {
+		t.Fatalf("runs of different marks = %+v", apart)
 	}
 }
 

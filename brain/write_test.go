@@ -19,7 +19,7 @@ import (
 // that keep it. Examples do not close a field the way an enum does.
 func TestPut_catalogEnforced(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(
 		brain.KindSpec{
 			Kind: "Document", IsParent: true,
@@ -121,7 +121,7 @@ func TestObject_entityIndexTextListsTheIndexedFieldsInKeyOrder(t *testing.T) {
 // tenant cannot soft delete.
 func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
 	if err != nil {

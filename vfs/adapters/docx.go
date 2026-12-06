@@ -139,9 +139,9 @@ func parseDOCX(data []byte) ([]vfs.Block, error) {
 			continue
 		}
 		kind, level := vfs.BlockKindParagraph, 0
-		if strings.HasPrefix(paragraph.style, "Heading") {
+		if n, heading := strings.CutPrefix(paragraph.style, "Heading"); heading {
 			kind = vfs.BlockKindHeading
-			level, _ = strconv.Atoi(strings.TrimPrefix(paragraph.style, "Heading"))
+			level, _ = strconv.Atoi(n)
 		}
 		if paragraph.list {
 			kind = vfs.BlockKindListItem

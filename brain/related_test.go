@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"context"
 	"errors"
 	"maps"
 	"slices"
@@ -20,7 +19,7 @@ import (
 // an unknown direction or a bad filter is invalid.
 func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	eng, err := brain.NewEngine(store, brain.WithConfig(brain.EngineConfig{SiblingRadius: 1}))
 	if err != nil {
@@ -93,7 +92,7 @@ func objectsOfParts(parts []brain.Object) []brain.RichObject {
 // still serves objects.
 func TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
 	if err != nil {

@@ -16,7 +16,7 @@ func tenant(t testing.TB) brain.Namespace { return storetest.Namespace(t, "org",
 // save saves obj through eng and returns it.
 func save(t testing.TB, eng *brain.Engine, scope brain.Scope, obj brain.Object) brain.Object {
 	t.Helper()
-	saved, err := eng.Save(context.Background(), scope, obj)
+	saved, err := eng.Save(t.Context(), scope, obj)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func save(t testing.TB, eng *brain.Engine, scope brain.Scope, obj brain.Object) 
 // link links from→to through eng.
 func link(t testing.TB, eng *brain.Engine, scope brain.Scope, from, to uuid.UUID, rel, note string) {
 	t.Helper()
-	if err := eng.Link(context.Background(), scope, brain.LinkRequest{From: from, To: to, Relation: rel, Meta: brain.EdgeMeta{Note: note}}); err != nil {
+	if err := eng.Link(t.Context(), scope, brain.LinkRequest{From: from, To: to, Relation: rel, Meta: brain.EdgeMeta{Note: note}}); err != nil {
 		t.Fatal(err)
 	}
 }

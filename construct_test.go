@@ -25,11 +25,11 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// TestNewHarness_refusesAnInvalidConfiguration: each broken option fails
+// TestNewAgent_refusesAnInvalidConfiguration: each broken option fails
 // construction with an error that names it, a turn of an unknown
 // specialist is invalid, and a valid configuration without a window
 // takes the model's window.
-func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
+func TestNewAgent_refusesAnInvalidConfiguration(t *testing.T) {
 	t.Parallel()
 	model := openai.New(nil).WithModel("gpt-4o")
 	noNamespace, err := brain.NewEngine(brain.NewMemoryStore())
@@ -78,18 +78,19 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 				tc.opts.MaxWindowSize = 8192
 			}
 
-			_, err := tacklr.NewHarness(t.Context(), tc.opts, tacklr.Turn{})
+			_, err := tacklr.NewAgent(t.Context(), tc.opts)
 
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("construct = %v, want an error naming %q", err, tc.want)
 			}
 		})
 	}
-	if _, err := tacklr.NewHarness(t.Context(), tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Turn{Specialist: "gone"}); !errors.Is(err, tacklr.ErrInvalid) {
-		t.Fatalf("a turn of an unknown specialist = %v, want invalid", err)
-	}
-	if _, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")}); err != nil {
+	a, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")})
+	if err != nil {
 		t.Fatalf("an agent on a model that reports its window = %v, want it built", err)
+	}
+	if _, err := a.Harness(t.Context(), tacklr.Turn{Specialist: "gone"}); !errors.Is(err, tacklr.ErrInvalid) {
+		t.Fatalf("a turn of an unknown specialist = %v, want invalid", err)
 	}
 }
 
@@ -147,7 +148,7 @@ func skillPack(t *testing.T, name, description, instructions string) skills.Dir 
 	return skills.Dir{Root: root}
 }
 
-// TestNewHarness_twoBuildsSendTheSameRequestPrefix: two harnesses built
+// TestHarness_twoBuildsSendTheSameRequestPrefix: two harnesses built
 // from the same inputs, as on two workers, send the model the same tools
 // in the same order and the same system prompt, so the provider's prompt
 // cache holds across a rebuild. The tools are the MCP server's in name
@@ -156,7 +157,7 @@ func skillPack(t *testing.T, name, description, instructions string) skills.Dir 
 // the knowledge store and the host's instructions. read_skill reads a
 // skill's body, and an MCP tool runs on its server, with its server's
 // middleware.
-func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
+func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	t.Parallel()
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "svc", Version: "v0.0.1"}, nil)
 	for _, name := range []string{"zeta", "alpha"} {
@@ -188,13 +189,13 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	var skill []string
 	var ran string
 	for range 2 {
-		h := newHarness(t, "prefix", opts)
-		prompt(t, h, "go")
-		if _, err := h.Infer(t.Context(), newStream(t).out); err != nil {
+		h := harness(t, opts, tacklr.Turn{ID: "prefix"})
+		st := prompt(t, h, tacklr.State{}, "go")
+		if _, _, _, err := h.Infer(t.Context(), st, newStream(t).out); err != nil {
 			t.Fatal(err)
 		}
-		skill = append(skill, result(t, h, call("s1", "read_skill", `{"name":"research"}`)), result(t, h, call("s2", "read_skill", `{"name":"missing"}`)))
-		ran = result(t, h, message.ToolCall{ID: "m1", Name: "alpha", Namespace: "svc", Arguments: "{}"})
+		skill = append(skill, result(t, h.ToolRunner, st, call("s1", "read_skill", `{"name":"research"}`)), result(t, h.ToolRunner, st, call("s2", "read_skill", `{"name":"missing"}`)))
+		ran = result(t, h.ToolRunner, st, message.ToolCall{ID: "m1", Name: "alpha", Namespace: "svc", Arguments: "{}"})
 	}
 
 	sent := provider.sent()

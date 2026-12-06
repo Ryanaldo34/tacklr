@@ -165,7 +165,6 @@ func (r *run) write(in input) error {
 	}
 	if err == nil {
 		s.saved, r.done, r.spanMoved = s.st, map[string]tacklr.Call{}, false
-		s.mail = slices.DeleteFunc(s.mail, func(q queued) bool { return q.Seq <= s.state.TakenThrough })
 		for _, sc := range drop {
 			delete(s.records, sc)
 		}
@@ -203,26 +202,23 @@ func (r *run) carryOut() error {
 			return err
 		}
 	}
-	s.mu.Lock()
-	s.state.Writes = nil
-	s.mu.Unlock()
 	return nil
 }
 
-// take is the session's mailbox, for the state to take from. With block
+// take reports whether the state can take from its mailbox. With block
 // and none there, the run suspends: the turn's span ends, and the session
 // leaves memory once nothing keeps it (sess.evict); take reports false.
-func (r *run) take(block bool) ([]queued, bool) {
+func (r *run) take(block bool) bool {
 	s := r.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !block || len(s.mail) > 0 {
-		return slices.Clone(s.mail), true
+	if !block || len(s.state.Mail) > 0 {
+		return true
 	}
 	r.endTurn(s.state.outcome(), s.state.Err)
 	s.running = false
 	s.evict()
-	return nil, false
+	return false
 }
 
 // stepContext is the context a step runs in: the engine's, in its turn's
@@ -242,7 +238,7 @@ func (r *run) wait(fn func(ctx context.Context) error) (err, stop error) {
 	s := r.s
 	s.mu.Lock()
 	s.stepCancel = cancel
-	if slices.ContainsFunc(s.mail, func(q queued) bool { return q.Wake.Kind == wakeCancel }) {
+	if slices.ContainsFunc(s.state.Mail, func(q queued) bool { return q.Wake.Kind == wakeCancel }) {
 		cancel(nil)
 	}
 	s.mu.Unlock()
@@ -395,8 +391,7 @@ func (r *run) steps() error {
 		var in input
 		var stop error
 		if req.Kind == reqTake {
-			var ok bool
-			if in.Mail, ok = r.take(req.Block); !ok {
+			if !r.take(req.Block) {
 				return nil
 			}
 		} else {

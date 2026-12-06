@@ -1,30 +1,53 @@
 package supervisor_test
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
+	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/sandbox"
+	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
+func TestMain(m *testing.M) { sandboxtest.Main(m) }
+
+// start starts a worker on a supervisor of config.
+func start(t *testing.T, config supervisor.Config) (*sandbox.Worker, error) {
+	t.Helper()
 	ca := sandboxtest.NewAuthority(t)
+	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, config), sandboxtest.ClientConfig(t, ca, ca)).Start(t.Context(), "s", "root")
+	if err == nil {
+		t.Cleanup(worker.Close)
+	}
+	return worker, err
+}
+
+func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
+	image := sandboxtest.BuildImage(t)
 	dir := t.TempDir()
-	tree := vfs.Tree(vfs.At("work", vfs.Local(dir)))
-	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, supervisor.Config{Workspace: tree}).Address, sandboxtest.ClientConfig(t, ca, ca)).Start(t.Context(), "s", "s")
+	worker, err := start(t, supervisor.Config{Firecracker: image.Firecracker, Kernel: image.Kernel, Rootfs: image.Rootfs, Workspace: vfs.Tree(vfs.At("work", vfs.Local(dir)))})
 	require.NoError(t, err)
-	defer worker.Close()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.txt"), []byte("b\na\n"), 0o600))
 	var stdout, stderr strings.Builder
 
@@ -42,27 +65,102 @@ func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
 	require.Equal(t, "b", string(names))
 }
 
-func TestSupervisorRefusesAClientThatAuthorizeDenies(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
-	address := sandboxtest.Start(t, ca, supervisor.Config{
-		Firecracker: "/nonexistent/firecracker",
-		Authorize: func(client *x509.Certificate) error {
+func TestAWorkerOpensTheTreeInTheRunsTraceWhenItsBindingsDiffer(t *testing.T) {
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	type open struct {
+		bindings []mount.Binding
+		trace    trace.TraceID
+	}
+	opens := make(chan open, 4)
+	worker, err := start(t, supervisor.Config{Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
+		opens <- open{req.Bindings, trace.SpanContextFromContext(ctx).TraceID()}
+		if req.Bindings[0].Provider == "broken" {
+			return nil, errors.New("no folder")
+		}
+		return vfs.Tree()(ctx, session, req)
+	}})
+	require.NoError(t, err)
+	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive}}
+	broken := []mount.Binding{{Provider: "broken"}}
+	mail := []mount.Binding{{Provider: mount.ProviderMicrosoft}}
+	runTrace := trace.TraceID{1}
+	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: runTrace, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled}))
+	var errs []error
+
+	for _, bindings := range [][]mount.Binding{drive, drive, broken, mail} {
+		_, err := worker.Run(ctx, "true", bindings, io.Discard, io.Discard)
+		errs = append(errs, err)
+	}
+
+	close(opens)
+	var got []open
+	for o := range opens {
+		got = append(got, o)
+	}
+	require.Equal(t, []open{{drive, runTrace}, {broken, runTrace}, {mail, runTrace}}, got)
+	require.Equal(t, []error{nil, nil, &sandbox.RunError{Message: "the workspace could not open: no folder"}, nil}, errs)
+}
+
+func TestARunStopsAtALapsedCredentialAndNamesItsFolder(t *testing.T) {
+	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}
+	api := testdrive.Tree()
+	api.Fail(testdrive.Fault{Call: "files.list", Status: http.StatusUnauthorized})
+	worker, err := start(t, supervisor.Config{Workspace: vfs.Tree(vfs.At("drive", testdrive.Open(t, api))), Credentials: testcreds.New(mount.Credential{Name: "drive", Token: "t"})})
+	require.NoError(t, err)
+
+	_, lapsedErr := worker.Run(t.Context(), "echo drive/a > walk; sleep 30", drive, io.Discard, io.Discard)
+	code, nextErr := worker.Run(t.Context(), "true", drive, io.Discard, io.Discard)
+
+	require.Equal(t, &mount.Expired{Credentials: []string{"drive"}}, lapsedErr)
+	require.NoError(t, nextErr)
+	require.Zero(t, code)
+}
+
+func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
+	killed := "sandbox: the worker ended: code -1 SIGKILL"
+	cases := []struct {
+		name   string
+		config supervisor.Config
+		err    string
+	}{
+		{"a client that Authorize denies", supervisor.Config{Authorize: func(client *x509.Certificate) error {
 			return fmt.Errorf("%s may not start workers", client.URIs[0])
-		},
-	}).Address
+		}}, "sandbox: the supervisor refused the worker: 403 spiffe://tacklr.test/runtime may not start workers"},
+		{"a Firecracker that cannot start", supervisor.Config{Firecracker: "/nonexistent/firecracker"}, "sandbox: the supervisor refused the worker: 500 the worker could not start"},
+		{"a guest that does not connect in the boot timeout", supervisor.Config{Kernel: sandboxtest.KernelNeverConnects, BootTimeout: time.Millisecond}, killed},
+		{"a guest that closed its connection, at the stop timeout", supervisor.Config{Kernel: sandboxtest.KernelHangsUp, StopTimeout: time.Millisecond}, killed},
+		{"a guest that breaks the protocol", supervisor.Config{Kernel: sandboxtest.KernelBreaksProtocol}, killed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := start(t, c.config)
 
-	_, err := sandbox.NewClient(address, sandboxtest.ClientConfig(t, ca, ca)).Start(t.Context(), "s", "s")
-
-	require.EqualError(t, err, "sandbox: the supervisor refused the worker: 403 spiffe://tacklr.test/runtime may not start workers")
+			require.EqualError(t, err, c.err)
+		})
+	}
 }
 
 func TestSupervisorRefusesAClientCertificateFromAnotherAuthority(t *testing.T) {
 	ca := sandboxtest.NewAuthority(t)
-	address := sandboxtest.Start(t, ca, supervisor.Config{Firecracker: "/nonexistent/firecracker"}).Address
+	address := sandboxtest.Start(t, ca, supervisor.Config{})
 
 	_, err := sandbox.NewClient(address, sandboxtest.ClientConfig(t, ca, sandboxtest.NewAuthority(t))).Start(t.Context(), "s", "s")
 
 	require.ErrorContains(t, err, "sandbox: start a worker:")
+}
+
+func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
+	ca := sandboxtest.NewAuthority(t)
+	address := sandboxtest.Start(t, ca, supervisor.Config{})
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: sandboxtest.ClientConfig(t, ca, ca), Protocols: protocols}}
+
+	response, err := client.Post("https://"+address+wire.StreamPath, "", http.NoBody)
+
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusBadRequest, response.StatusCode)
 }
 
 func TestServeFailsWithoutAServerCertificate(t *testing.T) {

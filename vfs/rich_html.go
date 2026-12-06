@@ -82,14 +82,7 @@ func projectHTMLSpans(blocks []Block, tabs []DocTab) (string, []Span) {
 		start := line
 		switch bl.Kind {
 		case BlockKindHeading:
-			level := bl.Style.Level
-			if level < 1 {
-				level = 1
-			}
-			if level > 6 {
-				level = 6
-			}
-			tag := "h" + strconv.Itoa(level)
+			tag := "h" + strconv.Itoa(min(max(bl.Style.Level, 1), 6))
 			write("<")
 			write(tag)
 			write(">")
@@ -107,10 +100,7 @@ func projectHTMLSpans(blocks []Block, tabs []DocTab) (string, []Span) {
 				listType = "ul"
 			}
 			listID := blockAttr(bl, "list_id")
-			level := bl.Style.Level
-			if level < 1 {
-				level = 1
-			}
+			level := max(bl.Style.Level, 1)
 			for len(openLists) < level {
 				write("<")
 				write(listType)

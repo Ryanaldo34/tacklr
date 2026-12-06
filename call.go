@@ -28,9 +28,10 @@ type RunContext interface {
 // in; the session's id and its root's, whose credentials creds gives; the
 // turn's mounts; the call's id and emit for its progress updates; the
 // prefix of the stable keys of its side effects and the ids of its jobs
-// ({session}/{call}, or a job's id); and its side effects as the
-// session's log holds them, with the keys this run used and the error
-// that failed the run whatever its code returns.
+// ({session}/{call}, or a job's id); its side effects as the session's
+// log holds them, and whether the run is a replay (ToolRunner.Replay),
+// which runs none; with the keys this run used and the error that failed
+// the run whatever its code returns.
 type runContext struct {
 	ctx       context.Context
 	sessionID string
@@ -42,6 +43,7 @@ type runContext struct {
 	scope     string
 	resources *resources
 	effects   Effects
+	replay    bool
 
 	mu    sync.Mutex
 	used  map[string]bool
