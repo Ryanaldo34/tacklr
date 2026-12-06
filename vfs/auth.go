@@ -21,102 +21,94 @@ const (
 )
 
 // TokenHolder is the live token of one credential of a session's user,
-// which every folder mount of the credential shares: it gets it from the
-// host's Credentials for the session (the id of its tree's root), and
-// refreshes it there before it expires and after a source refused it.
+// which every folder mount of the credential shares: it gets it from
+// Credentials for Session (the id of its tree's root) by Name, and
+// refreshes it there before it expires and after a source refused it. Tree
+// builds one for each bound member. Now is its clock.
 type TokenHolder struct {
-	creds         mount.Credentials
-	session, name string
+	Credentials   mount.Credentials
+	Session, Name string
+	Now           func() time.Time
 
-	mu          sync.Mutex
-	cred        mount.Credential
-	refreshing  bool
-	refreshDone chan struct{}
-	refreshErr  error
+	mu       sync.Mutex
+	cred     mount.Credential
+	inFlight chan struct{}
+	err      error
 }
 
 // DefaultTokenRefreshSkew refreshes a short-lived token before its hard expiry.
 const DefaultTokenRefreshSkew = time.Minute
 
-// NewTokenHolder returns the holder of credential name of session, which
-// creds gives and refreshes. A nil creds has no credential.
-func NewTokenHolder(creds mount.Credentials, session, name string) *TokenHolder {
-	return &TokenHolder{creds: creds, session: session, name: name}
-}
-
-// Token is the token to send: the credential creds gets the first time,
-// refreshed first when it expires within DefaultTokenRefreshSkew. A zero
-// ExpiresAt never refreshes here, only after a 401 (Refresh). No
+// Token is the token to send: the credential Credentials gets the first
+// time, refreshed first when it expires within DefaultTokenRefreshSkew. A
+// zero ExpiresAt never refreshes here, only after a 401 (Refresh). No
 // credential, or a failed refresh, is ErrAuthExpired; Get's other errors
-// and an ended ctx are returned as they are.
+// and an ended ctx are returned as they are. Callers that get or refresh
+// at once share one call to Credentials.
 func (h *TokenHolder) Token(ctx context.Context) (string, error) {
-	h.mu.Lock()
-	cred := h.cred
-	h.mu.Unlock()
-	if cred.Token == "" {
-		if h.creds == nil {
-			return "", ErrAuthExpired
-		}
-		got, err := h.creds.Get(ctx, h.session, h.name)
-		if err != nil {
-			return "", err
-		}
-		if strings.TrimSpace(got.Token) == "" {
-			return "", ErrAuthExpired
-		}
-		h.mu.Lock()
-		h.cred, cred = got, got
-		h.mu.Unlock()
-	}
-	if cred.ExpiresAt.IsZero() || time.Until(cred.ExpiresAt) > DefaultTokenRefreshSkew {
-		return cred.Token, nil
-	}
-	if err := h.Refresh(ctx, cred.Token); err != nil {
+	cred, err := h.replace(ctx, "", false)
+	if err != nil {
 		return "", err
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.cred.Token, nil
+	if cred.ExpiresAt.IsZero() || cred.ExpiresAt.Sub(h.Now()) > DefaultTokenRefreshSkew {
+		return cred.Token, nil
+	}
+	if cred, err = h.replace(ctx, cred.Token, true); err != nil {
+		return "", err
+	}
+	return cred.Token, nil
 }
 
-// Refresh gets a new credential from creds when stale is still the
-// current token; otherwise another caller already replaced it. Callers
-// that refresh the same token at once share one refresh. No creds, a
-// refresh that is ErrAuthExpired, or a new token that is empty or expired
-// is ErrAuthExpired; Refresh's other errors and an ended ctx are returned
-// as they are.
+// Refresh gets a new credential from Credentials when stale is still the
+// current token; otherwise another caller already replaced it. No
+// Credentials, a refresh that is ErrAuthExpired, or a new token that is
+// empty or expired is ErrAuthExpired; Refresh's other errors and an ended
+// ctx are returned as they are.
 func (h *TokenHolder) Refresh(ctx context.Context, stale string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	_, err := h.replace(ctx, stale, true)
+	return err
+}
+
+// replace returns the current credential once it is not stale: when it
+// still is, one caller fetches a new one (a Refresh of the stale one, or a
+// Get when there is none yet) and the others wait for it.
+func (h *TokenHolder) replace(ctx context.Context, stale string, refresh bool) (mount.Credential, error) {
 	h.mu.Lock()
-	if h.cred.Token != stale {
-		h.mu.Unlock()
-		return nil
-	}
-	if h.refreshing {
-		done := h.refreshDone
+	for h.inFlight != nil {
+		done := h.inFlight
 		h.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return mount.Credential{}, ctx.Err()
 		case <-done:
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			return h.refreshErr
+		}
+		h.mu.Lock()
+		if err := h.err; err != nil {
+			cred := h.cred
+			h.mu.Unlock()
+			return cred, err
 		}
 	}
-	if h.creds == nil {
-		h.mu.Unlock()
-		return ErrAuthExpired
+	if h.cred.Token != stale || (!refresh && h.cred.Token != "") {
+		defer h.mu.Unlock()
+		return h.cred, nil
 	}
-	h.refreshing = true
-	h.refreshDone = make(chan struct{})
-	done, old := h.refreshDone, h.cred
+	if h.Credentials == nil {
+		h.mu.Unlock()
+		return mount.Credential{}, ErrAuthExpired
+	}
+	done, old := make(chan struct{}), h.cred
+	h.inFlight = done
 	h.mu.Unlock()
 
-	cred, err := h.creds.Refresh(ctx, h.session, old)
-	if err == nil && (strings.TrimSpace(cred.Token) == "" || (!cred.ExpiresAt.IsZero() && !cred.ExpiresAt.After(time.Now()))) {
+	var cred mount.Credential
+	var err error
+	if refresh {
+		cred, err = h.Credentials.Refresh(ctx, h.Session, old)
+	} else {
+		cred, err = h.Credentials.Get(ctx, h.Session, h.Name)
+	}
+	if err == nil && (strings.TrimSpace(cred.Token) == "" || (refresh && !cred.ExpiresAt.IsZero() && !cred.ExpiresAt.After(h.Now()))) {
 		err = ErrAuthExpired
 	}
 
@@ -125,10 +117,9 @@ func (h *TokenHolder) Refresh(ctx context.Context, stale string) error {
 	if err == nil {
 		h.cred = cred
 	}
-	h.refreshErr = err
-	h.refreshing = false
+	h.err, h.inFlight = err, nil
 	close(done)
-	return err
+	return h.cred, err
 }
 
 // apiClient is a REST API client (Google, Graph) at base (def when base is

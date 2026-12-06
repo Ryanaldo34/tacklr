@@ -88,7 +88,7 @@ func (s stream) Write(p []byte) (int, error) {
 // run ended, with an error if the connection fails or carries a frame it
 // cannot read.
 func Serve(conn io.ReadWriter, runner Runner) error {
-	if err := wire.Write(conn, wire.Message{Type: wire.TypeReady}); err != nil {
+	if err := wire.Write(conn, wire.GuestMessage{Type: wire.TypeReady}); err != nil {
 		return err
 	}
 	var mu sync.Mutex
@@ -101,7 +101,7 @@ func Serve(conn io.ReadWriter, runner Runner) error {
 	var runs sync.WaitGroup
 	defer runs.Wait()
 	for {
-		f, err := wire.Read(conn)
+		f, err := wire.Read[wire.GuestMessage](conn)
 		switch {
 		case err != nil:
 			stop()
@@ -116,7 +116,7 @@ func Serve(conn io.ReadWriter, runner Runner) error {
 			ctx, stop = context.WithCancel(context.Background())
 			runs.Go(func() {
 				code, err := runner.Run(ctx, f.Message.Script, output)
-				done := wire.Message{Type: wire.TypeDone, Code: &code}
+				done := wire.GuestMessage{Type: wire.TypeDone, Code: code}
 				if err != nil {
 					done.Error = err.Error()
 				}

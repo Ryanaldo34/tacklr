@@ -39,7 +39,7 @@ func (e *Engine) Resolve(ctx context.Context, scope Scope, ref string) (uuid.UUI
 	}
 	obj, err := e.store.GetByProperty(ctx, scope, PropVFSPath, path.Clean(ref))
 	if errors.Is(err, ErrNotFound) {
-		return uuid.Nil, fmt.Errorf("%w: path %s is not indexed (index_file it first)", ErrNotFound, ref)
+		return uuid.Nil, fmt.Errorf("%w: no object has path %s", ErrNotFound, ref)
 	}
 	if err != nil {
 		return uuid.Nil, err

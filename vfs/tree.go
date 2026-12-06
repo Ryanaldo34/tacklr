@@ -3,18 +3,18 @@ package vfs
 import (
 	"context"
 	"fmt"
-	"maps"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Request is the session's user-owned folders and the source of their
-// credentials, for Root, the root of the session's tree. Host-owned At
-// members ignore it. User-owned backends (Drive, Graph) match Binding
-// params["name"] to the At name, and take their token from a TokenHolder
-// of Credentials for Root, named by the binding's name (Alias). It holds
-// no secret.
+// credentials, for Root, the root of the session's tree. A member is bound
+// when a binding's Alias or Provider is its name; Tree gives a bound member
+// a TokenHolder of Credentials for Root, named by the member's name. It
+// holds no secret.
 type Request struct {
 	Bindings    []mount.Binding
 	Credentials mount.Credentials
@@ -44,17 +44,27 @@ func (o OpenVFS) WithCodecs(codecs ...Codec) OpenVFS {
 	}
 }
 
-// Open opens a Provider. Close over clients in the function. Binding carries
-// this turn's user token and params (folderId, subpath, …). A nil Provider
-// and nil error means skip (no token for a user-scoped backend).
-type Open func(ctx context.Context, sessionID string, b mount.Binding) (Provider, error)
+// Slot is one member as Tree opens it for a session: Name is the member's
+// name under /workspace. Binding is the member's binding in the Request,
+// and Token the user's credential of it; both are zero for an unbound
+// member.
+type Slot struct {
+	Session string
+	Name    string
+	Binding mount.Binding
+	Token   *TokenHolder
+}
+
+// Open opens a Provider for slot. Close over clients in the function. A
+// nil Provider and nil error means skip (a user-owned backend with no
+// binding).
+type Open func(ctx context.Context, slot Slot) (Provider, error)
 
 // Member is one /workspace/<name> backend.
 type Member struct {
-	name       string
-	open       Open
-	notIndexed bool
-	readOnly   bool
+	name     string
+	open     Open
+	readOnly bool
 }
 
 // At names a backend under /workspace. name is the first path segment
@@ -70,21 +80,13 @@ func (m Member) ReadOnly() Member {
 	return m
 }
 
-// NotIndexed makes index_file refuse this member's files.
-func (m Member) NotIndexed() Member {
-	m.notIndexed = true
-	return m
-}
-
 // Tree mounts every member under /workspace — the only top-level mount.
-// Hosts omit user-cloud members they did not construct from this turn's bind.
 func Tree(members ...Member) OpenVFS {
 	return func(ctx context.Context, sessionID string, req Request) (*MountSession, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		ms := &MountSession{mounts: map[string]mountEntry{}, codecs: builtinCodecs}
-		seen := make(map[string]struct{}, len(members))
 		for _, m := range members {
 			if m.open == nil {
 				return nil, fmt.Errorf("vfs: At open is required")
@@ -92,24 +94,19 @@ func Tree(members ...Member) OpenVFS {
 			if err := validSegment(m.name); err != nil {
 				return nil, err
 			}
-			if _, ok := seen[m.name]; ok {
+			if _, ok := ms.mounts[m.name]; ok {
 				return nil, ErrAmbiguous
 			}
-			seen[m.name] = struct{}{}
-			b, bound := BindingByName(req.Bindings, m.name)
-			writable := !m.readOnly
-			if bound {
-				writable = b.Writable
+			slot := Slot{Session: sessionID, Name: m.name}
+			readOnly := m.readOnly
+			if i := slices.IndexFunc(req.Bindings, func(b mount.Binding) bool {
+				return b.Alias() == m.name || strings.TrimSpace(b.Provider) == m.name
+			}); i >= 0 {
+				slot.Binding = req.Bindings[i]
+				slot.Token = &TokenHolder{Credentials: req.Credentials, Session: req.Root, Name: m.name, Now: time.Now}
+				readOnly = !slot.Binding.Writable
 			}
-			b.Params = maps.Clone(b.Params)
-			if b.Params == nil {
-				b.Params = map[string]string{}
-			}
-			b.Params[mount.ParamName] = m.name
-			if strings.TrimSpace(b.Point) == "" {
-				b.Point = mount.WorkspacePoint + "/" + m.name
-			}
-			p, err := m.open(ctx, sessionID, b)
+			p, err := m.open(ctx, slot)
 			if err != nil {
 				return nil, err
 			}
@@ -119,23 +116,8 @@ func Tree(members ...Member) OpenVFS {
 			if cs, ok := p.(codecSource); ok {
 				ms.codecs = ms.codecs.adding(cs.codecs())
 			}
-			spec := MountSpec{
-				Point:      mount.WorkspacePoint + "/" + m.name,
-				ReadOnly:   !writable,
-				NotIndexed: m.notIndexed,
-			}
-			ms.mounts[spec.Point] = mountEntry{provider: p, spec: spec}
+			ms.mounts[m.name] = mountEntry{provider: p, readOnly: readOnly}
 		}
 		return ms, nil
 	}
-}
-
-// BindingByName returns the bind whose alias or provider matches name.
-func BindingByName(binds []mount.Binding, name string) (mount.Binding, bool) {
-	for _, b := range binds {
-		if b.Alias() == name || strings.TrimSpace(b.Provider) == name {
-			return b, true
-		}
-	}
-	return mount.Binding{}, false
 }

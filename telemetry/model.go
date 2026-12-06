@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
@@ -10,21 +11,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
-
-// ModelIdentity is the static identity of a model's requests.
-type ModelIdentity struct {
-	// Provider is a closed enum: anthropic | openai | unknown.
-	Provider string
-	// Model is the deployment or model id (configuration, low cardinality).
-	Model string
-}
-
-func (id ModelIdentity) provider() string {
-	if id.Provider == "" {
-		return GenAIProviderUnknown
-	}
-	return id.Provider
-}
 
 // ProviderStatus is HTTP metadata a provider error may carry. A model span
 // reads it with errors.As when the request fails.
@@ -68,12 +54,14 @@ type TokenUsage struct {
 }
 
 // ModelCall is the static identity of one model request's span: its
-// model, its phase, and the session and agent that made it.
+// provider (anthropic, openai; empty is unknown) and model id, its phase,
+// and the session and agent that made it.
 type ModelCall struct {
-	Model   ModelIdentity
-	Phase   string
-	Session string
-	Agent   string
+	Provider string
+	Model    string
+	Phase    string
+	Session  string
+	Agent    string
 }
 
 // ModelSpan is an in-flight chat span. Call End once.
@@ -87,16 +75,17 @@ type ModelSpan struct {
 // StartModelSpan starts the chat span of the model request c (the GenAI
 // semantic conventions' client span, chat {model}).
 func StartModelSpan(ctx context.Context, c ModelCall) (context.Context, *ModelSpan) {
+	c.Provider = cmp.Or(c.Provider, GenAIProviderUnknown)
 	attrs := append(identity(c.Session, c.Agent),
 		attribute.String(AttrGenAIOperationName, OperationChat),
-		attribute.String(AttrGenAIProviderName, c.Model.provider()),
+		attribute.String(AttrGenAIProviderName, c.Provider),
 		attribute.String(AttrModelPhase, c.Phase),
 	)
-	if c.Model.Model != "" {
-		attrs = append(attrs, attribute.String(AttrGenAIRequestModel, c.Model.Model))
+	if c.Model != "" {
+		attrs = append(attrs, attribute.String(AttrGenAIRequestModel, c.Model))
 	}
 	started := time.Now()
-	ctx, span := Tracer().Start(ctx, SpanName(OperationChat, c.Model.Model), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
+	ctx, span := Tracer().Start(ctx, SpanName(OperationChat, c.Model), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
 	return ctx, &ModelSpan{ctx: ctx, span: span, call: c, started: started}
 }
 
@@ -153,8 +142,8 @@ func (m *ModelSpan) End(err error, usage TokenUsage) {
 	m.span.End()
 	labels := []attribute.KeyValue{
 		attribute.String(AttrGenAIOperationName, OperationChat),
-		attribute.String(AttrGenAIProviderName, m.call.Model.provider()),
-		attribute.String(AttrGenAIRequestModel, m.call.Model.Model),
+		attribute.String(AttrGenAIProviderName, m.call.Provider),
+		attribute.String(AttrGenAIRequestModel, m.call.Model),
 		attribute.String(LabelAgent, m.call.Agent),
 		attribute.String(LabelModelPhase, m.call.Phase),
 	}

@@ -59,7 +59,6 @@ type Attempt struct {
 	// job's key in a job, and the side effect's key), for an API that
 	// takes an idempotency key.
 	Key string
-	ctx context.Context
 	run *credentialRun
 }
 
@@ -68,7 +67,7 @@ type Attempt struct {
 // records that the attempt used it: once SideEffect refreshed it, the
 // refreshed one. With no Credentials, and when the user has none, it is
 // ErrAuthExpired; Get's other errors are its own. Never log its token.
-func (at Attempt) Credential(name string) (mount.Credential, error) {
+func (at Attempt) Credential(ctx context.Context, name string) (mount.Credential, error) {
 	r := at.run
 	r.mu.Lock()
 	c, fresh := r.fresh[name]
@@ -80,7 +79,7 @@ func (at Attempt) Credential(name string) (mount.Credential, error) {
 	case r.creds == nil:
 		return mount.Credential{}, &mount.Expired{Credentials: []string{name}}
 	}
-	c, err := r.creds.Get(at.ctx, r.session, name)
+	c, err := r.creds.Get(ctx, r.session, name)
 	if err != nil {
 		return mount.Credential{}, err
 	}
@@ -105,8 +104,9 @@ type credentialRun struct {
 // refresh refreshes the credentials an attempt's err expired: the ones
 // err names (a *mount.Expired), else the ones the attempt read, each at
 // most once per attempt (done). It fails with a *mount.Expired naming
-// the ones that lapsed, which are all of them with no Credentials, and
-// with a transient error of a refresh.
+// the ones that lapsed, which are all of them with no Credentials, with
+// a transient error of a refresh, and with ErrFailed when err names none
+// and the attempt read none, so there is nothing to renew.
 func (r *credentialRun) refresh(ctx context.Context, err error, done map[string]bool) error {
 	r.mu.Lock()
 	names := slices.Sorted(maps.Keys(r.read))
@@ -114,6 +114,9 @@ func (r *credentialRun) refresh(ctx context.Context, err error, done map[string]
 	r.mu.Unlock()
 	if exp, ok := errors.AsType[*mount.Expired](err); ok && len(exp.Credentials) > 0 {
 		names = exp.Credentials
+	}
+	if len(names) == 0 {
+		return fmt.Errorf("%w: credentials expired (%s), but the side effect read none with Attempt.Credential and named none in a *mount.Expired, so none can be renewed", ErrFailed, err.Error())
 	}
 	lapsed := &mount.Expired{}
 	for _, name := range names {
@@ -134,7 +137,7 @@ func (r *credentialRun) refresh(ctx context.Context, err error, done map[string]
 			r.mu.Unlock()
 		}
 	}
-	if len(names) == 0 || len(lapsed.Credentials) > 0 {
+	if len(lapsed.Credentials) > 0 {
 		return lapsed
 	}
 	return nil
@@ -161,17 +164,11 @@ func (r *credentialRun) refresh(ctx context.Context, err error, done map[string]
 // the call whatever the tool returns. A cancel ends it with fn's error,
 // and logs nothing. fn's value is logged as JSON.
 //
-// An attempt that fails with the user's credentials expired
-// (ErrAuthExpired), when RetryOn has KindAuthExpired, refreshes them with
-// the host's Credentials: the ones a *mount.Expired names, else the ones
-// the attempt read, each at most once per attempt. Then fn runs again at
-// once, with the refreshed ones, and that takes none of retry's
-// Attempts. Credentials that could not refresh end the side effect with
-// a *mount.Expired naming them, logged by nothing: the call has no
-// result, and its session waits until the host renews them
-// (engine.Engine.Renewed) or a prompt or resume comes, then runs it again.
-func SideEffect[T any](cc *CallContext, key string, retry Retry, fn func(ctx context.Context, at Attempt) (T, error)) (T, error) {
+// An attempt that fails with the user's credentials expired refreshes
+// them as KindAuthExpired says.
+func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx context.Context, at Attempt) (T, error)) (T, error) {
 	var v T
+	cc := rc.run()
 	rec, err := cc.beginEffect(key)
 	switch {
 	case err != nil:
@@ -194,7 +191,7 @@ func SideEffect[T any](cc *CallContext, key string, retry Retry, fn func(ctx con
 			run.read = map[string]mount.Credential{}
 			run.mu.Unlock()
 			var err error
-			v, err = fn(ctx, Attempt{Key: stable, ctx: ctx, run: run})
+			v, err = fn(ctx, Attempt{Key: stable, run: run})
 			if err == nil || !refreshes || KindOf(err) != KindAuthExpired {
 				return err
 			}
@@ -227,23 +224,24 @@ func SideEffect[T any](cc *CallContext, key string, retry Retry, fn func(ctx con
 
 // beginEffect starts side effect key of the run: its record, which has
 // its outcome once it ended, or how many of its attempts failed. A key
-// the run used already fails the call, and so does a fatal outcome.
-func (cc *CallContext) beginEffect(key string) (Effect, error) {
+// the run used already fails the run, and so does a fatal outcome.
+func (cc *runContext) beginEffect(key string) (Effect, error) {
 	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	if cc.used[key] {
-		return Effect{}, cc.failLocked(fmt.Errorf("%w: side effect %q ran twice in one run of call %s. Give each side effect of a call its own key", ErrInvalid, key, cc.in.Tool.ID))
-	}
+	used := cc.used[key]
 	if cc.used == nil {
 		cc.used = map[string]bool{}
 	}
 	cc.used[key] = true
+	cc.mu.Unlock()
+	if used {
+		return Effect{}, cc.fail(fmt.Errorf("%w: side effect %q ran twice in one run of call %s. Give each side effect of a call its own key", ErrInvalid, key, cc.callID))
+	}
 	rec, ok := cc.effects.Recorded[key]
 	if !ok {
 		rec.Key = key
 	}
 	if rec.Err != nil && rec.Err.Fatal {
-		_ = cc.failLocked(rec.Err)
+		_ = cc.fail(rec.Err)
 	}
 	return rec, nil
 }
@@ -255,7 +253,7 @@ func (cc *CallContext) beginEffect(key string) (Effect, error) {
 // side effect, which a fatal one fails the call with; it has neither for
 // an end nothing logs (a cancel, credentials that lapsed). It fails with
 // Record's error.
-func (cc *CallContext) failEffect(ctx context.Context, key string, retry Retry, failed int, kind ErrorKind, text string) (Effect, time.Duration, error) {
+func (cc *runContext) failEffect(ctx context.Context, key string, retry Retry, failed int, kind ErrorKind, text string) (Effect, time.Duration, error) {
 	v, wait := retry.next(failed, kind)
 	rec := Effect{Key: key}
 	switch v {
@@ -275,33 +273,10 @@ func (cc *CallContext) failEffect(ctx context.Context, key string, retry Retry, 
 	return rec, wait, nil
 }
 
-// record logs rec. Once the run ended, it logs nothing.
-func (cc *CallContext) record(ctx context.Context, rec Effect) error {
-	cc.mu.Lock()
-	sealed := cc.sealed
-	cc.mu.Unlock()
-	if sealed || cc.effects.Record == nil {
+// record logs rec.
+func (cc *runContext) record(ctx context.Context, rec Effect) error {
+	if cc.effects.Record == nil {
 		return nil
 	}
 	return cc.effects.Record(ctx, rec)
-}
-
-// fail fails the call with err, unless it failed already, and returns
-// err.
-func (cc *CallContext) fail(err error) error {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	return cc.failLocked(err)
-}
-
-func (cc *CallContext) failLocked(err error) error {
-	cc.fatal = cmp.Or(cc.fatal, err)
-	return err
-}
-
-// failure is the error the call failed with, if any.
-func (cc *CallContext) failure() error {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	return cc.fatal
 }

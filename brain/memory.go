@@ -224,7 +224,7 @@ func (s *MemoryStore) GetMany(_ context.Context, scope Scope, ids []uuid.UUID) (
 	out := make([]Object, 0, len(ids))
 	for _, id := range ids {
 		obj, err := s.getLocked(scope, id)
-		if err != nil { // getLocked fails only with ErrNotFound
+		if err != nil {
 			continue
 		}
 		out = append(out, obj)

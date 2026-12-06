@@ -4,27 +4,28 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/vfs/mount"
-
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// TestWorkspace_listsAndReadsEachDriveFolderAtItsName: two Drive folders
-// mount under /workspace by their names, their files read there, and a
-// shortcut to a folder walks by the
+// TestWorkspace_listsAndReadsEachDriveFolderAtItsName: two bound Drive
+// folders mount under /workspace by their names, an unbound one does not,
+// their files read there, and a shortcut to a folder walks by the
 // shortcut's name.
 func TestWorkspace_listsAndReadsEachDriveFolderAtItsName(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	open := testdrive.Open(t, testdrive.Tree(), nil)
+	open := testdrive.Open(t, testdrive.Tree())
 	ms, err := vfs.Tree(
 		vfs.At("contracts", open),
 		vfs.At("notes", open),
+		vfs.At("unbound", open),
 	)(ctx, "sess-ws", vfs.Request{Bindings: []mount.Binding{
 		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "contracts", mount.ParamFolderID: "root-a"}},
 		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "notes", mount.ParamFolderID: "root-b"}},
-	}})
+	}, Credentials: testcreds.New(mount.Credential{Name: "contracts", Token: "a"}, mount.Credential{Name: "notes", Token: "b"})})
 	if err != nil {
 		t.Fatal(err)
 	}

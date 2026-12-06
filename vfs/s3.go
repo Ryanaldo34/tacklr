@@ -12,8 +12,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // S3API is the subset of an S3-compatible API used by the S3 provider.
@@ -196,15 +194,15 @@ func Blob(client S3API, defaultContainer string) Open {
 // bucket opens the bucket the binding's param names, else def, under the
 // binding's "prefix", a slash-separated path.
 func bucket(client S3API, param, def string) Open {
-	return func(_ context.Context, _ string, b mount.Binding) (Provider, error) {
+	return func(_ context.Context, slot Slot) (Provider, error) {
 		if client == nil {
 			return nil, fmt.Errorf("vfs: client required")
 		}
-		name := cmp.Or(b.Params[param], def)
+		name := cmp.Or(slot.Binding.Params[param], def)
 		if name == "" {
 			return nil, fmt.Errorf("vfs: %s required", param)
 		}
-		prefix := strings.Trim(b.Params["prefix"], "/")
+		prefix := strings.Trim(slot.Binding.Params["prefix"], "/")
 		if prefix != "" && !fs.ValidPath(prefix) {
 			return nil, fmt.Errorf("%w: prefix %q", ErrInvalidPath, prefix)
 		}

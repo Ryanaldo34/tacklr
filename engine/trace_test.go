@@ -12,7 +12,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -20,24 +22,21 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/internal/pgtest"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/ledger/postgres"
 	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/telemetry/export"
 )
 
 // recorded holds every span the tests end, through the standard SDK
-// provider and the W3C propagator a host installs (export.Init), which are
-// set once, before they run.
+// provider and the W3C propagator a host installs, which are set once,
+// before they run.
 var recorded = tracetest.NewSpanRecorder()
 
 func TestMain(m *testing.M) {
-	if _, err := export.Init(context.Background(), export.Config{}); err != nil {
-		panic(err)
-	}
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	telemetry.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
 	m.Run()
 }
@@ -85,15 +84,15 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	lookup := tacklr.NewTool(tacklr.ToolConfig{
 		Name: "lookup", Handler: func(context.Context) (string, error) { return "42", nil },
 	})
-	call := func(ch chan<- testkit.Chunk, tc message.ToolCall) {
-		ch <- testkit.Calls(tc)
+	call := func(ch chan<- openaitest.Chunk, tc message.ToolCall) {
+		ch <- openaitest.Calls(tc)
 	}
-	say := func(ch chan<- testkit.Chunk, text string) {
-		ch <- testkit.Text(text)
+	say := func(ch chan<- openaitest.Chunk, text string) {
+		ch <- openaitest.Text(text)
 	}
 	// The agent deploys (it asks first), searches the knowledge base over
 	// MCP, and has the researcher look the answer up.
-	model := testkit.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
+	model := openaitest.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		last := msgs[len(msgs)-1]
 		switch {
 		case last.Role == message.RoleUser && strings.Contains(last.Content, "look it up"):
@@ -168,10 +167,12 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	}
 	resumeSpan.End()
 	end := next(t, sub, session.EventComplete)
-	// The end can reach the subscriber a moment before its turn's
-	// span ends: wait for the spans the turn ends with, and for the
-	// parent of every span.
-	spans := traceOf(t, traceID, callerSpan, map[string]int{"invoke_agent releases": 2, "invoke_agent researcher": 1})
+	var spans []sdktrace.ReadOnlySpan
+	for _, s := range recorded.Ended() {
+		if s.SpanContext().TraceID() == traceID {
+			spans = append(spans, s)
+		}
+	}
 
 	// Assert
 	if end.Type != session.EventComplete {
@@ -241,37 +242,6 @@ func next(t *testing.T, sub *engine.Subscription, kind session.EventType) sessio
 		case <-time.After(30 * time.Second):
 			t.Fatalf("no %s event in 30 seconds", kind)
 		}
-	}
-}
-
-// traceOf waits until the recorded spans of trace id have at least the
-// count of each name of want, and the parent of each is root or among
-// them, and returns them all.
-func traceOf(t *testing.T, id trace.TraceID, root trace.SpanID, want map[string]int) []sdktrace.ReadOnlySpan {
-	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		var spans []sdktrace.ReadOnlySpan
-		have := map[string]int{}
-		ids := map[trace.SpanID]bool{root: true}
-		for _, s := range recorded.Ended() {
-			if s.SpanContext().TraceID() == id {
-				spans = append(spans, s)
-				have[s.Name()]++
-				ids[s.SpanContext().SpanID()] = true
-			}
-		}
-		done := true
-		for name, n := range want {
-			done = done && have[name] >= n
-		}
-		for _, s := range spans {
-			done = done && ids[s.Parent().SpanID()]
-		}
-		if done || time.Now().After(deadline) {
-			return spans
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 

@@ -19,17 +19,22 @@ import (
 // graphItemFields is the driveItem $select: only what graphItem keeps.
 const graphItemFields = "id,name,size,cTag,lastModifiedDateTime,folder,file,package"
 
-// Graph opens a OneDrive or SharePoint folder through the Graph v1.0 REST
-// API (no Microsoft SDK), which authenticates with holder (required). base
+// Graph opens a user's OneDrive or SharePoint folder through the Graph v1.0
+// REST API (no Microsoft SDK), which authenticates with the slot's Token:
+// an unbound member is skipped. base
 // is the API root, ending in "/" ("" for the public Graph endpoint; set it
 // for a national cloud or a proxy); httpClient nil is http.DefaultClient.
 // The binding's driveId, else the drive of its siteId, else the user's own
 // drive (a personal account only) holds the folder, its itemId (the drive
 // root when empty). account is the default of the binding's account
 // param.
-func Graph(holder *TokenHolder, base string, httpClient *http.Client, account string) Open {
-	c := apiClient(holder, base, "https://graph.microsoft.com/v1.0/", httpClient)
-	return func(ctx context.Context, _ string, b mount.Binding) (Provider, error) {
+func Graph(base string, httpClient *http.Client, account string) Open {
+	return func(ctx context.Context, slot Slot) (Provider, error) {
+		if slot.Token == nil {
+			return nil, nil
+		}
+		b := slot.Binding
+		c := apiClient(slot.Token, base, "https://graph.microsoft.com/v1.0/", httpClient)
 		acct, err := graphAccount(account, b.Params[mount.ParamAccount])
 		if err != nil {
 			return nil, err

@@ -14,11 +14,11 @@ import (
 // no name, a name of more than one segment
 // or no Open fails the tree, two members with one name are ambiguous, and a
 // canceled context fails the tree; a member whose Open returns no provider is left out of
-// the tree. A binding found by its provider name with no params mounts the
-// member, and a member that is not indexed says so in its spec.
+// the tree. A binding found by its provider name mounts the member
+// read-only unless it is writable.
 func TestTree_aMemberNeedsANameAndAnOpenAndAnEmptyOneIsSkipped(t *testing.T) {
 	t.Parallel()
-	skip := vfs.Open(func(context.Context, string, mount.Binding) (vfs.Provider, error) { return nil, nil })
+	skip := vfs.Open(func(context.Context, vfs.Slot) (vfs.Provider, error) { return nil, nil })
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 
@@ -27,13 +27,13 @@ func TestTree_aMemberNeedsANameAndAnOpenAndAnEmptyOneIsSkipped(t *testing.T) {
 	_, noOpen := vfs.Tree(vfs.At("work", nil))(t.Context(), t.Name(), vfs.Request{})
 	_, twice := vfs.Tree(vfs.At("legal", vfs.Local(t.TempDir())), vfs.At("legal", vfs.Local(t.TempDir())))(t.Context(), t.Name(), vfs.Request{})
 	_, canceledErr := vfs.Tree(vfs.At("work", vfs.Local(t.TempDir())))(canceled, t.Name(), vfs.Request{})
-	ms, err := vfs.Tree(vfs.At("gone", skip), vfs.At("work", vfs.Local(t.TempDir())).NotIndexed())(t.Context(), t.Name(), vfs.Request{
+	ms, err := vfs.Tree(vfs.At("gone", skip), vfs.At("work", vfs.Local(t.TempDir())))(t.Context(), t.Name(), vfs.Request{
 		Bindings: []mount.Binding{{Provider: "work"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, specErr := ms.SpecAt("/workspace/work")
+	writeErr := ms.Route(t.Context(), "/workspace/work/x").WriteFile(t.Context(), nil)
 	ents, readErr := ms.Route(t.Context(), mount.WorkspacePoint).ReadDir(t.Context())
 
 	if !errors.Is(twoSegments, vfs.ErrInvalidPath) {
@@ -42,8 +42,8 @@ func TestTree_aMemberNeedsANameAndAnOpenAndAnEmptyOneIsSkipped(t *testing.T) {
 	if noName == nil || noOpen == nil {
 		t.Fatalf("no name = %v, no open = %v; want both refused", noName, noOpen)
 	}
-	if specErr != nil || !spec.NotIndexed || spec.Point != "/workspace/work" {
-		t.Fatalf("spec = %+v err=%v, want a not-indexed member named work", spec, specErr)
+	if !errors.Is(writeErr, vfs.ErrReadOnly) {
+		t.Fatalf("write to a member bound read-only = %v, want ErrReadOnly", writeErr)
 	}
 	if !errors.Is(twice, vfs.ErrAmbiguous) {
 		t.Fatalf("one name twice = %v, want ErrAmbiguous", twice)

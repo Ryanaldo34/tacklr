@@ -80,17 +80,16 @@ The string the handler returns is the tool's result, which goes into the context
 | `EmitUpdate(text)` | Sends progress to the clients that listen. Progress is not stored. |
 | `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. A call reads its own writes first. Values are stored as JSON, so `StateGet` returns what JSON decodes (a struct comes back as a `map[string]any`). The host sets initial values with `CreateSession.State`, and later with `Prompt.State` or `Resume.State`. |
 | `Queue(key, fn)` | Queues a job: a long-running side effect that runs in the background. See [Jobs](#jobs). |
-| `CurrentToolCallID` | The call's id. A tool runs once, start to finish; it runs again only after a crash before its call was logged. Run its external effects with `SideEffect`, which gives each one a stable key of its own. |
 
 ## Side effects
 
 A tool's call runs again from the top when the process crashed before its result was logged. Wrap each external effect of a tool (the send, the charge, the fetch) in `tacklr.SideEffect`, so it runs once for the call:
 
 ```go
-func SideEffect[T any](cc *tacklr.CallContext, key string, retry tacklr.Retry, fn func(ctx context.Context, at tacklr.Attempt) (T, error)) (T, error)
+func SideEffect[T any](rc tacklr.RunContext, key string, retry tacklr.Retry, fn func(ctx context.Context, at tacklr.Attempt) (T, error)) (T, error)
 ```
 
-Once `fn` ended, its outcome, the value or the terminal error, is logged before `SideEffect` returns. When the call runs again, each `SideEffect` whose key has a logged outcome returns it without running `fn`; one with none runs. Wrap only the external effect: keep the rest of the tool in its body, and make the body do the same between side effects on each run, since a rerun goes through it again.
+`rc` is the call's `*tacklr.CallContext`, or a job's `*tacklr.JobContext` (see [Jobs](#jobs)). Once `fn` ended, its outcome, the value or the terminal error, is logged before `SideEffect` returns. When the call runs again, each `SideEffect` whose key has a logged outcome returns it without running `fn`; one with none runs. Wrap only the external effect: keep the rest of the tool in its body, and make the body do the same between side effects on each run, since a rerun goes through it again.
 
 ```go
 send := tacklr.NewTool(tacklr.ToolConfig{
@@ -116,10 +115,10 @@ send := tacklr.NewTool(tacklr.ToolConfig{
 
 - **Keys.** The key names the side effect in its call, so give each one its own: a key used twice in one run fails the call. Side effects with keys of their own may run from goroutines at once. A logged outcome no side effect asks for on a rerun is not used.
 - **Idempotency key.** `at.Key` is stable across reruns (the session's id, the call's id, a job's key in a job, and the key). Pass it to an API that takes an idempotency key.
-- **Credentials.** `at.Credential(name)` reads the user's credential `name` from the host's `mount.Credentials`, for the root of the session's tree (see [Sessions in production](session.md#credentials)). Read it in each attempt, never outside the side effect, so a retry gets the refreshed one.
+- **Credentials.** `at.Credential(ctx, name)` reads the user's credential `name` from the host's `mount.Credentials`, for the root of the session's tree (see [Sessions in production](session.md#credentials)). Read it in each attempt, never outside the side effect, so a retry gets the refreshed one.
 - **Values.** The value is logged as JSON; one JSON cannot hold fails the call.
 - **Errors.** `tacklr.Retry` names what follows an error by its kind (`tacklr.KindOf`): an error that wraps `tacklr.ErrNetwork`, or an attempt that ran out of `Timeout`, runs again after a backoff (`RetryOn`, a second doubling up to 30 seconds by default) until `Attempts` ran; one that wraps `tacklr.ErrFailed` (`FailOn`) fails the whole call at once, whatever the tool returns; any other error, and the last attempt's, is terminal and goes to the tool, which decides. A terminal error is logged, and reaches the tool as a `*tacklr.EffectError` with the error's text and kind, on the first run and every rerun alike. Each failed attempt is logged too, so a rerun goes on with the attempts left. A cancel ends the side effect unlogged: it runs again on the call's next run.
-- **Expired credentials.** By default `RetryOn` holds `tacklr.KindAuthExpired` too. An error that wraps `mount.ErrAuthExpired` refreshes the credentials it names (a `*mount.Expired`), or else the ones the attempt read, each once, and runs `fn` again at once, without using up `Attempts`. When they cannot refresh, the side effect ends unlogged, and the call gets no result: the session waits for the credentials until the host renews them, and the call runs again (see [Sessions in production](session.md#credentials)). Leave `KindAuthExpired` out of `RetryOn` to never run `fn` again for it; the call still waits.
+- **Expired credentials.** By default `RetryOn` holds `tacklr.KindAuthExpired` too (with `KindNetwork` and `KindRefused`). An error that wraps `mount.ErrAuthExpired` refreshes the credentials it names (a `*mount.Expired`), or else the ones the attempt read, each once, and runs `fn` again at once, without using up `Attempts`. When they cannot refresh, the side effect ends unlogged, and the call gets no result: the session waits for the credentials until the host renews them, and the call runs again (see [Sessions in production](session.md#credentials)). An expiry that names no credential, from an attempt that read none, has nothing to renew and fails the call (`ErrFailed`). Leave `KindAuthExpired` out of `RetryOn` to never run `fn` again for it; the call still waits.
 - **The zero `Retry`** runs `fn` once. Use it for anything that is not safe to repeat.
 
 A tool with no `SideEffect` runs whole again after such a crash.
@@ -134,7 +133,7 @@ build := tacklr.NewTool(tacklr.ToolConfig{
 	Handler: func(args struct {
 		Target string `json:"target"`
 	}, cc *tacklr.CallContext) (string, error) {
-		job, err := cc.Queue("compile", func(ctx context.Context, jc *tacklr.CallContext) (string, error) {
+		job, err := cc.Queue("compile", func(ctx context.Context, jc *tacklr.JobContext) (string, error) {
 			obj, err := tacklr.SideEffect(jc, "make", tacklr.Retry{Attempts: 3}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
 				return builder.Make(ctx, args.Target, at.Key)
 			})
@@ -155,9 +154,9 @@ build := tacklr.NewTool(tacklr.ToolConfig{
 
 - **Start.** `Queue` returns the job's id at once, `{session}/{call}/{key}`. The job starts once the call's result is logged, in the same write.
 - **End.** The job's output, or its error, is logged as a side effect of its call, and arrives in the session as a message: `Job {id} ({key}) completed:` and the output, or `failed:` and the error. The turn does not complete while jobs run.
-- **Keys.** A job's key names it in its call, by the same rule as a side effect's: a key used twice fails the call. Each job gets a `CallContext` of its own, `jc`, whose side effects are the job's: their keys never clash with the handler's.
+- **Keys.** A job's key names it in its call, by the same rule as a side effect's: a key used twice fails the call. Each job gets a `*tacklr.JobContext` of its own, `jc`, whose side effects are the job's: their keys never clash with the handler's.
 - **Restarts.** A restart that stopped a job runs its call's handler again from its logged arguments: its side effects return their records, and its result is dropped, since the call's result is logged already. Its `Queue` of the same key gives the job back, which goes on: its finished side effects return their records, and it runs from the first unfinished one. A job that ended just returns its id. So a handler must queue each of its jobs, with the same key, on every run, by the same rule as its side effects: a job whose key the rerun does not queue fails, naming why, and so does each job whose tool the agent no longer has.
-- **What a job can do.** `jc` reads the session's state; its writes go nowhere. A job cannot queue a job, and cannot ask the user: only a call asks, before it runs. `jc.EmitUpdate` sends progress to the clients that listen.
+- **What a job can do.** `jc` runs side effects, keeps resources (`tacklr.Resource`) and reads the session's id, root and mounts; it has no state, plan or `Queue`, and cannot ask the user: only a call asks, before it runs. `jc.EmitUpdate` sends progress to the clients that listen.
 - **Credentials.** A job's side effects refresh credentials as a call's do. A job whose credentials cannot refresh does not end: it waits, `Status.Expired` names them, and the job runs again once the host renews them (`Engine.Renewed`) or a prompt or resume comes, while the turn goes on.
 - **Stop.** `list_children` lists the session's jobs and `cancel_child` stops one; `Cancel` and `Close` stop them all. A stopped job logs nothing more.
 
@@ -176,7 +175,7 @@ Middleware decides what happens to a tool's calls: whether they run, ask the use
 ```go
 type Middleware struct {
 	Before func(ctx context.Context, call tacklr.ToolInvocation) (tacklr.Instruction, error)
-	After  func(ctx context.Context, call tacklr.ToolInvocation, result tacklr.ToolOutcome) (tacklr.ToolOutcome, error)
+	After  func(ctx context.Context, call tacklr.ToolInvocation, output string) (string, error)
 }
 ```
 
@@ -194,7 +193,7 @@ Every `Before` of the tool runs, and the strongest instruction wins: deny, then 
 
 The user answers a permission ask with `session.AllowOnce`, `AllowAlways`, `RejectOnce` or `RejectAlways`. An allowed call runs once. A rejected call is a correction for the model; the answer's `Text` is a note from the user that the model gets with it. An "always" answer applies to the tool for the rest of the session: after "allow always", an ask runs without asking, but a deny still wins; after "reject always", the call is rejected and no `Before` runs.
 
-**After** runs once the tool returned its output, before the call's result is logged. The `After`s run in list order, each on the previous one's result, and the log holds the last. An `After` can redact or rewrite the output, change its window effect, or return a `tacklr.Correction` to make the result a correction. An error fails the call. A call whose tool did not return an output (denied, asking, failed, or waiting on a job) has no `After`, and an `After` cannot ask the user.
+**After** runs once the tool returned its output, before the call's result is logged. The `After`s run in list order, each on the previous one's output, and the log holds the last. An `After` can redact or rewrite the output, or return a `tacklr.Correction` to make the result a correction. An error fails the call. A call whose tool did not return an output (denied, asking, failed, or waiting on a job) has no `After`, and an `After` cannot ask the user.
 
 Where middleware goes:
 

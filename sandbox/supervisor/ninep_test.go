@@ -199,7 +199,7 @@ func TestWorkspaceRefusesWhatTheTreeCannotDo(t *testing.T) {
 	require.ErrorIs(t, goneOpenErr, linux.ENOENT)
 }
 
-func TestErrnoOfAnErrorTheTreeDoesNotNameIsEIO(t *testing.T) {
+func TestErrnoIsTheErrnoOfATreeErrorElseEIO(t *testing.T) {
 	w := newWorkspace(t.Context(), vfs.Files{})
 	require.Equal(t, linux.EIO, w.errno("/work", io.ErrUnexpectedEOF))
 	require.Equal(t, linux.ENOTSUP, w.errno("/work", vfs.ErrNotSupported))

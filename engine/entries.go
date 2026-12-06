@@ -32,13 +32,15 @@ const (
 const (
 	// rowEngine is the one row of the session's state (sessionState).
 	rowEngine = "engine"
+	// rowSpan is the context of the span of the session's running turn,
+	// which each step, job and specialist the turn starts runs in.
+	rowSpan = "span"
 	// rowCall is one call of the Tools step the session waits on that ran
-	// (a ran), keyed by its index; the step's own entry deletes them.
+	// (a tacklr.Call), keyed by its id; the step's own entry deletes them.
 	rowCall = "call"
 	// rowEffect is the record of one side effect of a call of the open
-	// round or with a running job (a callEffect), keyed by the call's id,
-	// the job's key and the side effect's key; a step's entry deletes
-	// those of the calls that are neither.
+	// round or with a running job (a callEffect), keyed by effectScope.key;
+	// a step's entry deletes those of the calls that are neither.
 	rowEffect = "effect"
 )
 
@@ -49,6 +51,11 @@ type effectScope struct {
 	Job  string `json:"job,omitempty"`
 }
 
+// key is the row key of the record of side effect key of sc.
+func (sc effectScope) key(key string) string {
+	return sc.Call + "/" + sc.Job + "/" + key
+}
+
 // callEffect is a row of a side effect: its scope and its record.
 type callEffect struct {
 	effectScope
@@ -57,18 +64,18 @@ type callEffect struct {
 
 // effectEntry is the entry that logs rec, a record of sc.
 func effectEntry(sc effectScope, rec tacklr.Effect) ledger.Entry {
-	row := session.Row{Kind: rowEffect, Key: sc.Call + "/" + sc.Job + "/" + rec.Key, Value: encode(callEffect{effectScope: sc, Effect: rec})}
+	row := session.Row{Kind: rowEffect, Key: sc.key(rec.Key), Value: encode(callEffect{effectScope: sc, Effect: rec})}
 	return ledger.Entry{Kind: kindEffect, Changes: []session.RowChange{{Row: row}}}
 }
 
 // queued is a wake in the mailbox: the Seq of its entry, and the wake.
 type queued struct {
 	Seq  session.Seq
-	Wake Wake
+	Wake wake
 }
 
 // wakeEntry is w as an entry of a session's log.
-func wakeEntry(w Wake) ledger.Entry {
+func wakeEntry(w wake) ledger.Entry {
 	return ledger.Entry{Kind: kindWake, Value: encode(w)}
 }
 
@@ -82,4 +89,13 @@ func encode(v any) json.RawMessage {
 		panic(fmt.Sprintf("engine: a %T cannot be logged: %v", v, err))
 	}
 	return raw
+}
+
+// decode reads v, the value of what, from raw: a value of session id's
+// log the engine did not write fails.
+func decode(id session.ID, what string, raw []byte, v any) error {
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("session %s: %s does not read: %w", id, what, err)
+	}
+	return nil
 }

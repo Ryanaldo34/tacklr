@@ -5,8 +5,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"github.com/ryanaldo34/tacklr/internal/google/sheets"
 )
 
 func twoSheetBudget() *IR {
@@ -70,15 +68,14 @@ func TestGrid_projectsSheetsAsBlocksAndEscapedText(t *testing.T) {
 // return, and refuses sheets with more cells than MaxSheetCells.
 func TestNewTabularDocument_trimsAndCopiesItsSheets(t *testing.T) {
 	t.Parallel()
-	border := &CellBorder{Style: "thin"}
 	sheets := []Sheet{{Title: "Wide", Cells: [][]Cell{
-		{{Input: "x\ry", Format: CellFormat{Border: border}}, {}},
+		{{Input: "x\ry"}, {}},
 	}}}
 	wide := []Sheet{{Title: "Huge", Cells: [][]Cell{make([]Cell, MaxSheetCells+1)}}}
 	wide[0].Cells[0][MaxSheetCells].Input = "last"
 
 	d, err := NewTabularDocument("/Wide", "", sheets, nil)
-	border.Style = "thick"
+	sheets[0].Cells[0][0].Input = "changed"
 	_, hugeErr := NewTabularDocument("/Huge", "", wide, nil)
 
 	if err != nil {
@@ -86,62 +83,14 @@ func TestNewTabularDocument_trimsAndCopiesItsSheets(t *testing.T) {
 	}
 	g, _ := AsGrid(d)
 	sh := g.Sheets()[0]
-	if sh.Cols != 1 || len(sh.Cells[0]) != 1 || sh.Cells[0][0].Format.Border.Style != "thin" {
-		t.Fatalf("sheet = %+v border=%+v, want one column and its own border", sh, sh.Cells[0][0].Format.Border)
+	if sh.Cols != 1 || len(sh.Cells[0]) != 1 || sh.Cells[0][0].Input != "x\ry" {
+		t.Fatalf("sheet = %+v, want one column and its own cells", sh)
 	}
 	if !strings.Contains(d.Text(), `x\ry`) {
 		t.Fatalf("text = %q, want the carriage return escaped", d.Text())
 	}
 	if !errors.Is(hugeErr, ErrTooLarge) {
 		t.Fatalf("a sheet over the cell cap = %v, want ErrTooLarge", hugeErr)
-	}
-}
-
-// TestCellFormat_colorsAndString: colors parse from hex (bad hex is none),
-// and String lists each set field and each field a Sheets read set off (a
-// zero format is empty, an unknown border style is thin).
-func TestCellFormat_colorsAndString(t *testing.T) {
-	t.Parallel()
-	for in, want := range map[string]string{
-		"nope":     "",
-		"zzzzzz":   "",
-		"#AABBCC":  "#aabbcc",
-		"FF112233": "#112233",
-	} {
-		if got := HexColor(in); got != want {
-			t.Fatalf("color of %q = %q, want %q", in, got, want)
-		}
-	}
-	normalized := CellFormat{Wrap: "WRAP", Align: "LEFT", Border: &CellBorder{}}
-	normalized.Normalize()
-	odd := CellFormat{Wrap: "sideways", VAlign: "TOP", Border: &CellBorder{Style: "Thick", Edges: "top"}}
-	odd.Normalize()
-	bare := CellFormat{Align: "middle"}
-	bare.Normalize()
-	off := cellFormatFromSheets(&sheets.CellFormat{
-		TextFormat: &sheets.TextFormat{},
-		Borders:    &sheets.Borders{Left: &sheets.Border{Style: "DOTTED"}},
-	})
-	for _, tc := range []struct {
-		format CellFormat
-		want   string
-	}{
-		{format: normalized, want: "align=left,wrap=wrap"},
-		{format: odd, want: "valign=top,border=thick:top"},
-		{format: bare, want: ""},
-		{format: off, want: "bold=false,italic=false,strike=false,underline=false,border=dotted:left"},
-		{format: CellFormat{}, want: ""},
-		{
-			format: CellFormat{
-				Number: "0.00", Bold: true, Italic: true, Strike: true, Underline: true, Fill: "#ff0000", Color: "#00ff00",
-				Align: "left", VAlign: "top", Wrap: "clip", Border: &CellBorder{Style: "wavy", Edges: "top", Color: "#000000"},
-			},
-			want: "number=0.00,bold,italic,strike,underline,fill=#ff0000,color=#00ff00,align=left,valign=top,wrap=clip,border=thin:top:#000000",
-		},
-	} {
-		if got := tc.format.String(); got != tc.want {
-			t.Fatalf("String = %q, want %q", got, tc.want)
-		}
 	}
 }
 

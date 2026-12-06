@@ -3,7 +3,6 @@ package tacklr_test
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -11,8 +10,10 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
+	"github.com/ryanaldo34/tacklr/openai"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -27,15 +28,15 @@ type request struct {
 // a request after the last gets "done", and each request is kept.
 type provider struct {
 	mu       sync.Mutex
-	replies  [][]testkit.Chunk
+	replies  [][]openaitest.Chunk
 	requests []request
 }
 
-func (p *provider) respond(_ context.Context, msgs []*message.Message, tools []string, ch chan<- testkit.Chunk) {
+func (p *provider) respond(_ context.Context, msgs []*message.Message, tools []string, ch chan<- openaitest.Chunk) {
 	p.mu.Lock()
 	n := len(p.requests)
 	p.requests = append(p.requests, request{msgs: msgs, tools: tools})
-	reply := []testkit.Chunk{testkit.Text("done")}
+	reply := []openaitest.Chunk{openaitest.Text("done")}
 	if n < len(p.replies) {
 		reply = p.replies[n]
 	}
@@ -54,19 +55,19 @@ func (p *provider) sent() []request {
 
 // scripted is the real model client on a provider that answers with
 // replies, in order.
-func scripted(t *testing.T, replies ...[]testkit.Chunk) (tacklr.Model, *provider) {
+func scripted(t *testing.T, replies ...[]openaitest.Chunk) (model.Model, *provider) {
 	t.Helper()
 	p := &provider{replies: replies}
-	return testkit.HTTPModel(t, p.respond), p
+	return openaitest.HTTPModel(t, p.respond), p
 }
 
 // counted is scripted on a provider that counts a request's tokens with
 // count (nil: it cannot count). The provider also prices each response
 // with count, so a script that fails its n-th count counts those too.
-func counted(t *testing.T, count func([]*message.Message) (int, error), replies ...[]testkit.Chunk) (tacklr.Model, *provider) {
+func counted(t *testing.T, count func([]*message.Message) (int, error), replies ...[]openaitest.Chunk) (model.Model, *provider) {
 	t.Helper()
 	p := &provider{replies: replies}
-	return testkit.CountedHTTPModel(t, p.respond, count), p
+	return openaitest.CountedHTTPModel(t, p.respond, count), p
 }
 
 // failAfter is windowTokens for n counts, then a count that fails.
@@ -87,7 +88,7 @@ func failAfter(n int) func([]*message.Message) (int, error) {
 // the system prompt as its tokens, so a test sets the window in
 // characters of the conversation alone.
 func windowTokens(msgs []*message.Message) (int, error) {
-	return testkit.ContentTokenEstimate(msgs[min(len(msgs), 1):]), nil
+	return openaitest.ContentTokenEstimate(msgs[min(len(msgs), 1):]), nil
 }
 
 func call(id, name, args string) message.ToolCall {
@@ -157,7 +158,49 @@ func (h *harness) save(ctx context.Context, keeps []tacklr.Keep) error {
 
 // RunCall runs in on the session's State, with no bindings.
 func (h *harness) RunCall(ctx context.Context, in tacklr.CallIn, emit func(session.Event)) (tacklr.CallOut, error) {
-	return h.Harness.RunCall(ctx, h.st, nil, in, tacklr.Effects{}, emit)
+	out, _, err := h.Harness.RunCall(ctx, h.st, nil, in, tacklr.Effects{}, emit)
+	return out, err
+}
+
+// runner is the ToolRunner of session "s" with tools, outside the
+// planning lock: a specialist's session.
+func runner(t *testing.T, tools ...*tacklr.Tool) *tacklr.ToolRunner {
+	t.Helper()
+	r := tacklr.NewToolRunner(tacklr.Turn{ID: "s", Specialist: "test"}, "test", tools)
+	t.Cleanup(r.Close)
+	return r
+}
+
+// built is the harness of turn's session of an agent of opts on a model
+// that is never asked, for tests of the tools the agent adds.
+func built(t *testing.T, opts tacklr.AgentOptions, turn tacklr.Turn) *tacklr.Harness {
+	t.Helper()
+	opts.Model = openai.New(nil).WithModel("o3")
+	h, err := tacklr.NewHarness(t.Context(), opts, turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	return h
+}
+
+// run runs the call in on r with st, no bindings and no recorded side
+// effects, and is its outcome.
+func run(t *testing.T, r *tacklr.ToolRunner, st tacklr.State, in tacklr.CallIn) tacklr.CallOut {
+	t.Helper()
+	out, _, err := r.RunCall(t.Context(), st, nil, in, tacklr.Effects{}, func(session.Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// text is the result text of a done call, else empty.
+func text(out tacklr.CallOut) string {
+	if out.Result == nil {
+		return ""
+	}
+	return out.Result.Content
 }
 
 // stream records a step's events.
@@ -223,21 +266,7 @@ func result(t *testing.T, h *harness, tc message.ToolCall) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c.Text()
-}
-
-// values is the session's user state, as JSON gives it back.
-func values(t *testing.T, h *harness) map[string]any {
-	t.Helper()
-	out := map[string]any{}
-	for k, raw := range h.st.Values {
-		var v any
-		if err := json.Unmarshal(raw, &v); err != nil {
-			t.Fatal(err)
-		}
-		out[k] = v
-	}
-	return out
+	return text(c)
 }
 
 // contents are the messages' contents, in order.

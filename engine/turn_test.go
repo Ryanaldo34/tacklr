@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -15,16 +14,17 @@ import (
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// agent is an agent of model with tools.
-func agent(model tacklr.Model, tools ...*tacklr.Tool) tacklr.AgentOptions {
-	return tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tools}
+// agent is an agent of m with tools.
+func agent(m model.Model, tools ...*tacklr.Tool) tacklr.AgentOptions {
+	return tacklr.AgentOptions{Model: m, MaxWindowSize: 8192, Tools: tools}
 }
 
 // engineOf is an engine over a memory ledger that runs a.
@@ -53,7 +53,7 @@ func subscribe(t *testing.T, e *engine.Engine, id session.ID) *engine.Subscripti
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = sub.Close() })
+	t.Cleanup(sub.Close)
 	return sub
 }
 
@@ -116,15 +116,15 @@ func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 		<-ctx.Done()
 		return "", ctx.Err()
 	}})
-	model := testkit.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
-		switch testkit.LastMessage(msgs).Content {
+	model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+		switch openaitest.LastMessage(msgs).Content {
 		case "hello":
-			ch <- testkit.Text("hi")
+			ch <- openaitest.Text("hi")
 		case "think":
 			started <- struct{}{}
 			<-ctx.Done()
 		default:
-			ch <- testkit.Calls(testkit.Call("b1", "block", `{}`))
+			ch <- openaitest.Calls(openaitest.Call("b1", "block", `{}`))
 		}
 	})
 	e := engineOf(t, agent(model, block))
@@ -161,7 +161,7 @@ func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
 func TestEngine_aTurnTheHarnessRefusesFails(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	a := agent(testkit.TextHTTPModel(t, nil))
+	a := agent(openaitest.TextHTTPModel(t, nil))
 	a.SessionScope = func(_ context.Context, id string) (brain.Scope, error) {
 		if id == "unscoped" {
 			return brain.Scope{}, errors.New("no tenant for " + id)
@@ -198,7 +198,7 @@ func TestEngine_aToolSeesItsSessionAndThePromptsMounts(t *testing.T) {
 		}
 		return cc.SessionID() + " " + cc.RootID() + " " + strings.Join(got, ","), nil
 	}})
-	e := engineOf(t, agent(testkit.ScriptedModel(t, testkit.CallThenAnswer("mounts", `{}`)), mounts))
+	e := engineOf(t, agent(openaitest.ScriptedModel(t, openaitest.CallThenAnswer("mounts", `{}`)), mounts))
 	id := create(t, e, engine.CreateSession{})
 	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
 
@@ -217,19 +217,19 @@ func TestEngine_aSpecialistReadsItsRootsCredentials(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	whoami := tacklr.NewTool(tacklr.ToolConfig{Name: "whoami", Access: tacklr.ToolReadAccess, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		return tacklr.SideEffect(cc, "whoami", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
-			c, err := at.Credential("crm")
+		return tacklr.SideEffect(cc, "whoami", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
+			c, err := at.Credential(ctx, "crm")
 			return c.Token, err
 		})
 	}})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		switch last := testkit.LastMessage(msgs); {
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		switch last := openaitest.LastMessage(msgs); {
 		case last.Role == message.RoleTool:
-			return testkit.Text("done")
+			return openaitest.Text("done")
 		case last.Content == "look":
-			return testkit.Calls(testkit.Call("w1", "whoami", `{}`))
+			return openaitest.Calls(openaitest.Call("w1", "whoami", `{}`))
 		}
-		return testkit.Calls(testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":true}`))
+		return openaitest.Calls(openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":true}`))
 	})
 	a := agent(model)
 	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{whoami}}}
@@ -254,7 +254,7 @@ func TestEngine_aPromptsAutoApproveOutlivesARestart(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	deploy := tacklr.NewTool(tacklr.ToolConfig{Name: "deploy", Middleware: []tacklr.Middleware{tacklr.UnlessAutoApprove(tacklr.AskPermission)}, Handler: func(context.Context) (string, error) { return "deployed", nil }})
-	a := agent(testkit.ScriptedModel(t, testkit.CallThenAnswer("deploy", `{}`)), deploy)
+	a := agent(openaitest.ScriptedModel(t, openaitest.CallThenAnswer("deploy", `{}`)), deploy)
 	cfg := engine.Config{Agent: a, Ledger: memory.New(), Addr: "proc"}
 	first := start(t, cfg)
 	ctx := t.Context()
@@ -289,13 +289,10 @@ func TestEngine_aPromptsAutoApproveOutlivesARestart(t *testing.T) {
 func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	var mu sync.Mutex
-	var forgot []string
+	forgot := make(chan string, 1)
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithAudit(func(_ context.Context, ev brain.AuditEvent) error {
 		if ev.Op == brain.AuditErase {
-			mu.Lock()
-			forgot = append(forgot, ev.Namespace.String())
-			mu.Unlock()
+			forgot <- ev.Namespace.String()
 		}
 		return nil
 	}))
@@ -306,22 +303,20 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := agent(testkit.ScriptedModel(t, func([]*message.Message) testkit.Chunk { return testkit.Text("hi") }))
+	a := agent(openaitest.ScriptedModel(t, func([]*message.Message) openaitest.Chunk { return openaitest.Text("hi") }))
 	a.Brain, a.SearchNamespace = eng, ns
 	cfg := engine.Config{Agent: a, Ledger: memory.New(), Addr: "proc"}
 	e := start(t, cfg)
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	prompt(t, e, id, "hello")
+	sub := subscribe(t, e, id)
 
 	// Act
 	closeErr := e.Close(ctx, id)
-	gone := eventually(func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		_, err := e.Status(ctx, id)
-		return len(forgot) > 0 && errors.Is(err, session.ErrNotFound)
-	})
+	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
+	erased := <-forgot
+	_, gone := e.Status(ctx, id)
 	promptErr := e.Prompt(ctx, id, engine.Prompt{Text: "more"})
 	again := e.Close(ctx, id)
 	stopErr := e.Shutdown(ctx)
@@ -329,10 +324,8 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 	_, read := start(t, cfg).Status(ctx, id)
 
 	// Assert
-	mu.Lock()
-	defer mu.Unlock()
-	if closeErr != nil || !gone || !slices.Equal(forgot, []string{ns.ForSession(string(id)).String()}) {
-		t.Fatalf("close %v, gone %v, brain deletes %v; want the session gone and its messages forgotten", closeErr, gone, forgot)
+	if closeErr != nil || !errors.Is(gone, session.ErrNotFound) || erased != ns.ForSession(string(id)).String() {
+		t.Fatalf("close %v, then %v, brain erased %v; want the session gone and its messages forgotten", closeErr, gone, erased)
 	}
 	if !errors.Is(promptErr, session.ErrNotFound) || again != nil || stopErr != nil || !errors.Is(read, session.ErrNotFound) {
 		t.Fatalf("a prompt after close %v, a second close %v, read by another engine %v %v; want not found, the close safe to repeat, and not found", promptErr, again, read, stopErr)
@@ -345,7 +338,7 @@ func TestEngine_aCloseForgetsTheSessionsMessagesAndEndsItForGood(t *testing.T) {
 func TestEngine_refusesABadRequest(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	e := engineOf(t, agent(testkit.ScriptedModel(t, nil)))
+	e := engineOf(t, agent(openaitest.ScriptedModel(t, nil)))
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	bad := map[string]any{"f": func() {}}
@@ -386,14 +379,14 @@ func TestEngine_aSpecialistsResultIsKeptInTheBrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns := brain.Namespace{{Name: "org", Value: "acme"}}
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		switch last := testkit.LastMessage(msgs); {
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		switch last := openaitest.LastMessage(msgs); {
 		case last.Content == "look":
-			return testkit.Text(token)
+			return openaitest.Text(token)
 		case last.Role == message.RoleTool:
-			return testkit.Text("done")
+			return openaitest.Text("done")
 		}
-		return testkit.Calls(testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":true}`))
+		return openaitest.Calls(openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":true}`))
 	})
 	a := agent(model)
 	a.Brain, a.SearchNamespace = knowledge, ns
@@ -403,7 +396,7 @@ func TestEngine_aSpecialistsResultIsKeptInTheBrain(t *testing.T) {
 
 	// Act
 	end := last(prompt(t, e, id, "go"))
-	page, err := knowledge.Search(t.Context(), brain.Scope{Namespace: ns}, brain.SearchRequest{Query: token, Kind: tacklr.KindEpisode})
+	page, _, err := knowledge.Search(t.Context(), brain.Scope{Namespace: ns}, brain.SearchRequest{Query: token, Kind: tacklr.KindEpisode})
 
 	// Assert
 	if end.Type != session.EventComplete || err != nil {
@@ -428,8 +421,8 @@ func expiring(t *testing.T) (a tacklr.AgentOptions, creds *testcreds.Store, read
 		if _, err := tacklr.SideEffect(cc, "visit", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return visits.Add(1), nil }); err != nil {
 			return "", err
 		}
-		return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
-			c, err := at.Credential("crm")
+		return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
+			c, err := at.Credential(ctx, "crm")
 			if err == nil && c.Token != "fresh" {
 				err = fmt.Errorf("crm refused the token: %w", tacklr.ErrAuthExpired)
 			}
@@ -440,11 +433,11 @@ func expiring(t *testing.T) (a tacklr.AgentOptions, creds *testcreds.Store, read
 		counts.Add(1)
 		return "counted", nil
 	}})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		if len(testkit.ToolResults(msgs)) > 0 {
-			return testkit.Text("done")
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		if len(openaitest.ToolResults(msgs)) > 0 {
+			return openaitest.Text("done")
 		}
-		return testkit.Calls(testkit.Call("c1", "read", `{}`), testkit.Call("c2", "count", `{}`))
+		return openaitest.Calls(openaitest.Call("c1", "read", `{}`), openaitest.Call("c2", "count", `{}`))
 	})
 	return agent(model, read, count), testcreds.New(mount.Credential{Name: "crm", Provider: "crm.example", Token: "stale"}), reads, visits, counts
 }
@@ -514,11 +507,11 @@ func TestEngine_aCallThatLapsesNamingNoCredentialWaitsForAnyRenewal(t *testing.T
 		}
 		return "opened", nil
 	}})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		if len(testkit.ToolResults(msgs)) > 0 {
-			return testkit.Text("done")
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		if len(openaitest.ToolResults(msgs)) > 0 {
+			return openaitest.Text("done")
 		}
-		return testkit.Calls(testkit.Call("c1", "open", `{}`))
+		return openaitest.Calls(openaitest.Call("c1", "open", `{}`))
 	})
 	e := start(t, engine.Config{Agent: agent(model, open), Ledger: memory.New(), Addr: "proc"})
 	ctx := t.Context()
@@ -582,10 +575,11 @@ func TestEngine_aCancelOrACloseEndsAWaitForCredentials(t *testing.T) {
 	closed := func(_ engine.Status, err error) bool { return errors.Is(err, session.ErrNotFound) }
 	for name, tc := range map[string]struct {
 		stop    func(*engine.Engine, context.Context, session.ID) error
+		ends    session.EventType
 		settled func(engine.Status, error) bool
 	}{
-		"a cancel": {(*engine.Engine).Cancel, cancelled},
-		"a close":  {(*engine.Engine).Close, closed},
+		"a cancel": {(*engine.Engine).Cancel, session.EventError, cancelled},
+		"a close":  {(*engine.Engine).Close, session.EventEnded, closed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -595,10 +589,12 @@ func TestEngine_aCancelOrACloseEndsAWaitForCredentials(t *testing.T) {
 			ctx := t.Context()
 			id := create(t, e, engine.CreateSession{})
 			waitsForCredentials(t, e, id)
+			sub := subscribe(t, e, id)
 
 			// Act
 			stopErr := tc.stop(e, ctx, id)
-			settled := eventually(func() bool { return tc.settled(e.Status(ctx, id)) })
+			until(t, sub, func(ev session.Event) bool { return ev.Type == tc.ends })
+			settled := tc.settled(e.Status(ctx, id))
 
 			// Assert
 			if stopErr != nil || !settled {

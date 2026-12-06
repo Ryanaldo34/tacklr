@@ -1,8 +1,9 @@
 // Package tacklr is the harness: Harness runs one session's steps (a
-// model request through Model, a tool call with its CallContext, a commit
-// into the window) on the session's State, and the root package owns tool
-// registration, the window and plan, the State's row encoding, and the
-// VFS, brain and MCP wiring. Other packages:
+// model request through its model.Model, a tool call on its ToolRunner
+// with its CallContext, a commit into the window) on the session's State,
+// and the root package owns tool registration, the window and plan, the
+// State's row encoding, and the brain and MCP tools. Other packages:
+//   - model is the contract with a model provider (Model, Request, Reply).
 //   - message holds the conversation data (Message, ContentPart, ToolCall).
 //   - session is what the packages share: session ids, Event, the failure
 //     kinds, mount recipes and MCP server configuration; engine runs
@@ -15,7 +16,7 @@
 //     vfs/mount holds the mount bindings a client sends and the host's
 //     Credentials interface.
 //   - anthropic and openai are the model clients (Claude, and OpenAI-compatible
-//     endpoints); web holds optional host tools.
+//     endpoints); web and sandbox hold optional host tools.
 //   - mcp owns MCP connection configuration.
 //
 // New APIs should use the canonical domain packages and must not add server

@@ -8,49 +8,51 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// Wake kinds of a session's mailbox. A prompt or resume is also the turn-span kind.
+// wakeKind is the kind of a wake of a session's mailbox. A prompt or
+// resume is also the kind of the turn's span.
+type wakeKind string
+
 const (
-	WakePrompt = "prompt"
-	WakeResume = "resume"
-	WakeCancel = "cancel"
-	WakeClose  = "close"
-	// WakeJob is a job's or a specialist's end: its result.
-	WakeJob = "job"
-	// WakeRenewed is the host's word that it renewed credentials
+	wakePrompt wakeKind = "prompt"
+	wakeResume wakeKind = "resume"
+	wakeCancel wakeKind = "cancel"
+	wakeClose  wakeKind = "close"
+	// wakeJob is a job's or a specialist's end: its result.
+	wakeJob wakeKind = "job"
+	// wakeRenewed is the host's word that it renewed credentials
 	// (Engine.Renewed).
-	WakeRenewed = "renewed"
+	wakeRenewed wakeKind = "renewed"
 	// wakeLapsed is a job whose credentials lapsed: it waits for them.
-	wakeLapsed = "lapsed"
+	wakeLapsed wakeKind = "lapsed"
 )
 
-// Wake is one mailbox event. Job is set when Kind is WakeJob, and names
+// wake is one mailbox event. Job is set when Kind is wakeJob, and names
 // the job when it is wakeLapsed, with Expired; Renewed is set when it is
-// WakeRenewed.
-type Wake struct {
-	Kind    string
-	Prompt  Prompt
-	Resume  Resume
-	Job     tacklr.JobEnd
-	Renewed []string       `json:",omitempty"`
-	Expired *mount.Expired `json:",omitempty"`
-	// Trace is the trace context of the request that sent the wake (the
-	// client's span), so the turn it starts or resumes is part of that
-	// request's trace. The engine sets it from its context.
-	Trace telemetry.Carrier `json:",omitempty"`
+// wakeRenewed. Trace is the trace context of the request that sent it
+// (the client's span), so the turn it starts or resumes is part of that
+// request's trace.
+type wake struct {
+	Kind    wakeKind          `json:"kind"`
+	Prompt  Prompt            `json:"prompt,omitzero"`
+	Resume  Resume            `json:"resume,omitzero"`
+	Job     tacklr.JobEnd     `json:"job,omitzero"`
+	Renewed []string          `json:"renewed,omitempty"`
+	Expired *mount.Expired    `json:"expired,omitempty"`
+	Trace   telemetry.Carrier `json:"trace,omitempty"`
 }
 
-// Identity is who a session is and what it mounts. Its mounts hold no
+// identity is who a session is and what it mounts. Its mounts hold no
 // credentials: the host's Credentials gives them.
-type Identity struct {
+type identity struct {
 	// Specialist is the agent's specialist the session runs; empty runs
 	// the agent.
-	Specialist string
+	Specialist string `json:"specialist,omitempty"`
 	// Parent is the session the session is a child of: it closes with it.
-	Parent session.ID
-	Mounts []session.MountRecipe
+	Parent session.ID            `json:"parent,omitempty"`
+	Mounts []session.MountRecipe `json:"mounts,omitempty"`
 	// Task says the session is a specialist a call started: it runs its
 	// first prompt, its task, then ends, and its parent gets how it ended.
-	Task bool `json:",omitempty"`
+	Task bool `json:"task,omitempty"`
 }
 
 // CreateSession is the input of Engine.CreateSession.
@@ -79,33 +81,33 @@ type CreateSession struct {
 
 // Prompt is the input of Engine.Prompt.
 type Prompt struct {
-	Text        string
-	UserMessage *message.Message
+	Text        string           `json:"text,omitempty"`
+	UserMessage *message.Message `json:"userMessage,omitempty"`
 	// MCPServers, when non-nil, replaces the session's MCP servers from its
 	// next step.
-	MCPServers []session.MCPServer
+	MCPServers []session.MCPServer `json:"mcpServers,omitempty"`
 	// Auth is the user's folders the session mounts from its next step.
-	Auth session.AuthContext
+	Auth session.AuthContext `json:"auth,omitzero"`
 	// State is host values the turn's first step writes into the
 	// session's user state. JSON-serializable values only. No tokens or
 	// clients.
-	State map[string]any
+	State map[string]any `json:"state,omitempty"`
 	// AutoApprove, when non-nil, turns the session's auto-approve on or
 	// off (CreateSession.AutoApprove) from the calls the session runs
 	// after it.
-	AutoApprove *bool
+	AutoApprove *bool `json:"autoApprove,omitempty"`
 }
 
 // Resume is the input of Engine.Resume: the user's Answer to the ask of
 // the call CallID, mounts and state. A Resume without a CallID only
 // brings mounts and state.
 type Resume struct {
-	CallID string
-	Answer session.Answer
-	Auth   session.AuthContext
+	CallID string              `json:"callId,omitempty"`
+	Answer session.Answer      `json:"answer,omitzero"`
+	Auth   session.AuthContext `json:"auth,omitzero"`
 	// State is host values the resumed step writes into the session's
 	// user state.
-	State map[string]any
+	State map[string]any `json:"state,omitempty"`
 }
 
 // State is a session's state as its clients and its parent see it. A
@@ -116,7 +118,6 @@ const (
 	Running  State = "running"
 	Complete State = "complete"
 	Failed   State = "failed"
-	Unknown  State = "unknown"
 )
 
 // Status is a session's status: Engine.Status.

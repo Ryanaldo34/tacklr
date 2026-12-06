@@ -2,6 +2,9 @@ package tacklr
 
 import (
 	"context"
+	"strings"
+
+	"github.com/ryanaldo34/tacklr/session"
 )
 
 // Middleware tells the harness what to do with a tool's calls; it never
@@ -18,14 +21,14 @@ import (
 // runs without Before running again.
 //
 // After runs once the tool returned its output, before the call's result
-// is logged, in order, each on the previous one's result; the log holds
-// the last. It may redact or rewrite the result, or return a Correction
+// is logged, in order, each on the previous one's output; the log holds
+// the last. It may redact or rewrite the output, or return a Correction
 // to make it one. An error fails the call as a tool error. A call whose
 // tool did not return an output (denied, asking, failed, waiting on a
 // job) has no After, and After cannot ask its user.
 type Middleware struct {
 	Before func(ctx context.Context, call ToolInvocation) (Instruction, error)
-	After  func(ctx context.Context, call ToolInvocation, result ToolOutcome) (ToolOutcome, error)
+	After  func(ctx context.Context, call ToolInvocation, output string) (string, error)
 }
 
 // ToolInvocation is a tool call as middleware sees it: the tool by the
@@ -99,4 +102,40 @@ func UnlessAutoApprove(m Middleware) Middleware {
 		},
 		After: m.After,
 	}
+}
+
+// decide is what the harness does with a call given the instructions its
+// Befores gave, whatever their order, and the user's answer to it (the
+// call's own answer, else the tool's remembered always-answer, with the
+// user's note): the instruction it runs or asks under, or the correction
+// it fails with. A rejection fails it; then the strongest instruction
+// wins, with the reasons of its kind joined; a deny fails it, and an
+// allow-always turns an ask into a run.
+func decide(ins []Instruction, answer session.PermissionOption, note string) (Instruction, error) {
+	var won Instruction
+	for _, in := range ins {
+		switch {
+		case in.Kind > won.Kind:
+			won = in
+		case in.Kind == won.Kind && in.Reason != "":
+			won.Reason = strings.TrimPrefix(won.Reason+"; "+in.Reason, "; ")
+		}
+	}
+	switch {
+	case answer == session.RejectOnce || answer == session.RejectAlways:
+		msg := "rejected by the user. Do not retry this tool unless the task can proceed another way"
+		if note != "" {
+			msg += ". The user said: " + note
+		}
+		return won, Correction(nil, msg)
+	case won.Kind == InstructDeny:
+		msg := "denied"
+		if won.Reason != "" {
+			msg += ": " + won.Reason
+		}
+		return won, Correction(nil, msg+". Do not retry this tool unless the task can proceed another way")
+	case won.Kind == InstructAsk && answer == session.AllowAlways:
+		return Instruction{}, nil
+	}
+	return won, nil
 }

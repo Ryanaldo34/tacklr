@@ -14,11 +14,19 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/rest"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 var (
+	// ErrApiKeyNotSet and ErrModelNotSet are a request of a client that
+	// has no API key or no model id.
+	ErrApiKeyNotSet = errors.New("api key not set")
+	ErrModelNotSet  = errors.New("model not set")
+	// ErrUnknownModel is the MaxContextWindow error of a model id whose
+	// window the client does not know.
+	ErrUnknownModel = errors.New("unknown model")
 	// ErrIncompleteStream is a stream that closed before its terminal event.
 	ErrIncompleteStream = errors.New("incomplete provider stream")
 	// ErrMalformedStream is a stream event that is not valid JSON.
@@ -62,10 +70,10 @@ func (e *APIStatusError) ErrorClass() string {
 	return telemetry.ErrorClassOther
 }
 
-// Is reports a status the engine retries as tacklr.ErrNetwork: a
+// Is reports a status the engine retries as model.ErrNetwork: a
 // timeout, a rate limit, or a server failure.
 func (e *APIStatusError) Is(target error) bool {
-	return target == tacklr.ErrNetwork && (e.Status == http.StatusRequestTimeout || e.Status == http.StatusTooManyRequests || e.Status >= 500)
+	return target == model.ErrNetwork && rest.Retryable(e.Status)
 }
 
 // Request is one POST of a model API: Body goes as JSON to URL with
@@ -94,23 +102,23 @@ func NewClient(client *http.Client) *http.Client {
 // UnknownModel is the MaxContextWindow error of a model id whose window
 // the client does not know.
 func UnknownModel(model string) error {
-	return fmt.Errorf("max context window: unknown model %q: %w", model, tacklr.ErrUnknownModel)
+	return fmt.Errorf("max context window: unknown model %q: %w", model, ErrUnknownModel)
 }
 
 // Ready is the error of a model client that has no API key or no model.
 func Ready(apiKey, model string) error {
 	if apiKey == "" {
-		return tacklr.ErrApiKeyNotSet
+		return ErrApiKeyNotSet
 	}
 	if model == "" {
-		return tacklr.ErrModelNotSet
+		return ErrModelNotSet
 	}
 	return nil
 }
 
 // post sends r and returns the answer when it is HTTP 200, else the
 // Classify error of its status and body. A transport failure wraps
-// tacklr.ErrNetwork. The caller closes the answer's body.
+// model.ErrNetwork. The caller closes the answer's body.
 func (r Request) post(ctx context.Context) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.URL, bytes.NewReader(r.Body))
 	if err != nil {
@@ -122,26 +130,26 @@ func (r Request) post(ctx context.Context) (*http.Response, error) {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := r.Client.Do(req)
 	if err != nil {
-		return nil, tacklr.Network(fmt.Errorf("provider request failed: %w", err))
+		return nil, model.Network(fmt.Errorf("provider request failed: %w", err))
 	}
 	if resp.StatusCode == http.StatusOK {
 		return resp, nil
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, rest.MaxErrorBody))
 	return nil, r.Classify(resp.StatusCode, body)
 }
 
 // Count is the input_tokens of the answer to r, a token count request. An
 // API without the endpoint (HTTP 404, 405 or 501) fails with
-// tacklr.ErrCannotCount, so the harness sizes requests from the usage the
-// API reports. A body cut off is tacklr.ErrNetwork.
+// model.ErrCannotCount, so the harness sizes requests from the usage the
+// API reports. A body cut off is model.ErrNetwork.
 func Count(ctx context.Context, r Request) (int, error) {
 	resp, err := r.post(ctx)
 	if api, ok := errors.AsType[*APIStatusError](err); ok {
 		switch api.Status {
 		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-			return 0, fmt.Errorf("%s has no token count endpoint: %w: %w", r.URL, tacklr.ErrCannotCount, err)
+			return 0, fmt.Errorf("%s has no token count endpoint: %w: %w", r.URL, model.ErrCannotCount, err)
 		}
 	}
 	if err != nil {
@@ -150,7 +158,7 @@ func Count(ctx context.Context, r Request) (int, error) {
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, tacklr.Network(fmt.Errorf("read token count: %w", err))
+		return 0, model.Network(fmt.Errorf("read token count: %w", err))
 	}
 	var count struct {
 		InputTokens int `json:"input_tokens"`
@@ -167,7 +175,7 @@ func Count(ctx context.Context, r Request) (int, error) {
 // stream's. Stream returns once the stream ended. Its error is the
 // request's, an event that is not JSON (ErrMalformedStream), a stream that
 // ends, cut off or with [DONE], before handle ended it
-// (ErrIncompleteStream, a tacklr.ErrNetwork the runtime retries), or ctx's
+// (ErrIncompleteStream, a model.ErrNetwork the runtime retries), or ctx's
 // when it ended first.
 func Stream[E any](ctx context.Context, r Request, handle func(E) (bool, error)) error {
 	err := read(ctx, r, handle)
@@ -202,7 +210,7 @@ func read[E any](ctx context.Context, r Request, handle func(E) (bool, error)) e
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return tacklr.Network(fmt.Errorf("%w: %w", ErrIncompleteStream, err))
+		return model.Network(fmt.Errorf("%w: %w", ErrIncompleteStream, err))
 	}
-	return tacklr.Network(ErrIncompleteStream)
+	return model.Network(ErrIncompleteStream)
 }

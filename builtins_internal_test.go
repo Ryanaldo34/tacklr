@@ -1,9 +1,79 @@
 package tacklr
 
 import (
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/session"
 )
+
+// ask is the outcome of an ask_user call with args, answered by answer.
+func ask(t *testing.T, args string, answer *session.Answer) CallOut {
+	t.Helper()
+	r := NewToolRunner(Turn{ID: "s"}, "", []*Tool{askUserTool()})
+	out, _, err := r.RunCall(t.Context(), State{}, nil, CallIn{Tool: message.ToolCall{ID: "q1", Name: "ask_user", Arguments: args}, Answer: answer}, Effects{}, func(session.Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestAskUser_parksTheCallOnTheQuestion: ask_user parks its call on the
+// question, trimmed, with its choices, by the call's id.
+func TestAskUser_parksTheCallOnTheQuestion(t *testing.T) {
+	t.Parallel()
+
+	parked := ask(t, `{"question":" Which approach? ","choices":["Fast"," Careful "]}`, nil)
+
+	want := &session.Ask{CallID: "q1", Question: &session.QuestionAsk{Text: "Which approach?", Choices: []string{"Fast", "Careful"}}}
+	if !reflect.DeepEqual(parked.Ask, want) {
+		t.Fatalf("ask = %+v, want %+v", parked.Ask, want)
+	}
+}
+
+// TestAskUser_aBadQuestionIsTheModelsToCorrect: a question ask_user
+// cannot ask is the call's result for the model to correct.
+func TestAskUser_aBadQuestionIsTheModelsToCorrect(t *testing.T) {
+	t.Parallel()
+	for args, want := range map[string]string{
+		`{"question":" "}`:                        "ask_user: question is required",
+		`{"question":"q","choices":["a"," a"]}`:   `ask_user: choice "a" is empty or repeated`,
+		`{"question":"q","choices":["a",""]}`:     `ask_user: choice "" is empty or repeated`,
+		`{"question":"q","choices":"not a list"}`: "ask_user: the arguments do not fit the tool's schema",
+	} {
+		t.Run(want, func(t *testing.T) {
+			t.Parallel()
+
+			out := ask(t, args, nil)
+
+			if out.Result == nil || !strings.HasPrefix(out.Result.Content, want) {
+				t.Fatalf("ask = %+v, want %q", out, want)
+			}
+		})
+	}
+}
+
+// TestAskUser_theAnswerIsTheCallsResult: the user's choice, or their own
+// text, is the call's result.
+func TestAskUser_theAnswerIsTheCallsResult(t *testing.T) {
+	t.Parallel()
+	for want, ans := range map[string]session.Answer{
+		`The user chose "Careful"`:         {Choice: new(1)},
+		"The user answered: neither, ship": {Text: "neither, ship"},
+	} {
+		t.Run(want, func(t *testing.T) {
+			t.Parallel()
+
+			chosen := ask(t, `{"question":"Which?","choices":["Fast","Careful"]}`, &ans)
+
+			if chosen.Result == nil || chosen.Result.Content != want {
+				t.Fatalf("answered = %+v, want %q", chosen, want)
+			}
+		})
+	}
+}
 
 // TestCreatePlanChange_refusesAPlanItCannotInstall: a plan with no
 // document, with no todos, or over an active plan names what is wrong.
@@ -20,7 +90,7 @@ func TestCreatePlanChange_refusesAPlanItCannotInstall(t *testing.T) {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			_, _, _, err := createPlanChange(tc.args)(tc.existing, "")
+			_, _, _, _, err := createPlanChange(tc.args)(tc.existing, "")
 
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("create = %v, want %q", err, want)
@@ -48,7 +118,7 @@ func TestEditPlanChange_refusesAnEditThatDoesNotApply(t *testing.T) {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			_, _, _, err := editPlanChange(tc.args)(append([]Todo(nil), tc.plan...), "doc")
+			_, _, _, _, err := editPlanChange(tc.args)(append([]Todo(nil), tc.plan...), "doc")
 
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("edit = %v, want %q", err, want)
@@ -74,7 +144,7 @@ func TestCompleteTodoChange_refusesATodoItCannotComplete(t *testing.T) {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			_, _, _, err := completeTodoChange(completeTodoArgs{Title: tc.title})(append([]Todo(nil), tc.plan...), "doc")
+			_, _, _, _, err := completeTodoChange(completeTodoArgs{Title: tc.title})(append([]Todo(nil), tc.plan...), "doc")
 
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("complete = %v, want %q", err, want)

@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -29,10 +29,10 @@ func lookup() *tacklr.Tool {
 // its messages and its calls.
 func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t, []testkit.Chunk{
-		testkit.Reasoning("think"),
-		testkit.Text("hel", "lo"),
-		testkit.Calls(message.ToolCall{ID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
+	model, _ := scripted(t, []openaitest.Chunk{
+		openaitest.Reasoning("think"),
+		openaitest.Text("hel", "lo"),
+		openaitest.Calls(message.ToolCall{ID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
 	})
 	h := newHarness(t, "infer", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
 	prompt(t, h, "go")
@@ -68,7 +68,7 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 // has its text as its result.
 func TestInfer_theRequestAfterARoundCarriesItsResults(t *testing.T) {
 	t.Parallel()
-	model, provider := scripted(t, []testkit.Chunk{testkit.Calls(call("c1", "lookup", `{"q":"x"}`))}, []testkit.Chunk{testkit.Text("all done")})
+	model, provider := scripted(t, []openaitest.Chunk{openaitest.Calls(call("c1", "lookup", `{"q":"x"}`))}, []openaitest.Chunk{openaitest.Text("all done")})
 	h := newHarness(t, "after-round", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}})
 	prompt(t, h, "go")
 	out := newStream(t).out
@@ -82,7 +82,7 @@ func TestInfer_theRequestAfterARoundCarriesItsResults(t *testing.T) {
 
 	last, err := h.Infer(t.Context(), out)
 
-	answered := testkit.LastMessage(provider.sent()[1].msgs)
+	answered := openaitest.LastMessage(provider.sent()[1].msgs)
 	if err != nil || last.Result != "all done" || answered.Role != message.RoleTool || answered.Content != "found" {
 		t.Fatalf("result %q %v after a request that ended with %+v, want the call's result sent and the text as the result", last.Result, err, answered)
 	}
@@ -94,7 +94,7 @@ func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	ctx, cancel := context.WithCancel(t.Context())
-	model := testkit.HTTPModel(t, func(req context.Context, _ []*message.Message, _ []string, ch chan<- testkit.Chunk) {
+	model := openaitest.HTTPModel(t, func(req context.Context, _ []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		cancel()
 		<-req.Done()
 	})
@@ -110,40 +110,6 @@ func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 	}
 }
 
-// TestInfer_eachRequestPairsEveryCallWithItsResult: a provider refuses a
-// request with a call and no result; a round a prompt moved past gives
-// its open call a result before the next request.
-func TestInfer_eachRequestPairsEveryCallWithItsResult(t *testing.T) {
-	t.Parallel()
-	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
-	model, provider := scripted(t)
-	h := newHarness(t, "paired", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, lookup()}})
-	prompt(t, h, "go")
-	out := newStream(t).out
-	r := round(call("g1", "gate", "{}"), call("l1", "lookup", "{}"))
-	for i := range r.Calls {
-		r.Calls[i].Out, _ = h.RunCall(t.Context(), r.Calls[i].In, out)
-	}
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}, out); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err := h.Infer(t.Context(), out)
-
-	open := map[string]bool{}
-	for _, m := range provider.sent()[0].msgs {
-		for _, c := range m.ToolCalls {
-			open[c.ID] = true
-		}
-		if m.Role == message.RoleTool {
-			delete(open, m.ToolCallID)
-		}
-	}
-	if err != nil || len(open) != 0 {
-		t.Fatalf("infer = %v with calls %v open, want each call paired with its result", err, open)
-	}
-}
-
 // TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls: a round committed
 // with a call that has no result (a prompt moved past it) gives that call a
 // cancelled result, then commits the prompt. A commit with an ended
@@ -152,7 +118,7 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	t.Parallel()
 	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
 	free := tacklr.NewTool(tacklr.ToolConfig{Name: "free", Handler: func(context.Context) (string, error) { return "free-ok", nil }})
-	h := newHarness(t, "cancel-round", tacklr.AgentOptions{Model: testkit.TextHTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, free}})
+	h := newHarness(t, "cancel-round", tacklr.AgentOptions{Model: openaitest.TextHTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, free}})
 	prompt(t, h, "go")
 	out := newStream(t).out
 	r := round(call("g1", "gate", "{}"), call("f1", "free", "{}"))
@@ -182,7 +148,7 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 		t.Fatalf("asks %+v, failed commits = %v; want the gate asking, then the cancel and the unsupported content", asks, failures)
 	}
 	if got := contents(h.st.Window); err != nil || !slices.Equal(unchanged, []string{"go"}) ||
-		!slices.Equal(got, []string{"go", "", tacklr.CancelledToolResultContent, "free-ok", "instead"}) {
+		!slices.Equal(got, []string{"go", "", "cancelled: user interrupted the agent", "free-ok", "instead"}) {
 		t.Fatalf("window %q after failed commits, then %q %v; want the cancelled gate, the free result, then the new prompt", unchanged, got, err)
 	}
 }

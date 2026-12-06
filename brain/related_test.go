@@ -34,17 +34,17 @@ func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T)
 		t.Fatal(err)
 	}
 
-	children, childrenErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Count: true})
-	first, firstErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"contains"}, Limit: 3})
-	rest, restErr := eng.Next(ctx, scope, first.Rest, 10)
-	around, aroundErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: parts[3].ID})
-	parentOnly, parentErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: parts[3].ID, Filters: brain.Filter{Kind: brain.StringMatch{Eq: "Document"}}})
-	byRelation, relationErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"references"}})
-	_, missing := eng.Related(ctx, scope, brain.RelatedRequest{ID: uuid.New()})
-	_, noID := eng.Related(ctx, scope, brain.RelatedRequest{})
-	_, emptyRelation := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{" "}})
-	_, sideways := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Direction: "sideways"})
-	_, badFilter := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Filters: storetest.Filter(t, map[string]any{"due-date": "x"})})
+	children, _, childrenErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Count: true})
+	first, firstRest, firstErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"contains"}, Limit: 3})
+	rest, _, restErr := eng.Next(ctx, scope, firstRest, 10)
+	around, _, aroundErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: parts[3].ID})
+	parentOnly, _, parentErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: parts[3].ID, Filters: brain.Filter{Kind: brain.StringMatch{Eq: "Document"}}})
+	byRelation, _, relationErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"references"}})
+	_, _, missing := eng.Related(ctx, scope, brain.RelatedRequest{ID: uuid.New()})
+	_, _, noID := eng.Related(ctx, scope, brain.RelatedRequest{})
+	_, _, emptyRelation := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{" "}})
+	_, _, sideways := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Direction: "sideways"})
+	_, _, badFilter := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Filters: storetest.Filter(t, map[string]any{"due-date": "x"})})
 
 	got := slices.Collect(children.Results.Objects())
 	if childrenErr != nil || !slices.Equal(idsOf(got), idsOf(objectsOfParts(parts))) || got[0].Relation.Type != brain.RelationChild {
@@ -114,10 +114,10 @@ func TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs(t *te
 	}
 	save(t, bare, scope, brain.Object{Kind: "Deal", Title: "acme renewal"})
 
-	stale, staleErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "open"})})
-	closed, closedErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "closed"})})
-	links, linksErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "countersigned quarterly"})
-	plain, plainErr := bare.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal"})
+	stale, _, staleErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "open"})})
+	closed, _, closedErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "closed"})})
+	links, _, linksErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "countersigned quarterly"})
+	plain, _, plainErr := bare.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal"})
 
 	if staleErr != nil || closedErr != nil || len(stale.Results) != 0 || !slices.Equal(idsOf(slices.Collect(closed.Results.Objects())), []uuid.UUID{deal.ID}) {
 		t.Errorf("stage open = %v %v, closed = %v %v, want only the stored stage to match", titlesOf(slices.Collect(stale.Results.Objects())), staleErr, titlesOf(slices.Collect(closed.Results.Objects())), closedErr)

@@ -38,21 +38,17 @@ type CallIn struct {
 // user (Ask), or waiting on a specialist (Await); the instruction its
 // middleware's Before gave it; and what it asks for: the shared state it
 // writes, which Commit applies once the call is done, the specialists it
-// starts, the jobs it queues and the children it stops.
+// starts, the jobs it queues and the children it stops. It is plain data,
+// as the session's log holds it.
 type CallOut struct {
 	Result      *message.Message `json:"result,omitempty"`
 	Instruction Instruction      `json:"instruction,omitzero"`
-	Effect      ToolResultEffect `json:"effect,omitempty"`
 	Ask         *session.Ask     `json:"ask,omitempty"`
 	Await       string           `json:"await,omitempty"`
 	Starts      []JobStart       `json:"starts,omitempty"`
 	Queued      []Job            `json:"queued,omitempty"`
 	Cancels     []string         `json:"cancels,omitempty"`
 	Writes      callWrites       `json:"writes,omitzero"`
-	// Runs are the runs of the jobs Queued, by id, which the runtime
-	// starts once the call's outcome is logged. They are code: never
-	// logged.
-	Runs map[string]JobRun `json:"-"`
 }
 
 // Done reports whether the call has its result.
@@ -60,9 +56,6 @@ func (o CallOut) Done() bool { return o.Result != nil }
 
 // Waits reports whether the call waits on a specialist.
 func (o CallOut) Waits() bool { return !o.Done() && o.Await != "" }
-
-// Text is a done call's result text: what its tool-result event carried.
-func (o CallOut) Text() string { return o.Result.Content }
 
 // callWrites is the shared session state one run of a call changed, in
 // order. Commit applies each done call's writes in call order, so calls that
@@ -93,8 +86,23 @@ type restWrite struct {
 	Rest brain.Rest `json:"rest"`
 }
 
-// planWrite is the plan a plan tool's call leaves: its todos and document.
+// planWrite is the plan a plan tool's call leaves: its todos and
+// document, and what it does to the window when the call's round commits.
 type planWrite struct {
-	Todos    []Todo `json:"todos"`
-	Document string `json:"document,omitempty"`
+	Todos    []Todo       `json:"todos"`
+	Document string       `json:"document,omitempty"`
+	Effect   windowEffect `json:"effect,omitempty"`
 }
+
+// windowEffect changes the window when the round of the plan tool call
+// that asked for it commits. The higher wins when a round asks for two.
+type windowEffect int
+
+const (
+	effectNone windowEffect = iota
+	// effectHandoff rebuilds the window for the next open todos.
+	effectHandoff
+	// effectInstallPlan sets the window to its first user message and the
+	// plan document.
+	effectInstallPlan
+)

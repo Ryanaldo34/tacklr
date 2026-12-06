@@ -48,13 +48,18 @@ type Config struct {
 	DisableLogs    bool
 }
 
-// Init installs the process-wide TracerProvider, MeterProvider,
-// LoggerProvider, and the W3C propagator (trace context and baggage), so
-// a turn's trace crosses every process and system it touches. With no
-// endpoint the tracer still makes spans, which give the trace's context to
-// the next process, and exports nothing. It fails on an unknown protocol
-// or an exporter the OTel SDK cannot build, and then installs nothing. It
-// returns the shutdown of the providers, which flushes them.
+// Init installs the W3C propagator (trace context and baggage) and the
+// process-wide TracerProvider, so a turn's trace crosses every process and
+// system it touches. With an endpoint, it also installs a MeterProvider
+// and a LoggerProvider that export there, unless DisableMetrics or
+// DisableLogs leaves the one installed as it is. With no endpoint the
+// tracer makes spans that export nothing, which give the trace's context
+// to the next process, and the meter and logger providers are no-ops. Its
+// traces are sampled by SampleRatio, parent-based: a span follows the
+// sampling decision of the trace it joins, so a trace is whole or absent.
+// It fails on an unknown protocol or an exporter the OTel SDK cannot
+// build, and then installs nothing. It returns the shutdown of the
+// providers it built, which flushes them.
 func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) {
 	s, err := resolve(cfg, os.Getenv)
 	if err != nil {
@@ -67,8 +72,6 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 		if err != nil {
 			return nil, err
 		}
-		// Parent-based: a turn's spans follow the sampling decision of the
-		// trace they join, in every process, so a trace is whole or absent.
 		opts = []sdktrace.TracerProviderOption{
 			sdktrace.WithBatcher(traces, sdktrace.WithBatchTimeout(2*time.Second)),
 			sdktrace.WithResource(res),

@@ -3,8 +3,8 @@
 // State (its context window, its committed state and the runtime's own
 // state), in the order its one writer appended them. The State as of any
 // entry is the one the session had then: a session that crashed goes on
-// from the State at its tail, and a fork runs the next step on the State at
-// an earlier entry. A Store keeps the record; several backends implement it.
+// from the State at its tail. A Store keeps the record; several backends
+// implement it.
 package ledger
 
 import (
@@ -38,8 +38,8 @@ type Entry struct {
 	At      time.Time
 }
 
-// Session is a session's record. Its create stores ID, Root, Parent,
-// Created and Owner; Tail is the Store's.
+// Session is a session's record. Its create stores Root, Parent, Created
+// and Owner; Tail and Ended are the Store's.
 type Session struct {
 	ID session.ID
 	// Root is the session at the top of its tree: itself for a session a
@@ -55,15 +55,20 @@ type Session struct {
 	// Owner is the address of the process that runs the session, the one
 	// that created it: it never changes, and only it appends.
 	Owner string
+	// Ended says the session ended: it runs no more, and Owned does not
+	// list it. A Write with End sets it, for good.
+	Ended bool
 }
 
 // Write is one session's part of an Append: Entries after the tail of
-// Session.ID's log. With Create, the Append creates the session with the
-// record Session (its Tail aside), and Entries are its log from Seq 1.
+// session ID's log. With Create, the Append creates the session with that
+// record (its ID, Tail and Ended aside), and Entries are its log from
+// Seq 1. With End, the session ended (Session.Ended).
 type Write struct {
-	Session Session
-	Create  bool
+	ID      session.ID
+	Create  *Session
 	Entries []Entry
+	End     bool
 }
 
 // Store keeps the ledger. Its methods are safe for concurrent use.
@@ -71,8 +76,8 @@ type Store interface {
 	// Append makes each of writes, in order, all of them or none: it
 	// creates the sessions to create, and adds each write's entries after
 	// its session's tail, numbering them on from it, with the State changes
-	// they carry. It returns each write's new tail, in
-	// writes' order. A row value is stored once per session tree, however
+	// they carry, in order: a later change to a row wins, also within one
+	// entry. It returns each write's new tail, in writes' order. A row value is stored once per session tree, however
 	// many rows and commits hold it. It fails with session.ErrExists when a
 	// session to create is taken, and with session.ErrNotFound when one to
 	// add to is not there.
@@ -84,10 +89,12 @@ type Store interface {
 	// It fails with session.ErrNotFound.
 	Read(ctx context.Context, id session.ID, from, to session.Seq, kinds ...Kind) ([]Entry, error)
 	// State is id's State as of entry at: the newest value of each row the
-	// entries through at put and did not delete, in kind and key order. It
-	// fails with session.ErrNotFound.
-	State(ctx context.Context, id session.ID, at session.Seq) ([]session.Row, error)
-	// Owned is the IDs of the sessions addr owns, in ID order.
+	// entries through at put and did not delete, of kinds only (all kinds
+	// when kinds is empty), in kind and key order; an at past the tail
+	// reads as of the tail. It fails with session.ErrNotFound.
+	State(ctx context.Context, id session.ID, at session.Seq, kinds ...string) ([]session.Row, error)
+	// Owned is the IDs of the sessions addr owns that have not ended, in
+	// ID order.
 	Owned(ctx context.Context, addr string) ([]session.ID, error)
 	// Children is the IDs of the sessions whose parent is id, in ID order;
 	// none for a session that has none or does not exist.

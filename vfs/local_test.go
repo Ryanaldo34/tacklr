@@ -41,43 +41,6 @@ func TestLocal_aSymlinkReportsItsTargetsVersion(t *testing.T) {
 	}
 }
 
-// TestSessionLocal_givesEachSessionItsOwnDirectory: a session, and its
-// specialist (a child id has slashes), each write into a directory of
-// their own under the base, and neither sees the other's file.
-func TestSessionLocal_givesEachSessionItsOwnDirectory(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	ctx, base := t.Context(), t.TempDir()
-	tree := vfs.Tree(vfs.At("work", vfs.SessionLocal(base)))
-	write := func(session, name string) *vfs.MountSession {
-		t.Helper()
-		ms, err := tree(ctx, session, vfs.Request{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := ms.Route(ctx, "/workspace/work/"+name).WriteFile(ctx, []byte(session)); err != nil {
-			t.Fatal(err)
-		}
-		return ms
-	}
-
-	// Act
-	parent := write("s1", "parent.txt")
-	child := write("s1/w/researcher/c1", "child.txt")
-
-	// Assert
-	dirs, err := os.ReadDir(base)
-	if err != nil || len(dirs) != 2 {
-		t.Fatalf("base holds %v (%v), want one directory per session", dirs, err)
-	}
-	if _, err := parent.Route(ctx, "/workspace/work/child.txt").Stat(ctx); !errors.Is(err, vfs.ErrNotExist) {
-		t.Fatalf("the parent stats its child's file: %v, want not found", err)
-	}
-	if _, err := child.Route(ctx, "/workspace/work/parent.txt").Stat(ctx); !errors.Is(err, vfs.ErrNotExist) {
-		t.Fatalf("the child stats its parent's file: %v, want not found", err)
-	}
-}
-
 // TestLocal_diskFailuresBecomeVFSErrors: each failure of the disk under a
 // local mount becomes the vfs error the agent can act on, and an error with
 // no vfs match keeps its cause but not the host path. The failures are real:
@@ -177,20 +140,19 @@ func TestLocal_refusesABaseOrSubpathItCannotJail(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := vfs.Local(t.TempDir())
-	opened := func(open vfs.Open, session string, params map[string]string) error {
-		_, err := open(ctx, session, mount.Binding{Params: params})
+	opened := func(open vfs.Open, params map[string]string) error {
+		_, err := open(ctx, vfs.Slot{Binding: mount.Binding{Params: params}})
 		return err
 	}
 
 	refused := map[string]error{
-		"a subpath ..":           opened(open, "s", map[string]string{"subpath": ".."}),
-		"an absolute subpath":    opened(open, "s", map[string]string{"subpath": "/abs"}),
-		"a session id ..":        opened(vfs.SessionLocal(t.TempDir()), "..", nil),
+		"a subpath ..":           opened(open, map[string]string{"subpath": ".."}),
+		"an absolute subpath":    opened(open, map[string]string{"subpath": "/abs"}),
 		"a relative base":        func() error { _, err := vfs.Tree(vfs.At("w", vfs.Local("rel")))(ctx, "s", vfs.Request{}); return err }(),
-		"a file as the base":     opened(vfs.Local(file), "s", nil),
+		"a file as the base":     opened(vfs.Local(file), nil),
 		"a relative provider":    func() error { _, err := vfs.NewLocalProvider("relative"); return err }(),
-		"a missing base":         opened(vfs.Local(filepath.Join(t.TempDir(), "missing")), "s", nil),
-		"a subpath under a file": opened(vfs.Local(filepath.Dir(file)), "s", map[string]string{"subpath": "notdir/sub"}),
+		"a missing base":         opened(vfs.Local(filepath.Join(t.TempDir(), "missing")), nil),
+		"a subpath under a file": opened(vfs.Local(filepath.Dir(file)), map[string]string{"subpath": "notdir/sub"}),
 	}
 
 	for name, err := range refused {
@@ -254,7 +216,7 @@ func TestLocal_noPathOrSymlinkReachesOutsideItsRoot(t *testing.T) {
 	}
 	_, refused["a read through a link"] = route("abs").ReadFile(t.Context())
 	_, refused["a list of a linked directory"] = route("dir").ReadDir(t.Context())
-	_, refused["a mount whose subpath is a link"] = vfs.Local(dir)(t.Context(), "s", mount.Binding{Params: map[string]string{"subpath": "dir"}})
+	_, refused["a mount whose subpath is a link"] = vfs.Local(dir)(t.Context(), vfs.Slot{Binding: mount.Binding{Params: map[string]string{"subpath": "dir"}}})
 	left, _ := os.ReadFile(secret)
 	entries, _ := os.ReadDir(outside)
 

@@ -1,4 +1,4 @@
-// Package anthropic is the tacklr.Model for Claude models on the Claude API
+// Package anthropic is the model.Model for Claude models on the Claude API
 // (the Messages API). It streams each request, replays thinking blocks
 // unchanged, counts tokens with the API's count endpoint, and caches the
 // stable prefix of each request.
@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -85,9 +85,9 @@ func (m *Model) WithContextWindow(n int) *Model {
 	return m
 }
 
-// ModelTelemetryIdentity names the provider and model for model spans.
-func (m *Model) ModelTelemetryIdentity() telemetry.ModelIdentity {
-	return telemetry.ModelIdentity{Provider: telemetry.GenAIProviderAnthropic, Model: m.model}
+// Identity names the provider and the model id.
+func (m *Model) Identity() model.Identity {
+	return model.Identity{Provider: telemetry.GenAIProviderAnthropic, Model: m.model}
 }
 
 // MaxContextWindow is the window WithContextWindow set, else the known
@@ -118,8 +118,8 @@ func (m *Model) SupportsMIME(mimeType string) bool {
 }
 
 // CountTokens counts req's input tokens with the count endpoint. A gateway
-// without the endpoint fails with tacklr.ErrCannotCount.
-func (m *Model) CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, error) {
+// without the endpoint fails with model.ErrCannotCount.
+func (m *Model) CountTokens(ctx context.Context, req model.Request) (int, error) {
 	if err := provider.Ready(m.apiKey, m.model); err != nil {
 		return 0, err
 	}
@@ -127,9 +127,9 @@ func (m *Model) CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, 
 }
 
 // Invoke streams one response to req.
-func (m *Model) Invoke(ctx context.Context, req tacklr.ModelRequest, emit func(tacklr.Delta)) (tacklr.Reply, error) {
+func (m *Model) Invoke(ctx context.Context, req model.Request, emit func(model.Delta)) (model.Reply, error) {
 	if err := provider.Ready(m.apiKey, m.model); err != nil {
-		return tacklr.Reply{}, err
+		return model.Reply{}, err
 	}
 	s := &stream{emit: emit, blocks: map[int]*block{}}
 	err := provider.Stream(ctx, m.post("/messages", m.request(req)), s.handle)
@@ -148,7 +148,7 @@ func (m *Model) post(path string, body any) provider.Request {
 }
 
 // request is req on the wire, with this model's settings.
-func (m *Model) request(req tacklr.ModelRequest) request {
+func (m *Model) request(req model.Request) request {
 	r := request{
 		Model:        m.model,
 		MaxTokens:    m.maxTokens,

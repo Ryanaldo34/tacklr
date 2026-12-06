@@ -12,8 +12,9 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/brain/storetest"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 )
 
 // vectors is the host's embedding provider: it embeds every text as one
@@ -56,7 +57,7 @@ func planned(t *testing.T, id string, opts tacklr.AgentOptions, todos ...tacklr.
 // overPressure is a planned session of a Brain whose store embeds with v,
 // with two large prompts that a 100-character follow-up takes past the
 // window's pressure. The model counts with count and answers reply.
-func overPressure(t *testing.T, count func([]*message.Message) (int, error), v vectors, reply ...[]testkit.Chunk) *harness {
+func overPressure(t *testing.T, count func([]*message.Message) (int, error), v vectors, reply ...[]openaitest.Chunk) *harness {
 	t.Helper()
 	model, _ := counted(t, count, reply...)
 	opts := tacklr.AgentOptions{Model: model, ModelRetry: tacklr.Retry{Attempts: 1}, MaxWindowSize: 1000, Brain: embedded(t, v), SearchNamespace: storetest.Namespace(t, "org", "acme")}
@@ -75,7 +76,7 @@ const collapsedToken = "unique-collapsed-token"
 // exactly, and the summary says so.
 func TestCommit_collapsesAWindowOverPressureIntoASavedSummary(t *testing.T) {
 	t.Parallel()
-	h := overPressure(t, windowTokens, vectors{}, []testkit.Chunk{testkit.Text("summary")})
+	h := overPressure(t, windowTokens, vectors{}, []openaitest.Chunk{openaitest.Text("summary")})
 
 	err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}, newStream(t).out)
 
@@ -103,16 +104,16 @@ func TestCommit_aFailureDuringWindowUpkeepFailsTheCommit(t *testing.T) {
 	cases := []struct {
 		name  string
 		count func([]*message.Message) (int, error)
-		reply testkit.Chunk
+		reply openaitest.Chunk
 		fail  string
 	}{
-		{name: "a count", count: failAfter(3), reply: testkit.Text("summary"), fail: "count tokens"},
-		{name: "a summary request", count: windowTokens, reply: testkit.Fail(http.StatusBadGateway, "stream failed"), fail: "context compress stream failed"},
+		{name: "a count", count: failAfter(3), reply: openaitest.Text("summary"), fail: "count tokens"},
+		{name: "a summary request", count: windowTokens, reply: openaitest.Fail(http.StatusBadGateway, "stream failed"), fail: "context compress stream failed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := overPressure(t, tc.count, vectors{}, []testkit.Chunk{tc.reply})
+			h := overPressure(t, tc.count, vectors{}, []openaitest.Chunk{tc.reply})
 			in := tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}
 
 			err := h.Commit(t.Context(), in, newStream(t).out)
@@ -137,7 +138,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns := storetest.Namespace(t, "org", "acme")
-	model, _ := scripted(t, []testkit.Chunk{testkit.Text("the handoff")})
+	model, _ := scripted(t, []openaitest.Chunk{openaitest.Text("the handoff")})
 	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(context.Context) (string, error) { return token, nil }})
 	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Brain: eng, SearchNamespace: ns, Tools: []*tacklr.Tool{lookup}}
 	h := newHarness(t, "handoff", opts)
@@ -164,15 +165,15 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 	handedOff := h.st.Window
 	last, lastErr := runRound(t, h, call("c4", "complete_todo", `{"title":"C"}`))
 
-	if firstErr != nil || !strings.Contains(first.Calls[0].Out.Text(), `now starting "C"`) || len(handedOff) != 4 ||
+	if firstErr != nil || !strings.Contains(text(first.Calls[0].Out), `now starting "C"`) || len(handedOff) != 4 ||
 		handedOff[0].Content != "goal" || !isPlan(handedOff[1]) || handedOff[2].Content != "the handoff" || !strings.Contains(handedOff[3].Content, "Continue executing") {
-		t.Fatalf("handoff = %v %q, window %q; want the goal, the plan, the handoff and the nudge", firstErr, first.Calls[0].Out.Text(), contents(handedOff))
+		t.Fatalf("handoff = %v %q, window %q; want the goal, the plan, the handoff and the nudge", firstErr, text(first.Calls[0].Out), contents(handedOff))
 	}
-	if window := h.st.Window; lastErr != nil || !strings.Contains(last.Calls[0].Out.Text(), "All todos completed") || len(window) != 6 {
-		t.Fatalf("complete the last todo = %v %q, window %q; want the window kept with the round", lastErr, last.Calls[0].Out.Text(), contents(window))
+	if window := h.st.Window; lastErr != nil || !strings.Contains(text(last.Calls[0].Out), "All todos completed") || len(window) != 6 {
+		t.Fatalf("complete the last todo = %v %q, window %q; want the window kept with the round", lastErr, text(last.Calls[0].Out), contents(window))
 	}
 	scope := brain.Scope{Namespace: ns, SessionID: "handoff"}
-	page, err := eng.Search(t.Context(), scope, brain.SearchRequest{Query: token, Limit: 5})
+	page, _, err := eng.Search(t.Context(), scope, brain.SearchRequest{Query: token, Limit: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +185,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 	if err != nil || !containsAll(saved.Content, "call-session-1", token) {
 		t.Fatalf("saved message = %s %v, want the call's result", saved.Content, err)
 	}
-	page, err = eng.Search(t.Context(), scope, brain.SearchRequest{Query: "look it up"})
+	page, _, err = eng.Search(t.Context(), scope, brain.SearchRequest{Query: "look it up"})
 	if err != nil || len(slices.Collect(page.Results.Objects())) == 0 {
 		t.Fatalf("search the prompt's text = %v, want it saved", err)
 	}
@@ -194,7 +195,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 // request that fails installs a handoff written from the plan.
 func TestHandoff_fallsBackToThePlanWhenTheModelGivesNoHandoff(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t, []testkit.Chunk{testkit.Fail(http.StatusBadGateway, "handoff stream failed")})
+	model, _ := scripted(t, []openaitest.Chunk{openaitest.Fail(http.StatusBadGateway, "handoff stream failed")})
 	h := planned(t, "fallback", tacklr.AgentOptions{Model: model, ModelRetry: tacklr.Retry{Attempts: 1}, MaxWindowSize: 8192}, tacklr.Todo{Title: "First"}, tacklr.Todo{Title: "Ship", Description: "finish"})
 
 	_, err := runRound(t, h, call("c1", "complete_todo", `{"title":"First"}`))
@@ -218,9 +219,9 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	big := tacklr.NewTool(tacklr.ToolConfig{Name: "big", Handler: func(context.Context) (string, error) {
 		return strings.Repeat("x", 2*window), nil
 	}})
-	thought := testkit.Reasoning("read it all")
-	p := &provider{replies: [][]testkit.Chunk{{testkit.Text("reading")}, {thought, testkit.Calls(call("b1", "big", "{}"))}, {testkit.Text("summary")}}}
-	model := testkit.CountedHTTPModel(t, p.respond, nil)
+	thought := openaitest.Reasoning("read it all")
+	p := &provider{replies: [][]openaitest.Chunk{{openaitest.Text("reading")}, {thought, openaitest.Calls(call("b1", "big", "{}"))}, {openaitest.Text("summary")}}}
+	model := openaitest.CountedHTTPModel(t, p.respond, nil)
 	h := newHarness(t, "uncounted", tacklr.AgentOptions{Model: model, MaxWindowSize: window, Tools: []*tacklr.Tool{big}})
 	prompt(t, h, "go")
 	out := newStream(t).out
@@ -259,18 +260,18 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 // and keeps the window.
 func TestInfer_aRequestOverTheWindowCollapsesItAndAsksOnceMore(t *testing.T) {
 	t.Parallel()
-	over := testkit.Fail(http.StatusBadRequest, `{"error":{"code":"context_length_exceeded"}}`)
+	over := openaitest.Fail(http.StatusBadRequest, `{"error":{"code":"context_length_exceeded"}}`)
 	for _, tc := range []struct {
 		name    string
-		replies [][]testkit.Chunk
+		replies [][]openaitest.Chunk
 		answer  bool
 		want    []string
 		fail    error
 	}{
-		{name: "summarized", replies: [][]testkit.Chunk{{testkit.Text("done")}, {over}, {testkit.Text("summary")}, {testkit.Text("fits")}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}},
-		{name: "refused again", replies: [][]testkit.Chunk{{testkit.Text("done")}, {over}, {testkit.Text("summary")}, {over}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}, fail: tacklr.ErrContextLength},
-		{name: "only the goal", replies: [][]testkit.Chunk{{over}}, want: []string{"go"}, fail: tacklr.ErrContextLength},
-		{name: "a summary that fails", replies: [][]testkit.Chunk{{testkit.Text("done")}, {over}, {testkit.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)}}, answer: true, want: []string{"go", "done", "next"}, fail: tacklr.ErrModelRefused},
+		{name: "summarized", replies: [][]openaitest.Chunk{{openaitest.Text("done")}, {over}, {openaitest.Text("summary")}, {openaitest.Text("fits")}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}},
+		{name: "refused again", replies: [][]openaitest.Chunk{{openaitest.Text("done")}, {over}, {openaitest.Text("summary")}, {over}}, answer: true, want: []string{"go", "CONVERSATION SUMMARY\n────────────\nsummary"}, fail: model.ErrContextLength},
+		{name: "only the goal", replies: [][]openaitest.Chunk{{over}}, want: []string{"go"}, fail: model.ErrContextLength},
+		{name: "a summary that fails", replies: [][]openaitest.Chunk{{openaitest.Text("done")}, {over}, {openaitest.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)}}, answer: true, want: []string{"go", "done", "next"}, fail: model.ErrModelRefused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -26,15 +26,8 @@ type Tool struct {
 	Agent   string
 }
 
-// ToolSpan is an in-flight execute_tool span. Call Finish once. The
-// harness sets Instruction (run, ask or deny), its Reason and Rewritten
-// (an After changed the result) as the call goes, and Finish records
-// them.
+// ToolSpan is an in-flight execute_tool span. Call End once.
 type ToolSpan struct {
-	Instruction string
-	Reason      string
-	Rewritten   bool
-
 	ctx   context.Context
 	span  trace.Span
 	start time.Time
@@ -56,39 +49,25 @@ func StartToolSpan(ctx context.Context, t Tool) (context.Context, *ToolSpan) {
 	return ctx, &ToolSpan{ctx: ctx, span: span, start: time.Now(), tool: t}
 }
 
-// Finish ends the tool span with status (success, error, parked: it asks
-// its user, or expired: the user's credentials expired) and counts the
-// call. A failure's text goes to the span's tool.failed log, and the
-// instruction's reason to its tool.instruction log.
-func (t *ToolSpan) Finish(status string, err error) {
-	if t.Reason != "" {
-		EmitEvent(t.ctx, EventToolInstruction, attribute.String(EventAttrReason, t.Reason))
-	}
-	outcome := OutcomeOK
-	switch {
-	case status == OutcomeParked || status == OutcomeExpired:
-		outcome = status
-	case err != nil || status == "error":
-		outcome = OutcomeError
+// End ends the tool span with outcome and attrs, and counts the call by
+// its outcome. A failure (OutcomeError) marks the span, and err's text
+// goes to its tool.failed log.
+func (t *ToolSpan) End(outcome string, err error, attrs ...attribute.KeyValue) {
+	if outcome == OutcomeError {
 		t.span.SetAttributes(attribute.String(AttrErrorType, ErrorClassOther))
 		t.span.SetStatus(codes.Error, ErrorClassOther)
-		if err != nil {
-			EmitEventSeverity(t.ctx, EventToolFailed, log.SeverityWarn, attribute.String(EventAttrError, err.Error()))
-		}
+		EmitEventSeverity(t.ctx, EventToolFailed, log.SeverityWarn, attribute.String(EventAttrError, err.Error()))
 	}
-	t.span.SetAttributes(attribute.String(AttrOutcome, outcome), attribute.Bool(AttrToolRewritten, t.Rewritten))
-	if t.Instruction != "" {
-		t.span.SetAttributes(attribute.String(AttrToolInstruction, t.Instruction))
-	}
+	t.span.SetAttributes(append(attrs, attribute.String(AttrOutcome, outcome))...)
 	t.span.End()
-	attrs := metric.WithAttributes(
+	labels := metric.WithAttributes(
 		attribute.String(LabelAgent, t.tool.Agent),
 		attribute.String(LabelTool, t.tool.Name),
 		attribute.String(LabelToolNS, t.tool.Namespace),
-		attribute.String(LabelStatus, status),
+		attribute.String(LabelStatus, outcome),
 	)
-	calls, _ := Meter().Int64Counter(MetricToolCalls, metric.WithDescription("Tool invocations by name and status"))
-	calls.Add(t.ctx, 1, attrs)
+	calls, _ := Meter().Int64Counter(MetricToolCalls, metric.WithDescription("Tool invocations by name and outcome"))
+	calls.Add(t.ctx, 1, labels)
 	duration, _ := Meter().Float64Histogram(MetricToolDuration, metric.WithDescription("Tool invocation duration"), metric.WithUnit("s"))
-	duration.Record(t.ctx, time.Since(t.start).Seconds(), attrs)
+	duration.Record(t.ctx, time.Since(t.start).Seconds(), labels)
 }

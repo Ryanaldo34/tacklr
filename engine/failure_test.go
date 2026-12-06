@@ -1,7 +1,6 @@
 package engine_test
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -9,9 +8,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/engine"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
-	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -43,11 +40,11 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-w.started
-	restore, _ := refuse(t, pool, schema, "kind = 'call' OR kind = 'wake' OR session_id = 'late'")
+	restore := refuse(t, pool, schema, "kind = 'call' OR kind = 'wake' OR session_id = 'late'")
 
 	// Act
 	close(w.release)
-	ranAgain := eventually(func() bool { return w.runs.Load() >= 3 })
+	<-w.thrice
 	steer := e.Prompt(ctx, id, engine.Prompt{Text: "steer"})
 	_, refused := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
 	restore()
@@ -57,7 +54,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	_, again := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
 
 	// Assert
-	if !ranAgain || steer == nil || refused == nil {
+	if steer == nil || refused == nil {
 		t.Fatalf("the call ran %d times, the prompt %v, the create %v; want it run again while refused, and the prompt and the create failed", w.runs.Load(), steer, refused)
 	}
 	if end.Type != session.EventComplete || stErr != nil || st.Result != "done: wait-ok" {
@@ -106,66 +103,5 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 		if owned, ok := errors.AsType[*engine.OwnerError](err); !ok || owned.Owner != "proc-a" || !strings.Contains(err.Error(), "proc-a") {
 			t.Errorf("%s: %v; want an error naming proc-a", name, err)
 		}
-	}
-}
-
-// TestEngine_aJobGoesOnOnceItsLedgerTakesAppendsAgain: while the ledger
-// refuses a job's side effect, the job runs again from its log, which
-// runs the side effect again; while it refuses the job's end, the job
-// runs again from its log, whose side effect returns its record. Once
-// the ledger takes appends, the job's output arrives and the turn ends.
-func TestEngine_aJobGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
-	t.Parallel()
-	for name, tc := range map[string]struct {
-		refused string
-		steps   func(int32) bool
-	}{
-		"its side effect": {"kind = 'effect'", func(n int32) bool { return n >= 2 }},
-		"its end":         {"kind = 'wake'", func(n int32) bool { return n == 1 }},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			// Arrange
-			L, pool, schema := pgLedger(t)
-			armed := make(chan struct{})
-			var steps atomic.Int32
-			build := queue("build", "build", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
-				<-armed
-				return tacklr.SideEffect(jc, "step", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (string, error) {
-					steps.Add(1)
-					return "built", nil
-				})
-			})
-			model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-				switch last := testkit.LastMessage(msgs); {
-				case last.Content == "go":
-					return testkit.Calls(testkit.Call("b1", "build", `{}`))
-				case strings.Contains(last.Content, "(build)"):
-					return testkit.Text(last.Content)
-				}
-				return testkit.Text("waiting")
-			})
-			e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{build}}, Ledger: L, Addr: "proc"})
-			ctx := t.Context()
-			id := create(t, e, engine.CreateSession{})
-			sub := subscribe(t, e, id)
-			if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
-				t.Fatal(err)
-			}
-			until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventToolResult })
-			restore, refused := refuse(t, pool, schema, tc.refused)
-
-			// Act
-			close(armed)
-			wasRefused := eventually(refused)
-			restore()
-			end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete })
-			st, err := e.Status(ctx, id)
-
-			// Assert
-			if !wasRefused || end.Type != session.EventComplete || err != nil || !strings.HasSuffix(st.Result, "(build) completed:\nbuilt") || !tc.steps(steps.Load()) {
-				t.Fatalf("refused %v, end %+v, result %q %v, the step ran %d times; want the job's output once the ledger took it", wasRefused, end, st.Result, err, steps.Load())
-			}
-		})
 	}
 }

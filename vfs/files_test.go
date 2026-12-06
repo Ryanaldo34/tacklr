@@ -12,20 +12,24 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/adapters"
 )
 
-// filesSession is a work mount with a note, a binary file, a Word document
-// and a document that does not decode, and a read-only mount.
+// filesSession is a work mount with a note, a Latin-1 note, a binary file,
+// text and binary files past MaxReadFileBytes, a Word document and a
+// document that does not decode, and a read-only mount.
 func filesSession(t *testing.T) (*vfs.MountSession, vfs.Files) {
 	t.Helper()
 	dir, ro := t.TempDir(), t.TempDir()
 	for name, body := range map[string]string{
 		"note.txt":    "hello\n",
+		"latin1.txt":  "caf\xe9",
 		"blob.bin":    "a\x00b\x00c",
 		"broken.docx": "not a zip",
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644))
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "big.bin"), nil, 0o644))
-	require.NoError(t, os.Truncate(filepath.Join(dir, "big.bin"), vfs.MaxReadFileBytes+1))
+	for _, name := range []string{"big.bin", "big.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o644))
+		require.NoError(t, os.Truncate(filepath.Join(dir, name), vfs.MaxReadFileBytes+1))
+	}
 	ms, err := vfs.Tree(
 		vfs.At("work", vfs.Local(dir)),
 		vfs.At("ro", vfs.Local(ro)).ReadOnly(),
@@ -96,22 +100,39 @@ func TestFiles_readsADocumentAsItsProjectedText(t *testing.T) {
 	require.NoError(t, doc.Close(ctx))
 }
 
-func TestFiles_readsABinaryFileAtOffsets(t *testing.T) {
-	_, files := filesSession(t)
+func TestFiles_readsAndWritesEveryFileThatIsNotADocumentAsItsBytes(t *testing.T) {
+	ms, files := filesSession(t)
 	ctx := t.Context()
-	bin, err := files.Open(ctx, "/workspace/work/blob.bin", vfs.OpenMode{})
+	latin1, err := files.Stat(ctx, "/workspace/work/latin1.txt")
+	require.NoError(t, err)
+	big, err := files.Stat(ctx, "/workspace/work/big.txt")
+	require.NoError(t, err)
+	bigFile, err := files.Open(ctx, "/workspace/work/big.txt", vfs.OpenMode{})
+	require.NoError(t, err)
+	bin, err := files.Open(ctx, "/workspace/work/blob.bin", vfs.OpenMode{Write: true})
 	require.NoError(t, err)
 
-	buf := make([]byte, 3)
-	n, err := bin.ReadAt(buf, 2)
+	tail := make([]byte, 2)
+	tailN, tailErr := bigFile.ReadAt(tail, vfs.MaxReadFileBytes-1)
+	_, writeErr := bin.WriteAt([]byte("x"), 0)
+	truncateErr := bin.Truncate(3)
+	closeErr := bin.Close(ctx)
 
-	require.NoError(t, err)
-	require.Equal(t, "b\x00c", string(buf[:n]))
-	require.Equal(t, int64(5), bin.Size())
-	require.ErrorIs(t, bin.Truncate(1), vfs.ErrReadOnly)
-	_, err = bin.WriteAt([]byte("x"), 0)
+	require.Equal(t, int64(4), latin1.Size)
+	require.Equal(t, int64(vfs.MaxReadFileBytes+1), big.Size)
+	require.Equal(t, int64(vfs.MaxReadFileBytes+1), bigFile.Size())
+	require.NoError(t, tailErr)
+	require.Equal(t, 2, tailN)
+	require.ErrorIs(t, bigFile.Truncate(1), vfs.ErrReadOnly)
+	_, err = bigFile.WriteAt([]byte("x"), 0)
 	require.ErrorIs(t, err, vfs.ErrReadOnly)
-	require.NoError(t, bin.Close(ctx))
+	require.NoError(t, bigFile.Close(ctx))
+	require.NoError(t, writeErr)
+	require.NoError(t, truncateErr)
+	require.NoError(t, closeErr)
+	data, err := ms.Route(ctx, "/workspace/work/blob.bin").ReadFile(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "x\x00b", string(data))
 }
 
 func TestFiles_makesMovesListsAndRemovesEntries(t *testing.T) {
@@ -159,6 +180,7 @@ func TestFiles_refusesWhatTheViewCannotDo(t *testing.T) {
 		{"a directory", open("/workspace/work", vfs.OpenMode{}), vfs.ErrIsDir},
 		{"a write to a document", open("/workspace/work/Spec.docx", vfs.OpenMode{Write: true}), vfs.ErrReadOnly},
 		{"a document that does not decode", open("/workspace/work/broken.docx", vfs.OpenMode{}), nil},
+		{"the stat of a document that does not decode", func() error { _, err := files.Stat(ctx, "/workspace/work/broken.docx"); return err }(), nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -180,10 +202,12 @@ func TestFiles_refusesAFileLargerThanTheLimit(t *testing.T) {
 	_, writeErr := note.WriteAt([]byte("x"), vfs.MaxReadFileBytes)
 	truncateErr := note.Truncate(vfs.MaxReadFileBytes + 1)
 	renameErr := files.Rename(ctx, "/workspace/work/big.bin", "/workspace/work/moved.bin")
+	_, openErr := files.Open(ctx, "/workspace/work/big.txt", vfs.OpenMode{Write: true})
 
 	require.ErrorIs(t, writeErr, vfs.ErrTooLarge)
 	require.ErrorIs(t, truncateErr, vfs.ErrTooLarge)
 	require.ErrorIs(t, renameErr, vfs.ErrTooLarge)
+	require.ErrorIs(t, openErr, vfs.ErrTooLarge)
 	require.NoError(t, note.Close(ctx))
 }
 

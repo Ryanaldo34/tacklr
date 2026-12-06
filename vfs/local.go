@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // localProvider is a host directory as a mount source (unexported host root).
@@ -193,8 +191,6 @@ func mapOSError(err error) error {
 	case errors.Is(err, syscall.EISDIR):
 		return ErrIsDir
 	case strings.Contains(err.Error(), "path escapes from parent"):
-		// os.Root's refusal of a path or symlink that leaves the root; the
-		// os package does not export its sentinel.
 		return ErrInvalidPath
 	}
 	if pe, ok := errors.AsType[*fs.PathError](err); ok {
@@ -213,29 +209,15 @@ func (f localFile) Stat() FileInfo { return f.info }
 
 // Local opens providers under a fixed jail. Params: "subpath" (optional).
 // The jail stays in the closure; providers never expose host roots.
-func Local(base string) Open { return local(base, false) }
-
-// SessionLocal is Local where each session gets its own directory under
-// base, so no session sees another's files. A child session (a specialist
-// or a job) gets a directory of its own too.
-func SessionLocal(base string) Open { return local(base, true) }
-
-func local(base string, perSession bool) Open {
-	return func(_ context.Context, sessionID string, b mount.Binding) (Provider, error) {
+func Local(base string) Open {
+	return func(_ context.Context, slot Slot) (Provider, error) {
 		root, err := canonicalizeDir(base)
 		if err != nil {
 			return nil, err
 		}
-		rel := b.Params["subpath"]
+		rel := slot.Binding.Params["subpath"]
 		if rel != "" && !fs.ValidPath(rel) {
 			return nil, fmt.Errorf("%w: subpath %q", ErrInvalidPath, rel)
-		}
-		if perSession {
-			dir, err := sessionDir(sessionID)
-			if err != nil {
-				return nil, err
-			}
-			rel = filepath.Join(rel, dir)
 		}
 		if rel != "" {
 			br, err := os.OpenRoot(root)

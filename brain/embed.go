@@ -111,12 +111,10 @@ func (e Embedding) EmbedBatches(ctx context.Context, parts iter.Seq2[Indexed, er
 	defer cancel(nil)
 	var wg sync.WaitGroup
 	flush := func(batch []TreePart, texts []string) {
-		// A full set of slots blocks the reader: backpressure. A cancelled
-		// batch still returns its slot, so this never waits forever.
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if ctx.Err() != nil { // an earlier batch failed
+			if ctx.Err() != nil {
 				return
 			}
 			if err := e.embedBatch(ctx, batch, texts); err != nil {

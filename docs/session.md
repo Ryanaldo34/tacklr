@@ -19,18 +19,20 @@ sessions, err := engine.New(ctx, engine.Config{ // checks and builds the agent o
 	Ledger:      ledger,
 	Credentials: tokens,      // your mount.Credentials: your users' tokens, which Tacklr never stores
 	Addr:        "runtime-1", // this process, as its sessions' owner
+	Backoff:     time.Second, // the first wait before a stopped run or job runs again; the default
 })
-err = sessions.Recover(ctx) // take back the sessions this address owned
+err = sessions.Recover(ctx) // take back the sessions this address owns that have not ended
 defer sessions.Shutdown(ctx)
 ```
 
-- **A session** runs in a goroutine of its own while it has work, and stops when it waits: for a prompt, an answer, or a job. The next wake starts it again from its log.
+- **A session** runs in a goroutine of its own while it has work, and stops when it waits: for a prompt, an answer, or a job. Once no subscriber or job keeps it, it leaves memory. The next wake reads it again from its log and starts it.
+- **Its lifecycle is in its log.** Besides its turns' events, a session logs an event for each cancel it takes (`EventCancelled`), each renewal of what it waited for (`EventRenewed`), each job or specialist whose end it gets (`EventDelivered`, with the job's id in `Event.Job` and its output in `Content`), its close (`EventClosed`), and its end (`EventEnded`). Wait on these events instead of polling `Status`.
 - **Every step is a log entry.** Each model request, commit, tool call and wake is an entry in the session's log in the ledger, appended when it ends, with the events subscribers read and the session's state after it. A step that ended never runs again: a session that stops (a crash, a deploy, a failed append) loads the state at its log's tail and goes on from there.
 - **One write per step, across sessions.** A step's entry, the jobs it starts, and the wakes it sends other sessions (a cancel to a job, a job's end to its parent, a close to each child) are one atomic ledger write: all of it is logged, or none of it. Once it is logged, the engine starts the sessions it created or woke in memory. A crash after the write loses nothing: `Recover` finds the new sessions and their wakes in their logs.
 - **Brain writes are data.** Saving to the agent's brain, and forgetting a closed session's messages, are recorded in the step's entry, then carried out. A crash before they are done carries them out again from the log.
 - **A tool call** appends its own entry when it ends, so a reply whose calls were cut short runs only the calls that did not end.
-- **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life, which the ledger records; a session's children are its owner's too, and only the owner appends to their logs. An engine asked to prompt, resume, cancel, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns.
-- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session first runs, keeps it while the session is in memory, and builds it again only when a prompt changes its MCP servers. It closes with the session.
+- **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life, which the ledger records; a session's children are its owner's too, and only the owner appends to their logs. An engine asked to prompt, resume, cancel, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine: the session's state row and its tail, never its window. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns that have not ended. A session ends once it is closed, or once a specialist's task ends, and the ledger records it (`ledger.Session.Ended`): `Owned` no longer lists it.
+- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session runs, keeps it while the session is in memory, and builds it again when a prompt changes its MCP servers. It closes when the session leaves memory.
 
 ## Stores
 
@@ -112,6 +114,6 @@ A step can run more than once before its entry is appended, for example when the
 |---|---|
 | Tool calls of one reply that run at once | 32 |
 | Attempts of a model request that fails on the network, by default | 3 |
-| Wait between attempts, by default, and before a stopped run loads its log again | 1 second, doubling up to 30 seconds |
+| Wait between attempts, by default, and before a stopped run or job loads its log again (`Config.Backoff`) | 1 second, doubling up to 30 seconds |
 
 A tool's `Timeout` bounds each of its calls. Give the agent its workspace and shell with `sandbox.RunCommand` among its tools; see [Workspace](workspace.md).

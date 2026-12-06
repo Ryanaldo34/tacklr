@@ -9,7 +9,7 @@ import (
 )
 
 // readAhead is the least ReadAt fetches per range request, so sequential
-// offset reads (FUSE) cost one request per window instead of one per call.
+// offset reads (the 9P server) cost one request per window instead of one per call.
 const readAhead = 1 << 20
 
 // fetchRange opens n bytes of a remote object from off. n < 0 opens the
@@ -19,7 +19,7 @@ type fetchRange func(ctx context.Context, off, n int64) (io.ReadCloser, error)
 // remoteFile is a read handle on a remote object. Read streams one body,
 // opened on the first call. ReadAt serves offset reads from a read-ahead
 // window filled by range requests and does not move the Read position.
-// FUSE may call ReadAt from several goroutines, so mu guards all state.
+// The 9P server may call ReadAt from several goroutines, so mu guards all state.
 type remoteFile struct {
 	ctx   context.Context
 	info  FileInfo

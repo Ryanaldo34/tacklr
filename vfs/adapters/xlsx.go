@@ -69,14 +69,6 @@ func parseXLSX(data []byte) ([]vfs.Sheet, error) {
 	}); err != nil {
 		return nil, err
 	}
-	var st xlsxStyles
-	if err := readXLSXPart(parts, "xl/styles.xml", func(r io.Reader) error {
-		var e error
-		st, e = parseStyles(r)
-		return e
-	}); err != nil {
-		return nil, err
-	}
 	out := make([]vfs.Sheet, 0, len(wb))
 	for i, w := range wb {
 		target := rels[w.rid]
@@ -90,7 +82,7 @@ func parseXLSX(data []byte) ([]vfs.Sheet, error) {
 		var cells [][]vfs.Cell
 		if err := readXLSXPart(parts, target, func(r io.Reader) error {
 			var e error
-			cells, e = parseSheetXML(r, ss, st)
+			cells, e = parseSheetXML(r, ss)
 			return e
 		}); err != nil {
 			return nil, err
@@ -128,8 +120,6 @@ func readXLSXPart(parts map[string]*zip.File, name string, fn func(io.Reader) er
 		return err
 	}
 	defer rc.Close()
-	// The zip reader fails a part that is longer than its header size, so
-	// the header check bounds the read.
 	return fn(rc)
 }
 
@@ -222,155 +212,10 @@ func parseSharedStrings(r io.Reader) ([]string, error) {
 	return out, nil
 }
 
-type xlsxStyles struct {
-	numFmts []string
-	fonts   []vfs.CellFormat
-	fills   []string
-	borders []vfs.CellBorder
-	xfs     []vfs.CellFormat
-}
-
-func parseStyles(r io.Reader) (xlsxStyles, error) {
-	st := xlsxStyles{numFmts: make([]string, 164)}
-	for id, code := range builtinNumFmts {
-		if id < len(st.numFmts) {
-			st.numFmts[id] = code
-		}
-	}
-	dec := xml.NewDecoder(r)
-	section := ""
-	var font vfs.CellFormat
-	var fill string
-	var border vfs.CellBorder
-	var xf vfs.CellFormat
-	inBorder := false
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return xlsxStyles{}, fmt.Errorf("xlsx styles: %w", err)
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			switch t.Name.Local {
-			case "numFmts", "fonts", "fills", "borders", "cellXfs":
-				section = t.Name.Local
-			case "numFmt":
-				id, _ := strconv.Atoi(attr(t, "numFmtId"))
-				for len(st.numFmts) <= id {
-					st.numFmts = append(st.numFmts, "")
-				}
-				st.numFmts[id] = attr(t, "formatCode")
-			case "font":
-				font = vfs.CellFormat{}
-			case "b":
-				font.Bold = true
-			case "i":
-				font.Italic = true
-			case "strike":
-				font.Strike = true
-			case "u":
-				font.Underline = true
-			case "color":
-				if section == "fonts" {
-					font.Color = vfs.HexColor(attr(t, "rgb"))
-				} else if inBorder {
-					border.Color = vfs.HexColor(attr(t, "rgb"))
-				}
-			case "fill":
-				fill = ""
-			case "fgColor":
-				fill = vfs.HexColor(attr(t, "rgb"))
-			case "border":
-				border = vfs.CellBorder{}
-			case "left", "right", "top", "bottom":
-				if section != "borders" {
-					break
-				}
-				inBorder = true
-				style := attr(t, "style")
-				if style == "" {
-					break
-				}
-				if border.Style == "" {
-					border.Style = style
-				}
-				name := t.Name.Local
-				if border.Edges == "" {
-					border.Edges = name
-				} else {
-					border.Edges += "," + name
-				}
-			case "xf":
-				xf = vfs.CellFormat{}
-				numFmtID, _ := strconv.Atoi(attr(t, "numFmtId"))
-				fontID, _ := strconv.Atoi(attr(t, "fontId"))
-				fillID, _ := strconv.Atoi(attr(t, "fillId"))
-				borderID, _ := strconv.Atoi(attr(t, "borderId"))
-				if numFmtID < len(st.numFmts) {
-					xf.Number = st.numFmts[numFmtID]
-					if xf.Number == "General" {
-						xf.Number = ""
-					}
-				}
-				if fontID >= 0 && fontID < len(st.fonts) {
-					f := st.fonts[fontID]
-					xf.Bold, xf.Italic, xf.Strike, xf.Underline, xf.Color = f.Bold, f.Italic, f.Strike, f.Underline, f.Color
-				}
-				if fillID >= 0 && fillID < len(st.fills) {
-					xf.Fill = st.fills[fillID]
-				}
-				if borderID >= 0 && borderID < len(st.borders) && st.borders[borderID].Style != "" {
-					b := st.borders[borderID]
-					// A styled border has at least one edge; four edges are all.
-					if strings.Count(b.Edges, ",") >= 3 {
-						b.Edges = ""
-					}
-					xf.Border = &b
-				}
-			case "alignment":
-				xf.Align = strings.ToLower(attr(t, "horizontal"))
-				xf.VAlign = strings.ToLower(attr(t, "vertical"))
-				if attr(t, "wrapText") == "1" || strings.EqualFold(attr(t, "wrapText"), "true") {
-					xf.Wrap = "wrap"
-				}
-			}
-		case xml.EndElement:
-			switch t.Name.Local {
-			case "font":
-				if section == "fonts" {
-					st.fonts = append(st.fonts, font)
-				}
-			case "fill":
-				if section == "fills" {
-					st.fills = append(st.fills, fill)
-				}
-			case "border":
-				if section == "borders" {
-					st.borders = append(st.borders, border)
-				}
-			case "xf":
-				if section == "cellXfs" {
-					xf.Normalize()
-					st.xfs = append(st.xfs, xf)
-				}
-			case "left", "right", "top", "bottom":
-				inBorder = false
-			case "numFmts", "fonts", "fills", "borders", "cellXfs":
-				section = ""
-			}
-		}
-	}
-	return st, nil
-}
-
-func parseSheetXML(r io.Reader, ss []string, st xlsxStyles) ([][]vfs.Cell, error) {
+func parseSheetXML(r io.Reader, ss []string) ([][]vfs.Cell, error) {
 	dec := xml.NewDecoder(r)
 	type curCell struct {
 		ref, t    string
-		style     int
 		f, v, is  strings.Builder
 		inF, inV  bool
 		inIS, inT bool
@@ -397,16 +242,10 @@ func parseSheetXML(r io.Reader, ss []string, st xlsxStyles) ([][]vfs.Cell, error
 			case "c":
 				cur.alive = true
 				cur.ref, cur.t = attr(t, "r"), attr(t, "t")
-				cur.style = 0
 				cur.f.Reset()
 				cur.v.Reset()
 				cur.is.Reset()
 				cur.inF, cur.inV, cur.inIS, cur.inT = false, false, false, false
-				if s := attr(t, "s"); s != "" {
-					cur.style, _ = strconv.Atoi(s)
-				}
-			// Character data outside a cell is skipped, and a cell start
-			// resets these, so they need no cell check.
 			case "f":
 				cur.inF = true
 			case "v":
@@ -462,9 +301,6 @@ func parseSheetXML(r io.Reader, ss []string, st xlsxStyles) ([][]vfs.Cell, error
 					cell.Input = vv
 					cell.Value = vv
 				}
-				if cur.style >= 0 && cur.style < len(st.xfs) {
-					cell.Format = st.xfs[cur.style]
-				}
 				if r > maxR {
 					maxR = r
 				}
@@ -491,7 +327,6 @@ func parseSheetXML(r io.Reader, ss []string, st xlsxStyles) ([][]vfs.Cell, error
 	if maxR == 0 {
 		return nil, nil
 	}
-	// A placed cell has a column, so maxC is at least 1.
 	if maxR > vfs.MaxSheetCells/maxC {
 		return nil, fmt.Errorf("%w (max %d cells)", vfs.ErrTooLarge, vfs.MaxSheetCells)
 	}
@@ -503,9 +338,4 @@ func parseSheetXML(r io.Reader, ss []string, st xlsxStyles) ([][]vfs.Cell, error
 		grid[p.r-1][p.c-1] = p.cell
 	}
 	return grid, nil
-}
-
-var builtinNumFmts = map[int]string{
-	0: "General", 1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00",
-	9: "0%", 10: "0.00%", 14: "mm-dd-yy", 49: "@",
 }

@@ -94,22 +94,19 @@ func TestRoute_refusesACallBeforeItReachesTheProvider(t *testing.T) {
 	})
 }
 
-// TestRoute_aFileOverTheCapDoesNotRead: a file larger than
+// TestRoute_aWholeReadOverTheCapIsTooLarge: a file larger than
 // MaxReadFileBytes, or than its source reported, does not read as bytes or
-// as a document, and a file with no codec is no document, whatever its
-// size.
-func TestRoute_aFileOverTheCapDoesNotRead(t *testing.T) {
+// as a document.
+func TestRoute_aWholeReadOverTheCapIsTooLarge(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
-	for _, name := range []string{"big.txt", "big.bin"} {
-		f, err := os.Create(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := errors.Join(f.Truncate(vfs.MaxReadFileBytes+1), f.Close()); err != nil {
-			t.Fatal(err)
-		}
+	f, err := os.Create(filepath.Join(dir, "big.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(f.Truncate(vfs.MaxReadFileBytes+1), f.Close()); err != nil {
+		t.Fatal(err)
 	}
 	ms, err := vfs.Tree(vfs.At("w", vfs.Local(dir)))(ctx, t.Name(), vfs.Request{})
 	if err != nil {
@@ -123,13 +120,9 @@ func TestRoute_aFileOverTheCapDoesNotRead(t *testing.T) {
 	_, readErr := route("big.txt").ReadFile(ctx)
 	_, textErr := route("big.txt").ReadText(ctx)
 	_, grownErr := driveMS.Route(ctx, "/workspace/contracts/grown.txt").ReadFile(ctx)
-	_, binErr := route("big.bin").OpenDocument(ctx)
 
 	if !errors.Is(readErr, vfs.ErrTooLarge) || !errors.Is(textErr, vfs.ErrTooLarge) || !errors.Is(grownErr, vfs.ErrTooLarge) {
 		t.Fatalf("read = %v, read text = %v, read of a file that grew = %v, want ErrTooLarge", readErr, textErr, grownErr)
-	}
-	if !errors.Is(binErr, vfs.ErrNoCodec) {
-		t.Fatalf("document of a binary file = %v, want ErrNoCodec", binErr)
 	}
 }
 
@@ -149,14 +142,17 @@ type imageDocument struct{ path string }
 func (d imageDocument) Path() string    { return d.path }
 func (imageDocument) MediaType() string { return "image/png" }
 
-// TestRoute_readTextRefusesAHostDocumentWithNoText: a host codec decodes a
-// file to a document with no text form, ReadText refuses it, and the shell
-// sees its bytes.
-func TestRoute_readTextRefusesAHostDocumentWithNoText(t *testing.T) {
+// TestRoute_readTextRefusesAFileWithNoCodecOrNoText: a file with no codec
+// is no document, and ReadText refuses a document a host codec decodes
+// with no text form.
+func TestRoute_readTextRefusesAFileWithNoCodecOrNoText(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "pic.png"), []byte("\x89PNG\r\n\x1a\nbody"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{0, 1}, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ms, err := vfs.Tree(vfs.At("w", vfs.Local(dir))).WithCodecs(imageCodec{})(ctx, t.Name(), vfs.Request{})
@@ -165,12 +161,12 @@ func TestRoute_readTextRefusesAHostDocumentWithNoText(t *testing.T) {
 	}
 
 	_, textErr := ms.Route(ctx, "/workspace/w/pic.png").ReadText(ctx)
-	st, statErr := vfs.NewFiles(ms).Stat(ctx, "/workspace/w/pic.png")
+	_, binErr := ms.Route(ctx, "/workspace/w/blob.bin").OpenDocument(ctx)
 
 	if !errors.Is(textErr, vfs.ErrNotTextual) {
 		t.Fatalf("ReadText = %v, want ErrNotTextual", textErr)
 	}
-	if statErr != nil || st.Size != 12 {
-		t.Fatalf("shell stat = %+v %v, want the size of the bytes", st, statErr)
+	if !errors.Is(binErr, vfs.ErrNoCodec) {
+		t.Fatalf("document of a binary file = %v, want ErrNoCodec", binErr)
 	}
 }

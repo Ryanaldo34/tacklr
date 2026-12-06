@@ -27,7 +27,6 @@ func TestStore_aTreeCommitThatCannotFinishLeavesThePreviousTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Another transaction holds the document's row until the commit gives up.
 	holder, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)

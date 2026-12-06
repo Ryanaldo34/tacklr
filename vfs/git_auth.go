@@ -45,8 +45,6 @@ func (c gitToken) cloneEnv(ctx context.Context, url string) ([]string, func(), e
 		return nil, nil, errors.New("vfs: git token is empty")
 	}
 	basic := base64.StdEncoding.EncodeToString([]byte(c.user + ":" + tok))
-	// http.<url>.extraHeader scopes the header to this remote. Config from
-	// the environment is not written to .git/config.
 	return []string{
 		"GIT_CONFIG_COUNT=1",
 		"GIT_CONFIG_KEY_0=http." + url + ".extraHeader",
@@ -71,7 +69,6 @@ func (c gitSSHKey) cloneEnv(context.Context, string) ([]string, func(), error) {
 	if len(bytes.TrimSpace(c.key)) == 0 || len(bytes.TrimSpace(c.knownHosts)) == 0 {
 		return nil, nil, errors.New("vfs: git ssh key and known_hosts are required")
 	}
-	// MkdirTemp makes the directory 0700, so only this user reads the key.
 	dir, err := os.MkdirTemp("", "tacklr-git-*")
 	if err != nil {
 		return nil, nil, fmt.Errorf("vfs: git ssh key dir: %w", err)

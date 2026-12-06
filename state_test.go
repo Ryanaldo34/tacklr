@@ -1,7 +1,6 @@
 package tacklr_test
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -10,88 +9,47 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/brain/storetest"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
-	"github.com/ryanaldo34/tacklr/ledger"
-	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// TestLoadState_theRowsEachStepChangedLoadAsTheSessionsState: the rows
-// each step of a session changed, kept in a ledger, load as the State the
-// steps left: its window and count, plan, user state, permission answers
-// and search rests. A round's rows hold only the messages it added.
-func TestLoadState_theRowsEachStepChangedLoadAsTheSessionsState(t *testing.T) {
+// TestRows_loadBackAsTheStateTheyWrite: the rows that take an empty
+// State to one with every part load back as that State, and a State with
+// one more message writes only that message's row, and its count's.
+func TestRows_loadBackAsTheStateTheyWrite(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithConfig(brain.EngineConfig{DefaultLimit: 1}))
-	if err != nil {
+	var rest brain.Rest
+	if err := json.Unmarshal([]byte(`{"refs":[{"id":"6f1c0c34-6a46-4e4c-9a55-1d5f0d0e5c11","score":0.5}]}`), &rest); err != nil {
 		t.Fatal(err)
 	}
-	ns := storetest.Namespace(t, "org", "acme")
-	for _, title := range []string{"fact one", "fact two"} {
-		if _, err := eng.Save(ctx, brain.Scope{Namespace: ns}, brain.Object{Kind: "Fact", Title: title}); err != nil {
-			t.Fatal(err)
-		}
+	st := tacklr.State{
+		Window:      []*message.Message{userMsg("goal"), {Role: message.RoleAssistant, Content: "on it"}},
+		Values:      map[string]json.RawMessage{"tier": json.RawMessage(`"pro"`)},
+		Todos:       []tacklr.Todo{{Title: "check", Status: tacklr.TodoStatusInProgress}},
+		Document:    "plan",
+		Count:       tacklr.TokenCount{Tokens: 40, Messages: 2},
+		Permissions: map[string]session.PermissionOption{"gate": session.AllowAlways},
+		Rests:       map[string]brain.Rest{"search": rest},
 	}
-	note := tacklr.NewTool(tacklr.ToolConfig{Name: "note", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		cc.StateDelete("old")
-		return "noted", cc.StateSet("k", "after")
-	}})
-	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "ok", nil }})
-	model, _ := counted(t, windowTokens, []testkit.Chunk{testkit.Calls(call("g1", "gate", "{}"), call("s1", "search", `{"query":"fact"}`), call("n1", "note", "{}"))})
-	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 100000, Brain: eng, SearchNamespace: ns, Tools: []*tacklr.Tool{gate, note}}
-	L := memory.New()
-	if _, err := L.Append(ctx, ledger.Write{Session: ledger.Session{ID: "s", Root: "s"}, Create: true}); err != nil {
-		t.Fatal(err)
-	}
-	var tail session.Seq
-	var saved tacklr.State
-	h := planned(t, "rows", opts, tacklr.Todo{Title: "check"}, tacklr.Todo{Title: "drop"})
-	save := func() []string {
-		t.Helper()
-		rows := tacklr.Rows(saved, h.st)
-		saved = h.st
-		tails, err := L.Append(ctx, ledger.Write{Session: ledger.Session{ID: "s"}, Entries: []ledger.Entry{{Kind: "commit", Changes: rows}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		tail = tails[0]
-		var messages []string
-		for _, r := range rows {
-			if r.Kind == "message" {
-				messages = append(messages, r.Key)
-			}
-		}
-		return messages
-	}
-	save()
-	r, err := h.Infer(ctx, newStream(t).out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Calls[0].Out = run(t, h, answered(r.Calls[0].In, session.Answer{Option: session.AllowAlways}))
-	r.Calls[1].Out = run(t, h, r.Calls[1].In)
-	r.Calls[2].Out = run(t, h, r.Calls[2].In)
-	if err := h.Commit(ctx, tacklr.CommitIn{State: map[string]any{"tier": "pro", "old": true}, Round: r}, newStream(t).out); err != nil {
-		t.Fatal(err)
-	}
-	save()
-	before := len(h.st.Window)
-	if _, err := runRound(t, h, call("e1", "edit_plan", `{"toDelete":["drop"]}`)); err != nil {
-		t.Fatal(err)
-	}
-	added := save()
+	next := st
+	next.Window = append(slices.Clone(st.Window), userMsg("more"))
+	next.Count = tacklr.TokenCount{Tokens: 50, Messages: 3}
 
-	rows, stateErr := L.State(ctx, "s", tail)
+	var rows []session.Row
+	for _, c := range tacklr.Rows(tacklr.State{}, st) {
+		rows = append(rows, c.Row)
+	}
 	loaded, err := tacklr.LoadState(rows)
-
-	if stateErr != nil || err != nil || !reflect.DeepEqual(loaded, h.st) {
-		t.Fatalf("loaded %+v (%v %v); want the State the steps left, %+v", loaded, stateErr, err, h.st)
+	var appended []string
+	for _, c := range tacklr.Rows(st, next) {
+		appended = append(appended, c.Kind+" "+c.Key)
 	}
-	if want := []string{fmt.Sprintf("%08d", before), fmt.Sprintf("%08d", before+1)}; !slices.Equal(added, want) {
-		t.Fatalf("the last round's message rows %q; want its two messages %q", added, want)
+
+	if err != nil || !reflect.DeepEqual(loaded, st) {
+		t.Fatalf("loaded %+v (%v); want %+v", loaded, err, st)
+	}
+	if !slices.Equal(appended, []string{"count ", "message 00000002"}) {
+		t.Fatalf("rows of an appended message %q; want its row and the count's", appended)
 	}
 }
 

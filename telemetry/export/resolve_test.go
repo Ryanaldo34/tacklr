@@ -1,7 +1,6 @@
 package export
 
 import (
-	"fmt"
 	"testing"
 )
 
@@ -16,18 +15,20 @@ func TestResolve_takesTheEndpointAndProtocolFromConfigThenTheEnvironment(t *test
 	for _, tc := range []struct {
 		cfg  Config
 		env  map[string]string
-		want string
+		want settings
 	}{
-		{Config{OTLPEndpoint: " http://cfg:4318 ", Protocol: "HTTP", SampleRatio: 0.5}, env, "{host:cfg:4318 http:true insecure:true ratio:0.5} <nil>"},
-		{Config{SampleRatio: 2}, env, "{host:env:4317 http:true insecure:false ratio:1} <nil>"},
-		{Config{OTLPEndpoint: "https://cfg", Insecure: true}, nil, "{host:cfg http:false insecure:true ratio:1} <nil>"},
-		{Config{}, nil, "{host: http:false insecure:true ratio:1} <nil>"},
-		{Config{Protocol: "carrier-pigeon"}, nil, `{host: http:false insecure:false ratio:0} otel: unknown protocol "carrier-pigeon"`},
+		{Config{OTLPEndpoint: " http://cfg:4318 ", Protocol: "HTTP", SampleRatio: 0.5}, env, settings{host: "cfg:4318", http: true, insecure: true, ratio: 0.5}},
+		{Config{SampleRatio: 2}, env, settings{host: "env:4317", http: true, ratio: 1}},
+		{Config{OTLPEndpoint: "https://cfg", Insecure: true}, nil, settings{host: "cfg", insecure: true, ratio: 1}},
+		{Config{}, nil, settings{insecure: true, ratio: 1}},
 	} {
 		s, err := resolve(tc.cfg, func(k string) string { return tc.env[k] })
 
-		if got := fmt.Sprintf("%+v %v", s, err); got != tc.want {
-			t.Errorf("resolve(%+v) = %s, want %s", tc.cfg, got, tc.want)
+		if err != nil || s != tc.want {
+			t.Errorf("resolve(%+v) = %+v %v, want %+v", tc.cfg, s, err, tc.want)
 		}
+	}
+	if _, err := resolve(Config{Protocol: "carrier-pigeon"}, func(string) string { return "" }); err == nil {
+		t.Error("resolve of an unknown protocol succeeded, want it to fail")
 	}
 }

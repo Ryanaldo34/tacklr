@@ -14,9 +14,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
+	modelerr "github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
@@ -48,19 +49,19 @@ func provider(t *testing.T, events ...string) (*httptest.Server, *request) {
 
 // invoke runs one request and returns the deltas it streamed, its reply
 // and its error.
-func invoke(ctx context.Context, m *openai.Model, req tacklr.ModelRequest) ([]tacklr.Delta, tacklr.Reply, error) {
-	var deltas []tacklr.Delta
-	reply, err := m.Invoke(ctx, req, func(d tacklr.Delta) { deltas = append(deltas, d) })
+func invoke(ctx context.Context, m *openai.Model, req model.Request) ([]model.Delta, model.Reply, error) {
+	var deltas []model.Delta
+	reply, err := m.Invoke(ctx, req, func(d model.Delta) { deltas = append(deltas, d) })
 	return deltas, reply, err
 }
 
 // send runs one request for what it sends.
-func send(ctx context.Context, m *openai.Model, req tacklr.ModelRequest) {
-	_, _ = m.Invoke(ctx, req, func(tacklr.Delta) {})
+func send(ctx context.Context, m *openai.Model, req model.Request) {
+	_, _ = m.Invoke(ctx, req, func(model.Delta) {})
 }
 
-func hello() tacklr.ModelRequest {
-	return tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "hi"}}}
+func hello() model.Request {
+	return model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "hi"}}}
 }
 
 const completed = `{"type":"response.completed","response":{"status":"completed"}}`
@@ -70,7 +71,7 @@ const completed = `{"type":"response.completed","response":{"status":"completed"
 // no known window.
 func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	t.Parallel()
-	gpt4o, unknown, unset := openai.New(nil).WithModel("gpt-4o"), openai.New(nil).WithModel("unknown-local-llm"), openai.New(nil)
+	gpt4o, unset := openai.New(nil).WithModel("gpt-4o"), openai.New(nil)
 	mimes := []string{"", "text/markdown", "image/png", "application/pdf", "application/zip"}
 
 	supported := func(m *openai.Model) []bool {
@@ -82,7 +83,7 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	}
 	window := func(model string) string {
 		n, err := openai.New(nil).WithModel(model).MaxContextWindow()
-		return fmt.Sprint(n, " ", errors.Is(err, tacklr.ErrUnknownModel))
+		return fmt.Sprint(n, " ", errors.Is(err, modelerr.ErrUnknownModel))
 	}
 
 	if got := supported(gpt4o); !slices.Equal(got, []bool{true, true, true, true, false}) {
@@ -91,15 +92,12 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	if got := supported(unset); !slices.Equal(got, []bool{true, true, false, false, false}) {
 		t.Errorf("no model supports %v of %v", got, mimes)
 	}
-	if got := tacklr.UnsupportedMIMEs(unknown, []string{"text/plain", "image/png", "image/png", "application/pdf"}); !slices.Equal(got, []string{"image/png", "application/pdf"}) {
-		t.Errorf("an unknown model rejects %v, want each binary type once", got)
-	}
 	for model, want := range map[string]string{"gpt-5.4": "1000000 false", "o3-custom": "200000 false", "gpt-5-preview": "1000000 false", "mystery-model": "0 true"} {
 		if got := window(model); got != want {
 			t.Errorf("window of %s = %s, want %s", model, got, want)
 		}
 	}
-	if id := gpt4o.ModelTelemetryIdentity(); id != (telemetry.ModelIdentity{Provider: telemetry.GenAIProviderOpenAI, Model: "gpt-4o"}) {
+	if id := gpt4o.Identity(); id != (model.Identity{Provider: telemetry.GenAIProviderOpenAI, Model: "gpt-4o"}) {
 		t.Errorf("identity = %+v, want openai gpt-4o", id)
 	}
 }
@@ -113,7 +111,7 @@ func TestInvoke_requiresAKey(t *testing.T) {
 	_, _, invoked := invoke(t.Context(), m, hello())
 	_, counted := m.CountTokens(t.Context(), hello())
 
-	if !errors.Is(invoked, tacklr.ErrApiKeyNotSet) || !errors.Is(counted, tacklr.ErrApiKeyNotSet) {
+	if !errors.Is(invoked, modelerr.ErrApiKeyNotSet) || !errors.Is(counted, modelerr.ErrApiKeyNotSet) {
 		t.Fatalf("invoke = %v, count = %v; want no key set", invoked, counted)
 	}
 }
@@ -143,7 +141,7 @@ func TestCountTokens_sendsTheInputToTheCountEndpoint(t *testing.T) {
 func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 	t.Parallel()
 	plan := &message.Message{Role: message.RoleDeveloper, Content: "PROJECT PLAN\n────────────\nDo the work"}
-	echo := tacklr.NewTool(tacklr.ToolConfig{Name: "echo", Handler: func(context.Context) (string, error) { return "ok", nil }})
+	echo := model.ToolDef{Name: "echo", Parameters: map[string]any{"type": "object"}, Strict: true}
 	type want struct {
 		header      string
 		options     any
@@ -155,14 +153,14 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 	for name, tc := range map[string]struct {
 		model func(*http.Client) *openai.Model
 		ctx   context.Context
-		req   tacklr.ModelRequest
+		req   model.Request
 		usage string
 		want  want
 	}{
 		"xAI": {
 			model: func(c *http.Client) *openai.Model { return openai.New(c).WithModel("grok-4.6") },
 			ctx:   t.Context(),
-			req:   tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, CachePrefix: 2, SystemPrompt: "stable system", CacheKey: "sess-1"},
+			req:   model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, CachePrefix: 2, SystemPrompt: "stable system", CacheKey: "sess-1"},
 			usage: `{"input_tokens":10,"output_tokens":1,"input_tokens_details":{"cached_tokens":8}}`,
 			want:  want{header: "sess-1", cached: [2]int{8, 0}},
 		},
@@ -171,11 +169,11 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 				return openai.New(c).WithModel("gpt-5.6").WithReasoningLevel("high")
 			},
 			ctx: t.Context(),
-			req: tacklr.ModelRequest{ToolChoiceNone: true, Messages: []*message.Message{
+			req: model.Request{ToolChoiceNone: true, Messages: []*message.Message{
 				{Role: message.RoleUser, Content: "ask"}, plan,
 				{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: "call_1", Name: "echo", Arguments: "{}"}}},
 				{Role: message.RoleTool, ToolCallID: "call_1", Content: "tool-out"},
-			}, Tools: []*tacklr.Tool{echo}, SystemPrompt: "stable system", CacheKey: " sess-1 ", CachePrefix: 2},
+			}, Tools: []model.ToolDef{echo}, SystemPrompt: "stable system", CacheKey: " sess-1 ", CachePrefix: 2},
 			usage: `{"input_tokens":20,"output_tokens":2,"input_tokens_details":{"cached_tokens":12,"cache_write_tokens":8}}`,
 			want: want{
 				options: map[string]any{"mode": "implicit", "ttl": "30m"}, breakpoints: 3, toolChoice: "none",
@@ -188,7 +186,7 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 				return openai.NewOpenRouter(c).WithModel("openai/gpt-5.6").WithReasoningSummary("concise")
 			},
 			ctx:   t.Context(),
-			req:   tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, CachePrefix: 2, SystemPrompt: "stable system", CacheKey: "sess-1"},
+			req:   model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, CachePrefix: 2, SystemPrompt: "stable system", CacheKey: "sess-1"},
 			usage: `{"input_tokens":5,"output_tokens":1}`,
 			want:  want{reasoning: map[string]any{"summary": "concise"}},
 		},
@@ -227,7 +225,7 @@ func TestInvoke_pinsProviderOnly(t *testing.T) {
 		WithApiKey("k").
 		WithURL(srv.URL)
 
-	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}}})
+	send(t.Context(), m, model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}}})
 
 	prov, _ := sent.body["provider"].(map[string]any)
 	only, _ := prov["only"].([]any)
@@ -257,11 +255,11 @@ func TestInvoke_sendsEachCallFollowedByItsOutput(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		nil,
 		{Role: message.RoleAssistant, Content: "checking", ToolCalls: []message.ToolCall{
 			{ID: "call_1", Name: "greet", Namespace: "ado"},
-			{ID: "call_2", Name: "greet", Arguments: `{"a":1}`, Status: string(message.StatusIncomplete)},
+			{ID: "call_2", Name: "greet", Arguments: `{"a":1}`},
 			{ID: "call_3", Name: "greet"},
 		}},
 		{Role: message.RoleTool, ToolCallID: "call_1", Content: "ok"},
@@ -277,7 +275,7 @@ func TestInvoke_sendsEachCallFollowedByItsOutput(t *testing.T) {
 		"<nil> <nil> <nil> <nil> <nil>",
 		"function_call call_1 ado__greet {} completed",
 		"function_call_output call_1 <nil> <nil> completed",
-		`function_call call_2 greet {"a":1} incomplete`,
+		`function_call call_2 greet {"a":1} completed`,
 		"function_call_output call_2 <nil> <nil> completed",
 		"function_call call_3 greet {} completed",
 	}
@@ -291,7 +289,7 @@ func TestInvoke_marksTheLastToolOutputAsACacheBreakpoint(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: "call_1", Name: "a"}, {ID: "call_2", Name: "b"}}},
 		{Role: message.RoleTool, ToolCallID: "call_1", Content: "first"},
 		{Role: message.RoleTool, ToolCallID: "call_2", Content: "last"},
@@ -308,7 +306,7 @@ func TestInvoke_sendsUserMediaAfterTheText(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "read this", ContentParts: []message.ContentPart{
 			{Type: message.ContentTypeInputImage},
 			{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "https://example.com/cat.png", Detail: "low"}},
@@ -329,7 +327,7 @@ func TestInvoke_sendsAUserMessageWithNoUsablePartsAsItsText(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, ContentParts: []message.ContentPart{{Type: message.ContentTypeInputImage}, {Type: message.ContentTypeInputFile}}},
 	}})
 
@@ -343,7 +341,7 @@ func TestInvoke_sendsAReasoningIDOnlyWithItsCiphertext(t *testing.T) {
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
 
-	send(t.Context(), m, tacklr.ModelRequest{Messages: []*message.Message{
+	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleReasoning, MessageID: "rs_store", EncryptedContent: "gAAAAABcipher", Content: "plan"},
 		{Role: message.RoleReasoning, MessageID: "rs_orphan", Content: "after"},
 	}})
@@ -359,9 +357,9 @@ func TestInvoke_sendsToolsAsStrictFunctions(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
 	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
-	greet := tacklr.NewTool(tacklr.ToolConfig{Name: "greet", Namespace: "ado", Handler: func(context.Context) (string, error) { return "", nil }})
+	greet := model.ToolDef{Name: "ado__greet", Parameters: map[string]any{"type": "object"}, Strict: true}
 
-	send(t.Context(), m, tacklr.ModelRequest{Messages: hello().Messages, Tools: []*tacklr.Tool{greet}})
+	send(t.Context(), m, model.Request{Messages: hello().Messages, Tools: []model.ToolDef{greet}})
 
 	tools, _ := sent.body["tools"].([]any)
 	tool, _ := tools[0].(map[string]any)
@@ -374,8 +372,8 @@ func TestInvoke_sendsToolsAsStrictFunctions(t *testing.T) {
 // message text on any item, reasoning deltas are reasoning; the reply has
 // each done item: summaries and reasoning text are reasoning, a completed
 // call takes its namespace from its name, a done message is the
-// assistant's; an item whose shape does not parse and an incomplete call
-// are left out, and the reply has the usage.
+// assistant's; a reasoning item keeps what of it parses, a call that does
+// not parse or is incomplete is left out, and the reply has the usage.
 func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 	t.Parallel()
 	srv, _ := provider(t,
@@ -403,7 +401,7 @@ func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 
 	var got []string
 	for _, d := range deltas {
-		kind := map[tacklr.DeltaKind]string{tacklr.DeltaText: "message", tacklr.DeltaReasoning: "reasoning"}[d.Kind]
+		kind := map[model.DeltaKind]string{model.DeltaText: "message", model.DeltaReasoning: "reasoning"}[d.Kind]
 		got = append(got, fmt.Sprintf("delta %s %s %q", kind, d.MessageID, d.Content))
 	}
 	for _, msg := range reply.Messages {
@@ -421,6 +419,7 @@ func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 		`delta reasoning rs_2 "sum"`,
 		`reasoning rs_3 "final summary"`,
 		`reasoning rs_4 "plain"`,
+		`reasoning rs_5 ""`,
 		`assistant  "" call call_y ado echo`,
 		`assistant msg_0 ""`,
 		`assistant msg_m "hi"`,
@@ -444,21 +443,21 @@ func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 		is     error
 		says   string
 	}{
-		"an answer past the context length":         {answer(http.StatusBadRequest, `{"error":{"message":"too long","code":"context_length_exceeded"}}`), tacklr.ErrContextLength, "too long"},
-		"a rate limit":                              {answer(http.StatusTooManyRequests, `slow down`), tacklr.ErrNetwork, "slow down"},
-		"an answer past the token limit":            {answer(http.StatusBadRequest, `{"error":{"message":"max_tokens is too large"}}`), tacklr.ErrMaxTokens, "max_tokens is too large"},
-		"an incomplete response at the token limit": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`}, tacklr.ErrMaxTokens, "max_output_tokens"},
+		"an answer past the context length":         {answer(http.StatusBadRequest, `{"error":{"message":"too long","code":"context_length_exceeded"}}`), model.ErrContextLength, "too long"},
+		"a rate limit":                              {answer(http.StatusTooManyRequests, `slow down`), model.ErrNetwork, "slow down"},
+		"an answer past the token limit":            {answer(http.StatusBadRequest, `{"error":{"message":"max_tokens is too large"}}`), model.ErrMaxTokens, "max_tokens is too large"},
+		"an incomplete response at the token limit": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`}, model.ErrMaxTokens, "max_output_tokens"},
 		"an incomplete response for another reason": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"other"}}}`}, nil, "response incomplete (other)"},
 		"an incomplete response with no reason":     {[]string{`{"type":"response.incomplete","response":{"status":"incomplete"}}`}, nil, "status=incomplete"},
-		"a completed response that is incomplete":   {[]string{`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_tokens"}}}`}, tacklr.ErrMaxTokens, "max_tokens"},
-		"a failed response the filter stopped":      {[]string{`{"type":"response.failed","incomplete_details":{"reason":"content_filter"}}`}, tacklr.ErrModelRefused, "content_filter"},
-		"a failed response with an error":           {[]string{`{"type":"response.failed","error":{"code":"content_filter","message":"blocked by filter"}}`}, tacklr.ErrModelRefused, "blocked by filter"},
+		"a completed response that is incomplete":   {[]string{`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_tokens"}}}`}, model.ErrMaxTokens, "max_tokens"},
+		"a failed response the filter stopped":      {[]string{`{"type":"response.failed","incomplete_details":{"reason":"content_filter"}}`}, model.ErrModelRefused, "content_filter"},
+		"a failed response with an error":           {[]string{`{"type":"response.failed","error":{"code":"content_filter","message":"blocked by filter"}}`}, model.ErrModelRefused, "blocked by filter"},
 		"a failed response with a nested error":     {[]string{`{"type":"response.failed","response":{"error":{"code":"server_error","message":"nested block"}}}`}, nil, "(server_error): nested block"},
 		"a failed response with only an error type": {[]string{`{"type":"response.failed","response":{"error":{"type":"server_error"}}}`}, nil, "server_error"},
 		"a failed response with a flat error":       {[]string{`{"type":"response.failed","response":{"error_message":"flat failure","error_code":"bad_input"}}`}, nil, "(bad_input): flat failure"},
 		"an error event":                            {[]string{partial, `{"type":"error","error":{"message":"provider failed mid stream"}}`}, nil, "provider failed mid stream"},
-		"a message that only refuses":               {[]string{`{"type":"response.output_item.done","item":{"id":"msg_r","type":"message","content":[{"type":"refusal","refusal":"I cannot help with that"}]}}`, completed}, tacklr.ErrModelRefused, "I cannot help with that"},
-		"a message that refuses with no text":       {[]string{`{"type":"response.output_item.done","item":{"id":"msg_e","type":"message","content":[{"type":"refusal","refusal":""}]}}`, completed}, tacklr.ErrModelRefused, "model refused"},
+		"a message that only refuses":               {[]string{`{"type":"response.output_item.done","item":{"id":"msg_r","type":"message","content":[{"type":"refusal","refusal":"I cannot help with that"}]}}`, completed}, model.ErrModelRefused, "I cannot help with that"},
+		"a message that refuses with no text":       {[]string{`{"type":"response.output_item.done","item":{"id":"msg_e","type":"message","content":[{"type":"refusal","refusal":""}]}}`, completed}, model.ErrModelRefused, "model refused"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

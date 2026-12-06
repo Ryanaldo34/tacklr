@@ -155,7 +155,6 @@ func (s *Server) serveSSH(conn net.Conn, cfg *ssh.ServerConfig) {
 	}
 	defer sc.Close()
 	go ssh.DiscardRequests(reqs)
-	// git opens session channels only.
 	for nc := range chans {
 		ch, creqs, err := nc.Accept()
 		if err != nil {
@@ -185,10 +184,7 @@ func (s *Server) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		repo := filepath.Join(s.root, filepath.Base(strings.Trim(arg, "'\"/")))
 		cmd := exec.Command("git", strings.TrimPrefix(svc, "git-"), repo) //nolint:gosec // G204: svc is one of two fixed services; repo is under the test root
 		cmd.Stdout, cmd.Stderr = ch, ch.Stderr()
-		// A pipe, not cmd.Stdin: Wait waits for a cmd.Stdin copy to end, and
-		// a client waits for output after a failed git, so neither would
-		// end. Wait closes this pipe, and ch.Close ends the copy.
-		stdin, _ := cmd.StdinPipe() // fails only when Stdin is set or cmd has started
+		stdin, _ := cmd.StdinPipe()
 		go func() { _, _ = io.Copy(stdin, ch) }()
 		status := uint32(0)
 		if err := cmd.Run(); err != nil {

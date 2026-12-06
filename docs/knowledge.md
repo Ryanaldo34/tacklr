@@ -5,7 +5,7 @@ The knowledge store (package `brain`) is a database the agent can search. The ag
 It holds three things:
 
 - **Records** of the kinds you define, such as `Deal`, `Person`, or `Note`.
-- **Indexed files**: copies of workspace files, split into chunks, so that search finds them. The file stays where it is.
+- **File records**: records your code writes for workspace files, with their path, so the agent can name a record by its file's path.
 - **Session messages**: the messages that left a session's context window, so that the session can still search them.
 
 ## Set it up
@@ -32,7 +32,7 @@ cfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
 err = postgres.Configure(cfg, opts) // sets what each connection needs
 pool, err := pgxpool.NewWithConfig(ctx, cfg)
 store, err := postgres.Open(pool, opts)
-err = store.Setup(ctx, append(kinds, vfsindex.MountIndexKinds()...)...) // creates what is missing; run on each deploy
+err = store.Setup(ctx, kinds...) // creates what is missing; run on each deploy
 
 client, err := helix.NewClient(helixURL)
 graph, err := helixgraph.Open(ctx, client, helixgraph.Options{
@@ -79,14 +79,14 @@ Every record belongs to a **namespace**: an ordered list of named values, such a
 - `AgentOptions.SessionScope` gives each session its own namespace and principals, for an agent that serves many tenants or users. The runtime calls it with the session's id when it builds the session's harness and when it deletes the session's messages. A child session's id starts with its parent's id, so the host can give a child its parent's scope.
 - The first value is the **tenant**. A search reaches only records with the same tenant. Every store enforces the tenant with an index, so one tenant's data never ranks in another's search.
 - A record from another namespace looks like a record that does not exist.
-- A record with `Readers` is visible only to callers whose `AgentOptions.SearchPrincipals` (the user's and groups' ids, or the principals `SessionScope` gives) include one of them. Indexed files get their readers from the source's sharing, with `vfsindex.MountIndexer.Readers`.
+- A record with `Readers` is visible only to callers whose `AgentOptions.SearchPrincipals` (the user's and groups' ids, or the principals `SessionScope` gives) include one of them.
 
 ## The agent's tools
 
 | Tool | Use it to |
 |---|---|
-| `search` | Find records, indexed files, links, and earlier messages. |
-| `open` | Read a whole record by its id or an indexed file's path, with its kind's fields. |
+| `search` | Find records, file records, links, and earlier messages. |
+| `open` | Read a whole record by its id or a file record's path, with its kind's fields. |
 | `related` | List a record's parts, its parent, and the records linked to it. |
 | `save` | Write a record of a kind in `BrainWriteKinds`. Its description lists each of those kinds with its registered description and fields. Registered only when that list is not empty. |
 | `link` | Add or remove a link between two records, with a note and a role. With `brain.WithRelations` on the engine, it offers only those relations and describes each and the kinds at its ends, and the engine refuses a link between other kinds. Registered only with a graph. |
@@ -101,10 +101,10 @@ The agent usually works in this order: `search` to find candidates, `search` wit
 - **A query in double quotes** matches the words exactly, without vectors or the graph.
 - **A record id** returns that record.
 - **A kind or filters with no query** lists the matching records, newest first.
-- **`within`** searches only the parts of one record or indexed file.
+- **`within`** searches only the parts of one record or file record.
 - **`near`** searches only the records linked to one record, up to `depth` links away, for example "what in this deal's neighborhood mentions the budget". It needs a graph.
 
-A file's matching chunks do not appear as results of their own. They are attached to their file's record as **evidence**: a snippet with its line numbers or heading, so the agent can read that part of the file with `run_command`.
+A record's matching parts do not appear as results of their own. They are attached to their record as **evidence**: a snippet of the part, with the part's properties, such as the line numbers your code stored, so the agent can read that part of the file with `run_command`.
 
 Filters test the record. The filter keys are `kind`, `title`, `created_after`, `created_before`, `updated_after`, `updated_before`, and the kind's own fields. A wrong kind or filter fails with an error that lists the valid choices, so the model can correct its call. Each page says whether there is `more`, and `more: true` returns the next page of the tool's last call, also after the session restarts.
 
@@ -128,26 +128,15 @@ One hop follows at most `EngineConfig.FrontierK` records (default 1,000) to the 
 
 Hosts call `Engine.Related` with the same options and more: `Edges` filters links by status, role, confidence, and update time, and `Filters` takes every search filter.
 
-`link` needs both records to exist in the namespace. It cannot link parts, and a file must be indexed before it can be linked. A link's note is indexed, so `search` finds the link by what the note says. With Helix, list the relation in `EdgeRelations` for its notes to rank.
+`link` needs both records to exist in the namespace. It cannot link parts, and a file can be linked by path only once your code has written its record. A link's note is indexed, so `search` finds the link by what the note says. With Helix, list the relation in `EdgeRelations` for its notes to rank.
 
 Without a graph, `related` returns containment only, and the agent has no `link` tool.
 
-## Indexed files
+## File records
 
-A workspace file is indexed when your code calls `MountIndexer.IndexPath`. Nothing else indexes a file: a later write does not update the index.
+A tool argument that takes a record id also takes an absolute workspace path: the engine resolves it to the record whose `vfs_path` property (`brain.PropVFSPath`) holds that path. Your code writes such a record with `Engine.PutTree`, as a record of your own kind with the file's text in parts, and sets `vfs_path` on it. Any kind may carry `vfs_path` without declaring it, and it stays out of the record's index text. A path no record holds fails with `ErrNotFound`.
 
-```go
-idx, err := vfsindex.NewMountIndexer(vfsindex.MountIndexer{VFS: ms, Brain: eng, Scope: scope})
-result, err := idx.IndexPath(ctx, "/workspace/work/notes.md")
-```
-
-- The file becomes a `Document` record with its path in `vfs_path`, and `Chunk` parts of about 2 KiB. Markdown, Docs, and Sheets are split by heading or block.
-- `IndexPath` compares the file's version with the stored one, and skips a file that did not change. After an edit, only the chunks that changed are embedded again.
-- A file that no longer exists is removed from the index. A binary file is skipped.
-- A member mounted with `.NotIndexed()` is never indexed.
-- Do not also write a record as a file and index the file: search would return it twice.
-
-Register the `Document` and `Chunk` kinds with `vfsindex.MountIndexKinds()` when you register kinds of your own.
+Do not also write the same content as another record: search would return it twice.
 
 ## Session messages and specialist results
 
@@ -163,9 +152,9 @@ The result of a blocking specialist is saved as an `Episode` record, so later se
 | The embedder fails while searching | The search ranks by words only. |
 | The graph fails while searching | The error is logged and the store's results return. |
 | The graph write fails after the store write | The record stays in the store, and the error wraps `brain.ErrGraphPut`. Save it again after you fix the graph. |
-| Two writers re-index one file | The second gets `ErrConflict`, and `IndexPath` reads the file again. |
-| A re-index fails part-way | The previous chunks stay until a new set commits. |
-| The embedding model changes | Old vectors drop out of vector search, and the next re-index embeds those parts again. |
+| Two writers write one record tree at once | The second gets `ErrConflict`. |
+| A tree write fails part-way | The previous parts stay until a new set commits. |
+| The embedding model changes | Old vectors drop out of vector search, and the next write of a tree embeds its parts again. |
 
 To delete data, `SoftDelete` hides a record, `PurgeDeleted` deletes hidden data and old session windows, and `Erase` deletes everything under a scope from the graph first, then the store. `brain.WithAudit` records every read and write.
 
@@ -180,24 +169,4 @@ A backend implements `brain.Store`, and optionally `brain.Graph`. The engine giv
 | Native filters | The validated `FilterPlan` the engine passes, which matches in process or lists its conditions to translate |
 | Tenant and reader checks | `Scope.CanRead`, `Namespace.Covers` |
 
-Prove a backend with the shared contract tests: `storetest.Run(t, newStore)` and `graphtest.Run(t, newGraph)`. The memory store, `brain/postgres`, and `brain/helixgraph` pass them.
-
-## Reference: indexed file rows
-
-Write indexed files through `MountIndexer.IndexPath` or `Engine.PutTree` when you can, because they embed the rows and update the graph. A pipeline outside Go must write the same rows:
-
-| Document field | Value |
-|---|---|
-| `id` | `MountIndexer.DocumentID`: a UUID version 5 with namespace `a1b2c3d4-e5f6-7890-abcd-ef1234567890`, over the namespace string, a zero byte, and the virtual path |
-| `kind`, `title`, `summary` | `Document`, the file's base name, the virtual path |
-| `content_type` | The media type |
-| `properties` | `vfs_path`, `source_version` (`FileInfo.Version`), `size`, `mtime` (RFC 3339), `media_type` |
-
-| Chunk field | Value |
-|---|---|
-| `kind`, `parent_id`, `position` | `Chunk`, the document's id, the chunk's 0-based place in the file |
-| `content` | The chunk's text, which search matches |
-| `title` | Empty, or `<file>#<block id>` for a heading block |
-| `properties` | `start_line`, `end_line` (1-based, inclusive), `byte_start`, `byte_end`, and `block_id` and `heading_path` for a block |
-
-Chunk ids come from their content, which only `PutTree` can compute: a pipeline sends parts without ids.
+Prove a backend with the shared contract tests: `storetest.Run(t, newStore)` and `storetest.RunGraph(t, newGraph)`. The memory store, `brain/postgres`, and `brain/helixgraph` pass them.

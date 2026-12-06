@@ -17,23 +17,22 @@ import (
 
 // State is a session's committed state: its context window and what its
 // calls committed: user state (each value as JSON), the plan (its todos and
-// document), the user's permission answers and each search tool's ranked
-// rest. It is a value: a change returns a new State and changes none, so a
-// step reads one without a lock. The engine holds one per session: Commit
-// and Infer return the next, RunCall reads it, and Rows gives the rows a
-// step changed.
+// document), the user's permission answers by tool and each search tool's
+// ranked rest. It is plain data and a value: a change returns a new State
+// and changes none, so a step reads one without a lock. The engine holds
+// one per session: Commit and Infer return the next, RunCall reads it, and
+// Rows gives the rows a step changed.
 type State struct {
 	Window   []*message.Message
 	Values   map[string]json.RawMessage
 	Todos    []Todo
 	Document string
-
-	// count is the provider's count of the last request on Window. It
+	// Count is the provider's count of the last request on Window. It
 	// survives an append, because that request is a prefix of the next
 	// one; a window that is replaced forgets it.
-	count       requestCount
-	permissions map[string]session.PermissionOption
-	rests       map[string]brain.Rest
+	Count       TokenCount
+	Permissions map[string]session.PermissionOption
+	Rests       map[string]brain.Rest
 }
 
 // Keep is a write to the agent's brain that a step asks for and the engine
@@ -46,17 +45,11 @@ type Keep struct {
 	// Scope is the session's brain scope.
 	Scope   brain.Scope `json:"scope"`
 	Session string      `json:"session"`
-	// Messages are the messages that left the window, in order.
+	// Messages are the messages that left the window, in order, for a
+	// Keep of messages.
 	Messages []brain.SessionMessage `json:"messages,omitempty"`
-	// Episode is the specialist's result.
+	// Episode is the specialist's result, for a Keep of an Episode.
 	Episode string `json:"episode,omitempty"`
-}
-
-// newKeep is the Keep of session's scope with msgs or episode, under a
-// new ID: the engine logs it with the Keep, and the brain write is an
-// upsert by it.
-func newKeep(scope brain.Scope, session string, msgs []brain.SessionMessage, episode string) Keep {
-	return Keep{ID: uuid.New(), Scope: scope, Session: session, Messages: msgs, Episode: episode}
 }
 
 // The kinds of a State's rows.
@@ -85,7 +78,7 @@ func position(n int) string { return fmt.Sprintf("%08d", n) }
 // LoadState is the State whose rows are rows, in kind and key order, as
 // ledger.Store.State gives them.
 func LoadState(rows []session.Row) (State, error) {
-	s := State{Values: map[string]json.RawMessage{}, permissions: map[string]session.PermissionOption{}, rests: map[string]brain.Rest{}}
+	s := State{Values: map[string]json.RawMessage{}, Permissions: map[string]session.PermissionOption{}, Rests: map[string]brain.Rest{}}
 	for _, r := range rows {
 		var err error
 		switch r.Kind {
@@ -94,7 +87,7 @@ func LoadState(rows []session.Row) (State, error) {
 			err = json.Unmarshal(r.Value, m)
 			s.Window = append(s.Window, m)
 		case rowCount:
-			err = json.Unmarshal(r.Value, &s.count)
+			err = json.Unmarshal(r.Value, &s.Count)
 		case rowTodo:
 			var td Todo
 			err = json.Unmarshal(r.Value, &td)
@@ -104,11 +97,11 @@ func LoadState(rows []session.Row) (State, error) {
 		case rowPermission:
 			var opt session.PermissionOption
 			err = json.Unmarshal(r.Value, &opt)
-			s.permissions[r.Key] = opt
+			s.Permissions[r.Key] = opt
 		case rowRest:
 			var rest brain.Rest
 			err = json.Unmarshal(r.Value, &rest)
-			s.rests[r.Key] = rest
+			s.Rests[r.Key] = rest
 		case rowState:
 			s.Values[r.Key] = r.Value
 		default:
@@ -126,7 +119,8 @@ func LoadState(rows []session.Row) (State, error) {
 
 // Rows are the row changes that take prev to next, in kind and key order:
 // the window's messages after the ones next shares with prev from the
-// start, its count, the todos that changed or left, the plan document, and
+// start (the same *message.Message: a step that keeps a message keeps
+// its pointer, and a message is never changed in place), its count, the todos that changed or left, the plan document, and
 // the user-state, permission and rest keys that changed or left.
 func Rows(prev, next State) []session.RowChange {
 	var out []session.RowChange
@@ -147,9 +141,9 @@ func Rows(prev, next State) []session.RowChange {
 		del(rowMessage, position(i))
 	}
 	switch {
-	case next.count == prev.count:
-	case next.count.Tokens > 0:
-		put(rowCount, "", encode(next.count))
+	case next.Count == prev.Count:
+	case next.Count.Tokens > 0:
+		put(rowCount, "", encode(next.Count))
 	default:
 		del(rowCount, "")
 	}
@@ -168,21 +162,22 @@ func Rows(prev, next State) []session.RowChange {
 	default:
 		del(rowPlan, "")
 	}
-	diffRows(rowState, prev.Values, next.Values, put, del)
-	diffRows(rowPermission, prev.permissions, next.permissions, put, del)
-	diffRows(rowRest, prev.rests, next.rests, put, del)
+	diffRows(rowState, prev.Values, next.Values, func(v json.RawMessage) []byte { return v }, put, del)
+	diffRows(rowPermission, prev.Permissions, next.Permissions, encode, put, del)
+	diffRows(rowRest, prev.Rests, next.Rests, encode, put, del)
 	slices.SortFunc(out, func(a, b session.RowChange) int {
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key))
 	})
 	return out
 }
 
-// diffRows puts each key of next whose value is not prev's as a row of
-// kind, and deletes each key of prev that next has not.
-func diffRows[V any](kind string, prev, next map[string]V, put func(kind, key string, value []byte), del func(kind, key string)) {
+// diffRows puts each key of next whose row (its value as row gives it)
+// is not prev's as a row of kind, and deletes each key of prev that next
+// has not.
+func diffRows[V any](kind string, prev, next map[string]V, row func(V) []byte, put func(kind, key string, value []byte), del func(kind, key string)) {
 	for key, v := range next {
-		value := encode(v)
-		if old, ok := prev[key]; !ok || !bytes.Equal(encode(old), value) {
+		value := row(v)
+		if old, ok := prev[key]; !ok || !bytes.Equal(row(old), value) {
 			put(kind, key, value)
 		}
 	}
@@ -194,7 +189,7 @@ func diffRows[V any](kind string, prev, next map[string]V, put func(kind, key st
 }
 
 // encode is v as a row's value. Every row holds plain data.
-func encode(v any) []byte {
+func encode[V any](v V) []byte {
 	raw, _ := json.Marshal(v)
 	return raw
 }
@@ -207,15 +202,15 @@ func (s State) Fork() State {
 }
 
 // withWindow is s with the window msgs and its count.
-func (s State) withWindow(msgs []*message.Message, count requestCount) State {
-	s.Window, s.count = msgs, count
+func (s State) withWindow(msgs []*message.Message, count TokenCount) State {
+	s.Window, s.Count = msgs, count
 	return s
 }
 
 // apply is s with w's writes, in order. Commit applies each call's writes to the session's State, and a call
 // sees the session's with its own writes on top: one rule for both.
 func (s State) apply(w callWrites) State {
-	s.Values, s.permissions, s.rests = cloneMap(s.Values), cloneMap(s.permissions), cloneMap(s.rests)
+	s.Values, s.Permissions, s.Rests = cloneMap(s.Values), cloneMap(s.Permissions), cloneMap(s.Rests)
 	for _, sw := range w.State {
 		if sw.Deleted {
 			delete(s.Values, sw.Key)
@@ -224,10 +219,10 @@ func (s State) apply(w callWrites) State {
 		}
 	}
 	for _, pw := range w.Permissions {
-		s.permissions[pw.Tool] = pw.Option
+		s.Permissions[pw.Tool] = pw.Option
 	}
 	for _, rw := range w.Rests {
-		s.rests[rw.Key] = rw.Rest
+		s.Rests[rw.Key] = rw.Rest
 	}
 	if w.Plan != nil {
 		s.Todos, s.Document = w.Plan.Todos, w.Plan.Document

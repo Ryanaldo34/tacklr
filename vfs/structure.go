@@ -78,12 +78,10 @@ func blocksFromMarkdown(text string, starts []int) []Block {
 		})
 	}
 
-	// path is the full hierarchical id for this heading (children nest under it).
 	type frame struct {
 		level int
 		path  string
 	}
-	// ATX levels are 1..6, so nesting depth is bounded.
 	stack := make([]frame, 0, 6)
 	used := make(map[string]int, len(heads))
 

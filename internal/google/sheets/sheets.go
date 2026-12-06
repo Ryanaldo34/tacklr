@@ -47,11 +47,10 @@ type RowData struct {
 	Values []*CellData `json:"values,omitempty"`
 }
 
-// CellData is one cell: what the user entered, how it shows, its format.
+// CellData is one cell: what the user entered and how it shows.
 type CellData struct {
-	UserEnteredValue  *ExtendedValue `json:"userEnteredValue,omitempty"`
-	FormattedValue    string         `json:"formattedValue,omitempty"`
-	UserEnteredFormat *CellFormat    `json:"userEnteredFormat,omitempty"`
+	UserEnteredValue *ExtendedValue `json:"userEnteredValue,omitempty"`
+	FormattedValue   string         `json:"formattedValue,omitempty"`
 }
 
 // ExtendedValue is a cell input; one field is set.
@@ -60,59 +59,4 @@ type ExtendedValue struct {
 	StringValue  *string  `json:"stringValue,omitempty"`
 	NumberValue  *float64 `json:"numberValue,omitempty"`
 	BoolValue    *bool    `json:"boolValue,omitempty"`
-}
-
-// CellFormat is a cell's format.
-type CellFormat struct {
-	NumberFormat         *NumberFormat `json:"numberFormat,omitempty"`
-	TextFormat           *TextFormat   `json:"textFormat,omitempty"`
-	BackgroundColor      *Color        `json:"backgroundColor,omitempty"`
-	BackgroundColorStyle *ColorStyle   `json:"backgroundColorStyle,omitempty"`
-	HorizontalAlignment  string        `json:"horizontalAlignment,omitempty"`
-	VerticalAlignment    string        `json:"verticalAlignment,omitempty"`
-	WrapStrategy         string        `json:"wrapStrategy,omitempty"`
-	Borders              *Borders      `json:"borders,omitempty"`
-}
-
-// NumberFormat is a number pattern and its type.
-type NumberFormat struct {
-	Type    string `json:"type,omitempty"`
-	Pattern string `json:"pattern,omitempty"`
-}
-
-// TextFormat is a cell's text style.
-type TextFormat struct {
-	Bold                 bool        `json:"bold,omitempty"`
-	Italic               bool        `json:"italic,omitempty"`
-	Strikethrough        bool        `json:"strikethrough,omitempty"`
-	Underline            bool        `json:"underline,omitempty"`
-	ForegroundColor      *Color      `json:"foregroundColor,omitempty"`
-	ForegroundColorStyle *ColorStyle `json:"foregroundColorStyle,omitempty"`
-}
-
-// Color is an RGB color with channels from 0 to 1.
-type Color struct {
-	Red   float64 `json:"red,omitempty"`
-	Green float64 `json:"green,omitempty"`
-	Blue  float64 `json:"blue,omitempty"`
-}
-
-// ColorStyle is a color; an empty one clears it.
-type ColorStyle struct {
-	RGBColor *Color `json:"rgbColor,omitempty"`
-}
-
-// Borders are a cell's four edges.
-type Borders struct {
-	Top    *Border `json:"top,omitempty"`
-	Bottom *Border `json:"bottom,omitempty"`
-	Left   *Border `json:"left,omitempty"`
-	Right  *Border `json:"right,omitempty"`
-}
-
-// Border is one edge.
-type Border struct {
-	Style      string      `json:"style,omitempty"`
-	Color      *Color      `json:"color,omitempty"`
-	ColorStyle *ColorStyle `json:"colorStyle,omitempty"`
 }

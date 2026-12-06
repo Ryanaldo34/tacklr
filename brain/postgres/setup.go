@@ -4,15 +4,14 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/pgschema"
 	"github.com/ryanaldo34/tacklr/internal/pgtrace"
 )
 
@@ -20,12 +19,10 @@ import (
 const DefaultEmbeddingDim = 1536
 
 // DefaultSchema is the Postgres schema for tacklr tables when Options.Schema is empty.
-const DefaultSchema = "tacklr"
+const DefaultSchema = pgschema.Default
 
 // DefaultStatementTimeout caps one statement when Options.StatementTimeout is 0.
 const DefaultStatementTimeout = 30 * time.Second
-
-var schemaIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Options configures Open. Zero fields take the defaults.
 type Options struct {
@@ -53,7 +50,7 @@ type Options struct {
 // tracer that emits a span per statement under the caller's
 // context. Call it on the host's pool config before pgxpool.NewWithConfig,
 // with the Options passed to Open. One pool configured this way also serves
-// session/postgres, which qualifies its own tables.
+// ledger/postgres, which qualifies its own tables.
 //
 // A direct connection or a session-mode pooler works as is. A
 // transaction-mode pooler (such as port 6543 on hosted Postgres) must
@@ -61,7 +58,7 @@ type Options struct {
 // Supavisor) and must forward the search_path and statement_timeout startup
 // parameters (or set them on the database role).
 func Configure(cfg *pgxpool.Config, opts Options) error {
-	schema, err := schemaName(opts.Schema)
+	schema, err := pgschema.Name(opts.Schema)
 	if err != nil {
 		return err
 	}
@@ -77,7 +74,7 @@ func Configure(cfg *pgxpool.Config, opts Options) error {
 // Configure set up with the same opts. It does no I/O. The host owns the
 // pool and closes it.
 func Open(pool *pgxpool.Pool, opts Options) (*Store, error) {
-	schema, err := schemaName(opts.Schema)
+	schema, err := pgschema.Name(opts.Schema)
 	if err != nil {
 		return nil, err
 	}
@@ -87,28 +84,12 @@ func Open(pool *pgxpool.Pool, opts Options) (*Store, error) {
 	}, nil
 }
 
-func schemaName(schema string) (string, error) {
-	name := strings.TrimSpace(schema)
-	if name == "" {
-		name = DefaultSchema
-	}
-	if !schemaIdent.MatchString(name) {
-		return "", fmt.Errorf("postgres: schema %q is not a valid identifier", schema)
-	}
-	return name, nil
-}
-
 // Setup creates the schema, tables, indexes and functions the Store uses,
 // then upserts kinds into object_kinds. Every statement is idempotent, so run
 // it on each deploy; concurrent runs wait for each other on an advisory lock.
 // Setup fails when the vector column has another size than
 // Options.EmbeddingDim (changing it needs a re-embed, which Setup does not do).
 func (s *Store) Setup(ctx context.Context, kinds ...brain.KindSpec) error {
-	// One script, run in one transaction with the simple protocol (DDL is
-	// never worth preparing). The schema name is a checked identifier, so it
-	// is safe to write into the script. Waiting for another Setup's lock and
-	// building indexes on large tables can both outlast the pool's statement
-	// timeout; ctx bounds them.
 	script := fmt.Sprintf(schemaScript, s.schema, pgx.Identifier{s.schema}.Sanitize(), s.dim)
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, script, pgx.QueryExecModeSimpleProtocol)

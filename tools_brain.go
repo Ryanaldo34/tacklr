@@ -3,6 +3,7 @@ package tacklr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -36,12 +37,9 @@ func (b brainTools) scope(call []brain.Attr) (brain.Scope, error) {
 	return brain.Scope{Namespace: ns, Principals: b.host.Principals, SessionID: b.sessionID}, nil
 }
 
-// ref names the argument field's object by UUID or by an indexed file's
-// virtual path.
+// ref names the argument field's object by UUID or by a file's
+// vfs_path.
 func (b brainTools) ref(ctx context.Context, scope brain.Scope, ref, field string) (uuid.UUID, error) {
-	if strings.TrimSpace(ref) == "" {
-		return uuid.Nil, fmt.Errorf("%s is required (a UUID or an indexed file path)", field)
-	}
 	id, err := b.engine.Resolve(ctx, scope, ref)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("%s: %w", field, err)
@@ -51,22 +49,23 @@ func (b brainTools) ref(ctx context.Context, scope brain.Scope, ref, field strin
 
 // page returns the next page of the tool's previous call when more is set,
 // else runs call, and keeps the page's rest for the next more.
-func (b brainTools) page(ctx context.Context, cc *CallContext, tool string, scope brain.Scope, more bool, limit int, call func() (brain.Page, error)) (string, error) {
+func (b brainTools) page(ctx context.Context, cc *CallContext, tool string, scope brain.Scope, more bool, limit int, call func() (brain.Page, brain.Rest, error)) (string, error) {
 	var page brain.Page
+	var rest brain.Rest
 	var err error
 	if more {
-		rest := cc.rest(tool)
-		if rest.Empty() {
+		prev := cc.rest(tool)
+		if prev.Empty() {
 			return "", fmt.Errorf("no more results; call %s again without more", tool)
 		}
-		page, err = b.engine.Next(ctx, scope, rest, limit)
+		page, rest, err = b.engine.Next(ctx, scope, prev, limit)
 	} else {
-		page, err = call()
+		page, rest, err = call()
 	}
 	if err != nil {
 		return "", err
 	}
-	cc.setRest(tool, page.Rest)
+	cc.setRest(tool, rest)
 	return formatBrainJSON(page)
 }
 
@@ -74,7 +73,7 @@ type searchArgs struct {
 	namespaceArg
 	Query   string         `json:"query,omitempty" desc:"What to find, in plain words. Put text in double quotes to match it exactly; a UUID returns that object. Omit it, with a kind or filters, to list those records newest first."`
 	Kind    string         `json:"kind,omitempty" desc:"Optional kind of record to find."`
-	Within  string         `json:"within,omitempty" desc:"Optional: UUID or indexed file path of one record (or one of its parts). Searches only that record's parts, for where in it the query matches."`
+	Within  string         `json:"within,omitempty" desc:"Optional: UUID or file vfs_path of one record (or one of its parts). Searches only that record's parts, for where in it the query matches."`
 	Filters map[string]any `json:"filters,omitempty" desc:"Optional filters on the records: title, created_after, created_before, updated_after, updated_before, or a kind's fields. The facets of a result and open show the fields and values that exist."`
 	Near    *nearArg       `json:"near,omitempty" desc:"Optional: search only the records linked to one record, up to depth links away."`
 	Limit   int            `json:"limit,omitempty" desc:"Max results (default 10, max 50)."`
@@ -82,7 +81,7 @@ type searchArgs struct {
 }
 
 type nearArg struct {
-	Ref       string   `json:"ref" desc:"UUID or indexed file path of the record to search around."`
+	Ref       string   `json:"ref" desc:"UUID or file vfs_path of the record to search around."`
 	Relations []string `json:"relations,omitempty" desc:"Optional: follow only these relations. Omit for every relation."`
 	Depth     int      `json:"depth,omitempty" desc:"Links to follow (default 1)."`
 }
@@ -91,7 +90,7 @@ func (b brainTools) newSearchTool() *Tool {
 	t := NewTool(ToolConfig{
 		Name:        "search",
 		DisplayName: "Search knowledge: {query}",
-		Description: `Search saved records, indexed files, links between records, and earlier messages of this session. Call when you need facts for the task.
+		Description: `Search saved records, files, links between records, and earlier messages of this session. Call when you need facts for the task.
 
 Returns one ranked list. Each result is an object (with evidence snippets when its parts matched, and vfs_path for a file) or a link whose note matched (with both ends). With within, each result is a part of that record with the snippet that matched. With near, the results are only records linked to that record: use it instead of a broad search to ask what a record's neighborhood says about something. Without a query, a kind or filters list the matching records, newest first. facets count the kinds and field values among the results: narrow a second search with them. more is true when another page exists. Fails on an unknown kind or filter, with the valid choices.`,
 		Category: message.ToolCategorySearch,
@@ -101,32 +100,28 @@ Returns one ranked list. Each result is an object (with evidence snippets when i
 			cc.EmitUpdate("Searching knowledge…")
 			scope, err := b.scope(args.Namespace)
 			if err != nil {
-				return "", fmt.Errorf("search: %w", err)
+				return "", err
 			}
 			filters, err := brain.DecodeFilter(args.Filters)
 			if err != nil {
-				return "", fmt.Errorf("search: %w", err)
+				return "", err
 			}
-			out, err := b.page(ctx, cc, "search", scope, args.More, args.Limit, func() (brain.Page, error) {
+			return b.page(ctx, cc, "search", scope, args.More, args.Limit, func() (brain.Page, brain.Rest, error) {
 				req := brain.SearchRequest{Query: args.Query, Kind: args.Kind, Filters: filters, Limit: args.Limit}
 				if strings.TrimSpace(args.Within) != "" {
 					if req.Within, err = b.ref(ctx, scope, args.Within, "within"); err != nil {
-						return brain.Page{}, err
+						return brain.Page{}, brain.Rest{}, err
 					}
 				}
 				if args.Near != nil {
 					id, err := b.ref(ctx, scope, args.Near.Ref, "near.ref")
 					if err != nil {
-						return brain.Page{}, err
+						return brain.Page{}, brain.Rest{}, err
 					}
 					req.Near = &brain.Near{ID: id, Relations: args.Near.Relations, Depth: args.Near.Depth}
 				}
 				return b.engine.Search(ctx, scope, req)
 			})
-			if err != nil {
-				return "", fmt.Errorf("search: %w", err)
-			}
-			return out, nil
 		},
 	})
 	setEnum(t, "kind", b.engine.Catalog().RecordKinds())
@@ -135,14 +130,14 @@ Returns one ranked list. Each result is an object (with evidence snippets when i
 
 type openArgs struct {
 	namespaceArg
-	Ref string `json:"ref" desc:"UUID of a record, part or earlier message, or the virtual path of an indexed file."`
+	Ref string `json:"ref" desc:"UUID of a record, part or earlier message, or the vfs_path of a file."`
 }
 
 func (b brainTools) newOpenTool() *Tool {
 	return NewTool(ToolConfig{
 		Name:        "open",
 		DisplayName: "Open {ref}",
-		Description: `Open one record, part, indexed file or earlier message of this session in full. Call when a search or related result needs its whole content, or to learn its kind's fields before filtering.
+		Description: `Open one record, part, file or earlier message of this session in full. Call when a search or related result needs its whole content, or to learn its kind's fields before filtering.
 
 Returns the object with its content, its kind (with the fields a search can filter on), and its first children. Fails if ref is not visible in this session.`,
 		Category: message.ToolCategoryRead,
@@ -152,15 +147,15 @@ Returns the object with its content, its kind (with the fields a search can filt
 			cc.EmitUpdate("Opening knowledge…")
 			scope, err := b.scope(args.Namespace)
 			if err != nil {
-				return "", fmt.Errorf("open: %w", err)
+				return "", err
 			}
 			id, err := b.ref(ctx, scope, args.Ref, "ref")
 			if err != nil {
-				return "", fmt.Errorf("open: %w", err)
+				return "", err
 			}
 			opened, err := b.engine.Open(ctx, scope, id)
 			if err != nil {
-				return "", fmt.Errorf("open: %s: %w", id, err)
+				return "", fmt.Errorf("%s: %w", id, err)
 			}
 			return formatBrainJSON(opened)
 		},
@@ -169,7 +164,7 @@ Returns the object with its content, its kind (with the fields a search can filt
 
 type relatedArgs struct {
 	namespaceArg
-	Ref       string   `json:"ref" desc:"UUID of a record or part, or the virtual path of an indexed file."`
+	Ref       string   `json:"ref" desc:"UUID of a record or part, or the vfs_path of a file."`
 	Relations []string `json:"relations,omitempty" desc:"Optional: only these relations (\"contains\" for children). Omit for children and every relation."`
 	Direction string   `json:"direction,omitempty" desc:"Optional: out for links from this record, in for links to it. Omit for both." enum:"out,in,both"`
 	Depth     int      `json:"depth,omitempty" desc:"Relation hops to follow (default 1)."`
@@ -193,12 +188,12 @@ Returns one list, newest links first within each depth; each result's relation s
 			cc.EmitUpdate("Listing related knowledge…")
 			scope, err := b.scope(args.Namespace)
 			if err != nil {
-				return "", fmt.Errorf("related: %w", err)
+				return "", err
 			}
-			out, err := b.page(ctx, cc, "related", scope, args.More, args.Limit, func() (brain.Page, error) {
+			return b.page(ctx, cc, "related", scope, args.More, args.Limit, func() (brain.Page, brain.Rest, error) {
 				id, err := b.ref(ctx, scope, args.Ref, "ref")
 				if err != nil {
-					return brain.Page{}, err
+					return brain.Page{}, brain.Rest{}, err
 				}
 				req := brain.RelatedRequest{
 					ID: id, Relations: args.Relations, Direction: args.Direction, Depth: args.Depth,
@@ -209,10 +204,6 @@ Returns one list, newest links first within each depth; each result's relation s
 				}
 				return b.engine.Related(ctx, scope, req)
 			})
-			if err != nil {
-				return "", fmt.Errorf("related: %w", err)
-			}
-			return out, nil
 		},
 	})
 	setEnum(t, "kind", b.engine.Catalog().RecordKinds())
@@ -243,14 +234,14 @@ Returns the saved record. Fails if title is empty, kind is not one of the kinds 
 			cc.EmitUpdate("Saving knowledge…")
 			kind := strings.TrimSpace(args.Kind)
 			if !slices.Contains(kinds, kind) {
-				return "", fmt.Errorf("save: kind %q cannot be saved; kinds: %s", kind, strings.Join(kinds, ", "))
+				return "", fmt.Errorf("kind %q cannot be saved; kinds: %s", kind, strings.Join(kinds, ", "))
 			}
 			if strings.TrimSpace(args.Title) == "" {
-				return "", fmt.Errorf("save: title is required")
+				return "", errors.New("title is required")
 			}
 			scope, err := b.scope(args.Namespace)
 			if err != nil {
-				return "", fmt.Errorf("save: %w", err)
+				return "", err
 			}
 			obj := brain.Object{
 				Kind:       kind,
@@ -261,12 +252,12 @@ Returns the saved record. Fails if title is empty, kind is not one of the kinds 
 			}
 			if s := strings.TrimSpace(args.ID); s != "" {
 				if obj.ID, err = uuid.Parse(s); err != nil {
-					return "", fmt.Errorf("save: id must be a UUID: %w", err)
+					return "", fmt.Errorf("id must be a UUID: %w", err)
 				}
 			}
 			saved, err := b.engine.Save(ctx, scope, obj)
 			if err != nil {
-				return "", fmt.Errorf("save: %w", err)
+				return "", err
 			}
 			return formatBrainJSON(saved.Rich(true))
 		},
@@ -277,8 +268,8 @@ Returns the saved record. Fails if title is empty, kind is not one of the kinds 
 
 type linkArgs struct {
 	namespaceArg
-	From     string `json:"from" desc:"UUID or indexed file path of the source record."`
-	To       string `json:"to" desc:"UUID or indexed file path of the target record."`
+	From     string `json:"from" desc:"UUID or file vfs_path of the source record."`
+	To       string `json:"to" desc:"UUID or file vfs_path of the target record."`
 	Relation string `json:"relation" desc:"Relation label, e.g. references, about."`
 	Note     string `json:"note,omitempty" desc:"Why they are related; search finds links by this note."`
 	Role     string `json:"role,omitempty" desc:"Optional: the part the target plays on this link, e.g. champion or cc."`
@@ -310,21 +301,21 @@ Linking the same pair again updates the note and role. Removing a link that is a
 			cc.EmitUpdate("Linking knowledge…")
 			scope, err := b.scope(args.Namespace)
 			if err != nil {
-				return "", fmt.Errorf("link: %w", err)
+				return "", err
 			}
 			from, err := b.ref(ctx, scope, args.From, "from")
 			if err != nil {
-				return "", fmt.Errorf("link: %w", err)
+				return "", err
 			}
 			to, err := b.ref(ctx, scope, args.To, "to")
 			if err != nil {
-				return "", fmt.Errorf("link: %w", err)
+				return "", err
 			}
 			relation := strings.TrimSpace(args.Relation)
 			meta := brain.EdgeMeta{Note: strings.TrimSpace(args.Note), Role: strings.TrimSpace(args.Role)}
 			req := brain.LinkRequest{From: from, To: to, Relation: relation, Meta: meta, Remove: args.Remove}
 			if err := b.engine.Link(ctx, scope, req); err != nil {
-				return "", fmt.Errorf("link: %w", err)
+				return "", err
 			}
 			return formatBrainJSON(linkResult{From: from.String(), To: to.String(), Relation: relation, Linked: !args.Remove, Note: meta.Note, Role: meta.Role})
 		},

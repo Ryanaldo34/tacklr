@@ -16,187 +16,12 @@ const (
 
 // Cell is one grid value. Input is what the agent writes ("Acme", "42", "=A1+1").
 // Value is the provider's formatted/computed text; empty when unknown.
-// Zero Format means unspecified (do not send on write).
 type Cell struct {
-	Input  string
-	Value  string
-	Format CellFormat
+	Input string
+	Value string
 }
 
-// CellFormat is the stored portable bag on a cell (absolute state).
-type CellFormat struct {
-	Number    string      `json:"number,omitempty"`
-	Bold      bool        `json:"bold,omitempty"`
-	Italic    bool        `json:"italic,omitempty"`
-	Strike    bool        `json:"strike,omitempty"`
-	Underline bool        `json:"underline,omitempty"`
-	Fill      string      `json:"fill,omitempty"`
-	Color     string      `json:"color,omitempty"`
-	Align     string      `json:"align,omitempty"`
-	VAlign    string      `json:"valign,omitempty"`
-	Wrap      string      `json:"wrap,omitempty"`
-	Border    *CellBorder `json:"border,omitempty"`
-	known     uint16
-}
-
-const (
-	fmtNumber uint16 = 1 << iota
-	fmtBold
-	fmtItalic
-	fmtStrike
-	fmtUnderline
-	fmtFill
-	fmtColor
-	fmtAlign
-	fmtVAlign
-	fmtWrap
-	fmtBorder
-)
-
-// CellBorder is one named-style bag. Empty Edges means all four sides.
-type CellBorder struct {
-	Style string `json:"style,omitempty"`
-	Color string `json:"color,omitempty"`
-	Edges string `json:"edges,omitempty"`
-}
-
-func (c Cell) empty() bool { return c.Input == "" && c.Value == "" && c.Format.IsZero() }
-
-// IsZero reports whether no format fields are set (do not send on write).
-func (f CellFormat) IsZero() bool {
-	return f.known == 0 && f.Number == "" && !f.Bold && !f.Italic && !f.Strike && !f.Underline &&
-		f.Fill == "" && f.Color == "" && f.Align == "" && f.VAlign == "" && f.Wrap == "" &&
-		(f.Border == nil || f.Border.zero())
-}
-
-func (f CellFormat) has(bit uint16) bool { return f.known&bit != 0 }
-
-func (f *CellFormat) mark(bit uint16) { f.known |= bit }
-
-func (b CellBorder) zero() bool {
-	return b.Style == "" && b.Color == "" && b.Edges == ""
-}
-
-// String is the tool format bag: number=$#,##0.00,bold,border=thin:bottom
-func (f CellFormat) String() string {
-	if f.IsZero() {
-		return ""
-	}
-	var parts []string
-	if f.Number != "" {
-		parts = append(parts, "number="+f.Number)
-	}
-	if f.Bold {
-		parts = append(parts, "bold")
-	} else if f.has(fmtBold) {
-		parts = append(parts, "bold=false")
-	}
-	if f.Italic {
-		parts = append(parts, "italic")
-	} else if f.has(fmtItalic) {
-		parts = append(parts, "italic=false")
-	}
-	if f.Strike {
-		parts = append(parts, "strike")
-	} else if f.has(fmtStrike) {
-		parts = append(parts, "strike=false")
-	}
-	if f.Underline {
-		parts = append(parts, "underline")
-	} else if f.has(fmtUnderline) {
-		parts = append(parts, "underline=false")
-	}
-	if f.Fill != "" {
-		parts = append(parts, "fill="+f.Fill)
-	}
-	if f.Color != "" {
-		parts = append(parts, "color="+f.Color)
-	}
-	if f.Align != "" {
-		parts = append(parts, "align="+f.Align)
-	}
-	if f.VAlign != "" {
-		parts = append(parts, "valign="+f.VAlign)
-	}
-	if f.Wrap != "" {
-		parts = append(parts, "wrap="+f.Wrap)
-	}
-	if f.Border != nil && !f.Border.zero() {
-		style := normalizeBorderStyle(f.Border.Style)
-		b := "border=" + style
-		if f.Border.Edges != "" {
-			b += ":" + f.Border.Edges
-		}
-		if f.Border.Color != "" {
-			b += ":" + f.Border.Color
-		}
-		parts = append(parts, b)
-	}
-	return strings.Join(parts, ",")
-}
-
-func normalizeBorderStyle(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case "none", "thin", "medium", "thick", "dashed", "dotted", "double":
-		return s
-	default:
-		return "thin"
-	}
-}
-
-func normalizeAlign(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case "left", "center", "right":
-		return s
-	default:
-		return ""
-	}
-}
-
-func normalizeVAlign(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case "top", "middle", "bottom":
-		return s
-	default:
-		return ""
-	}
-}
-
-func normalizeWrap(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case "overflow", "wrap", "clip":
-		return s
-	default:
-		return ""
-	}
-}
-
-// Normalize maps align, valign, wrap, and border style onto the portable bag.
-func (f *CellFormat) Normalize() {
-	if f.Align != "" {
-		f.Align = normalizeAlign(f.Align)
-	}
-	if f.VAlign != "" {
-		f.VAlign = normalizeVAlign(f.VAlign)
-	}
-	if f.Wrap != "" {
-		f.Wrap = normalizeWrap(f.Wrap)
-	}
-	if f.Border == nil {
-		return
-	}
-	if f.Border.zero() {
-		f.Border = nil
-		return
-	}
-	if f.Border.Style != "" {
-		f.Border.Style = normalizeBorderStyle(f.Border.Style)
-	}
-}
+func (c Cell) empty() bool { return c.Input == "" && c.Value == "" }
 
 // Display is the agent-visible cell: formula if present, else formatted value.
 func (c Cell) Display() string {
@@ -496,20 +321,9 @@ func cloneSheet(sh Sheet) Sheet {
 		out.Cells = make([][]Cell, len(sh.Cells))
 		for i, row := range sh.Cells {
 			out.Cells[i] = slices.Clone(row)
-			for j := range out.Cells[i] {
-				out.Cells[i][j].Format = cloneCellFormat(out.Cells[i][j].Format)
-			}
 		}
 	}
 	return out
-}
-
-func cloneCellFormat(f CellFormat) CellFormat {
-	if f.Border != nil {
-		b := *f.Border
-		f.Border = &b
-	}
-	return f
 }
 
 func writeEscapedToolCell(b *strings.Builder, s string) {
@@ -540,44 +354,4 @@ func writeToolRow(b *strings.Builder, row []Cell) {
 		}
 		writeEscapedToolCell(b, c.Display())
 	}
-}
-
-// HexColor normalizes a CSS/Office color to #rrggbb. Empty if not hex.
-func HexColor(s string) string {
-	r, g, b, ok := ParseRGB(s)
-	if !ok {
-		return ""
-	}
-	return FormatRGB(r, g, b)
-}
-
-// ParseRGB reads #rrggbb or #aarrggbb / rrggbb / aarrggbb.
-func ParseRGB(s string) (r, g, b uint8, ok bool) {
-	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "#")
-	if len(s) == 8 {
-		s = s[2:]
-	}
-	if len(s) != 6 {
-		return 0, 0, 0, false
-	}
-	n, err := strconv.ParseUint(s, 16, 32)
-	if err != nil {
-		return 0, 0, 0, false
-	}
-	return uint8((n >> 16) & 0xff), uint8((n >> 8) & 0xff), uint8(n & 0xff), true
-}
-
-// FormatRGB writes #rrggbb.
-func FormatRGB(r, g, b uint8) string {
-	var buf [7]byte
-	buf[0] = '#'
-	const digits = "0123456789abcdef"
-	buf[1] = digits[r>>4]
-	buf[2] = digits[r&15]
-	buf[3] = digits[g>>4]
-	buf[4] = digits[g&15]
-	buf[5] = digits[b>>4]
-	buf[6] = digits[b&15]
-	return string(buf[:])
 }

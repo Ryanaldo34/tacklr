@@ -52,7 +52,8 @@ type LinkResult struct {
 }
 
 // Page is one page of Search or Related results, best first. More reports
-// that Rest holds further results; Next returns the next page of Rest.
+// that the Rest returned with it holds further results; Next returns the
+// next page of that Rest.
 type Page struct {
 	Results Results `json:"results"`
 	Facets  Facets  `json:"facets"`
@@ -62,7 +63,6 @@ type Page struct {
 	// Truncated reports a graph walk with a hop past FrontierK: its later
 	// hops, or the records a near search ranked, left some out.
 	Truncated bool `json:"truncated,omitempty"`
-	Rest      Rest `json:"-"`
 }
 
 // Facets count the kinds and the common property values of a page's
@@ -143,9 +143,9 @@ func (r *Rest) UnmarshalJSON(b []byte) error {
 }
 
 // Next returns the next page of rest, at most limit results.
-func (e *Engine) Next(ctx context.Context, scope Scope, rest Rest, limit int) (Page, error) {
+func (e *Engine) Next(ctx context.Context, scope Scope, rest Rest, limit int) (Page, Rest, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	return e.page(ctx, scope, rest, e.normalizeLimit(limit))
 }
@@ -154,17 +154,17 @@ func (e *Engine) Next(ctx context.Context, scope Scope, rest Rest, limit int) (P
 // rest runs out, asking the graph for the walk's next page when its ids run
 // out. A result whose row the scope cannot read, or a graph hit whose
 // stored row fails the filter, is skipped.
-func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (Page, error) {
+func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (Page, Rest, error) {
 	var results Results
 	refs, walk, truncated := rest.refs, rest.walk, rest.truncated
 	for len(results) < limit && (len(refs) > 0 || walk != nil) {
 		if len(refs) == 0 {
 			if e.graph == nil {
-				return Page{}, fmt.Errorf("%w: continuing a graph walk needs a graph", ErrUnsupported)
+				return Page{}, Rest{}, fmt.Errorf("%w: continuing a graph walk needs a graph", ErrUnsupported)
 			}
 			next, err := e.graph.Neighborhood(ctx, scope, e.walkQuery(walk, rest.filter, limit-len(results), false))
 			if err != nil {
-				return Page{}, fmt.Errorf("brain: graph walk: %w", err)
+				return Page{}, Rest{}, fmt.Errorf("brain: graph walk: %w", err)
 			}
 			refs, walk, truncated = neighborRefs(next.Neighbors), walk.after(next), truncated || next.Truncated
 			continue
@@ -173,7 +173,7 @@ func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (P
 		refs = refs[len(batch):]
 		got, err := e.read(ctx, scope, batch, rest.filter)
 		if err != nil {
-			return Page{}, err
+			return Page{}, Rest{}, err
 		}
 		results = append(results, got...)
 	}
@@ -185,7 +185,7 @@ func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (P
 		ids = append(ids, l.From.ID, l.To.ID)
 	}
 	if err := e.recordRead(ctx, scope, uniqueUUIDs(ids)); err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	if results == nil {
 		results = Results{}
@@ -195,8 +195,7 @@ func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (P
 		Facets:    e.facets(results),
 		More:      len(refs) > 0 || walk != nil,
 		Truncated: truncated,
-		Rest:      Rest{refs: refs, filter: rest.filter, walk: walk, truncated: truncated},
-	}, nil
+	}, Rest{refs: refs, filter: rest.filter, walk: walk, truncated: truncated}, nil
 }
 
 // read reads the rows of refs in one GetMany and builds their results in

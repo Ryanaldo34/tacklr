@@ -10,7 +10,7 @@ import (
 // Identity: persist form is the UTF-8 payload (no container).
 type TextCodec struct{}
 
-// Identity marks TextCodec as an IdentityCodec. FUSE may accept kernel writes.
+// Identity marks TextCodec as an IdentityCodec: the shell writes its files as bytes.
 func (TextCodec) Identity() {}
 
 // MediaTypes is the set of extension-map types this codec claims at registration.

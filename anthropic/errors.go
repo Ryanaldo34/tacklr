@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
+	"github.com/ryanaldo34/tacklr/model"
 )
 
 // apiError is the error object of an error answer or an error event.
@@ -32,13 +32,13 @@ func classifyStatus(status int, body []byte) error {
 var streamStatus = map[string]int{"rate_limit_error": http.StatusTooManyRequests, "api_error": http.StatusInternalServerError, "overloaded_error": 529}
 
 // classifyError is the error of a failed request: a request over the
-// context window is tacklr.ErrContextLength, else *provider.APIStatusError.
+// context window is model.ErrContextLength, else *provider.APIStatusError.
 func classifyError(status int, e *apiError) error {
 	failed := &provider.APIStatusError{Status: status, Body: e.Message, Code: e.Type}
 	msg := strings.ToLower(e.Message)
 	if status == http.StatusRequestEntityTooLarge || e.Type == "request_too_large" ||
 		strings.Contains(msg, "prompt is too long") || strings.Contains(msg, "exceed context limit") {
-		return fmt.Errorf("%w: %w", tacklr.ErrContextLength, failed)
+		return fmt.Errorf("%w: %w", model.ErrContextLength, failed)
 	}
 	return failed
 }

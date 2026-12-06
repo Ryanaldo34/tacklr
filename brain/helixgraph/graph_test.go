@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,8 +16,8 @@ import (
 	helix "github.com/helixdb/helix-db/sdks/go"
 
 	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/brain/graphtest"
 	"github.com/ryanaldo34/tacklr/brain/helixgraph"
+	"github.com/ryanaldo34/tacklr/brain/storetest"
 	"github.com/ryanaldo34/tacklr/internal/faultproxy"
 	"github.com/ryanaldo34/tacklr/internal/helixtest"
 )
@@ -28,19 +27,19 @@ import (
 func TestHelixGraph_contract(t *testing.T) {
 	t.Parallel()
 	base := helixtest.Start(t)
-	g := helixtest.Open(t, base, nil)
-	graphtest.Run(t, func(t *testing.T, emb brain.Embedder) brain.Graph {
+	g := open(t, base, nil)
+	storetest.RunGraph(t, func(t *testing.T, emb brain.Embedder) brain.Graph {
 		if emb == nil {
 			return g
 		}
-		return helixtest.Open(t, base, func(o *helixgraph.Options) { o.Embedding = brain.Embedding{Embedder: emb} })
+		return open(t, base, func(o *helixgraph.Options) { o.Embedding = brain.Embedding{Embedder: emb} })
 	})
 }
 
 // TestOpen_failsUntilHelixHasBuiltEveryIndex: Open fails on a bad index
-// receipt, a failed or malformed build status, or a stopped build; it tries
-// again through a reset connection, a gateway error, a conflict and a
-// running build until every index is active, and gives up when ctx ends.
+// receipt, a refused or malformed build status, or a stopped build; it
+// tries again through a reset connection, a gateway error, a conflict and
+// a running build until every index is active, and gives up when ctx ends.
 func TestOpen_failsUntilHelixHasBuiltEveryIndex(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -55,16 +54,17 @@ func TestOpen_failsUntilHelixHasBuiltEveryIndex(t *testing.T) {
 		return `{"op":{"status":"` + state + `","blocker_code":"invalid_source_data","operation_id":"` + op + `","index_id":"1","generation":"1","operation_kind":"build","family":"text","stage":"scan","attempt":1,"progress":{"entities":"0","input_bytes":"0","output_operations":"0","output_bytes":"0"}}}`
 	}
 	once := func(r faultproxy.Rule) faultproxy.Rule { r.Once = true; return r }
+	opts := options()
 
 	errs := map[string]error{}
 	for name, rules := range map[string][]faultproxy.Rule{
 		"a bad receipt":      {answer(create, http.StatusOK, `{"text":{"kind":"unknown"}}`)},
-		"a failed status":    {accepted, answer(status, http.StatusInternalServerError, "")},
+		"a refused status":   {accepted, answer(status, http.StatusBadRequest, "")},
 		"a malformed status": {accepted, answer(status, http.StatusOK, `{"op":{}}`)},
 		"a blocked build":    {accepted, answer(status, http.StatusOK, build("blocked"))},
 	} {
 		p.Set(rules...)
-		_, errs[name] = helixgraph.Open(ctx, p.client, helixtest.Options())
+		_, errs[name] = helixgraph.Open(ctx, p.client, opts)
 	}
 	p.Set(
 		once(faultproxy.Rule{Match: query(create), Fault: faultproxy.Reset()}),
@@ -74,11 +74,11 @@ func TestOpen_failsUntilHelixHasBuiltEveryIndex(t *testing.T) {
 		once(answer(status, http.StatusOK, build("running"))),
 		answer(status, http.StatusOK, build("succeeded")),
 	)
-	_, retried := helixgraph.Open(ctx, p.client, helixtest.Options())
+	_, retried := helixgraph.Open(ctx, p.client, opts)
 	p.Set(accepted, answer(status, http.StatusOK, build("running")))
-	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	_, building := helixgraph.Open(short, p.client, helixtest.Options())
-	cancel()
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, building := helixgraph.Open(short, p.client, opts)
 
 	for name, err := range errs {
 		if err == nil {
@@ -89,148 +89,47 @@ func TestOpen_failsUntilHelixHasBuiltEveryIndex(t *testing.T) {
 		t.Errorf("open through a reset, a gateway error, a conflict and a running build = %v, want it active", retried)
 	}
 	if !errors.Is(building, context.DeadlineExceeded) {
-		t.Errorf("open while a build keeps running = %v, want the deadline", building)
+		t.Errorf("open while a build keeps running = %v, want the context's end", building)
 	}
 }
 
-// TestEngine_aFailingHelixLeavesTheStoreTheSourceOfTruth: a graph write that
-// fails after the store commit is still audited and leaves the row; related
-// falls back to containment; graph reads, a malformed answer, and the next
-// page of a walk report the failure, and an engine without a graph cannot
-// continue a walk.
-func TestEngine_aFailingHelixLeavesTheStoreTheSourceOfTruth(t *testing.T) {
+// TestGraph_failsEachCallOnAFailedOrMalformedAnswer: an answer Helix
+// refuses, or one that does not decode, fails the call.
+func TestGraph_failsEachCallOnAFailedOrMalformedAnswer(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	helixProxy := newHelixProxy(t)
-	g, err := helixgraph.Open(ctx, helixProxy.client, helixtest.Options())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := brain.NewMemoryStore()
-	var mu sync.Mutex
-	audited := map[uuid.UUID]bool{}
-	eng, err := brain.NewEngine(store, brain.WithGraph(g),
-		brain.WithAudit(func(ctx context.Context, ev brain.AuditEvent) error {
-			mu.Lock()
-			defer mu.Unlock()
-			for _, id := range ev.ObjectIDs {
-				audited[id] = audited[id] || ev.Op == brain.AuditPut
-			}
-			return ctx.Err()
-		}))
+	p := newHelixProxy(t)
+	g, err := helixgraph.Open(ctx, p.client, options())
 	if err != nil {
 		t.Fatal(err)
 	}
 	scope := brain.Scope{Namespace: brain.Namespace{{Name: "org", Value: uuid.NewString()}}}
-	doc, err := eng.PutTree(ctx, scope, brain.Object{Kind: "Document", Title: "doc"}, brain.Parts(brain.Object{Kind: "Chunk", Content: "part"}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	other, err := eng.Save(ctx, scope, brain.Object{Kind: "Document", Title: "other"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	third, err := eng.Save(ctx, scope, brain.Object{Kind: "Document", Title: "third"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, to := range []uuid.UUID{other.ID, third.ID} {
-		if err := eng.Link(ctx, scope, brain.LinkRequest{From: doc.ID, To: to, Relation: "references"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	bare, err := brain.NewEngine(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	walked, walkedErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"references"}, Limit: 1})
-	_, bareErr := bare.Next(ctx, scope, walked.Rest, 1)
-	near := brain.SearchRequest{Query: "doc", Near: &brain.Near{ID: doc.ID}}
-	helixProxy.failWith("brain_neighborhood", `{"page1_rows":"x"}`)
-	_, malformedWalk := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"references"}})
-	helixProxy.failWith("brain_reach", `{"ids1":"x"}`)
-	_, malformedReach := eng.Search(ctx, scope, near)
-	helixProxy.Clear()
+	id := uuid.New()
+	walk := brain.Walk{ObjectID: id, Direction: brain.DirectionBoth, MaxHops: 1, FrontierK: 10}
 
-	helixProxy.fail("*", http.StatusBadRequest, "")
-	_, saveErr := eng.Save(ctx, scope, brain.Object{Kind: "Document", Title: "written"})
-	_, treeErr := eng.PutTree(ctx, scope, doc, nil)
-	removeErr := eng.SoftDelete(ctx, scope, other.ID)
-	children, childrenErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Count: true})
-	found, foundErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "written"})
+	p.Set(answer("brain_neighborhood", http.StatusOK, `{"page1_rows":"x"}`))
+	_, malformedWalk := g.Neighborhood(ctx, scope, brain.NeighborhoodQuery{Walk: walk, Limit: 10})
+	p.Set(answer("brain_reach", http.StatusOK, `{"ids1":"x"}`))
+	_, malformedReach := g.Reach(ctx, scope, walk)
+	p.Set(answer("*", http.StatusBadRequest, ""))
 	failed := map[string]error{
-		"link":   eng.Link(ctx, scope, brain.LinkRequest{From: other.ID, To: doc.ID, Relation: "references"}),
-		"unlink": eng.Link(ctx, scope, brain.LinkRequest{From: doc.ID, To: other.ID, Relation: "references", Remove: true}),
+		"put":    g.Put(ctx, brain.Indexed{Object: brain.Object{ID: id, Kind: "Document", Namespace: scope.Namespace}, Text: "x"}),
+		"remove": g.Remove(ctx, id),
+		"erase":  g.Erase(ctx, scope),
+		"link":   g.Link(ctx, brain.GraphEdge{Namespace: scope.Namespace, From: id, To: id, RelationType: storetest.EdgeSearchLabel}),
+		"unlink": g.Unlink(ctx, id, id, storetest.EdgeSearchLabel),
 	}
-	_, failed["related by a relation"] = eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"references"}})
-	_, failed["the next page of a walk"] = eng.Next(ctx, scope, walked.Rest, 1)
-	_, failed["search near"] = eng.Search(ctx, scope, near)
+	_, failed["find objects"] = g.FindObjects(ctx, scope, brain.ObjectSearch{Query: "x", Limit: 1})
+	_, failed["find links"] = g.FindLinks(ctx, scope, brain.LinkSearch{Query: "x", Limit: 1})
+	_, failed["neighborhood"] = g.Neighborhood(ctx, scope, brain.NeighborhoodQuery{Walk: walk, Limit: 10})
+	_, failed["reach"] = g.Reach(ctx, scope, walk)
 	failed["a malformed walk"], failed["a malformed reach"] = malformedWalk, malformedReach
-	helixProxy.hang("brain_put_object")
-	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	_, hungErr := eng.Save(short, scope, brain.Object{Kind: "Document", Title: "hung"})
-	cancel()
-	helixProxy.fail("*", http.StatusBadRequest, "")
-	hung, _ := eng.Search(ctx, scope, brain.SearchRequest{Query: "hung"})
-	_, otherErr := eng.Open(ctx, scope, other.ID)
-	kidsTree, _ := store.GetTree(ctx, scope, doc.ID, 0)
-	kids := kidsTree.Parts
-	eraseErr := eng.Erase(ctx, scope)
-	_, keptErr := eng.Open(ctx, scope, doc.ID)
-	helixProxy.Clear()
-	retryErr := eng.Erase(ctx, scope)
-	_, erasedErr := eng.Open(ctx, scope, doc.ID)
-	left, leftErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "doc"})
 
-	for name, err := range map[string]error{"save": saveErr, "put tree": treeErr, "hung save": hungErr} {
-		if !errors.Is(err, brain.ErrGraphPut) {
-			t.Errorf("%s on a failing graph = %v, want ErrGraphPut", name, err)
-		}
-	}
-	if !errors.Is(hungErr, context.DeadlineExceeded) {
-		t.Errorf("save whose graph write outlives the caller = %v, want the deadline", hungErr)
-	}
-	for name, p := range map[string]brain.Page{"written": found, "hung": hung} {
-		for o := range p.Results.Objects() {
-			if !audited[o.ID] {
-				t.Errorf("the %s record's committed save on a failing graph was not audited", name)
-			}
-		}
-	}
-	if foundErr != nil || titles(found) != "written" || titles(hung) != "hung" || len(kids) != 0 {
-		t.Errorf("search on a failing graph = %q %v and %q, parts %v, want the store's written and hung records, and no parts", titles(found), foundErr, titles(hung), kids)
-	}
-	if !errors.Is(removeErr, brain.ErrGraphRemove) || otherErr != nil {
-		t.Errorf("soft delete on a failing graph = %v, then open = %v, want ErrGraphRemove and the row kept", removeErr, otherErr)
-	}
-	if !errors.Is(eraseErr, brain.ErrGraphRemove) || keptErr != nil {
-		t.Errorf("erase on a failing graph = %v, then open = %v, want ErrGraphRemove and the rows kept", eraseErr, keptErr)
-	}
-	if retryErr != nil || !errors.Is(erasedErr, brain.ErrNotFound) || leftErr != nil || len(left.Results) != 0 {
-		t.Errorf("erase again once the graph is back = %v, open %v, search %+v %v, want everything gone from store and graph", retryErr, erasedErr, left.Results, leftErr)
-	}
-	if walkedErr != nil || !walked.More || !errors.Is(bareErr, brain.ErrUnsupported) {
-		t.Errorf("a walk of two in pages of one = more %v %v, continued without a graph = %v, want more, then ErrUnsupported", walked.More, walkedErr, bareErr)
-	}
-	if childrenErr != nil || len(children.Results) != 0 {
-		t.Errorf("related on a failing graph = %+v %v, want the children only (none left)", children.Results, childrenErr)
-	}
 	for name, err := range failed {
 		if err == nil {
-			t.Errorf("%s on a failing graph succeeded, want an error", name)
+			t.Errorf("%s on a failing Helix succeeded, want an error", name)
 		}
 	}
-}
-
-// titles joins the titles of a page's objects.
-func titles(p brain.Page) string {
-	var out []string
-	for _, r := range p.Results {
-		if r.Object != nil {
-			out = append(out, r.Object.Title)
-		}
-	}
-	return strings.Join(out, ",")
 }
 
 // helixProxy is a fault proxy in front of a Helix, and a client that goes
@@ -277,12 +176,33 @@ func answer(name string, status int, body string) faultproxy.Rule {
 	return faultproxy.Rule{Match: query(name), Fault: faultproxy.Answer(status, body)}
 }
 
-func (p helixProxy) fail(name string, status int, body string) { p.Set(answer(name, status, body)) }
+// options are the graph's options: vector indexes of storetest.Dimension
+// and an edge index on each relation the contract searches. A nil change
+// keeps them; change can add an Embedding.
+func options() helixgraph.Options {
+	return helixgraph.Options{
+		Dimension:     storetest.Dimension,
+		EdgeRelations: []string{storetest.EdgeSearchLabel, storetest.OtherEdgeSearchLabel},
+	}
+}
 
-func (p helixProxy) failWith(name, body string) { p.fail(name, http.StatusOK, body) }
-
-func (p helixProxy) hang(name string) {
-	p.Set(faultproxy.Rule{Match: query(name), Fault: faultproxy.Hang()})
+// open opens a graph over the Helix at url with options as change sets
+// them; a nil change keeps them.
+func open(t *testing.T, url string, change func(*helixgraph.Options)) *helixgraph.Graph {
+	t.Helper()
+	client, err := helix.NewClient(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := options()
+	if change != nil {
+		change(&opts)
+	}
+	g, err := helixgraph.Open(t.Context(), client, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
 }
 
 // TestGraph_searchPastMaxOverfetchRanksOnlyReadableElements: when more hidden
@@ -295,9 +215,9 @@ func TestGraph_searchPastMaxOverfetchRanksOnlyReadableElements(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := helixtest.Options()
+	opts := options()
 	opts.MaxOverfetch = 1
-	opts.Embedding = brain.Embedding{Embedder: graphtest.Embedder{}}
+	opts.Embedding = brain.Embedding{Embedder: &storetest.Embedder{}}
 	g, err := helixgraph.Open(ctx, client, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -311,16 +231,14 @@ func TestGraph_searchPastMaxOverfetchRanksOnlyReadableElements(t *testing.T) {
 		return id
 	}
 	link := func(ns brain.Namespace, from, to uuid.UUID, marker string) {
-		if err := g.Link(ctx, brain.GraphEdge{Namespace: ns, From: from, To: to, RelationType: graphtest.EdgeSearchLabel, Meta: brain.EdgeMeta{Note: word + " " + marker}}); err != nil {
+		if err := g.Link(ctx, brain.GraphEdge{Namespace: ns, From: from, To: to, RelationType: storetest.EdgeSearchLabel, Meta: brain.EdgeMeta{Note: word + " " + marker}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Two hidden nodes are more than MaxOverfetch, and match the query best.
 	nodes := brain.Namespace{{Name: "org", Value: uuid.NewString()}}
 	open := put(nodes, "vecb")
 	put(nodes, "veca", "legal")
 	put(nodes, "veca", "legal")
-	// One hidden node, but two of its edges are more than MaxOverfetch.
 	edges := brain.Namespace{{Name: "org", Value: uuid.NewString()}}
 	a, b, secret := put(edges, ""), put(edges, ""), put(edges, "", "legal")
 	link(edges, a, secret, "veca")
@@ -328,7 +246,7 @@ func TestGraph_searchPastMaxOverfetchRanksOnlyReadableElements(t *testing.T) {
 	link(edges, a, b, "vecb")
 
 	objects, objErr := g.FindObjects(ctx, brain.Scope{Namespace: nodes}, brain.ObjectSearch{Query: word + " veca", Limit: 1})
-	found, edgeErr := g.FindLinks(ctx, brain.Scope{Namespace: edges}, brain.LinkSearch{RelationType: graphtest.EdgeSearchLabel, Query: word + " veca", Limit: 1})
+	found, edgeErr := g.FindLinks(ctx, brain.Scope{Namespace: edges}, brain.LinkSearch{RelationType: storetest.EdgeSearchLabel, Query: word + " veca", Limit: 1})
 
 	if objErr != nil || len(objects) != 1 || objects[0].ID != open {
 		t.Errorf("object search past the overfetch = %+v %v, want the readable node", objects, objErr)

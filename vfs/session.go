@@ -1,8 +1,8 @@
 package vfs
 
 import (
-	"cmp"
 	"context"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -11,7 +11,7 @@ import (
 )
 
 // MaxReadFileBytes caps full-file reads and writes.
-const MaxReadFileBytes = 32 << 20 // 32 MiB
+const MaxReadFileBytes = 32 << 20
 
 // MountSession groups providers for one session. Route returns the provider
 // for a path. The provider reads, writes, and returns the error.
@@ -20,40 +20,21 @@ const MaxReadFileBytes = 32 << 20 // 32 MiB
 // The agent harness only borrows the pointer.
 type MountSession struct {
 	mounts map[string]mountEntry
-	codecs *ContentRegistry
+	codecs *codecRegistry
 }
 
-// Codecs is the registry the session reads documents with.
-func (m *MountSession) Codecs() *ContentRegistry {
-	return m.codecs
-}
-
+// mountEntry is the backend of one member, by its name under /workspace.
 type mountEntry struct {
 	provider Provider
-	spec     MountSpec
+	readOnly bool
 }
 
-// SpecAt returns the MountSpec for the backend that owns virtualPath.
-func (m *MountSession) SpecAt(virtualPath string) (MountSpec, error) {
-	rt, err := m.lookup(virtualPath)
-	if err != nil {
-		return MountSpec{}, err
-	}
-	if rt.provider == nil {
-		return MountSpec{}, ErrNotMounted
-	}
-	return rt.spec, nil
-}
-
-// memberEntries lists the /workspace/<name> backends. Tree mounts every
-// backend at exactly that depth.
+// memberEntries lists the /workspace/<name> backends.
 func (m *MountSession) memberEntries() []DirEntry {
-	prefix := mount.WorkspacePoint + "/"
 	out := make([]DirEntry, 0, len(m.mounts))
-	for mp := range m.mounts {
-		out = append(out, DirEntry{Name: strings.TrimPrefix(mp, prefix), IsDir: true})
+	for _, name := range slices.Sorted(maps.Keys(m.mounts)) {
+		out = append(out, DirEntry{Name: name, IsDir: true})
 	}
-	slices.SortFunc(out, func(a, b DirEntry) int { return cmp.Compare(a.Name, b.Name) })
 	return out
 }
 
@@ -61,7 +42,7 @@ func (m *MountSession) memberEntries() []DirEntry {
 // The provider does the file work and returns its own errors.
 type Route struct {
 	provider Provider
-	spec     MountSpec
+	readOnly bool
 	point    string
 	rel      string
 	sess     *MountSession
@@ -86,51 +67,29 @@ func (r Route) virtual() string {
 	return path.Join(r.point, r.rel)
 }
 
+// lookup routes virtualPath: the root and /workspace hold the members, and
+// /workspace/<name>/… is the member's. A name that is no member is a
+// missing entry of /workspace; with no members, nothing but the root is
+// mounted.
 func (m *MountSession) lookup(virtualPath string) (Route, error) {
 	cleaned, err := CleanPath(virtualPath)
 	if err != nil {
 		return Route{}, err
 	}
-	var bestPoint string
-	var best mountEntry
-	found := false
-	for mp, ent := range m.mounts {
-		if mp != "/" && cleaned != mp && !strings.HasPrefix(cleaned, mp+"/") {
-			continue
-		}
-		if !found || len(mp) > len(bestPoint) {
-			bestPoint, best, found = mp, ent, true
-		}
-	}
-	if found {
-		return Route{
-			provider: best.provider,
-			spec:     best.spec,
-			point:    bestPoint,
-			rel:      strings.TrimPrefix(strings.TrimPrefix(cleaned, bestPoint), "/"),
-		}, nil
-	}
-	if cleaned == "/" || cleaned == mount.WorkspacePoint {
+	if cleaned == "/" {
 		return Route{point: cleaned}, nil
 	}
-	if !m.hasWorkspace() {
+	rest, ok := strings.CutPrefix(cleaned, mount.WorkspacePoint)
+	if !ok || (rest != "" && rest[0] != '/') || (rest != "" && len(m.mounts) == 0) {
 		return Route{}, ErrNotMounted
 	}
-	if strings.HasPrefix(cleaned, mount.WorkspacePoint+"/") {
-		return Route{
-			point: mount.WorkspacePoint,
-			rel:   strings.TrimPrefix(cleaned, mount.WorkspacePoint+"/"),
-		}, nil
+	if rest == "" {
+		return Route{point: cleaned}, nil
 	}
-	return Route{}, ErrNotMounted
-}
-
-func (m *MountSession) hasWorkspace() bool {
-	prefix := mount.WorkspacePoint + "/"
-	for mp := range m.mounts {
-		if mp == mount.WorkspacePoint || strings.HasPrefix(mp, prefix) {
-			return true
-		}
+	name, rel, _ := strings.Cut(rest[1:], "/")
+	ent, ok := m.mounts[name]
+	if !ok {
+		return Route{point: mount.WorkspacePoint, rel: rest[1:]}, nil
 	}
-	return false
+	return Route{provider: ent.provider, readOnly: ent.readOnly, point: mount.WorkspacePoint + "/" + name, rel: rel}, nil
 }

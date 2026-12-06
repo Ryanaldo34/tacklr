@@ -11,8 +11,9 @@ import (
 
 	"github.com/ryanaldo34/tacklr/message"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
+	"github.com/ryanaldo34/tacklr/model"
+	"github.com/ryanaldo34/tacklr/openai/internal/wire"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -68,9 +69,9 @@ func (s *Model) WithModel(model string) *Model {
 	return s
 }
 
-// ModelTelemetryIdentity names the provider and model for model spans.
-func (s *Model) ModelTelemetryIdentity() telemetry.ModelIdentity {
-	return telemetry.ModelIdentity{Provider: telemetry.GenAIProviderOpenAI, Model: s.model}
+// Identity names the provider and the model id.
+func (s *Model) Identity() model.Identity {
+	return model.Identity{Provider: telemetry.GenAIProviderOpenAI, Model: s.model}
 }
 
 func (s *Model) WithURL(url string) *Model {
@@ -102,7 +103,7 @@ func (s *Model) WithReasoningSummary(summary string) *Model {
 	return s
 }
 
-// SupportsMIME implements tacklr.Model for the selected model id.
+// SupportsMIME implements model.Model for the selected model id.
 func (s *Model) SupportsMIME(mimeType string) bool {
 	return modelSupportsMIME(s.model, mimeType)
 }
@@ -120,41 +121,40 @@ func (s *Model) MaxContextWindow() (int, error) {
 
 // CountTokens counts req's input tokens with /responses/input_tokens. A
 // provider without the endpoint (Azure OpenAI, local servers) fails with
-// tacklr.ErrCannotCount.
-func (s *Model) CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, error) {
+// model.ErrCannotCount.
+func (s *Model) CountTokens(ctx context.Context, req model.Request) (int, error) {
 	if err := provider.Ready(s.apiKey, s.model); err != nil {
 		return 0, err
 	}
-	input, tools := requestInput(req, s.promptCache(req.CacheKey))
-	return provider.Count(ctx, s.post("/responses/input_tokens", countTokensRequest{Model: s.model, Input: input, Tools: tools}))
+	cache := s.promptCache(req.CacheKey)
+	return provider.Count(ctx, s.post("/responses/input_tokens", wire.CountRequest{Model: s.model, Input: inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints), Tools: functionTools(req.Tools)}))
 }
 
 // Invoke streams one response to req.
-func (s *Model) Invoke(ctx context.Context, req tacklr.ModelRequest, emit func(tacklr.Delta)) (tacklr.Reply, error) {
+func (s *Model) Invoke(ctx context.Context, req model.Request, emit func(model.Delta)) (model.Reply, error) {
 	if err := provider.Ready(s.apiKey, s.model); err != nil {
-		return tacklr.Reply{}, err
+		return model.Reply{}, err
 	}
 	cache := s.promptCache(req.CacheKey)
-	input, tools := requestInput(req, cache)
-	body := responsesRequest{
+	body := wire.Request{
 		Model:          s.model,
-		Input:          input,
-		Tools:          tools,
+		Input:          inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints),
+		Tools:          functionTools(req.Tools),
 		Stream:         true,
 		Include:        []string{"reasoning.encrypted_content"},
 		PromptCacheKey: cache.key,
 	}
 	if cache.breakpoints {
-		body.PromptCache = &promptCacheOptions{Mode: "implicit", TTL: "30m"}
+		body.PromptCache = &wire.PromptCache{Mode: "implicit", TTL: "30m"}
 	}
 	if len(s.providerOnly) > 0 {
-		body.Provider = &providerPreferences{Only: s.providerOnly}
+		body.Provider = &wire.ProviderOnly{Only: s.providerOnly}
 	}
 	if req.ToolChoiceNone {
 		body.ToolChoice = "none"
 	}
 	if s.reasoning != "" || s.reasoningSummary != "" {
-		body.Reasoning = &reasoningDetail{Effort: s.reasoning, Summary: s.reasoningSummary}
+		body.Reasoning = &wire.Reasoning{Effort: s.reasoning, Summary: s.reasoningSummary}
 	}
 	r := &reader{emit: emit}
 	post := s.post("/responses", body)
@@ -177,75 +177,30 @@ func (s *Model) post(path string, body any) provider.Request {
 	}
 }
 
-// requestInput is req's Responses input items as one JSON array, and its
-// tools as JSON (nil when it has none). Each item is an input type of
-// this package, so both always encode.
-func requestInput(req tacklr.ModelRequest, cache promptCache) (input, tools json.RawMessage) {
-	input, _ = json.Marshal(inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints))
-	if len(req.Tools) > 0 {
-		tools, _ = json.Marshal(functionTools(req.Tools))
-	}
-	return input, tools
-}
-
-// event is a Responses API stream event, with the fields of its terminal
-// forms: a response that completed, stopped incomplete or failed, and an
-// error.
-type event struct {
-	Type     string          `json:"type"`
-	Delta    string          `json:"delta"`
-	Item     json.RawMessage `json:"item"`
-	ItemID   string          `json:"item_id"`
-	Response struct {
-		Status            string            `json:"status"`
-		IncompleteDetails *incompleteDetail `json:"incomplete_details"`
-		Error             *apiErrorDetail   `json:"error"`
-		ErrorCode         string            `json:"error_code"`
-		ErrorMessage      string            `json:"error_message"`
-		Usage             *struct {
-			InputTokens        int `json:"input_tokens"`
-			OutputTokens       int `json:"output_tokens"`
-			InputTokensDetails *struct {
-				CachedTokens     int `json:"cached_tokens"`
-				CacheWriteTokens int `json:"cache_write_tokens"`
-			} `json:"input_tokens_details"`
-			OutputTokensDetails *struct {
-				ReasoningTokens int `json:"reasoning_tokens"`
-			} `json:"output_tokens_details"`
-			ReasoningTokens int `json:"reasoning_tokens"`
-		} `json:"usage"`
-	} `json:"response"`
-	IncompleteDetails *incompleteDetail `json:"incomplete_details"`
-	Error             *apiErrorDetail   `json:"error"`
-	Reason            string            `json:"reason"`
-}
-
 // reader turns a Responses API event stream into a reply, emitting its
 // text deltas. Text in output_text is always message text: DeepSeek on
 // Foundry streams its thinking there, in <think> tags, which clients
 // already handle.
 type reader struct {
-	emit  func(tacklr.Delta)
-	reply tacklr.Reply
+	emit  func(model.Delta)
+	reply model.Reply
 	item  string
 }
 
 // handle applies one event. It is true when the stream ended, and its
 // error is the stream's failure.
-func (r *reader) handle(ev event) (bool, error) {
+func (r *reader) handle(ev wire.Event) (bool, error) {
 	id := cmp.Or(ev.ItemID, r.item)
 	switch ev.Type {
 	case "response.output_item.added":
-		var item struct {
-			ID string `json:"id"`
-		}
+		var item wire.OutputMessage
 		if json.Unmarshal(ev.Item, &item) == nil {
 			r.item = item.ID
 		}
 	case "response.output_text.delta":
-		r.delta(tacklr.DeltaText, id, ev.Delta)
+		r.delta(model.DeltaText, id, ev.Delta)
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-		r.delta(tacklr.DeltaReasoning, id, ev.Delta)
+		r.delta(model.DeltaReasoning, id, ev.Delta)
 	case "response.output_item.done":
 		if err := r.complete(ev.Item); err != nil {
 			return true, err
@@ -259,7 +214,7 @@ func (r *reader) handle(ev event) (bool, error) {
 		}
 		if u := ev.Response.Usage; u != nil {
 			usage := &r.reply.Usage
-			*usage = telemetry.TokenUsage{Input: u.InputTokens, Output: u.OutputTokens, Reasoning: u.ReasoningTokens}
+			*usage = model.Usage{Input: u.InputTokens, Output: u.OutputTokens, Reasoning: u.ReasoningTokens}
 			if d := u.OutputTokensDetails; d != nil && d.ReasoningTokens > 0 {
 				usage.Reasoning = d.ReasoningTokens
 			}
@@ -272,17 +227,17 @@ func (r *reader) handle(ev event) (bool, error) {
 	return false, nil
 }
 
-func (r *reader) delta(kind tacklr.DeltaKind, id, text string) {
+func (r *reader) delta(kind model.DeltaKind, id, text string) {
 	if text != "" {
-		r.emit(tacklr.Delta{Kind: kind, MessageID: id, Content: text})
+		r.emit(model.Delta{Kind: kind, MessageID: id, Content: text})
 	}
 }
 
 // terminalError is the error of an event that ended the response without
 // a usable answer: a stop-reason sentinel when its reason is known, else
 // the provider's error.
-func terminalError(ev event) error {
-	detail := cmp.Or(ev.Response.IncompleteDetails, ev.IncompleteDetails, &incompleteDetail{})
+func terminalError(ev wire.Event) error {
+	detail := cmp.Or(ev.Response.IncompleteDetails, ev.IncompleteDetails, &wire.IncompleteDetail{})
 	if reason := cmp.Or(strings.TrimSpace(detail.Reason), strings.TrimSpace(ev.Reason)); reason != "" {
 		return classifyIncompleteReason(reason)
 	}
@@ -302,312 +257,142 @@ func terminalError(ev event) error {
 // complete adds a finished output item to the reply. A message that only
 // refuses is the stream's error.
 func (r *reader) complete(raw json.RawMessage) error {
-	var typeHolder struct {
+	var kind struct {
 		Type string `json:"type"`
 	}
-	_ = json.Unmarshal(raw, &typeHolder)
-	switch typeHolder.Type {
+	_ = json.Unmarshal(raw, &kind)
+	switch kind.Type {
 	case "message":
-		var msg struct {
-			ID      string `json:"id"`
-			Status  string `json:"status"`
-			Content []struct {
-				Type    string `json:"type"`
-				Refusal string `json:"refusal"`
-				Text    string `json:"text"`
-			} `json:"content"`
-		}
+		var msg wire.OutputMessage
 		_ = json.Unmarshal(raw, &msg)
-		// Refusal-only completed message → terminal stop reason, not end_turn.
-		if isRefusalMessage(msg.Content) {
-			return fmt.Errorf("%w: %s", tacklr.ErrModelRefused, refusalText(msg.Content))
-		}
 		var text strings.Builder
+		refused, reason := false, ""
 		for _, c := range msg.Content {
-			if c.Type == "output_text" {
+			switch c.Type {
+			case "output_text":
 				text.WriteString(c.Text)
+			case "refusal":
+				refused, reason = true, cmp.Or(reason, c.Refusal)
 			}
+		}
+		if refused && strings.TrimSpace(text.String()) == "" {
+			return fmt.Errorf("%w: %s", model.ErrModelRefused, cmp.Or(reason, "model refused"))
 		}
 		r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleAssistant, MessageID: msg.ID, Content: text.String()})
 	case "function_call":
-		r.functionCall(raw)
+		var fc wire.FunctionCall
+		if json.Unmarshal(raw, &fc) == nil && fc.Status == "completed" {
+			namespace, name := message.SplitQualified(fc.Name)
+			r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: fc.CallID, Name: name, Namespace: namespace, Arguments: fc.Arguments}}})
+		}
 	case "reasoning":
-		r.reasoning(raw)
-	}
-	return nil
-}
-
-func isRefusalMessage(parts []struct {
-	Type    string `json:"type"`
-	Refusal string `json:"refusal"`
-	Text    string `json:"text"`
-}) bool {
-	if len(parts) == 0 {
-		return false
-	}
-	sawRefusal := false
-	for _, p := range parts {
-		switch p.Type {
-		case "refusal":
-			sawRefusal = true
-		case "output_text":
-			if strings.TrimSpace(p.Text) != "" {
-				return false
-			}
-		}
-	}
-	return sawRefusal
-}
-
-func refusalText(parts []struct {
-	Type    string `json:"type"`
-	Refusal string `json:"refusal"`
-	Text    string `json:"text"`
-}) string {
-	for _, p := range parts {
-		if p.Type == "refusal" && p.Refusal != "" {
-			return p.Refusal
-		}
-	}
-	return "model refused"
-}
-
-func (r *reader) functionCall(raw json.RawMessage) {
-	var fc struct {
-		ID        string `json:"id"`
-		CallID    string `json:"call_id"`
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-		Status    string `json:"status"`
-	}
-	if err := json.Unmarshal(raw, &fc); err != nil {
-		return
-	}
-	if fc.Status != "completed" {
-		return
-	}
-	namespace, name := message.SplitQualified(fc.Name)
-	r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{
-		ID:        fc.CallID,
-		Type:      "function_call",
-		Name:      name,
-		Namespace: namespace,
-		Arguments: fc.Arguments,
-		Status:    fc.Status,
-	}}})
-}
-
-func (r *reader) reasoning(raw json.RawMessage) {
-	var reasoning struct {
-		ID               string `json:"id"`
-		EncryptedContent string `json:"encrypted_content"`
-		Summary          []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"summary"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(raw, &reasoning); err != nil {
-		return
-	}
-	// Prefer client-visible summary; fall back to plain reasoning_text when present.
-	var text strings.Builder
-	for _, p := range reasoning.Summary {
-		if p.Text == "" {
-			continue
-		}
-		if p.Type == "" || p.Type == "summary_text" {
-			text.WriteString(p.Text)
-		}
-	}
-	if text.Len() == 0 {
-		for _, p := range reasoning.Content {
-			if p.Text == "" {
-				continue
-			}
-			if p.Type == "" || p.Type == "reasoning_text" {
+		var item wire.ReasoningItem
+		_ = json.Unmarshal(raw, &item)
+		var text strings.Builder
+		for _, p := range item.Summary {
+			if p.Type == "" || p.Type == "summary_text" {
 				text.WriteString(p.Text)
 			}
 		}
+		if text.Len() == 0 {
+			for _, p := range item.Content {
+				if p.Type == "" || p.Type == "reasoning_text" {
+					text.WriteString(p.Text)
+				}
+			}
+		}
+		r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleReasoning, MessageID: item.ID, Content: text.String(), EncryptedContent: item.EncryptedContent})
 	}
-	r.reply.Messages = append(r.reply.Messages, &message.Message{
-		Role:             message.RoleReasoning,
-		MessageID:        reasoning.ID,
-		Content:          text.String(),
-		EncryptedContent: reasoning.EncryptedContent,
-	})
+	return nil
 }
 
 // inputItems are the Responses input items of messages after the system
 // prompt. With breakpoints, the system prompt, the developer message that
 // ends the cacheable prefix (messages[prefix-1], the plan document) and the
-// last tool output are cache breakpoints.
+// last tool output are cache breakpoints. Each call is followed at once by
+// its output, which the API requires; an output of no call is dropped.
 func inputItems(messages []*message.Message, prefix int, systemPrompt string, breakpoints bool) []any {
-	// Responses API requires each function_call to be immediately followed by its
-	// function_call_output (same call_id). Parallel tool batches must interleave
-	// call→output, not emit all calls then all outputs.
-	paired := make(map[*message.Message]bool)
+	paired := map[*message.Message]bool{}
 	var items []any
-	var lastToolOut *functionCallOutputRequest
+	var lastOutput *wire.FunctionCallOutput
 	cached := func(text string) []any {
-		return []any{inputTextPart{Type: "input_text", Text: text, PromptCacheBreakpoint: &promptCacheBreakpoint{Mode: "explicit"}}}
+		return []any{wire.InputText{Type: "input_text", Text: text, Breakpoint: &wire.Breakpoint{Mode: "explicit"}}}
 	}
-
 	if text := strings.TrimSpace(systemPrompt); text != "" {
 		if breakpoints {
-			items = append(items, multiInputRequest{Role: string(message.RoleDeveloper), Content: cached(text)})
+			items = append(items, wire.PartsMessage{Role: string(message.RoleDeveloper), Content: cached(text)})
 		} else {
-			items = append(items, easyInputRequest{Role: string(message.RoleDeveloper), Content: text})
+			items = append(items, wire.TextMessage{Role: string(message.RoleDeveloper), Content: text})
 		}
 	}
-
-	appendFunctionCall := func(tc message.ToolCall) {
-		callID := tc.ID
-		args := tc.Arguments
-		if args == "" {
-			args = "{}"
-		}
-		status := string(message.StatusCompleted)
-		if tc.Status == string(message.StatusInProgress) || tc.Status == string(message.StatusIncomplete) {
-			status = tc.Status
-		}
-		items = append(items, functionCallInputRequest{
-			Type:      "function_call",
-			CallID:    callID,
-			Name:      message.QualifiedName(tc.Namespace, tc.Name),
-			Arguments: args,
-			Status:    status,
-		})
-		i := slices.IndexFunc(messages, func(m *message.Message) bool {
-			return m != nil && m.Role == message.RoleTool && !paired[m] && m.ToolCallID == callID
-		})
-		if i >= 0 {
-			out := messages[i]
-			paired[out] = true
-			lastToolOut = &functionCallOutputRequest{
-				Type:   "function_call_output",
-				CallID: callID,
-				Output: out.Content,
-				Status: string(message.StatusCompleted),
-			}
-			items = append(items, lastToolOut)
-		}
-	}
-
 	for i, msg := range messages {
 		if msg == nil {
 			continue
 		}
 		switch msg.Role {
-		case message.RoleTool:
-			if paired[msg] {
-				continue
-			}
-			// Unmatched function_call_output is an invalid_request_error
-			// ("No tool call found for function call output"). Drop it.
-
 		case message.RoleUser, message.RoleSystem:
-			items = append(items, marshalRoleContent(string(msg.Role), msg))
-
+			items = append(items, roleContent(msg))
 		case message.RoleDeveloper:
 			if breakpoints && i == prefix-1 {
-				items = append(items, multiInputRequest{Role: string(message.RoleDeveloper), Content: cached(msg.Content)})
+				items = append(items, wire.PartsMessage{Role: string(message.RoleDeveloper), Content: cached(msg.Content)})
 			} else {
-				items = append(items, marshalRoleContent(string(message.RoleDeveloper), msg))
+				items = append(items, roleContent(msg))
 			}
-
 		case message.RoleReasoning:
-			// Responses multi-turn: pass prior reasoning items back with the tool
-			// turn. `summary` is required (empty array when none). Do not send
-			// status — that is an output field and Azure rejects it on input.
-			// Harness Message.Content holds streamed thought; map to summary_text.
-			//
-			// `id` without encrypted_content is a provider store lookup. OpenAI
-			// ZDR and Azure (store=false) then 400 "Item with id 'rs_…' not found".
-			// Only send id when we have the ciphertext from include=.
-			item := reasoningInputRequest{
-				Type:    "reasoning",
-				Summary: []reasoningSummaryPart{},
-			}
+			item := wire.ReasoningItem{Type: "reasoning", Summary: []wire.SummaryPart{}}
 			if enc := strings.TrimSpace(msg.EncryptedContent); enc != "" {
-				item.ID = msg.MessageID
-				item.EncryptedContent = enc
+				item.ID, item.EncryptedContent = msg.MessageID, enc
 			}
 			if text := strings.TrimSpace(msg.Content); text != "" {
-				item.Summary = []reasoningSummaryPart{{
-					Type: "summary_text",
-					Text: text,
-				}}
+				item.Summary = []wire.SummaryPart{{Type: "summary_text", Text: text}}
 			}
 			items = append(items, item)
-
 		case message.RoleAssistant:
 			if msg.Content != "" || len(msg.ContentParts) > 0 {
-				items = append(items, marshalRoleContent(string(msg.Role), msg))
+				items = append(items, roleContent(msg))
 			}
 			for _, tc := range msg.ToolCalls {
-				appendFunctionCall(tc)
+				items = append(items, wire.FunctionCall{Type: "function_call", CallID: tc.ID, Name: message.QualifiedName(tc.Namespace, tc.Name), Arguments: cmp.Or(tc.Arguments, "{}"), Status: "completed"})
+				j := slices.IndexFunc(messages, func(m *message.Message) bool {
+					return m != nil && m.Role == message.RoleTool && !paired[m] && m.ToolCallID == tc.ID
+				})
+				if j < 0 {
+					continue
+				}
+				paired[messages[j]] = true
+				lastOutput = &wire.FunctionCallOutput{Type: "function_call_output", CallID: tc.ID, Output: messages[j].Content, Status: "completed"}
+				items = append(items, lastOutput)
 			}
 		}
 	}
-
-	if breakpoints && lastToolOut != nil {
-		text, _ := lastToolOut.Output.(string)
-		lastToolOut.Output = cached(text)
+	if breakpoints && lastOutput != nil {
+		text, _ := lastOutput.Output.(string)
+		lastOutput.Output = cached(text)
 	}
-
 	return items
 }
 
-// marshalRoleContent uses string content when there are no multimodal parts;
-// otherwise Responses array content (input_text / input_image / input_file).
-func marshalRoleContent(role string, msg *message.Message) any {
-	if len(msg.ContentParts) == 0 {
-		return easyInputRequest{Role: role, Content: msg.Content}
-	}
-	parts := make([]any, 0, len(msg.ContentParts)+1)
-	if t := strings.TrimSpace(msg.Content); t != "" {
-		parts = append(parts, inputTextPart{Type: "input_text", Text: t})
+// roleContent is msg as a message item: text content without parts,
+// else the parts (input_text, input_image, input_file).
+func roleContent(msg *message.Message) any {
+	role := string(msg.Role)
+	var parts []any
+	if t := strings.TrimSpace(msg.Content); t != "" && len(msg.ContentParts) > 0 {
+		parts = append(parts, wire.InputText{Type: "input_text", Text: t})
 	}
 	for _, p := range msg.ContentParts {
-		switch p.Type {
-		case message.ContentTypeInputImage:
-			if p.ImageURL == nil || p.ImageURL.URL == "" {
-				continue
-			}
-			parts = append(parts, inputImagePart{
-				Type:     "input_image",
-				ImageURL: p.ImageURL.URL,
-				Detail:   p.ImageURL.Detail,
-			})
-		case message.ContentTypeInputFile:
-			if p.FileData == nil || p.FileData.Data == "" {
-				continue
-			}
+		switch {
+		case p.Type == message.ContentTypeInputImage && p.ImageURL != nil && p.ImageURL.URL != "":
+			parts = append(parts, wire.InputImage{Type: "input_image", ImageURL: p.ImageURL.URL, Detail: p.ImageURL.Detail})
+		case p.Type == message.ContentTypeInputFile && p.FileData != nil && p.FileData.Data != "":
 			fd := p.FileData
-			filename := fd.Filename
-			if filename == "" {
-				filename = "document.pdf"
-			}
-			fileData := fd.Data
-			if !strings.HasPrefix(fileData, "data:") {
-				fileData = message.DataURL(fd.MIMEType, fileData)
-			}
-			parts = append(parts, inputFilePart{
-				Type:     "input_file",
-				Filename: filename,
-				FileData: fileData,
-				FileID:   fd.FileID,
-			})
+			parts = append(parts, wire.InputFile{Type: "input_file", Filename: cmp.Or(fd.Filename, "document.pdf"), FileData: message.DataURL(fd.MIMEType, fd.Data), FileID: fd.FileID})
 		}
 	}
 	if len(parts) == 0 {
-		return easyInputRequest{Role: role, Content: msg.Content}
+		return wire.TextMessage{Role: role, Content: msg.Content}
 	}
-	return multiInputRequest{Role: role, Content: parts}
+	return wire.PartsMessage{Role: role, Content: parts}
 }
 
 // openRouterBaseURL is OpenRouter's OpenAI-compatible base URL. The strategy

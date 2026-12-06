@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -31,9 +32,9 @@ func nearPressure(bound, size int) bool {
 // window small, so the exact value matters little.
 const pressureRatio = 0.85
 
-// requestCount is a provider's input token count for one model request,
+// TokenCount is a provider's input token count for one model request,
 // and how many window messages that request carried. Zero is no count.
-type requestCount struct {
+type TokenCount struct {
 	Tokens   int `json:"tokens"`
 	Messages int `json:"messages"`
 }
@@ -46,9 +47,9 @@ type requestCount struct {
 // next rounds append without collapsing. A round still over the window's
 // size has its largest results cut.
 func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, counted int) (State, []Keep, error) {
-	msgs, count, size, prefix := st.Window, st.count, int(a.opts.MaxWindowSize), st.prefix()
+	msgs, count, size, prefix := st.Window, st.Count, int(a.opts.MaxWindowSize), st.prefix()
 	if counted > 0 {
-		count = requestCount{Tokens: counted, Messages: len(msgs)}
+		count = TokenCount{Tokens: counted, Messages: len(msgs)}
 	}
 	if !nearPressure(a.bound(count, msgs, round), size) {
 		return st.withWindow(slices.Concat(msgs, round), count), nil, nil
@@ -67,7 +68,7 @@ func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, c
 			if msgs, keeps, err = a.collapse(ctx, msgs, prefix, len(msgs)); err != nil {
 				return st, nil, err
 			}
-			collapsed, count, round = true, requestCount{}, withoutReasoning(round)
+			collapsed, count, round = true, TokenCount{}, withoutReasoning(round)
 			continue
 		}
 		if n <= size {
@@ -96,18 +97,18 @@ func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, c
 // to collapse fails with ErrContextLength.
 func (a *Harness) refit(ctx context.Context, st State) (State, []Keep, error) {
 	keep := st.prefix()
-	end := st.count.Messages
+	end := st.Count.Messages
 	if end <= keep {
 		end = len(st.Window)
 	}
 	if end <= keep {
-		return st, nil, fmt.Errorf("%w: the window has nothing to collapse", ErrContextLength)
+		return st, nil, fmt.Errorf("%w: the window has nothing to collapse", model.ErrContextLength)
 	}
 	msgs, keeps, err := a.collapse(ctx, st.Window, keep, end)
 	if err != nil {
 		return st, nil, err
 	}
-	return st.withWindow(msgs, requestCount{}), keeps, nil
+	return st.withWindow(msgs, TokenCount{}), keeps, nil
 }
 
 // installPlan is st with the window set to its first user message and the
@@ -116,7 +117,7 @@ func installPlan(st State) (State, error) {
 	if st.Document == "" {
 		return st, fmt.Errorf("install plan document: no plan document")
 	}
-	return st.withWindow([]*message.Message{st.Window[0], planDocument(st.Document)}, requestCount{}), nil
+	return st.withWindow([]*message.Message{st.Window[0], planDocument(st.Document)}, TokenCount{}), nil
 }
 
 // collapse replaces msgs[keep:end], after the protected prefix of keep
@@ -146,10 +147,10 @@ func withoutReasoning(msgs []*message.Message) []*message.Message {
 // bound is an upper bound on the input tokens of a request with msgs and
 // round: count's tokens, plus the encoded size of the messages after the
 // ones it counted. With no count, it is the encoded size of the whole
-// request (ModelRequest.encodedSize).
-func (a *Harness) bound(count requestCount, msgs, round []*message.Message) int {
+// request (encodedSize).
+func (a *Harness) bound(count TokenCount, msgs, round []*message.Message) int {
 	if count.Tokens == 0 {
-		return a.request(slices.Concat(msgs, round), 0).encodedSize()
+		return a.encodedSize(slices.Concat(msgs, round))
 	}
 	return count.Tokens + messagesSize(msgs[count.Messages:]) + messagesSize(round)
 }
@@ -157,7 +158,7 @@ func (a *Harness) bound(count requestCount, msgs, round []*message.Message) int 
 // measure is the input tokens of a request with msgs, whose first prefix
 // messages are the protected prefix, and round: the provider's count, or
 // the bound when the provider cannot count.
-func (a *Harness) measure(ctx context.Context, count requestCount, msgs, round []*message.Message, prefix int) (int, error) {
+func (a *Harness) measure(ctx context.Context, count TokenCount, msgs, round []*message.Message, prefix int) (int, error) {
 	if !a.cannotCount.Load() {
 		var n int
 		err := a.opts.modelRetry().Run(ctx, func(ctx context.Context) error {
@@ -168,7 +169,7 @@ func (a *Harness) measure(ctx context.Context, count requestCount, msgs, round [
 		if err == nil {
 			return n, nil
 		}
-		if !errors.Is(err, ErrCannotCount) {
+		if !errors.Is(err, model.ErrCannotCount) {
 			return 0, fmt.Errorf("count tokens: %w", err)
 		}
 		slog.InfoContext(ctx, "the model cannot count tokens; requests are sized from the usage the provider reports",
@@ -210,7 +211,7 @@ func cutText(full string, keep int) (string, int) {
 func messagesSize(msgs []*message.Message) int {
 	n := 0
 	for _, m := range msgs {
-		raw, _ := json.Marshal(m) // a Message is plain data
+		raw, _ := json.Marshal(m)
 		n += len(raw)
 	}
 	return n

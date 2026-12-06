@@ -1,71 +1,58 @@
+// Package web is the web_search and web_fetch tools on Exa's Search and
+// Contents APIs.
 package web
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/ryanaldo34/tacklr/message"
-
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/message"
 )
 
 const (
-	webSearchDefaultResults = 8
-	webSearchMaxResults     = 10
-	webSearchDefaultTextCap = 4000
-	webSearchMaxTextCap     = 10000
-	webSearchToolTimeout    = 60 * time.Second
+	searchDefaultResults = 8
+	searchMaxResults     = 10
+	fetchMaxURLs         = 5
+	fetchTextCap         = 4000
+	toolTimeout          = 60 * time.Second
 )
 
-// webSearchArgs is the agent-facing surface for the Exa-backed web_search tool.
-// Only query / include_domains / num_results are in the model schema. Exa
-// type, category, dates, and content mode are harness-owned (docs: type=auto,
-// highlights, includeDomains instead of site:).
-type webSearchArgs struct {
-	Query string `json:"query" desc:"Natural-language question or sentence naming the subject, place, and what you need. Do not use site: or keyword soup."`
+// exaRetry runs a search or a fetch that failed on the network again.
+var exaRetry = tacklr.Retry{Attempts: 3}
 
+type searchArgs struct {
+	Query          string   `json:"query" desc:"Natural-language question or sentence naming the subject, place, and what you need. Do not use site: or keyword soup."`
 	IncludeDomains []string `json:"include_domains,omitempty" desc:"Optional hostnames or path prefixes to restrict results (census.gov, learn.microsoft.com). Omit for the open web."`
-
-	NumResults int `json:"num_results,omitempty" desc:"How many results to return (1-10). Default 8."`
-
-	Type               string   `json:"type,omitempty" schema:"-"`
-	Category           string   `json:"category,omitempty" schema:"-"`
-	ExcludeDomains     []string `json:"exclude_domains,omitempty" schema:"-"`
-	StartPublishedDate string   `json:"start_published_date,omitempty" schema:"-"`
-	EndPublishedDate   string   `json:"end_published_date,omitempty" schema:"-"`
-	MaxAgeHours        *int     `json:"max_age_hours,omitempty" schema:"-"`
-	ContentMode        string   `json:"content_mode,omitempty" schema:"-"`
-	MaxTextCharacters  int      `json:"max_text_characters,omitempty" schema:"-"`
-	SystemPrompt       string   `json:"system_prompt,omitempty" schema:"-"`
-	UserLocation       string   `json:"user_location,omitempty" schema:"-"`
+	NumResults     int      `json:"num_results,omitempty" desc:"How many results to return (1-10). Default 8."`
 }
 
-const webSearchToolDescription = `Search the live web and return compact result excerpts.
+const searchDescription = `Search the live web and return compact result excerpts.
 
 Pass a natural-language question. Optionally set include_domains to stay on specific hosts (census.gov, bls.gov). Do not use site: in the query.
 
 Default: query only. For a known page URL, use web_fetch instead of searching again.`
 
+// WebSearch is the web_search tool on client.
 func WebSearch(client *Exa) *tacklr.Tool {
-	if client == nil {
-		panic("exa: web_search requires an Exa client")
-	}
 	return tacklr.NewTool(tacklr.ToolConfig{
 		Name:        "web_search",
 		DisplayName: "Search: {query}",
-		Description: webSearchToolDescription,
+		Description: searchDescription,
 		Category:    message.ToolCategorySearch,
 		Access:      tacklr.ToolReadAccess,
-		Timeout:     webSearchToolTimeout,
-		Handler: func(args webSearchArgs, cc *tacklr.CallContext) (string, error) {
+		Timeout:     toolTimeout,
+		Handler: func(args searchArgs, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("Searching the web…")
-			return runWebSearch(args, func(key string, req SearchRequest) (*SearchResponse, error) {
+			return search(args, func(key string, req SearchRequest) (*SearchResponse, error) {
 				return tacklr.SideEffect(cc, key, exaRetry, func(ctx context.Context, _ tacklr.Attempt) (*SearchResponse, error) {
 					return client.Search(ctx, req)
 				})
@@ -76,206 +63,96 @@ func WebSearch(client *Exa) *tacklr.Tool {
 
 var siteOperator = regexp.MustCompile(`(?i)\bsite:([^\s]+)`)
 
-// exaRetry runs a search or a fetch that failed on the network again.
-var exaRetry = tacklr.Retry{Attempts: 3}
-
-// runWebSearch is web_search's run on args: search sends a request, as
-// the side effect key. A filtered search Exa rejects or that finds
-// nothing runs again on the open web, as the side effect "open".
-func runWebSearch(args webSearchArgs, search func(key string, req SearchRequest) (*SearchResponse, error)) (string, error) {
-	req, notes, err := coerceSearch(args)
+// search is web_search's run on args: send sends a request, as the side
+// effect key. A domain-filtered search Exa rejects or that finds nothing
+// runs again on the open web, as the side effect "open".
+func search(args searchArgs, send func(key string, req SearchRequest) (*SearchResponse, error)) (string, error) {
+	req, notes, err := searchRequest(args)
 	if err != nil {
 		return "", err
 	}
-	resp, err := search("search", req)
-	if errors.Is(err, tacklr.ErrCorrection) {
-		notes = append(notes, "Provider rejected those filters; retried on the open web.")
-		req.Category, req.IncludeDomains, req.ExcludeDomains = "", nil, nil
-		resp, err = search("open", req)
+	resp, err := send("search", req)
+	if len(req.IncludeDomains) > 0 && (errors.Is(err, tacklr.ErrCorrection) || err == nil && len(resp.Results) == 0) {
+		notes = append(notes, "No hits with include_domains; retried on the open web.")
+		req.IncludeDomains = nil
+		resp, err = send("open", req)
 	}
 	if err != nil {
 		return "", err
 	}
-	if emptySearch(resp) && hasSearchFilters(req) {
-		notes = append(notes, "No hits with those filters; retried on the open web.")
-		req.Category, req.IncludeDomains, req.ExcludeDomains = "", nil, nil
-		resp, err = search("open", req)
-		if err != nil {
-			return "", err
-		}
-	}
-	return formatWebSearchResult(req.Query, req.Type, resp, notes), nil
+	return formatSearch(req.Query, resp, notes), nil
 }
 
-func emptySearch(resp *SearchResponse) bool {
-	return resp == nil || len(resp.Results) == 0
-}
-
-func hasSearchFilters(req SearchRequest) bool {
-	return req.Category != "" || len(req.IncludeDomains) > 0 || len(req.ExcludeDomains) > 0
-}
-
-func liftSiteOperators(q string) (query string, hosts []string) {
-	for _, m := range siteOperator.FindAllStringSubmatch(q, -1) {
-		host := strings.Trim(m[1], `"'`)
-		host = strings.TrimPrefix(host, "https://")
-		host = strings.TrimPrefix(host, "http://")
-		host = strings.TrimSuffix(host, "/")
+// searchRequest is the request Exa takes for args: site: operators move
+// into include_domains with a note, and the result count takes its
+// default and cap.
+func searchRequest(args searchArgs) (SearchRequest, []string, error) {
+	var notes, sites []string
+	for _, m := range siteOperator.FindAllStringSubmatch(args.Query, -1) {
+		host := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(strings.Trim(m[1], `"'`), "https://"), "http://"), "/")
 		if host != "" {
-			hosts = append(hosts, host)
+			sites = append(sites, host)
 		}
 	}
-	query = strings.TrimSpace(siteOperator.ReplaceAllString(q, " "))
-	query = strings.Join(strings.Fields(query), " ")
-	if query == "" && len(hosts) > 0 {
-		query = hosts[0]
-	}
-	return query, hosts
-}
-
-// coerceSearch turns the agent's arguments into the request Exa takes. It
-// moves site: operators into include_domains and drops filters Exa rejects
-// in combination, with a note for each, and fails on a value Exa does not
-// know.
-func coerceSearch(args webSearchArgs) (SearchRequest, []string, error) {
-	query, sites := liftSiteOperators(strings.TrimSpace(args.Query))
-	if query == "" {
-		return SearchRequest{}, nil, fmt.Errorf("web_search: query is required. Pass a natural-language question or sentence")
-	}
-
-	searchType := strings.TrimSpace(args.Type)
-	if searchType == "" {
-		searchType = "auto"
-	}
-	switch searchType {
-	case "auto", "fast", "instant", "deep-lite", "deep", "deep-reasoning":
-	default:
-		return SearchRequest{}, nil, fmt.Errorf("web_search: invalid type %q (use auto, fast, instant, deep-lite, deep, deep-reasoning)", searchType)
-	}
-
-	var notes []string
-	include := append([]string{}, args.IncludeDomains...)
-	exclude := append([]string{}, args.ExcludeDomains...)
+	query := strings.Join(strings.Fields(siteOperator.ReplaceAllString(args.Query, " ")), " ")
 	if len(sites) > 0 {
-		include = append(include, sites...)
 		notes = append(notes, "Moved site: from the query into include_domains.")
-	}
-
-	category := strings.TrimSpace(args.Category)
-	if category != "" {
-		switch category {
-		case "company", "people", "news", "publication", "personal site", "financial report":
-		default:
-			return SearchRequest{}, nil, fmt.Errorf("web_search: invalid category %q (use company, people, news, publication, personal site, financial report — or omit category)", category)
+		if query == "" {
+			query = sites[0]
 		}
 	}
-
-	if category == "publication" && (len(include) > 0 || len(exclude) > 0) {
-		notes = append(notes, "Dropped category=publication because it cannot filter by domain.")
-		category = ""
+	if query == "" {
+		return SearchRequest{}, nil, fmt.Errorf("query is required. Pass a natural-language question or sentence")
 	}
-	start := strings.TrimSpace(args.StartPublishedDate)
-	end := strings.TrimSpace(args.EndPublishedDate)
-	if category == "company" || category == "people" {
-		if len(exclude) > 0 {
-			notes = append(notes, "Dropped exclude_domains (not valid with category "+category+").")
-			exclude = nil
-		}
-		if start != "" || end != "" {
-			notes = append(notes, "Dropped published-date filters (not valid with category "+category+").")
-			start, end = "", ""
-		}
-	}
-
 	n := args.NumResults
 	if n <= 0 {
-		n = webSearchDefaultResults
+		n = searchDefaultResults
 	}
-	if n > webSearchMaxResults {
-		n = webSearchMaxResults
-	}
-
-	mode := strings.TrimSpace(args.ContentMode)
-	if mode == "" {
-		mode = "highlights"
-	}
-	switch mode {
-	case "highlights", "text", "both":
-	default:
-		return SearchRequest{}, nil, fmt.Errorf("web_search: invalid content_mode %q (use highlights, text, both)", mode)
-	}
-
-	textCap := args.MaxTextCharacters
-	if textCap <= 0 {
-		textCap = webSearchDefaultTextCap
-	}
-	if textCap > webSearchMaxTextCap {
-		textCap = webSearchMaxTextCap
-	}
-
-	contents := &ContentsOptions{}
-	switch mode {
-	case "highlights":
-		contents.Highlights = true
-	case "text":
-		contents.Text = TextOptions{MaxCharacters: textCap, Verbosity: "compact"}
-	case "both":
-		contents.Highlights = true
-		contents.Text = TextOptions{MaxCharacters: textCap, Verbosity: "compact"}
-	}
-	if args.MaxAgeHours != nil {
-		contents.MaxAgeHours = args.MaxAgeHours
-	}
-
 	return SearchRequest{
-		Query:              query,
-		Type:               searchType,
-		NumResults:         n,
-		Category:           category,
-		IncludeDomains:     include,
-		ExcludeDomains:     exclude,
-		StartPublishedDate: start,
-		EndPublishedDate:   end,
-		UserLocation:       strings.TrimSpace(args.UserLocation),
-		SystemPrompt:       strings.TrimSpace(args.SystemPrompt),
-		Contents:           contents,
+		Query:          query,
+		Type:           "auto",
+		NumResults:     min(n, searchMaxResults),
+		IncludeDomains: append(args.IncludeDomains, sites...),
+		Contents:       &ContentsOptions{Highlights: true},
 	}, notes, nil
 }
 
-func formatWebSearchResult(query, searchType string, resp *SearchResponse, notes []string) string {
+func formatSearch(query string, resp *SearchResponse, notes []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Web search results\nQuery: %s\n", query)
 	if len(notes) > 0 {
 		fmt.Fprintf(&b, "Adjusted: %s\n", strings.Join(notes, " "))
 	}
-	if resp == nil || len(resp.Results) == 0 {
+	if len(resp.Results) == 0 {
 		b.WriteString("\nNo results found. Try a more specific natural-language query, or fetch a known URL with web_fetch.")
 		return b.String()
 	}
-	fmt.Fprintf(&b, "Mode: %s | Results: %d\n", searchType, len(resp.Results))
-	b.WriteString(formatExaResults(resp.Results, 2000))
-
-	if resp.Output != nil && len(resp.Output.Content) > 0 {
+	fmt.Fprintf(&b, "Results: %d\n", len(resp.Results))
+	b.WriteString(formatResults(resp.Results))
+	if len(resp.Output.Content) > 0 {
 		b.WriteString("\n## Synthesized output\n")
-		b.WriteString(formatSynthesisContent(resp.Output.Content))
-		b.WriteByte('\n')
+		var v any
+		_ = json.Unmarshal(resp.Output.Content, &v)
+		s, ok := v.(string)
+		if !ok {
+			pretty, _ := json.MarshalIndent(v, "", "  ")
+			s = string(pretty)
+		}
+		b.WriteString(truncateRunes(s, 4000))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// formatExaResults writes shared title/url/highlights/text blocks for search and fetch.
-func formatExaResults(results []SearchResult, textCap int) string {
+// formatResults writes the title, URL, metadata, highlights and text of
+// each result.
+func formatResults(results []SearchResult) string {
 	var b strings.Builder
 	for i, r := range results {
-		title := strings.TrimSpace(r.Title)
-		if title == "" {
-			title = "(untitled)"
-		}
-		fmt.Fprintf(&b, "\n## %d. %s\n", i+1, title)
+		fmt.Fprintf(&b, "\n## %d. %s\n", i+1, cmp.Or(strings.TrimSpace(r.Title), "(untitled)"))
 		if r.URL != "" {
 			fmt.Fprintf(&b, "- URL: %s\n", r.URL)
 		}
-		meta := make([]string, 0, 2)
+		var meta []string
 		if r.PublishedDate != "" {
 			meta = append(meta, "Published: "+r.PublishedDate)
 		}
@@ -288,31 +165,16 @@ func formatExaResults(results []SearchResult, textCap int) string {
 		if len(r.Highlights) > 0 {
 			b.WriteString("- Highlights:\n")
 			for _, h := range r.Highlights {
-				h = strings.TrimSpace(h)
-				if h == "" {
-					continue
+				if h = strings.TrimSpace(h); h != "" {
+					fmt.Fprintf(&b, "  - %s\n", truncateRunes(h, 800))
 				}
-				fmt.Fprintf(&b, "  - %s\n", truncateRunes(h, 800))
 			}
 		}
-		if s := strings.TrimSpace(r.Summary); s != "" {
-			fmt.Fprintf(&b, "- Summary: %s\n", truncateRunes(s, 1200))
-		}
 		if t := strings.TrimSpace(r.Text); t != "" {
-			fmt.Fprintf(&b, "- Text: %s\n", truncateRunes(t, textCap))
+			fmt.Fprintf(&b, "- Text: %s\n", truncateRunes(t, fetchTextCap))
 		}
 	}
 	return b.String()
-}
-
-func formatSynthesisContent(raw json.RawMessage) string {
-	var v any
-	_ = json.Unmarshal(raw, &v)
-	if s, ok := v.(string); ok {
-		return truncateRunes(s, 4000)
-	}
-	pretty, _ := json.MarshalIndent(v, "", "  ")
-	return truncateRunes(string(pretty), 4000)
 }
 
 func truncateRunes(s string, maxLen int) string {
@@ -323,41 +185,27 @@ func truncateRunes(s string, maxLen int) string {
 	return string(r[:maxLen]) + "…"
 }
 
-const (
-	webFetchMaxURLs        = 5
-	webFetchToolTimeout    = 60 * time.Second
-	webFetchDefaultTextCap = webSearchDefaultTextCap
-	webFetchMaxTextCap     = webSearchMaxTextCap
-)
-
-// webFetchArgs is the agent-facing surface for reading known URLs via Exa /contents.
-type webFetchArgs struct {
-	URLs []string `json:"urls" desc:"One or more https page URLs to read (1-5). Use after web_search or when a citation already gave a URL."`
-
-	HighlightQuery string `json:"highlight_query,omitempty" desc:"Optional focus phrase to extract from long pages."`
-
-	ContentMode       string `json:"content_mode,omitempty" schema:"-"`
-	MaxTextCharacters int    `json:"max_text_characters,omitempty" schema:"-"`
+type fetchArgs struct {
+	URLs           []string `json:"urls" desc:"One or more https page URLs to read (1-5). Use after web_search or when a citation already gave a URL."`
+	HighlightQuery string   `json:"highlight_query,omitempty" desc:"Optional focus phrase to extract from long pages."`
 }
 
-const webFetchToolDescription = `Read the body of known web page URLs.
+const fetchDescription = `Read the body of known web page URLs.
 
 Use when you already have URLs from web_search, the user, or a citation. Do not use for open-ended discovery — search first. Prefer 1–3 URLs per call.`
 
+// WebFetch is the web_fetch tool on client.
 func WebFetch(client *Exa) *tacklr.Tool {
-	if client == nil {
-		panic("exa: web_fetch requires an Exa client")
-	}
 	return tacklr.NewTool(tacklr.ToolConfig{
 		Name:        "web_fetch",
 		DisplayName: "Web Fetch",
-		Description: webFetchToolDescription,
+		Description: fetchDescription,
 		Category:    message.ToolCategoryFetch,
 		Access:      tacklr.ToolReadAccess,
-		Timeout:     webFetchToolTimeout,
-		Handler: func(args webFetchArgs, cc *tacklr.CallContext) (string, error) {
+		Timeout:     toolTimeout,
+		Handler: func(args fetchArgs, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("Fetching page content…")
-			return runWebFetch(args, func(req ContentsRequest) (*ContentsResponse, error) {
+			return fetch(args, func(req ContentsRequest) (*ContentsResponse, error) {
 				return tacklr.SideEffect(cc, "fetch", exaRetry, func(ctx context.Context, _ tacklr.Attempt) (*ContentsResponse, error) {
 					return client.Contents(ctx, req)
 				})
@@ -366,72 +214,44 @@ func WebFetch(client *Exa) *tacklr.Tool {
 	})
 }
 
-// runWebFetch is web_fetch's run on args: fetch sends the request.
-func runWebFetch(args webFetchArgs, fetch func(req ContentsRequest) (*ContentsResponse, error)) (string, error) {
-	req, err := buildExaContentsRequest(args)
+// fetch is web_fetch's run on args: send sends the request. It reads each
+// distinct http(s) URL's text, and its highlights on the highlight query
+// when there is one.
+func fetch(args fetchArgs, send func(req ContentsRequest) (*ContentsResponse, error)) (string, error) {
+	req := ContentsRequest{URLs: fetchURLs(args.URLs), Text: TextOptions{MaxCharacters: fetchTextCap, Verbosity: "compact"}}
+	switch {
+	case len(req.URLs) == 0:
+		return "", fmt.Errorf("at least one http(s) url is required")
+	case len(req.URLs) > fetchMaxURLs:
+		return "", fmt.Errorf("at most %d urls per call; fetch the most relevant pages first", fetchMaxURLs)
+	}
+	if q := strings.TrimSpace(args.HighlightQuery); q != "" {
+		req.Highlights = &HighlightsOptions{Query: q}
+	}
+	resp, err := send(req)
 	if err != nil {
 		return "", err
 	}
-	resp, err := fetch(req)
-	if err != nil {
-		return "", err
-	}
-	return formatWebFetchResult(req.URLs, resp), nil
-}
-
-func buildExaContentsRequest(args webFetchArgs) (ContentsRequest, error) {
-	urls := normalizeFetchURLs(args.URLs)
-	if len(urls) == 0 {
-		return ContentsRequest{}, fmt.Errorf("web_fetch: at least one http(s) url is required")
-	}
-	if len(urls) > webFetchMaxURLs {
-		return ContentsRequest{}, fmt.Errorf("web_fetch: at most %d urls per call; fetch the most relevant pages first", webFetchMaxURLs)
-	}
-
-	mode := strings.TrimSpace(args.ContentMode)
-	if mode == "" {
-		mode = "text"
-	}
-	switch mode {
-	case "text", "highlights", "both":
-	default:
-		return ContentsRequest{}, fmt.Errorf("web_fetch: invalid content_mode %q (use text, highlights, both)", mode)
-	}
-
-	textCap := args.MaxTextCharacters
-	if textCap <= 0 {
-		textCap = webFetchDefaultTextCap
-	}
-	if textCap > webFetchMaxTextCap {
-		textCap = webFetchMaxTextCap
-	}
-
-	req := ContentsRequest{URLs: urls}
-	hq := strings.TrimSpace(args.HighlightQuery)
-
-	switch mode {
-	case "text":
-		req.Text = TextOptions{MaxCharacters: textCap, Verbosity: "compact"}
-	case "highlights":
-		if hq != "" {
-			req.Highlights = HighlightsOptions{Query: hq}
-		} else {
-			req.Highlights = true
-		}
-	case "both":
-		req.Text = TextOptions{MaxCharacters: textCap, Verbosity: "compact"}
-		if hq != "" {
-			req.Highlights = HighlightsOptions{Query: hq}
-		} else {
-			req.Highlights = true
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Web fetch results\nURLs requested: %d\n", len(req.URLs))
+	for _, st := range resp.Statuses {
+		if strings.EqualFold(st.Status, "error") {
+			fmt.Fprintf(&b, "\n## Status: %s\n- Outcome: error (%s)\n", st.ID, cmp.Or(st.Error.Tag, st.Status))
 		}
 	}
-	return req, nil
+	if len(resp.Results) == 0 {
+		b.WriteString("\nNo content returned. Check the URLs are publicly reachable, or search again for a better link.")
+		return b.String(), nil
+	}
+	fmt.Fprintf(&b, "Pages: %d\n", len(resp.Results))
+	b.WriteString(formatResults(resp.Results))
+	return strings.TrimRight(b.String(), "\n"), nil
 }
 
-func normalizeFetchURLs(in []string) []string {
-	out := make([]string, 0, len(in))
-	seen := make(map[string]struct{}, len(in))
+// fetchURLs is each distinct http(s) URL of in, https when it names no
+// scheme.
+func fetchURLs(in []string) []string {
+	var out []string
 	for _, raw := range in {
 		u := strings.TrimSpace(raw)
 		if u == "" {
@@ -441,45 +261,12 @@ func normalizeFetchURLs(in []string) []string {
 			u = "https://" + u
 		}
 		parsed, err := url.Parse(u)
-		if err != nil || parsed.Host == "" {
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 			continue
 		}
-		scheme := strings.ToLower(parsed.Scheme)
-		if scheme != "http" && scheme != "https" {
-			continue
+		if key := parsed.String(); !slices.Contains(out, key) {
+			out = append(out, key)
 		}
-		key := parsed.String()
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, key)
 	}
 	return out
-}
-
-func formatWebFetchResult(requested []string, resp *ContentsResponse) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "# Web fetch results\nURLs requested: %d\n", len(requested))
-
-	if resp != nil {
-		for _, st := range resp.Statuses {
-			if strings.EqualFold(st.Status, "error") {
-				detail := st.Status
-				if st.Error != nil && st.Error.Tag != "" {
-					detail = st.Error.Tag
-				}
-				fmt.Fprintf(&b, "\n## Status: %s\n- Outcome: error (%s)\n", st.ID, detail)
-			}
-		}
-	}
-
-	if resp == nil || len(resp.Results) == 0 {
-		b.WriteString("\nNo content returned. Check the URLs are publicly reachable, or search again for a better link.")
-		return strings.TrimRight(b.String(), "\n")
-	}
-
-	fmt.Fprintf(&b, "Pages: %d\n", len(resp.Results))
-	b.WriteString(formatExaResults(resp.Results, 4000))
-	return strings.TrimRight(b.String(), "\n")
 }

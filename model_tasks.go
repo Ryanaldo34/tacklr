@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -33,7 +34,7 @@ const eventAttrOpenTodos = "todos.open"
 // the usage the provider reported, is its own. Only a turn's request may
 // call tools: the others keep them on the wire, so the request prefix
 // matches a turn's.
-func (a *Harness) call(ctx context.Context, phase string, req ModelRequest, emit func(Delta)) (Reply, error) {
+func (a *Harness) call(ctx context.Context, phase string, req model.Request, emit func(model.Delta)) (model.Reply, error) {
 	msgs := req.Messages
 	pairs := 0
 	for _, m := range msgs {
@@ -42,12 +43,13 @@ func (a *Harness) call(ctx context.Context, phase string, req ModelRequest, emit
 		}
 	}
 	if emit == nil {
-		emit = func(Delta) {}
+		emit = func(model.Delta) {}
 	}
 	req.ToolChoiceNone = phase != phaseTurn
-	var reply Reply
+	var reply model.Reply
+	id := a.opts.Model.Identity()
 	err := a.opts.modelRetry().Run(ctx, func(ctx context.Context) error {
-		ctx, span := telemetry.StartModelSpan(ctx, telemetry.ModelCall{Model: a.opts.Model.ModelTelemetryIdentity(), Phase: phase, Session: a.turn.ID, Agent: a.agent})
+		ctx, span := telemetry.StartModelSpan(ctx, telemetry.ModelCall{Provider: id.Provider, Model: id.Model, Phase: phase, Session: a.turn.ID, Agent: a.label})
 		telemetry.EmitEvent(ctx, "gen_ai.request",
 			attribute.Int("context.messages", len(msgs)),
 			attribute.Int("context.tool_pairs", pairs),
@@ -55,14 +57,14 @@ func (a *Harness) call(ctx context.Context, phase string, req ModelRequest, emit
 		)
 		var err error
 		reply, err = a.opts.Model.Invoke(ctx, req, emit)
-		span.End(err, reply.Usage)
+		span.End(err, telemetry.TokenUsage(reply.Usage))
 		return err
 	})
 	return reply, err
 }
 
 // replyText is the text of reply's assistant messages, in order.
-func replyText(reply Reply) string {
+func replyText(reply model.Reply) string {
 	var b strings.Builder
 	for _, m := range reply.Messages {
 		if m.Role == message.RoleAssistant {
@@ -70,13 +72,6 @@ func replyText(reply Reply) string {
 		}
 	}
 	return b.String()
-}
-
-// request is a model request on msgs, whose first prefix messages are the
-// window's protected prefix, with the turn's tools, system prompt and cache
-// key, so a token count measures exactly what a request sends.
-func (a *Harness) request(msgs []*message.Message, prefix int) ModelRequest {
-	return ModelRequest{Messages: msgs, Tools: a.tools, SystemPrompt: a.constructSystemPrompt(), CacheKey: a.turn.ID, CachePrefix: prefix}
 }
 
 // openTodos is how many todos of plan are not completed.
@@ -98,7 +93,7 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, []Keep) {
 	open := openTodos(st.Todos)
 	ctx, span := telemetry.Tracer().Start(ctx, "tacklr.context.handoff", trace.WithAttributes(
 		attribute.String(telemetry.AttrGenAIConversationID, a.turn.ID),
-		attribute.String(telemetry.AttrGenAIAgentName, a.agent),
+		attribute.String(telemetry.AttrGenAIAgentName, a.label),
 	))
 	telemetry.EmitEvent(ctx, "tacklr.context.handoff", attribute.Int(eventAttrOpenTodos, open))
 	outcome := "ok"
@@ -109,9 +104,8 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, []Keep) {
 	}
 	span.SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
 	span.End()
-	handoffs, _ := telemetry.Meter().Int64Counter("tacklr.context.handoff.total", metric.WithDescription("Context handoffs after plan progress"))
-	handoffs.Add(ctx, 1, metric.WithAttributes(
-		attribute.String(telemetry.LabelAgent, a.agent),
+	a.handoffs.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(telemetry.LabelAgent, a.label),
 		attribute.String(telemetry.LabelOutcome, outcome),
 	))
 	keeps := a.archive(msgs[min(len(msgs), 1):])
@@ -123,7 +117,7 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, []Keep) {
 	if open > 0 {
 		next = append(next, &message.Message{Role: message.RoleDeveloper, Content: continuePlanNudge})
 	}
-	return st.withWindow(next, requestCount{}), keeps
+	return st.withWindow(next, TokenCount{}), keeps
 }
 
 // summarize is the model's summary of window, whose first prefix messages
@@ -131,8 +125,7 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, []Keep) {
 // prompt stay so the request prefix matches a normal turn;
 // tool_choice=none prevents calls.
 func (a *Harness) summarize(ctx context.Context, window []*message.Message, prefix int) (string, error) {
-	compressions, _ := telemetry.Meter().Int64Counter("tacklr.context.compress.total", metric.WithDescription("Context window compressions under pressure"))
-	compressions.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelAgent, a.agent)))
+	a.compressions.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelAgent, a.label)))
 	reply, err := a.call(ctx, phaseCompress, a.request(slices.Concat(window, []*message.Message{{Role: message.RoleDeveloper, Content: summaryInstruction}}), prefix), nil)
 	if err != nil {
 		return "", fmt.Errorf("context compress stream failed: %w", err)

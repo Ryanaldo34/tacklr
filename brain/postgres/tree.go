@@ -108,11 +108,7 @@ func (s *Store) stage(ctx context.Context, run uuid.UUID, parts []brain.TreePart
 func (s *Store) commitTree(ctx context.Context, run uuid.UUID, rev int64, parentID uuid.UUID, upsert string, args []any) (brain.Object, error) {
 	var stored brain.Object
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		// The whole commit is one round trip. Its checks are read once the
-		// batch has run; any failed check returns an error, which rolls the
-		// transaction back.
 		b := &pgx.Batch{}
-		// One commit per tree at a time, so the revision check holds.
 		b.Queue(`SELECT pg_advisory_xact_lock(hashtext('tacklr.tree:' || $1::text))`, parentID)
 		b.Queue(upsert, args...)
 		b.Queue(`UPDATE objects SET tree_rev = tree_rev + 1 WHERE id = $1 AND tree_rev = $2`, parentID, rev)
@@ -168,8 +164,6 @@ func (s *Store) commitTree(ctx context.Context, run uuid.UUID, rev int64, parent
 		var gone int
 		checkErr := br.QueryRow().Scan(&gone)
 		if errors.Is(putErr, brain.ErrNotFound) {
-			// No row: the id is held outside scope. The batch still ran, so
-			// close it and roll back.
 			return cmp.Or(br.Close(), fmt.Errorf("%w: %s", brain.ErrNotFound, parentID))
 		}
 		if err := cmp.Or(lockErr, putErr, bumpErr, checkErr, br.Close()); err != nil {

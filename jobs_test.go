@@ -8,24 +8,23 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/openai"
 )
 
-// jobs is a harness of session "jobs" with the researcher specialist.
-func jobs(t *testing.T, tools ...*tacklr.Tool) *harness {
+// jobs is the runner of session "jobs" of an agent with the researcher
+// specialist.
+func jobs(t *testing.T) *tacklr.ToolRunner {
 	t.Helper()
-	model, _ := scripted(t)
-	h := harnessFor(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tools, Specialists: []*tacklr.Specialist{{Name: "researcher", Model: model}}}, tacklr.Turn{ID: "jobs"})
-	prompt(t, h, "go")
-	return h
+	return built(t, tacklr.AgentOptions{Specialists: []*tacklr.Specialist{{Name: "researcher", Model: openai.New(nil).WithModel("o3")}}}, tacklr.Turn{ID: "jobs"}).ToolRunner
 }
 
-// runJobCall runs in on h with the session's running jobs.
-func runJobCall(t *testing.T, h *harness, in tacklr.CallIn, running ...string) tacklr.CallOut {
+// runJobCall runs in on r with the session's running jobs.
+func runJobCall(t *testing.T, r *tacklr.ToolRunner, in tacklr.CallIn, running ...string) tacklr.CallOut {
 	t.Helper()
 	for _, id := range running {
 		in.Running = append(in.Running, tacklr.Job{ID: id})
 	}
-	return run(t, h, in)
+	return run(t, r, tacklr.State{}, in)
 }
 
 // researcher is the id of a running researcher of session "jobs".
@@ -45,7 +44,7 @@ func TestSpawnSpecialist_withoutBlockStartsASpecialistWhoseResultArrivesLater(t 
 
 	got := runJobCall(t, h, spawn(`,"block":false,"fork":true`))
 
-	if len(got.Starts) != 1 || !strings.HasPrefix(got.Starts[0].ID, "jobs/j/researcher/") || !strings.Contains(got.Text(), "Specialist "+got.Starts[0].ID+" started") ||
+	if len(got.Starts) != 1 || !strings.HasPrefix(got.Starts[0].ID, "jobs/j/researcher/") || !strings.Contains(text(got), "Specialist "+got.Starts[0].ID+" started") ||
 		got.Starts[0].Name != "researcher" || got.Starts[0].Task != "look" || !got.Starts[0].Fork {
 		t.Fatalf("spawn = %+v, want a started forked specialist", got)
 	}
@@ -76,10 +75,10 @@ func TestRunCall_aWaitingCallEndsWithItsSpecialist(t *testing.T) {
 		return c
 	}
 
-	found := run(t, h, ended("found it", false))
-	lost := run(t, h, ended("it broke", true))
+	found := runJobCall(t, h, ended("found it", false))
+	lost := runJobCall(t, h, ended("it broke", true))
 
-	if found.Text() != "found it" || lost.Text() != "it broke" {
+	if text(found) != "found it" || text(lost) != "it broke" {
 		t.Fatalf("ends = %+v, %+v; want each output as the result", found, lost)
 	}
 }
@@ -89,11 +88,10 @@ func TestRunCall_aWaitingCallEndsWithItsSpecialist(t *testing.T) {
 // are none, or lists each running one.
 func TestListChildren_listsTheSessionsRunningJobs(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t)
-	h := harnessFor(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Turn{ID: "jobs"})
+	h := built(t, tacklr.AgentOptions{}, tacklr.Turn{ID: "jobs"}).ToolRunner
 
-	none := runJobCall(t, h, tacklr.CallIn{Tool: call("l1", "list_children", "{}")}).Text()
-	listed := runJobCall(t, h, tacklr.CallIn{Tool: call("l2", "list_children", "{}")}, "jobs/c1/compile").Text()
+	none := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l1", "list_children", "{}")}))
+	listed := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l2", "list_children", "{}")}, "jobs/c1/compile"))
 
 	if none != "No jobs." || !strings.Contains(listed, "id=jobs/c1/compile") {
 		t.Fatalf("list = %q, then %q; want no jobs, then the running job", none, listed)
@@ -112,22 +110,21 @@ func TestCancelChild_stopsARunningJob(t *testing.T) {
 	}
 }
 
-// TestJobTools_aBadRequestIsTheModelsToCorrect: a spawn with no name or no
-// task, an unknown specialist, and a cancel of an unknown id name what is
+// TestJobTools_aBadRequestIsTheModelsToCorrect: a spawn with no task, of
+// an unknown specialist, and a cancel of an unknown id name what is
 // wrong.
 func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
 	for want, tc := range map[string]message.ToolCall{
-		"a task is required":                    call("s", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":" "}`),
-		"a specialist name is required":         call("s", "spawn_specialist", `{"specialist":"","task_description_and_context":"x"}`),
-		"nobody is not a registered specialist": call("s", "spawn_specialist", `{"specialist":"nobody","task_description_and_context":"x"}`),
-		`"job-1" is none of the session's jobs`: call("x", "cancel_child", `{"child_id":"job-1"}`),
+		"a task is required":                      call("s", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":" "}`),
+		`"nobody" is not a registered specialist`: call("s", "spawn_specialist", `{"specialist":"nobody","task_description_and_context":"x"}`),
+		`"job-1" is none of the session's jobs`:   call("x", "cancel_child", `{"child_id":"job-1"}`),
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			got := runJobCall(t, h, tacklr.CallIn{Tool: tc}).Text()
+			got := text(runJobCall(t, h, tacklr.CallIn{Tool: tc}))
 
 			if !strings.Contains(got, want) {
 				t.Fatalf("result = %q, want %q", got, want)
@@ -138,52 +135,53 @@ func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 
 // TestQueue_aJobIsASideEffectOfItsCall: Queue gives the job's id at once
 // and its run to the runtime; the job's side effects are its own, apart
-// from its call's of the same key; a job cannot queue one, and a key the
-// call used already fails it.
+// from its call's of the same key; a key the call used already fails it.
+// A replay of the call after a restart gives the job's run back, and a
+// replay of a tool the agent no longer has gives none.
 func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	t.Parallel()
-	// Arrange
 	keys := make(chan string, 2)
 	build := tool("build", func(cc *tacklr.CallContext) (string, error) {
 		_, _ = tacklr.SideEffect(cc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
 			keys <- at.Key
 			return "prepared", nil
 		})
-		job, err := cc.Queue("compile", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
-			made, _ := tacklr.SideEffect(jc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+		job, err := cc.Queue("compile", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
+			return tacklr.SideEffect(jc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
 				keys <- at.Key
 				return "built", nil
 			})
-			_, err := jc.Queue("nested", func(context.Context, *tacklr.CallContext) (string, error) { return "", nil })
-			return made + ", " + err.Error(), nil
 		})
 		return "started " + job.ID, err
 	})
 	twice := tool("twice", func(cc *tacklr.CallContext) (string, error) {
 		for range 2 {
-			if _, err := cc.Queue("compile", func(context.Context, *tacklr.CallContext) (string, error) { return "", nil }); err != nil {
+			if _, err := cc.Queue("compile", func(context.Context, *tacklr.JobContext) (string, error) { return "", nil }); err != nil {
 				return "", err
 			}
 		}
 		return "both", nil
 	})
-	h := jobs(t, build, twice)
+	r := tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", []*tacklr.Tool{build, twice})
 	calls, jobLog := &effectLog{}, &effectLog{}
 
-	// Act
-	out, err := h.Harness.RunCall(t.Context(), h.st, nil, tacklr.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
-	output, jobErr := out.Runs["jobs/c1/compile"](t.Context(), jobLog.effects(), newStream(t).out)
-	queuedTwice := run(t, h, tacklr.CallIn{Tool: call("c2", "twice", "{}")}).Text()
+	out, runs, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
+	output, jobErr := runs["jobs/c1/compile"](t.Context(), jobLog.effects(), newStream(t).out)
+	replayed := r.Replay(t.Context(), tacklr.State{}, nil, call("c1", "build", "{}"), calls.effects())
+	gone := r.Replay(t.Context(), tacklr.State{}, nil, call("c3", "removed", "{}"), calls.effects())
+	queuedTwice := text(run(t, r, tacklr.State{}, tacklr.CallIn{Tool: call("c2", "twice", "{}")}))
 
-	// Assert
-	if err != nil || out.Text() != "started jobs/c1/compile" || !slices.Equal(out.Queued, []tacklr.Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
+	if err != nil || text(out) != "started jobs/c1/compile" || !slices.Equal(out.Queued, []tacklr.Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
 		t.Fatalf("call %+v %v; want the job's id at once", out, err)
 	}
-	if jobErr != nil || !strings.HasPrefix(output, "built, ") || !strings.Contains(output, "A job cannot queue jobs") {
-		t.Fatalf("job output %q %v; want its side effect's value and its Queue refused", output, jobErr)
+	if jobErr != nil || output != "built" {
+		t.Fatalf("job output %q %v; want its side effect's value", output, jobErr)
 	}
 	if got := []string{<-keys, <-keys}; !slices.Equal(got, []string{"jobs/c1/make", "jobs/c1/compile/make"}) || len(calls.recs) != 1 || len(jobLog.recs) != 1 {
 		t.Fatalf("side effect keys %v, logged %v and %v; want the call's and the job's apart", got, calls.recs, jobLog.recs)
+	}
+	if _, ok := replayed["jobs/c1/compile"]; !ok || len(replayed) != 1 || gone != nil {
+		t.Fatalf("replayed %v, of a removed tool %v; want the job's run again, and none", replayed, gone)
 	}
 	if !strings.Contains(queuedTwice, `side effect "compile" ran twice`) {
 		t.Fatalf("queued twice: %q; want the call failed", queuedTwice)

@@ -30,8 +30,6 @@ func TestEval_fusedSearchLandsEachKindOfResultOnItsQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := brain.Scope{Namespace: tenant(t)}
-	// A deal with a chunk, a fact and a buyer linked to it, and noise: another
-	// deal with the same buyer, and a record whose chunk repeats the deal's.
 	const pricing = "pricing email about Acme renewal risk and budget"
 	fact := save(t, eng, scope, brain.Object{Kind: "Fact", Title: "Budget cut risk", Content: "customer signaled budget pressure on renewal"})
 	buyer := save(t, eng, scope, brain.Object{Kind: "Buyer", Title: "Contoso LLC", Summary: "primary economic buyer"})
@@ -53,7 +51,7 @@ func TestEval_fusedSearchLandsEachKindOfResultOnItsQuery(t *testing.T) {
 	}
 	link(t, eng, scope, noiseDeal.ID, buyer.ID, "has_buyer", "")
 	search := func(req brain.SearchRequest) []brain.Result {
-		page, err := eng.Search(ctx, scope, req)
+		page, _, err := eng.Search(ctx, scope, req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -69,8 +67,6 @@ func TestEval_fusedSearchLandsEachKindOfResultOnItsQuery(t *testing.T) {
 	if len(entity) == 0 || entity[0].Object == nil || entity[0].Object.ID != deal.ID {
 		t.Errorf("the entity query = %v, want the Acme deal first", describe(entity))
 	}
-	// The deal holds the chunk and also matches by its own words, so it
-	// leads; the noise record holds the same chunk and stays near the top.
 	if len(chunk) == 0 || chunk[0].Object == nil || chunk[0].Object.ID != deal.ID || len(chunk[0].Object.Evidence) == 0 ||
 		!slices.Contains(describe(chunk[:min(3, len(chunk))]), noiseDoc.Title) {
 		t.Errorf("the chunk query = %v, want the deal first with the chunk as evidence, and the noise record in the top 3", describe(chunk))
@@ -114,10 +110,10 @@ func TestEngine_searchAndRelatedAreSafeToRunConcurrently(t *testing.T) {
 	errs := make(chan error, 32)
 	for range 16 {
 		wg.Go(func() {
-			if _, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "concurrent retrieval"}); err != nil {
+			if _, _, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "concurrent retrieval"}); err != nil {
 				errs <- err
 			}
-			if _, err := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID}); err != nil {
+			if _, _, err := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID}); err != nil {
 				errs <- err
 			}
 		})

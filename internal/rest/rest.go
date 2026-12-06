@@ -1,6 +1,6 @@
-// Package rest calls the JSON REST APIs the vfs adapters use (Google
-// Drive, Docs and Sheets; Microsoft Graph) over net/http and encoding/json.
-// It links no vendor SDK.
+// Package rest calls JSON REST APIs (Google Drive, Docs and Sheets,
+// Microsoft Graph, Exa) over net/http and encoding/json, and owns which
+// HTTP statuses are worth retrying. It links no vendor SDK.
 package rest
 
 import (
@@ -32,9 +32,19 @@ type Client struct {
 	MapError func(*Error) error
 }
 
+// Retryable reports a status that clears on its own, so the same request
+// may succeed later: a timeout, a rate limit, or a server or gateway
+// failure.
+func Retryable(status int) bool {
+	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
+}
+
+// MaxErrorBody is the most of an error reply's body a client reads.
+const MaxErrorBody = 64 << 10
+
 // Error is a non-2xx reply: the HTTP status, the API's error message
 // (Google and Graph both send {"error": {"message": "..."}}), and the
-// reply's body as far as it was read, up to 64 KiB.
+// reply's body as far as it was read, up to MaxErrorBody.
 type Error struct {
 	Code    int
 	Message string
@@ -134,7 +144,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	b, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	b, _ := io.ReadAll(io.LimitReader(res.Body, MaxErrorBody))
 	_ = json.Unmarshal(b, &reply)
 	return nil, c.MapError(&Error{Code: res.StatusCode, Message: reply.Error.Message, Body: b})
 }

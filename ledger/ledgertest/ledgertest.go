@@ -25,7 +25,8 @@ func Run(t *testing.T, open func(t *testing.T) ledger.Store) {
 		"appends number entries from the tail, and a read takes the kinds asked": appendsNumberEntriesFromTheTail,
 		"concurrent appends each get their own seqs":                             concurrentAppendsEachGetTheirOwnSeqs,
 		"a state is the newest value of each row as of an entry":                 aStateIsTheNewestValueOfEachRowAsOfAnEntry,
-		"owned lists the sessions of an address":                                 ownedListsTheSessionsOfAnAddress,
+		"a later change to a row in one entry wins":                              aLaterChangeToARowInOneEntryWins,
+		"owned lists the live sessions of an address":                            ownedListsTheLiveSessionsOfAnAddress,
 		"delete removes the whole tree":                                          deleteRemovesTheWholeTree,
 		"an unknown session is not found":                                        anUnknownSessionIsNotFound,
 	}
@@ -53,12 +54,12 @@ func create(t *testing.T, s ledger.Store, id, root session.ID) {
 
 // newSession is a write that creates rec with entries as its log.
 func newSession(rec ledger.Session, entries ...ledger.Entry) ledger.Write {
-	return ledger.Write{Session: rec, Create: true, Entries: entries}
+	return ledger.Write{ID: rec.ID, Create: &rec, Entries: entries}
 }
 
 // to is a write of entries to session id.
 func to(id session.ID, entries ...ledger.Entry) ledger.Write {
-	return ledger.Write{Session: ledger.Session{ID: id}, Entries: entries}
+	return ledger.Write{ID: id, Entries: entries}
 }
 
 // add appends entries to id as its owner.
@@ -107,7 +108,7 @@ func aCreatedSessionHoldsItsOwnerAndItsFirstEntries(t *testing.T, s ledger.Store
 	if err != nil || getErr != nil || readErr != nil || stateErr != nil {
 		t.Fatalf("create %v, session %v, read %v, state %v", err, getErr, readErr, stateErr)
 	}
-	if got.ID != want.ID || got.Root != want.Root || got.Parent != want.Parent || !got.Created.Equal(created) {
+	if got.ID != want.ID || got.Root != want.Root || got.Parent != want.Parent || !got.Created.Equal(created) || got.Ended {
 		t.Fatalf("session %+v; want %+v", got, want)
 	}
 	if got.Tail != 2 || got.Owner != owner || len(log) != 2 || log[0].Kind != "suspend" {
@@ -268,24 +269,47 @@ func aStateIsTheNewestValueOfEachRowAsOfAnEntry(t *testing.T, s ledger.Store) {
 			t.Errorf("state as of entry %d is %q (%v); want %q", at, rows(got), err, rowsAt)
 		}
 	}
+	kinds, err := s.State(ctx, "s", 3, "state", "plan")
+	if err != nil || !slices.Equal(rows(kinds), []string{"state/k=1"}) {
+		t.Errorf("state of two kinds as of entry 3 is %q (%v); want only the state row", rows(kinds), err)
+	}
 }
 
-func ownedListsTheSessionsOfAnAddress(t *testing.T, s ledger.Store) {
+func aLaterChangeToARowInOneEntryWins(t *testing.T, s ledger.Store) {
+	ctx := t.Context()
+	create(t, s, "s", "s")
+
+	add(t, s, "s", commit(put("state", "k", "1"), put("state", "k", "2"), put("state", "gone", "1"), del("state", "gone")))
+	got, err := s.State(ctx, "s", 1)
+
+	if err != nil || !slices.Equal(rows(got), []string{"state/k=2"}) {
+		t.Fatalf("state %q (%v); want each row's last change", rows(got), err)
+	}
+}
+
+func ownedListsTheLiveSessionsOfAnAddress(t *testing.T, s ledger.Store) {
 	ctx := t.Context()
 	create(t, s, "b", "b")
 	create(t, s, "a", "a")
+	create(t, s, "ended", "ended")
 	if _, err := s.Append(ctx, newSession(ledger.Session{ID: "other", Root: "other", Created: created, Owner: "proc-b"})); err != nil {
+		t.Fatal(err)
+	}
+	end := to("ended", entry("step", `{}`))
+	end.End = true
+	if _, err := s.Append(ctx, end); err != nil {
 		t.Fatal(err)
 	}
 
 	got, err := s.Owned(ctx, "proc-a")
 	none, noneErr := s.Owned(ctx, "proc-c")
+	ended, endedErr := s.Session(ctx, "ended")
 
-	if err != nil || noneErr != nil {
-		t.Fatalf("owned %v, %v", err, noneErr)
+	if err != nil || noneErr != nil || endedErr != nil {
+		t.Fatalf("owned %v, %v, session %v", err, noneErr, endedErr)
 	}
-	if !slices.Equal(got, []session.ID{"a", "b"}) || len(none) != 0 {
-		t.Fatalf("proc-a owns %v, proc-c %v; want [a b] and none", got, none)
+	if !slices.Equal(got, []session.ID{"a", "b"}) || len(none) != 0 || !ended.Ended {
+		t.Fatalf("proc-a owns %v, proc-c %v, ended %+v; want [a b], none, and the ended session ended", got, none, ended)
 	}
 }
 

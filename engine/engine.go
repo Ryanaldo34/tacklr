@@ -7,20 +7,24 @@
 // other sessions: the specialists it starts, and the wakes it sends them
 // or its parent. A session that stopped, in a crash or a shutdown, goes on
 // from the state at its log's tail: nothing is run again but the step that
-// had no entry yet, and a fork from an entry starts from the state there.
+// had no entry yet.
 //
 // A session runs only while it has work: when it would wait for a wake,
-// its goroutine ends; the next wake starts it again. A job a call queued
+// its goroutine ends and, once no subscriber or job keeps it, it leaves
+// memory; the next wake reads it again and starts it. A job a call queued
 // runs in a goroutine of the session's, and a specialist as a child
-// session, with its own log; the end of either is a wake to the session. A step's
+// session, with its own log; the end of either is a wake to the session.
+// What a session does is in its log as events its subscribers get: its
+// turns' output, and its lifecycle (cancelled, renewed, a job delivered,
+// closed, ended). A step's
 // writes to the agent's brain are data in its entry, carried out once the
 // entry is logged. Events go to subscribers from the log, and the model's
 // deltas only to the subscribers that listen as they stream.
 //
 // One process owns a session: the one that created it, by its stable
 // address, which the ledger records; a session's tree is all one
-// process's, which alone appends to its logs, and Recover takes its
-// sessions back after a restart. The engine never stores a credential:
+// process's, which alone appends to its logs, and Recover takes back its
+// sessions that have not ended after a restart. The engine never stores a credential:
 // the host's Config.Credentials gives its users' tokens, by the root of a
 // session's tree, to the side effects that read them, and a session whose
 // credentials lapsed waits, in its log, until the host renews them
@@ -64,6 +68,11 @@ type Config struct {
 	// for the sessions it creates, which Recover takes back after a
 	// restart. It is required.
 	Addr string
+	// Backoff is how long a session's run, or a job, the ledger or a
+	// brain write stopped waits before it runs again from its log; it
+	// doubles after each further failure, up to 30 seconds. Zero waits a
+	// second.
+	Backoff time.Duration
 }
 
 // maxToolCalls bounds how many tool calls of one reply run at once.
@@ -89,9 +98,6 @@ type Engine struct {
 	ctx   context.Context
 	stop  context.CancelFunc
 	wg    sync.WaitGroup
-	// reload is how a session's run that stopped runs again, from its log:
-	// until the stores are back, whatever the error.
-	reload tacklr.Retry
 
 	mu       sync.Mutex
 	sessions map[session.ID]*sess
@@ -112,13 +118,20 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, err
 	}
 	run, stop := context.WithCancel(context.Background())
-	return &Engine{cfg: cfg, agent: agent, ctx: run, stop: stop, reload: tacklr.Retry{Attempts: math.MaxInt, RetryOn: []tacklr.ErrorKind{tacklr.KindOther, tacklr.KindNetwork, tacklr.KindFailed, tacklr.KindCorrection, tacklr.KindRefused}, FailOn: []tacklr.ErrorKind{}}, sessions: map[session.ID]*sess{}}, nil
+	return &Engine{cfg: cfg, agent: agent, ctx: run, stop: stop, sessions: map[session.ID]*sess{}}, nil
+}
+
+// backoff is the first wait before a stopped run runs again.
+func (e *Engine) backoff() time.Duration {
+	return cmp.Or(e.cfg.Backoff, time.Second)
 }
 
 // Recover takes back the sessions the ledger records this process as the
-// owner of, after a restart: each one with work (wakes it did not take,
-// a step it did not log, brain writes it did not carry out) runs again
-// from the state at its log's tail. It returns the sessions it could not read.
+// owner of that have not ended, after a restart: each one with work (wakes
+// it did not take, a step it did not log, brain writes it did not carry
+// out) runs again from the state at its log's tail; the others stay in
+// the ledger until a wake. It fails with the errors of the sessions it
+// could not read, joined.
 func (e *Engine) Recover(ctx context.Context) error {
 	ids, err := e.cfg.Ledger.Owned(ctx, e.cfg.Addr)
 	if err != nil {
@@ -126,9 +139,13 @@ func (e *Engine) Recover(ctx context.Context) error {
 	}
 	var errs []error
 	for _, id := range ids {
-		if _, err := e.own(ctx, id); err != nil {
+		s, err := e.own(ctx, id)
+		if err != nil {
 			errs = append(errs, err)
+			continue
 		}
+		s.evict()
+		s.mu.Unlock()
 	}
 	return errors.Join(errs...)
 }
@@ -182,69 +199,58 @@ func (e *Engine) Delete(ctx context.Context, root session.ID) error {
 	return nil
 }
 
-// own is session id, which this process runs: read from the ledger the
-// first time, when a session with work starts running. It fails with
-// session.ErrNotFound, and with an *OwnerError for a session another
-// process owns: the one place an operation finds its owner elsewhere.
+// own is session id, which this process runs, with its mu held: read
+// from the ledger when it is not in memory, and started when it has work.
+// It fails with session.ErrNotFound, and with an *OwnerError for a
+// session another process owns: the one place an operation finds its
+// owner elsewhere.
 func (e *Engine) own(ctx context.Context, id session.ID) (*sess, error) {
-	e.mu.Lock()
-	s, ok := e.sessions[id]
-	if !ok {
-		s = &sess{e: e, id: id}
-		e.sessions[id] = s
-	}
-	e.mu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.owned {
+	for {
+		e.mu.Lock()
+		s, ok := e.sessions[id]
+		if !ok {
+			s = &sess{e: e, id: id}
+			e.sessions[id] = s
+		}
+		e.mu.Unlock()
+		s.mu.Lock()
+		e.mu.Lock()
+		kept := e.sessions[id] == s
+		e.mu.Unlock()
+		switch {
+		case !kept:
+			s.mu.Unlock()
+			continue
+		case s.owned:
+			return s, nil
+		}
+		err := s.load(ctx)
+		if err == nil && s.rec.Owner != e.cfg.Addr {
+			err = &OwnerError{ID: id, Owner: s.rec.Owner}
+		}
+		if err != nil {
+			e.drop(s)
+			s.mu.Unlock()
+			return nil, err
+		}
+		s.owned = true
+		if s.busy() {
+			s.startLocked()
+		}
 		return s, nil
 	}
-	err := s.load(ctx)
-	if err == nil && s.rec.Owner != e.cfg.Addr {
-		err = &OwnerError{ID: id, Owner: s.rec.Owner}
-	}
-	if err != nil {
-		e.drop(s)
-		return nil, err
-	}
-	s.owned = true
-	if s.busy() {
-		s.startLocked()
-	}
-	return s, nil
 }
 
-// open is session id for a client: with owned, the one this process runs
-// (own); without, the one this process runs, else as the ledger has it
-// now, wherever it runs. A closed session is not found.
-func (e *Engine) open(ctx context.Context, id session.ID, owned bool) (*sess, error) {
-	var s *sess
-	var err error
-	if owned {
-		s, err = e.own(ctx, id)
-	} else {
-		e.mu.Lock()
-		s = e.sessions[id]
-		e.mu.Unlock()
-		owned := false
-		if s != nil {
-			s.mu.Lock()
-			owned = s.owned
-			s.mu.Unlock()
-		}
-		if !owned {
-			s = &sess{e: e, id: id}
-			s.mu.Lock()
-			err = s.load(ctx)
-			s.mu.Unlock()
-		}
-	}
+// client is session id for a client (own), with its mu held. A closed
+// session is not found.
+func (e *Engine) client(ctx context.Context, id session.ID) (*sess, error) {
+	s, err := e.own(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed() {
+		s.evict()
+		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: session %s is closed", session.ErrNotFound, id)
 	}
 	return s, nil
@@ -287,14 +293,14 @@ func (e *Engine) drop(s *sess) {
 	}
 }
 
-// newSession is the write that creates rec, owned by this process, with
-// its first state and State rows, and its first wakes.
-func (e *Engine) newSession(rec ledger.Session, st *sessionState, rows []session.RowChange, wakes ...Wake) ledger.Write {
+// newSession is the write that creates session id as rec, owned by this
+// process, with its first state and State rows, and its first wakes.
+func (e *Engine) newSession(id session.ID, rec ledger.Session, st *sessionState, rows []session.RowChange, wakes ...wake) ledger.Write {
 	rec.Created, rec.Owner = time.Now(), e.cfg.Addr
 	state := session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(st)}}
-	w := ledger.Write{Session: rec, Create: true, Entries: []ledger.Entry{{Kind: kindStep, Changes: append(rows, state)}}}
-	for _, wake := range wakes {
-		w.Entries = append(w.Entries, wakeEntry(wake))
+	w := ledger.Write{ID: id, Create: &rec, Entries: []ledger.Entry{{Kind: kindStep, Changes: append(rows, state)}}}
+	for _, wk := range wakes {
+		w.Entries = append(w.Entries, wakeEntry(wk))
 	}
 	for i := range w.Entries {
 		w.Entries[i].At = rec.Created
@@ -326,7 +332,7 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 		return "", err
 	}
 	id := cmp.Or(req.SessionID, session.ID(uuid.NewString()))
-	rec := ledger.Session{ID: id, Root: id, Parent: req.Parent}
+	rec := ledger.Session{Root: id, Parent: req.Parent}
 	if req.Parent != "" {
 		parent, err := e.cfg.Ledger.Session(ctx, req.Parent)
 		if err == nil && parent.Owner != e.cfg.Addr {
@@ -337,10 +343,10 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 		}
 		rec.Root = parent.Root
 	}
-	ident := Identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: req.Mounts}
+	ident := identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: req.Mounts}
 	st := newState(id, ident, req.State)
 	st.AutoApprove, st.MCP = req.AutoApprove, req.MCPServers
-	if _, err := e.cfg.Ledger.Append(ctx, e.newSession(rec, st, nil)); err != nil {
+	if _, err := e.cfg.Ledger.Append(ctx, e.newSession(id, rec, st, nil)); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -354,7 +360,7 @@ func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
 	if err := e.check("", p.MCPServers, p.State); err != nil {
 		return err
 	}
-	return e.send(ctx, id, Wake{Kind: WakePrompt, Prompt: p})
+	return e.send(ctx, id, wake{Kind: wakePrompt, Prompt: p})
 }
 
 // Resume gives the session the user's answer to the ask of a call of its
@@ -366,7 +372,7 @@ func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
 	if err := e.check("", nil, r.State); err != nil {
 		return err
 	}
-	return e.send(ctx, id, Wake{Kind: WakeResume, Resume: r})
+	return e.send(ctx, id, wake{Kind: wakeResume, Resume: r})
 }
 
 // Renewed tells the tree of session id that the host's Credentials hold
@@ -376,26 +382,29 @@ func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
 // that waits for none ignores it. It fails with session.ErrNotFound and
 // with an *OwnerError.
 func (e *Engine) Renewed(ctx context.Context, id session.ID, names ...string) error {
-	s, err := e.open(ctx, id, true)
+	s, err := e.client(ctx, id)
 	if err != nil {
 		return err
 	}
-	return e.send(ctx, s.rec.Root, Wake{Kind: WakeRenewed, Renewed: names})
+	root := s.rec.Root
+	s.mu.Unlock()
+	return e.send(ctx, root, wake{Kind: wakeRenewed, Renewed: names})
 }
 
 // Cancel aborts the session's turn and stops its jobs and specialists.
 // The session stays open.
 func (e *Engine) Cancel(ctx context.Context, id session.ID) error {
-	return e.send(ctx, id, Wake{Kind: WakeCancel})
+	return e.send(ctx, id, wake{Kind: wakeCancel})
 }
 
 // send delivers w, in the trace of ctx, to session id. It fails with
 // session.ErrNotFound and with an *OwnerError.
-func (e *Engine) send(ctx context.Context, id session.ID, w Wake) error {
-	s, err := e.open(ctx, id, true)
+func (e *Engine) send(ctx context.Context, id session.ID, w wake) error {
+	s, err := e.client(ctx, id)
 	if err != nil {
 		return err
 	}
+	defer s.mu.Unlock()
 	w.Trace = telemetry.Inject(ctx)
 	return s.deliver(ctx, w)
 }
@@ -409,45 +418,70 @@ func (e *Engine) Close(ctx context.Context, id session.ID) error {
 	if err != nil {
 		return err
 	}
-	return s.deliver(ctx, Wake{Kind: WakeClose, Trace: telemetry.Inject(ctx)})
+	defer s.mu.Unlock()
+	return s.deliver(ctx, wake{Kind: wakeClose, Trace: telemetry.Inject(ctx)})
 }
 
 // Status is the session's status: running, complete or failed, with the
-// asks its turn waits on, and the credentials it and its jobs wait for. A session
-// waiting on its user stays running. It reads the session as it is,
-// wherever it runs.
+// asks its turn waits on, and the credentials it and its jobs wait for. A
+// session waiting on its user stays running. It reads the session's state
+// as the ledger has it now, wherever it runs. It fails with
+// session.ErrNotFound, also for a closed session, and with a decode error
+// for a log the engine did not write.
 func (e *Engine) Status(ctx context.Context, id session.ID) (Status, error) {
-	s, err := e.open(ctx, id, false)
+	st, err := e.state(ctx, id)
 	if err != nil {
-		return Status{ID: id, State: Unknown}, err
+		return Status{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.state.status(), nil
+	return st.status(), nil
 }
 
 // Jobs is the session's running jobs and specialists, in start order:
 // the ones its tools list (list_children). A specialist waiting on its
 // user still runs; read its status with Status. A child a host created
-// with a Parent is not one of them.
+// with a Parent is not one of them. It fails as Status does.
 func (e *Engine) Jobs(ctx context.Context, id session.ID) ([]tacklr.Job, error) {
-	s, err := e.open(ctx, id, false)
+	st, err := e.state(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.state.jobs(), nil
+	return st.jobs(), nil
+}
+
+// state is session id's state as the ledger has it now: its engine row
+// alone. A session closed, or delivered a close it did not take yet, is
+// not found.
+func (e *Engine) state(ctx context.Context, id session.ID) (*sessionState, error) {
+	rows, err := e.cfg.Ledger.State(ctx, id, math.MaxInt64, rowEngine)
+	if err != nil {
+		return nil, err
+	}
+	var st *sessionState
+	for _, row := range rows {
+		if err := decode(id, "row "+row.Kind, row.Value, &st); err != nil {
+			return nil, err
+		}
+	}
+	if st == nil || st.Phase == phaseClosed {
+		return nil, fmt.Errorf("%w: session %s", session.ErrNotFound, id)
+	}
+	mail, err := e.cfg.Ledger.Read(ctx, id, st.TakenThrough+1, math.MaxInt64, kindWake)
+	if err != nil {
+		return nil, err
+	}
+	for _, en := range mail {
+		var w wake
+		if decode(id, fmt.Sprintf("entry %d", en.Seq), en.Value, &w) == nil && w.Kind == wakeClose {
+			return nil, fmt.Errorf("%w: session %s is closed", session.ErrNotFound, id)
+		}
+	}
+	return st, nil
 }
 
 // Head is the Seq of the session's last entry. Pass it to Subscribe to
-// tail from now. It reads the session as it is.
+// tail from now. It reads the session as the ledger has it now. It fails
+// with session.ErrNotFound.
 func (e *Engine) Head(ctx context.Context, id session.ID) (session.Seq, error) {
-	s, err := e.open(ctx, id, false)
-	if err != nil {
-		return 0, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.tail, nil
+	rec, err := e.cfg.Ledger.Session(ctx, id)
+	return rec.Tail, err
 }

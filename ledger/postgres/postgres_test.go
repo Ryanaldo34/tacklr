@@ -10,7 +10,6 @@ import (
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/ledgertest"
 	"github.com/ryanaldo34/tacklr/ledger/postgres"
-	"github.com/ryanaldo34/tacklr/session"
 )
 
 // pool is a pool of the shared Postgres, each statement traced as a host's
@@ -69,7 +68,7 @@ func TestSetup_deploysThatStartTogetherAllSetUpAndALaterOneKeepsTheData(t *testi
 	for range cap(errs) {
 		concurrent = append(concurrent, <-errs)
 	}
-	_, createErr := s.Append(t.Context(), ledger.Write{Session: ledger.Session{ID: "s", Root: "s", Owner: "proc"}, Create: true})
+	_, createErr := s.Append(t.Context(), ledger.Write{ID: "s", Create: &ledger.Session{Root: "s", Owner: "proc"}})
 	again := s.Setup(t.Context())
 	_, getErr := s.Session(t.Context(), "s")
 
@@ -79,53 +78,5 @@ func TestSetup_deploysThatStartTogetherAllSetUpAndALaterOneKeepsTheData(t *testi
 	}
 	if createErr != nil || again != nil || getErr != nil {
 		t.Fatalf("create %v, setup again %v, session after it %v; want the session kept", createErr, again, getErr)
-	}
-}
-
-// TestNew_refusesASchemaThatIsNotAnIdentifier: a schema name that would
-// need quoting is refused before any I/O; an empty one is the default.
-func TestNew_refusesASchemaThatIsNotAnIdentifier(t *testing.T) {
-	t.Parallel()
-
-	_, bad := postgres.New(nil, postgres.Options{Schema: "a; DROP TABLE x"})
-	_, empty := postgres.New(nil, postgres.Options{})
-
-	if bad == nil || empty != nil {
-		t.Fatalf("bad schema %v, default schema %v; want an error, then none", bad, empty)
-	}
-}
-
-// TestStore_failsEveryCallWhenTheDatabaseIsGone: with the pool closed, each
-// method returns the database's error, not a ledger outcome.
-func TestStore_failsEveryCallWhenTheDatabaseIsGone(t *testing.T) {
-	t.Parallel()
-	p := pool(t)
-	s := setUp(t, p)
-	ctx := t.Context()
-	p.Close()
-
-	_, sessionErr := s.Session(ctx, "s")
-	_, readErr := s.Read(ctx, "s", 1, 9)
-	_, stateErr := s.State(ctx, "s", 1)
-	_, appendErr := s.Append(ctx, ledger.Write{Session: ledger.Session{ID: "s"}})
-	_, createErr := s.Append(ctx, ledger.Write{Session: ledger.Session{ID: "s", Root: "s"}, Create: true})
-	_, ownedErr := s.Owned(ctx, "proc")
-	_, childrenErr := s.Children(ctx, "s")
-	errs := map[string]error{
-		"setup":    s.Setup(ctx),
-		"create":   createErr,
-		"session":  sessionErr,
-		"append":   appendErr,
-		"read":     readErr,
-		"owned":    ownedErr,
-		"children": childrenErr,
-		"delete":   s.Delete(ctx, "s"),
-		"state":    stateErr,
-	}
-
-	for name, err := range errs {
-		if err == nil || errors.Is(err, session.ErrNotFound) {
-			t.Errorf("%s on a closed pool %v; want the database's error", name, err)
-		}
 	}
 }

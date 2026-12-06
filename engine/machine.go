@@ -9,6 +9,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -39,8 +40,8 @@ type requestKind string
 
 const (
 	// reqTake takes wakes from the mailbox, in Seq order: between turns
-	// the oldest one; while a turn runs every one up to its first cancel
-	// (see more). With Block, a run that finds none suspends.
+	// the oldest one; while a turn runs every one up to its first cancel.
+	// With Block, a run that finds none suspends.
 	reqTake requestKind = "take"
 	// reqCommit commits a round or prompts into the window.
 	reqCommit requestKind = "commit"
@@ -58,11 +59,11 @@ type request struct {
 	Calls  []tacklr.CallIn `json:"calls,omitempty"`
 }
 
-// effect is a write a step asks of the agent's brain: a record to keep,
-// or, after a close, forgetting the messages the session saved. The
-// runner carries a step's effects out once its entry is logged, and again
-// after a crash until the next entry: each is idempotent.
-type effect struct {
+// brainWrite is a write a step asks of the agent's brain: a record to
+// keep, or, after a close, forgetting the messages the session saved. The
+// runner carries a step's brain writes out once its entry is logged, and
+// again after a crash until the next entry: each is idempotent.
+type brainWrite struct {
 	Keep   *tacklr.Keep `json:"keep,omitempty"`
 	Forget bool         `json:"forget,omitempty"`
 }
@@ -81,25 +82,18 @@ type output struct {
 	Start    *tacklr.JobStart
 	Cancel   *jobRef
 	Deliver  *tacklr.JobEnd
-	Children *Wake
-	Root     *Wake
+	Children *wake
+	Root     *wake
 }
 
-// input is the result of the step a session asked for: the wakes a take
-// took, through the Seq of the last, or a step's result and error. A
-// Tools step's calls are those that ran; Err is why the others did not.
+// input is the result of the step a session asked for: the mailbox a take
+// takes from, or a step's result and error. A Tools step's calls are
+// those that ran; Err is why the others did not.
 type input struct {
-	Wakes   []Wake
-	Through session.Seq
-	Round   *tacklr.Round
-	Calls   []ran
-	Err     error
-}
-
-// ran is one call of a Tools step that ran: its input and its outcome.
-type ran struct {
-	In  tacklr.CallIn  `json:"in"`
-	Out tacklr.CallOut `json:"out"`
+	Mail  []queued
+	Round *tacklr.Round
+	Calls []tacklr.Call
+	Err   error
 }
 
 // commitFor is what a commit the session waits on was for.
@@ -116,7 +110,7 @@ const (
 // (turnContinue). Link is the request that resumed it, or the span of the
 // run that stopped.
 type starting struct {
-	Kind  string
+	Kind  wakeKind
 	User  *message.Message
 	Auth  session.AuthContext
 	State map[string]any
@@ -125,86 +119,91 @@ type starting struct {
 
 // turnContinue is the kind of the span of a running turn that a new run
 // goes on with.
-const turnContinue = "continue"
+const turnContinue wakeKind = "continue"
 
 // sessionState is a session as data: its phase, the open round, the inbox,
 // its jobs, how its last turn ended, the step it waits on and the brain
-// writes of the last. advance takes each step's result and gives the next step;
-// it does no I/O. Every step's entry in the log holds the state after it
-// (the engine row), so a run starts from the state at the log's tail, and
-// a fork from the state at any entry.
+// writes of the last. advance takes each step's result and gives the next
+// step; it does no I/O. Every step's entry in the log holds the state
+// after it (the engine row), so a run starts from the state at the log's
+// tail.
 type sessionState struct {
-	SessionID session.ID
-	Identity
-	Phase phase `json:",omitempty"`
+	SessionID session.ID `json:"sessionId"`
+	identity
+	Phase phase `json:"phase,omitempty"`
 
-	Inbox []*message.Message
+	Inbox []*message.Message `json:"inbox,omitempty"`
 	// HostState is host values not yet committed. The next commit writes
 	// them into the session's user state.
-	HostState map[string]any
+	HostState map[string]any `json:"hostState,omitempty"`
 	// Round is the open round: each call's last outcome.
-	Round *tacklr.Round
+	Round *tacklr.Round `json:"round,omitempty"`
 	// Finished says the model ended the running turn, which waits on its
 	// jobs.
-	Finished bool
+	Finished bool `json:"finished,omitempty"`
 	// Expired is the user credentials the turn waits for in
 	// phaseExpired.
-	Expired *mount.Expired `json:",omitempty"`
+	Expired *mount.Expired `json:"expired,omitempty"`
 	// MCP are the session's own MCP servers: its creator's, or the last
 	// prompt's that named some.
-	MCP []session.MCPServer `json:",omitempty"`
+	MCP []session.MCPServer `json:"mcp,omitempty"`
 	// AutoApprove is the session's auto-approve, which each call it runs
 	// gets (tacklr.CallIn.AutoApprove).
-	AutoApprove bool `json:",omitempty"`
+	AutoApprove bool `json:"autoApprove,omitempty"`
 
 	// Result is how the last turn ended: its answer, or its failure's
 	// text.
-	Result   string
-	Terminal State
-	Err      *session.Failure `json:",omitempty"`
+	Result   string           `json:"result,omitempty"`
+	Terminal State            `json:"terminal,omitempty"`
+	Err      *session.Failure `json:"err,omitempty"`
 	// Jobs are the session's running jobs and specialists, in start
 	// order: the one record of their lifecycle.
-	Jobs []jobRef
+	Jobs []jobRef `json:"jobs,omitempty"`
 	// Trace is the trace of the turn that runs or is parked: the context
 	// of the request that sent its prompt.
-	Trace telemetry.Carrier
-	// Span is the context of the turn's running span: each step, job and
-	// specialist the turn starts runs in it.
-	Span telemetry.Carrier
+	Trace telemetry.Carrier `json:"trace,omitempty"`
 
 	// Next is the step the session waits on.
-	Next request
+	Next request `json:"next"`
 	// For is what the commit it waits on is for.
-	For commitFor `json:",omitempty"`
+	For commitFor `json:"for,omitempty"`
 	// Held is the close the session took while its turn ran: it applies
 	// it once the turn ends or parks.
-	Held []Wake `json:",omitempty"`
+	Held []wake `json:"held,omitempty"`
 	// TakenThrough is the Seq of the last wake the session took: its
 	// mailbox is the wakes after it.
-	TakenThrough session.Seq `json:",omitempty"`
+	TakenThrough session.Seq `json:"takenThrough,omitempty"`
 	// Ended says the session ended: it takes no wake but a close.
-	Ended bool `json:",omitempty"`
-	// Pending are the brain writes of the last step, for the runner.
-	Pending []effect `json:",omitempty"`
-
-	outs []output
+	Ended bool `json:"ended,omitempty"`
+	// Writes are the brain writes of the last step, for the runner.
+	Writes []brainWrite `json:"writes,omitempty"`
 }
 
 // newState is the state of a new session: its identity, and the host
 // state it was created with. It waits for a wake.
-func newState(id session.ID, ident Identity, hostState map[string]any) *sessionState {
-	return &sessionState{SessionID: id, Identity: ident, HostState: maps.Clone(hostState), Next: request{Kind: reqTake, Block: true}}
+func newState(id session.ID, ident identity, hostState map[string]any) *sessionState {
+	return &sessionState{SessionID: id, identity: ident, HostState: maps.Clone(hostState), Next: request{Kind: reqTake, Block: true}}
 }
 
-// jobRef is one job or specialist the session runs. A job has the call
-// that queued it, whose tool runs again to get the job back after a
+// jobKind says what runs a job of the session: a goroutine of the
+// session's (a job a call queued), or a child session (a specialist).
+type jobKind string
+
+const (
+	jobQueued     jobKind = "job"
+	jobSpecialist jobKind = "specialist"
+)
+
+// jobRef is one job or specialist the session runs. A queued job has the
+// call that queued it, whose tool runs again to get the job back after a
 // restart (tacklr.Harness.Replay); its Name is its key. Expired is the
 // credentials a job waits for once they lapsed in it.
 type jobRef struct {
-	ID      session.ID
-	Name    string
-	Call    *message.ToolCall `json:",omitempty"`
-	Expired *mount.Expired    `json:",omitempty"`
+	ID      session.ID        `json:"id"`
+	Name    string            `json:"name"`
+	Kind    jobKind           `json:"kind"`
+	Call    *message.ToolCall `json:"call,omitempty"`
+	Expired *mount.Expired    `json:"expired,omitempty"`
 }
 
 // status is the session's status as the state holds it.
@@ -268,22 +267,32 @@ func (t *sessionState) outcome() string {
 	return telemetry.OutcomeOK
 }
 
-// jobEnd is how the specialist's session tells its parent it ended: its
-// result, or why it failed.
-func (t *sessionState) jobEnd() tacklr.JobEnd {
-	return tacklr.JobEnd{Job: tacklr.Job{ID: string(t.SessionID), Name: t.Specialist}, Output: t.Result, Failed: t.Terminal == Failed}
+// jobs are the running jobs and specialists, in start order.
+func (t *sessionState) jobs() []tacklr.Job {
+	out := make([]tacklr.Job, len(t.Jobs))
+	for i, j := range t.Jobs {
+		out[i] = tacklr.Job{ID: string(j.ID), Name: j.Name}
+	}
+	return out
 }
 
 // advance takes the result of the step the session waits on, asks for
 // the next (Next), and gives what the runner does with the step, in
-// order. The brain writes it asks for are added to Pending.
+// order. The brain writes it asks for are added to Writes.
 func (t *sessionState) advance(in input) []output {
-	t.outs = nil
-	t.Next = t.step(in)
-	return t.outs
+	s := &stepper{sessionState: t}
+	t.Next = s.step(in)
+	return s.outs
 }
 
-func (t *sessionState) step(in input) request {
+// stepper is one advance of a session's state: the state, and what the
+// step does, in order, as it changes it.
+type stepper struct {
+	*sessionState
+	outs []output
+}
+
+func (t *stepper) step(in input) request {
 	switch t.Next.Kind {
 	case reqCommit:
 		return t.committed(in.Err)
@@ -303,17 +312,24 @@ func (t *sessionState) step(in input) request {
 		}
 		return t.loop()
 	}
-	t.TakenThrough = max(t.TakenThrough, in.Through)
-	if t.Phase != phaseRunning {
-		return t.apply(in.Wakes[0])
+	running := t.Phase == phaseRunning
+	var taken []wake
+	for _, q := range in.Mail {
+		taken, t.TakenThrough = append(taken, q.Wake), q.Seq
+		if !running || q.Wake.Kind == wakeCancel {
+			break
+		}
+	}
+	if !running {
+		return t.apply(taken[0])
 	}
 	cancelled := false
-	for _, w := range in.Wakes {
+	for _, w := range taken {
 		switch w.Kind {
-		case WakeClose:
+		case wakeClose:
 			t.Held = append(t.Held, w)
 		default:
-			cancelled = cancelled || w.Kind == WakeCancel
+			cancelled = cancelled || w.Kind == wakeCancel
 			t.apply(w)
 		}
 	}
@@ -326,19 +342,12 @@ func (t *sessionState) step(in input) request {
 	return t.check()
 }
 
-// more reports whether the session takes another wake after w: a running
-// turn takes every wake up to its first cancel, and holds a close until it
-// ends or parks; between turns the session takes one at a time.
-func (t *sessionState) more(w Wake) bool {
-	return t.Phase == phaseRunning && w.Kind != WakeCancel
-}
-
 // between is the session between its turns: it applies the wakes it
 // held while its turn ran; it ends once it is closed, or once its task's
 // turn ended and is not parked, stopping its jobs and specialists, and an
 // ended specialist's session tells its parent how it ended. Else it waits
 // for a wake.
-func (t *sessionState) between() request {
+func (t *stepper) between() request {
 	if len(t.Held) > 0 {
 		w := t.Held[0]
 		t.Held = t.Held[1:]
@@ -347,8 +356,9 @@ func (t *sessionState) between() request {
 	if !t.Ended && (t.Phase == phaseClosed || t.Task && t.Terminal != "" && t.Phase != phaseParked) {
 		t.cancelJobs()
 		t.Ended = true
+		t.emit(session.Event{Type: session.EventEnded})
 		if t.Task {
-			end := t.jobEnd()
+			end := tacklr.JobEnd{Job: tacklr.Job{ID: string(t.SessionID), Name: t.Specialist}, Output: t.Result, Failed: t.Terminal == Failed}
 			t.outs = append(t.outs, output{Deliver: &end})
 		}
 	}
@@ -374,23 +384,25 @@ func (t *sessionState) between() request {
 //   - A close closes the session and cleans up after it. A running turn
 //     holds it until it ends or parks.
 //   - An ended session takes only a close, and a closed one nothing.
-func (t *sessionState) apply(w Wake) request {
-	if t.Phase == phaseClosed || t.Ended && w.Kind != WakeClose {
+func (t *stepper) apply(w wake) request {
+	if t.Phase == phaseClosed || t.Ended && w.Kind != wakeClose {
 		return t.between()
 	}
-	renewed := w.Kind == WakeRenewed || t.Phase == phaseExpired && renews(w, t.Expired)
+	renewed := w.Kind == wakeRenewed || t.Phase == phaseExpired && renews(w, t.Expired)
 	for i, j := range t.Jobs {
 		if j.Expired != nil && renews(w, j.Expired) {
 			t.Jobs[i].Expired, renewed = nil, true
 		}
 	}
 	if renewed {
+		t.emit(session.Event{Type: session.EventRenewed})
 		t.renewTree(w)
 	}
 	switch w.Kind {
-	case WakeJob:
+	case wakeJob:
 		t.jobEnded(w.Job)
-	case WakeCancel:
+	case wakeCancel:
+		t.emit(session.Event{Type: session.EventCancelled})
 		switch t.Phase {
 		case phaseRunning:
 			return request{}
@@ -403,7 +415,7 @@ func (t *sessionState) apply(w Wake) request {
 			t.Jobs[i].Expired = w.Expired
 			t.emit(session.Event{Type: session.EventExpired, Expired: w.Expired})
 		}
-	case WakePrompt:
+	case wakePrompt:
 		if p := w.Prompt.AutoApprove; p != nil {
 			t.AutoApprove = *p
 		}
@@ -415,23 +427,20 @@ func (t *sessionState) apply(w Wake) request {
 			break
 		}
 		t.Trace = w.Trace
-		return t.begin(starting{Kind: WakePrompt, User: userMessage(w.Prompt), Auth: w.Prompt.Auth, State: w.Prompt.State})
-	case WakeResume:
+		return t.begin(starting{Kind: wakePrompt, User: userMessage(w.Prompt), Auth: w.Prompt.Auth, State: w.Prompt.State})
+	case wakeResume:
 		r := w.Resume
-		i, err := t.Round.Asked(r.CallID, r.Answer)
-		if err == nil {
-			t.Round.Calls[i].In.Answer = &r.Answer
-		}
-		if t.Phase == phaseParked && err == nil {
-			return t.begin(starting{Kind: WakeResume, Auth: r.Auth, State: r.State, Link: w.Trace})
+		if err := t.Round.Answer(r.CallID, r.Answer); err == nil && t.Phase == phaseParked {
+			return t.begin(starting{Kind: wakeResume, Auth: r.Auth, State: r.State, Link: w.Trace})
 		}
 		t.Mounts = r.Auth.Apply(t.Mounts)
 		t.queueState(r.State)
-	case WakeClose:
+	case wakeClose:
 		t.Phase = phaseClosed
 		t.cancelJobs()
-		t.outs = append(t.outs, output{Children: &Wake{Kind: WakeClose}})
-		t.Pending = append(t.Pending, effect{Forget: true})
+		t.emit(session.Event{Type: session.EventClosed})
+		t.outs = append(t.outs, output{Children: &wake{Kind: wakeClose}})
+		t.Writes = append(t.Writes, brainWrite{Forget: true})
 	}
 	switch {
 	case t.Phase == phaseExpired && renews(w, t.Expired):
@@ -446,9 +455,9 @@ func (t *sessionState) apply(w Wake) request {
 // the session waited for: the host's renewal goes on down to the
 // session's children; a prompt or a resume renews the whole tree from its
 // root, which sends it down.
-func (t *sessionState) renewTree(w Wake) {
-	r := &Wake{Kind: WakeRenewed, Renewed: w.Renewed, Trace: w.Trace}
-	if w.Kind == WakeRenewed || t.Parent == "" {
+func (t *stepper) renewTree(w wake) {
+	r := &wake{Kind: wakeRenewed, Renewed: w.Renewed, Trace: w.Trace}
+	if w.Kind == wakeRenewed || t.Parent == "" {
 		t.outs = append(t.outs, output{Children: r})
 		return
 	}
@@ -458,16 +467,17 @@ func (t *sessionState) renewTree(w Wake) {
 // lapse makes the turn wait for the user credentials that lapsed in a
 // call (err): the call has no result, so it runs again once they are
 // renewed. The turn's span ends, and the subscribers get what expired.
-func (t *sessionState) lapse(err error) request {
+func (t *stepper) lapse(err error) request {
 	exp := expiredOf(err)
 	t.Expired, t.Phase = exp, phaseExpired
 	t.emit(session.Event{Type: session.EventExpired, Expired: exp})
 	return t.endTurn()
 }
 
-// renew runs the turn on after w renewed what it waited for: a new span of the turn starts, linked to w's request, and the
-// round's calls that may run now run.
-func (t *sessionState) renew(w Wake) request {
+// renew runs the turn on after w renewed what it waited for: a new span
+// of the turn starts, linked to w's request, and the round's calls that
+// may run now run.
+func (t *stepper) renew(w wake) request {
 	t.Phase, t.Expired = phaseRunning, nil
 	t.outs = append(t.outs, output{Begin: &starting{Kind: w.Kind, Link: w.Trace}})
 	return t.loop()
@@ -485,14 +495,14 @@ func expiredOf(err error) *mount.Expired {
 // renews reports whether w ends a wait for exp: any prompt or resume, and
 // the host's renewal of one of exp's credentials, or of any, or of one
 // when exp names none.
-func renews(w Wake, exp *mount.Expired) bool {
-	return w.Kind == WakePrompt || w.Kind == WakeResume ||
-		w.Kind == WakeRenewed && (len(w.Renewed) == 0 || len(exp.Credentials) == 0 || slices.ContainsFunc(w.Renewed, func(name string) bool { return slices.Contains(exp.Credentials, name) }))
+func renews(w wake, exp *mount.Expired) bool {
+	return w.Kind == wakePrompt || w.Kind == wakeResume ||
+		w.Kind == wakeRenewed && (len(w.Renewed) == 0 || len(exp.Credentials) == 0 || slices.ContainsFunc(w.Renewed, func(name string) bool { return slices.Contains(exp.Credentials, name) }))
 }
 
 // begin starts the turn s: its span begins, and it commits what it
 // brings and runs the turn's loop.
-func (t *sessionState) begin(s starting) request {
+func (t *stepper) begin(s starting) request {
 	t.outs = append(t.outs, output{Begin: &s})
 	t.queueState(s.State)
 	t.Mounts = s.Auth.Apply(t.Mounts)
@@ -514,7 +524,7 @@ func (t *sessionState) begin(s starting) request {
 // user, commit the round once each call has its result, and once no round
 // is open take the wakes queued (waiting for one while the finished turn
 // waits on its jobs and specialists) and check how the turn goes on.
-func (t *sessionState) loop() request {
+func (t *stepper) loop() request {
 	rd := t.Round
 	runs := rd.Next()
 	switch {
@@ -537,7 +547,7 @@ func (t *sessionState) loop() request {
 // check is how the turn goes on once no round is open: it commits the
 // inbox, ends once the model finished and no job or specialist runs,
 // waits on the ones that do, or asks the model for its next reply.
-func (t *sessionState) check() request {
+func (t *stepper) check() request {
 	switch {
 	case len(t.Inbox) > 0:
 		users := t.Inbox
@@ -554,13 +564,13 @@ func (t *sessionState) check() request {
 }
 
 // commit asks to commit in, with the host values not committed yet.
-func (t *sessionState) commit(in tacklr.CommitIn, why commitFor) request {
+func (t *stepper) commit(in tacklr.CommitIn, why commitFor) request {
 	in.State, t.For = t.HostState, why
 	return request{Kind: reqCommit, Commit: in}
 }
 
 // committed goes on after a commit, or fails the turn with its error.
-func (t *sessionState) committed(err error) request {
+func (t *stepper) committed(err error) request {
 	if err != nil {
 		return t.fail(failure(err))
 	}
@@ -581,7 +591,7 @@ func (t *sessionState) committed(err error) request {
 // failed fails the turn with the error a step ended with. A step a cancel
 // stopped ends with context.Canceled: the turn takes its wakes, and the
 // cancel among them fails it.
-func (t *sessionState) failed(err error) request {
+func (t *stepper) failed(err error) request {
 	if errors.Is(err, context.Canceled) {
 		return request{Kind: reqTake}
 	}
@@ -590,7 +600,7 @@ func (t *sessionState) failed(err error) request {
 
 // fail ends the turn with f, which is its result. A cancel also cancels
 // what the turn queued.
-func (t *sessionState) fail(f *session.Failure) request {
+func (t *stepper) fail(f *session.Failure) request {
 	t.Err, t.Result, t.Terminal = f, f.Text, Failed
 	if f.Kind == session.FailCancelled {
 		t.cancel()
@@ -606,11 +616,11 @@ func failure(err error) *session.Failure {
 	switch {
 	case errors.Is(err, context.Canceled):
 		f.Text, f.Kind = context.Canceled.Error(), session.FailCancelled
-	case errors.Is(err, tacklr.ErrContextLength):
+	case errors.Is(err, model.ErrContextLength):
 		f.Kind = session.FailContextLength
-	case errors.Is(err, tacklr.ErrMaxTokens):
+	case errors.Is(err, model.ErrMaxTokens):
 		f.Kind = session.FailMaxTokens
-	case errors.Is(err, tacklr.ErrModelRefused):
+	case errors.Is(err, model.ErrModelRefused):
 		f.Kind = session.FailRefused
 	}
 	return f
@@ -618,13 +628,13 @@ func failure(err error) *session.Failure {
 
 // cancel stops the session's jobs and specialists and drops what it
 // queued for its turn: the inbox and the host state.
-func (t *sessionState) cancel() {
+func (t *stepper) cancel() {
 	t.cancelJobs()
 	t.Inbox, t.HostState = nil, nil
 }
 
 // endTurn ends the turn's span and goes on between turns.
-func (t *sessionState) endTurn() request {
+func (t *stepper) endTurn() request {
 	if t.Terminal != "" {
 		t.Phase = phaseIdle
 	}
@@ -632,7 +642,7 @@ func (t *sessionState) endTurn() request {
 	return t.between()
 }
 
-func (t *sessionState) emit(ev session.Event) {
+func (t *stepper) emit(ev session.Event) {
 	t.outs = append(t.outs, output{Emit: &ev})
 }
 
@@ -640,18 +650,18 @@ func (t *sessionState) emit(ev session.Event) {
 // of each one that asks its user, records the specialists each one starts
 // and the jobs it queued, which run already, and stops the ones it
 // cancels.
-func (t *sessionState) record(calls []ran) {
+func (t *stepper) record(calls []tacklr.Call) {
 	for _, c := range calls {
 		t.Round.Record(c.In, c.Out)
 		if ask := c.Out.Ask; ask != nil {
-			t.emit(session.Event{Type: session.EventAsk, MessageID: ask.CallID, Ask: ask})
+			t.emit(session.Event{Type: session.EventAsk, Ask: ask})
 		}
 		for _, s := range c.Out.Starts {
-			t.Jobs = append(t.Jobs, jobRef{ID: session.ID(s.ID), Name: s.Name})
+			t.Jobs = append(t.Jobs, jobRef{ID: session.ID(s.ID), Name: s.Name, Kind: jobSpecialist})
 			t.outs = append(t.outs, output{Start: &s})
 		}
 		for _, j := range c.Out.Queued {
-			t.Jobs = append(t.Jobs, jobRef{ID: session.ID(j.ID), Name: j.Name, Call: &c.In.Tool})
+			t.Jobs = append(t.Jobs, jobRef{ID: session.ID(j.ID), Name: j.Name, Kind: jobQueued, Call: &c.In.Tool})
 		}
 		for _, id := range c.Out.Cancels {
 			if k := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return j.ID == session.ID(id) }); k >= 0 {
@@ -663,15 +673,16 @@ func (t *sessionState) record(calls []ran) {
 	}
 }
 
-// jobEnded records end: the result of the call that waits on the
-// specialist, or else an inbox message. One the session no longer runs is
-// dropped.
-func (t *sessionState) jobEnded(end tacklr.JobEnd) {
+// jobEnded takes end, the end of a job or a specialist the session runs:
+// the result of the call that waits on the specialist, or else an inbox
+// message. One the session no longer runs is dropped.
+func (t *stepper) jobEnded(end tacklr.JobEnd) {
 	i := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return string(j.ID) == end.ID })
 	if i < 0 {
 		return
 	}
 	t.Jobs = slices.Delete(t.Jobs, i, i+1)
+	t.emit(session.Event{Type: session.EventDelivered, Job: end.ID, Content: end.Output})
 	if t.Round.Deliver(end) {
 		return
 	}
@@ -684,24 +695,15 @@ func (t *sessionState) jobEnded(end tacklr.JobEnd) {
 
 // cancelJobs stops every job and specialist the session runs and forgets
 // them.
-func (t *sessionState) cancelJobs() {
+func (t *stepper) cancelJobs() {
 	for _, j := range t.Jobs {
 		t.outs = append(t.outs, output{Cancel: &j})
 	}
 	t.Jobs = nil
 }
 
-// jobs are the running jobs and specialists, in start order.
-func (t *sessionState) jobs() []tacklr.Job {
-	out := make([]tacklr.Job, len(t.Jobs))
-	for i, j := range t.Jobs {
-		out[i] = tacklr.Job{ID: string(j.ID), Name: j.Name}
-	}
-	return out
-}
-
 // steer queues a prompt onto the turn, with its mounts and state.
-func (t *sessionState) steer(p Prompt) {
+func (t *stepper) steer(p Prompt) {
 	t.Inbox = append(t.Inbox, userMessage(p))
 	t.Mounts = p.Auth.Apply(t.Mounts)
 	t.queueState(p.State)
@@ -709,7 +711,7 @@ func (t *sessionState) steer(p Prompt) {
 
 // queueState adds host values for the next commit; a later value for a
 // key wins.
-func (t *sessionState) queueState(hostState map[string]any) {
+func (t *stepper) queueState(hostState map[string]any) {
 	if len(hostState) == 0 {
 		return
 	}

@@ -77,8 +77,8 @@ func (w *workspace) expire(p string) {
 	}
 }
 
-// takeExpired is the folders whose credentials expired since the last
-// take, and drops their signal.
+// takeExpired is the folders whose credentials expired in the run, and
+// drops their signal.
 func (w *workspace) takeExpired() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -107,7 +107,7 @@ type workspace struct {
 	expired chan struct{}
 
 	// mu guards files, paths, writers and lapsed, the folders whose
-	// credentials expired since the last takeExpired.
+	// credentials expired in the run.
 	mu      sync.Mutex
 	files   vfs.Files
 	paths   map[string]uint64
@@ -129,9 +129,17 @@ func newWorkspace(ctx context.Context, files vfs.Files) *workspace {
 	return w
 }
 
-// inRun makes ctx, a run's, the context of each later vfs call.
+// inRun starts a run: ctx, the run's, is the context of each later vfs
+// call, and the run has no lapsed credentials yet.
 func (w *workspace) inRun(ctx context.Context) {
 	w.ctx.Store(&ctx)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.lapsed = nil
+	select {
+	case <-w.expired:
+	default:
+	}
 }
 
 // context is the context of a vfs call now.

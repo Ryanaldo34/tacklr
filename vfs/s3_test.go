@@ -30,7 +30,7 @@ func TestS3_opensOnlyWithAClientABucketAndACleanPrefix(t *testing.T) {
 	ctx := t.Context()
 	badPrefix := mount.Binding{Params: map[string]string{"prefix": "a/../b"}}
 	opened := func(open vfs.Open, b mount.Binding) error {
-		_, err := open(ctx, "s", b)
+		_, err := open(ctx, vfs.Slot{Binding: b})
 		return err
 	}
 

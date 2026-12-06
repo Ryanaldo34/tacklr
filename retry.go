@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -21,10 +22,16 @@ const (
 	// KindCancelled is a cancelled context: it ends a retry, and nothing
 	// records it.
 	KindCancelled ErrorKind = "cancelled"
-	// KindAuthExpired is ErrAuthExpired: a side effect whose RetryOn has
-	// it refreshes the credentials and runs again at once (SideEffect).
-	// Else it ends a retry, and nothing records it, so the call runs
-	// again once the host renewed the credentials.
+	// KindAuthExpired is ErrAuthExpired: the user's credentials expired.
+	// A side effect whose RetryOn has it refreshes, with the host's
+	// Credentials, the ones a *mount.Expired names, else the ones its
+	// attempt read (Attempt.Credential), each at most once per attempt,
+	// and runs again at once with them, taking none of its Attempts.
+	// Credentials that cannot refresh, and an expiry its RetryOn does not
+	// refresh, end the side effect with a *mount.Expired naming them,
+	// which nothing records: the call has no result, and its session
+	// waits until the host renews them (engine.Engine.Renewed) or a
+	// prompt or resume comes, then runs it again.
 	KindAuthExpired ErrorKind = "auth_expired"
 	// KindCorrection is ErrCorrection: an error the model fixes.
 	KindCorrection ErrorKind = "correction"
@@ -33,7 +40,8 @@ const (
 	// KindNetwork is ErrNetwork, and an attempt that ran out of its
 	// Retry.Timeout.
 	KindNetwork ErrorKind = "network"
-	// KindRefused is ErrModelRefused.
+	// KindRefused is model.ErrModelRefused: a content filter often
+	// clears.
 	KindRefused ErrorKind = "refused"
 	// KindOther is any other error.
 	KindOther ErrorKind = "other"
@@ -52,7 +60,7 @@ var kinds = []sentinel{
 	{KindCorrection, ErrCorrection},
 	{KindFailed, ErrFailed},
 	{KindNetwork, ErrNetwork},
-	{KindRefused, ErrModelRefused},
+	{KindRefused, model.ErrModelRefused},
 }
 
 // KindOf is err's kind: that of the first of the kinds' sentinels it is,
@@ -68,10 +76,11 @@ func KindOf(err error) ErrorKind {
 
 // Retry is how a unit of work that fails runs again: a side effect of a
 // tool (SideEffect), a model request (AgentOptions.ModelRetry), or a
-// session's run the engine reloads. It is
-// plain data. An error of a kind in FailOn is fatal; one of a kind in
-// RetryOn runs the work again after a backoff, until Attempts ran; any
-// other error, and the last attempt's, is terminal. A cancel ends it.
+// session's run the engine reloads. It is plain data. An error of a kind
+// in FailOn is fatal; one of a kind in RetryOn runs the work again after a
+// backoff, until Attempts ran; any other error, and the last attempt's, is
+// terminal. A cancel, and credentials that expired (KindAuthExpired), end
+// it unrecorded.
 type Retry struct {
 	// Attempts is how many times the work runs at most; zero and one run
 	// it once.
@@ -84,7 +93,7 @@ type Retry struct {
 	// of it failed with KindNetwork.
 	Timeout time.Duration
 	// RetryOn are the kinds of errors that run the work again; nil is
-	// KindNetwork and KindAuthExpired.
+	// KindNetwork, KindRefused and KindAuthExpired.
 	RetryOn []ErrorKind
 	// FailOn are the kinds of errors that fail a side effect's whole call
 	// at once; nil is KindFailed.
@@ -109,7 +118,7 @@ const (
 // retryOn is RetryOn, or its default.
 func (r Retry) retryOn() []ErrorKind {
 	if r.RetryOn == nil {
-		return []ErrorKind{KindNetwork, KindAuthExpired}
+		return []ErrorKind{KindNetwork, KindRefused, KindAuthExpired}
 	}
 	return r.RetryOn
 }
@@ -159,7 +168,7 @@ func (r Retry) loop(ctx context.Context, failed int, attempt func(ctx context.Co
 		}
 		err := attempt(attemptCtx)
 		if err != nil && ctx.Err() == nil && attemptCtx.Err() != nil {
-			err = Network(err)
+			err = model.Network(err)
 		}
 		cancel()
 		switch {

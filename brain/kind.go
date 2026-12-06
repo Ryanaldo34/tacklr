@@ -211,7 +211,6 @@ func (spec KindSpec) Normalize() (KindSpec, error) {
 			return KindSpec{}, err
 		}
 		f.Enum = enum
-		// Operators are the closed set the filters implement.
 		if f.Type == FieldTypeBoolean {
 			f.Operators = []string{"eq"}
 		} else {
@@ -265,7 +264,7 @@ func isCoreFilterKey(k string) bool {
 }
 
 func (spec KindSpec) normalizedObjectKind() ObjectKind {
-	raw, _ := json.Marshal(spec.Fields) // FieldSpec is plain JSON; marshal cannot fail
+	raw, _ := json.Marshal(spec.Fields)
 	return ObjectKind{
 		Kind:             spec.Kind,
 		Description:      spec.Description,

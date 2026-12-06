@@ -14,8 +14,7 @@ import (
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 )
 
-// Image is the Postgres image of the brain store, ledger and secret storage
-// tests.
+// Image is the Postgres image of the brain store and ledger tests.
 const Image = "pgvector/pgvector:0.8.7-pg17"
 
 var (

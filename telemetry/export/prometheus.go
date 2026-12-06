@@ -12,14 +12,19 @@ import (
 // The host owns the HTTP server and scrape URL, for example:
 //
 //	reg := prometheus.NewRegistry()
-//	telemetry.SetMeterProvider(export.PrometheusMeterProvider(reg, "my-agent", ""))
+//	mp, err := export.PrometheusMeterProvider(reg, "my-agent", "")
+//	telemetry.SetMeterProvider(mp)
 //	http.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 //
-// serviceName/serviceVersion set the same resource attributes as OTLP Init.
-func PrometheusMeterProvider(reg prometheus.Registerer, serviceName, serviceVersion string) *sdkmetric.MeterProvider {
-	exporter, _ := otelprom.New(otelprom.WithRegisterer(reg))
+// serviceName/serviceVersion set the same resource attributes as OTLP
+// Init. It fails when reg refuses the exporter's collector.
+func PrometheusMeterProvider(reg prometheus.Registerer, serviceName, serviceVersion string) (*sdkmetric.MeterProvider, error) {
+	exporter, err := otelprom.New(otelprom.WithRegisterer(reg))
+	if err != nil {
+		return nil, err
+	}
 	return sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(Resource(serviceName, serviceVersion)),
 		sdkmetric.WithReader(exporter),
-	)
+	), nil
 }

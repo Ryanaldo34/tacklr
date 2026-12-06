@@ -1,11 +1,10 @@
 package engine_test
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -18,26 +17,20 @@ import (
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/internal/pgtest"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
-	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/ledger/postgres"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// start is an engine of cfg, whose retries wait milliseconds, that shuts
-// down with the test.
+// start is an engine of cfg, whose retries wait milliseconds unless cfg
+// says, that shuts down with the test.
 func start(t *testing.T, cfg engine.Config) *engine.Engine {
 	t.Helper()
-	return startWithBackoff(t, cfg, 5*time.Millisecond)
-}
-
-// startWithBackoff is an engine of cfg whose first retry waits backoff,
-// that shuts down with the test.
-func startWithBackoff(t *testing.T, cfg engine.Config, backoff time.Duration) *engine.Engine {
-	t.Helper()
-	e, err := engine.NewWithBackoff(t.Context(), cfg, backoff)
+	cfg.Backoff = cmp.Or(cfg.Backoff, 5*time.Millisecond)
+	e, err := engine.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,49 +72,34 @@ func exec(t *testing.T, pool *pgxpool.Pool, sql string) {
 
 // refuse makes the ledger in schema refuse each entry cond holds for (SQL
 // over its session_id and kind), and so the whole write it is in, until
-// restore runs; refused reports whether it refused one yet.
-func refuse(t *testing.T, pool *pgxpool.Pool, schema, cond string) (restore func(), refused func() bool) {
+// restore runs.
+func refuse(t *testing.T, pool *pgxpool.Pool, schema, cond string) (restore func()) {
 	t.Helper()
-	exec(t, pool, "CREATE SEQUENCE "+schema+".refusals")
 	exec(t, pool, "CREATE FUNCTION "+schema+".refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "+
-		"IF EXISTS (SELECT FROM (SELECT NEW.*) e WHERE "+cond+") THEN PERFORM nextval('"+schema+".refusals'); RAISE EXCEPTION 'refused'; END IF; "+
+		"IF EXISTS (SELECT FROM (SELECT NEW.*) e WHERE "+cond+") THEN RAISE EXCEPTION 'refused'; END IF; "+
 		"RETURN NEW; END $$")
 	exec(t, pool, "CREATE TRIGGER refused BEFORE INSERT ON "+schema+".ledger_entries FOR EACH ROW EXECUTE FUNCTION "+schema+".refuse()")
-	restore = func() { exec(t, pool, "DROP TRIGGER refused ON "+schema+".ledger_entries") }
-	refused = func() bool {
-		var called bool
-		return pool.QueryRow(context.Background(), "SELECT is_called FROM "+schema+".refusals").Scan(&called) == nil && called
-	}
-	return restore, refused
-}
-
-// eventually reports whether done holds within a minute.
-func eventually(done func() bool) bool {
-	deadline := time.Now().Add(time.Minute)
-	for !done() {
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return true
+	return func() { exec(t, pool, "DROP TRIGGER refused ON "+schema+".ledger_entries") }
 }
 
 // waiter is a tool whose first run waits until release closes; every later
-// run returns at once. runs counts them, and started closes when the first
-// begins.
+// run returns at once. runs counts them, started closes when the first
+// begins, and thrice when the third does.
 type waiter struct {
-	tool             *tacklr.Tool
-	runs             atomic.Int32
-	started, release chan struct{}
+	tool                     *tacklr.Tool
+	runs                     atomic.Int32
+	started, release, thrice chan struct{}
 }
 
 func newWaiter(name string) *waiter {
-	w := &waiter{started: make(chan struct{}), release: make(chan struct{})}
+	w := &waiter{started: make(chan struct{}), release: make(chan struct{}), thrice: make(chan struct{})}
 	w.tool = tacklr.NewTool(tacklr.ToolConfig{Name: name, Handler: func(context.Context) (string, error) {
-		if w.runs.Add(1) == 1 {
+		switch w.runs.Add(1) {
+		case 1:
 			close(w.started)
 			<-w.release
+		case 3:
+			close(w.thrice)
 		}
 		return name + "-ok", nil
 	}})
@@ -131,17 +109,17 @@ func newWaiter(name string) *waiter {
 // caller is a model that calls tool on "go", answers "done: " and the
 // results once it has them, and "hi" to anything else. requests counts its
 // requests.
-func caller(t *testing.T, tool string, requests *atomic.Int32) tacklr.Model {
+func caller(t *testing.T, tool string, requests *atomic.Int32) model.Model {
 	t.Helper()
-	return testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
+	return openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
 		requests.Add(1)
-		switch last := testkit.LastMessage(msgs); {
+		switch last := openaitest.LastMessage(msgs); {
 		case last.Role == message.RoleTool:
-			return testkit.Text("done: " + strings.Join(testkit.ToolResults(msgs), ", "))
+			return openaitest.Text("done: " + strings.Join(openaitest.ToolResults(msgs), ", "))
 		case last.Content == "go":
-			return testkit.Calls(testkit.Call("c1", tool, `{}`))
+			return openaitest.Calls(openaitest.Call("c1", tool, `{}`))
 		}
-		return testkit.Text("hi")
+		return openaitest.Text("hi")
 	})
 }
 
@@ -167,12 +145,12 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 		}
 		return "slow-ok", nil
 	}})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
 		requests.Add(1)
-		if results := testkit.ToolResults(msgs); len(results) > 0 {
-			return testkit.Text("done: " + strings.Join(results, ", "))
+		if results := openaitest.ToolResults(msgs); len(results) > 0 {
+			return openaitest.Text("done: " + strings.Join(results, ", "))
 		}
-		return testkit.Calls(testkit.Call("f1", "fast", `{}`), testkit.Call("s1", "slow", `{}`))
+		return openaitest.Calls(openaitest.Call("f1", "fast", `{}`), openaitest.Call("s1", "slow", `{}`))
 	})
 	cfg := engine.Config{
 		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{fast, slow}},
@@ -218,8 +196,8 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 }
 
 // TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects: an
-// engine that stops while a call waits to run a side effect again has
-// logged the side effects that ended and the attempts that failed. The
+// engine that stops while a call runs a side effect again has logged the
+// side effects that ended and the attempts that failed. The
 // call runs again from the top on the engine that recovers the session:
 // the side effect that ended returns its logged value, and the one that
 // failed goes on with the attempts it has left.
@@ -227,6 +205,7 @@ func TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects(t *testi
 	t.Parallel()
 	// Arrange
 	var charges, mails atomic.Int32
+	retrying := make(chan struct{})
 	pay := tacklr.NewTool(tacklr.ToolConfig{Name: "pay", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		receipt, err := tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) {
 			return charges.Add(1), nil
@@ -234,8 +213,12 @@ func TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects(t *testi
 		if err != nil {
 			return "", err
 		}
-		_, err = tacklr.SideEffect(cc, "mail", tacklr.Retry{Attempts: 2, Backoff: time.Hour}, func(context.Context, tacklr.Attempt) (struct{}, error) {
-			mails.Add(1)
+		_, err = tacklr.SideEffect(cc, "mail", tacklr.Retry{Attempts: 3, Backoff: time.Millisecond}, func(ctx context.Context, _ tacklr.Attempt) (struct{}, error) {
+			if mails.Add(1) == 2 {
+				close(retrying)
+				<-ctx.Done()
+				return struct{}{}, ctx.Err()
+			}
 			return struct{}{}, fmt.Errorf("mail: %w", tacklr.ErrNetwork)
 		})
 		return fmt.Sprintf("receipt %d, %v", receipt, err), nil
@@ -248,12 +231,9 @@ func TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects(t *testi
 	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
-	logged := eventually(func() bool {
-		effects, err := cfg.Ledger.Read(ctx, id, 1, math.MaxInt64, "effect")
-		return err == nil && len(effects) == 2
-	})
-	if err := first.Shutdown(ctx); err != nil || !logged {
-		t.Fatalf("shutdown %v, side effects logged %v", err, logged)
+	<-retrying
+	if err := first.Shutdown(ctx); err != nil {
+		t.Fatal(err)
 	}
 
 	// Act
@@ -268,8 +248,8 @@ func TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects(t *testi
 	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != "done: receipt 1, mail: network" {
 		t.Fatalf("recover %v, end %+v, status %+v %v; want the turn ended with the first receipt and the mail's last failure", recoverErr, end, st, stErr)
 	}
-	if charges.Load() != 1 || mails.Load() != 2 {
-		t.Fatalf("charged %d times, mailed %d; want 1 and 2", charges.Load(), mails.Load())
+	if charges.Load() != 1 || mails.Load() != 4 {
+		t.Fatalf("charged %d times, mailed %d; want 1 and 4", charges.Load(), mails.Load())
 	}
 }
 
@@ -305,16 +285,16 @@ func TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest(t *testing.T) {
 		runs.Add(1)
 		return "42", nil
 	}})
-	model := testkit.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
-		results := testkit.ToolResults(msgs)
+	model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+		results := openaitest.ToolResults(msgs)
 		switch {
 		case len(results) == 0:
-			ch <- testkit.Calls(testkit.Call("l1", "lookup", `{}`), testkit.Call("l2", "lookup", `{}`))
+			ch <- openaitest.Calls(openaitest.Call("l1", "lookup", `{}`), openaitest.Call("l2", "lookup", `{}`))
 		case requests.Add(1) == 1:
 			close(answering)
 			<-ctx.Done()
 		default:
-			ch <- testkit.Text("done: " + strings.Join(results, ", "))
+			ch <- openaitest.Text("done: " + strings.Join(results, ", "))
 		}
 	})
 	L := memory.New()
@@ -356,9 +336,9 @@ func TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest(t *testing.T) {
 }
 
 // TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith: a session
-// that stopped mid-step with a cancel in its mailbox goes on cancelled: the
-// step it runs again stops at once, and its turn fails as cancelled
-// without asking the model again.
+// that stopped mid-step and is delivered a cancel goes on cancelled: the
+// step it runs again sees the cancel in its mailbox and stops at once, and
+// its turn fails as cancelled without asking the model again.
 func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -390,13 +370,10 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	if err := first.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := L.Append(ctx, ledger.Write{Session: ledger.Session{ID: id}, Entries: []ledger.Entry{{Kind: "wake", Value: json.RawMessage(`{"Kind":"cancel"}`)}}}); err != nil {
-		t.Fatal(err)
-	}
 
 	// Act
 	second := start(t, cfg)
-	recoverErr := second.Recover(ctx)
+	cancelErr := second.Cancel(ctx, id)
 	sub, err := second.Subscribe(ctx, id, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -404,8 +381,8 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
 
 	// Assert
-	if recoverErr != nil || failKind(end) != session.FailCancelled || requests.Load() != 1 {
-		t.Fatalf("recover %v, end %+v, %d model requests; want the turn cancelled after its one request", recoverErr, end, requests.Load())
+	if cancelErr != nil || failKind(end) != session.FailCancelled || requests.Load() != 1 {
+		t.Fatalf("cancel %v, end %+v, %d model requests; want the turn cancelled after its one request", cancelErr, end, requests.Load())
 	}
 }
 
@@ -416,8 +393,11 @@ func TestEngine_aSessionDeletedWhileItRunsStops(t *testing.T) {
 	// Arrange
 	var requests atomic.Int32
 	L := memory.New()
+	deleted := make(chan struct{})
 	agent := tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192, SessionScope: func(ctx context.Context, id string) (brain.Scope, error) {
-		return brain.Scope{}, L.Delete(ctx, session.ID(id))
+		err := L.Delete(ctx, session.ID(id))
+		close(deleted)
+		return brain.Scope{}, err
 	}}
 	e := start(t, engine.Config{Agent: agent, Ledger: L, Addr: "proc"})
 	ctx := t.Context()
@@ -428,14 +408,12 @@ func TestEngine_aSessionDeletedWhileItRunsStops(t *testing.T) {
 
 	// Act
 	promptErr := e.Prompt(ctx, id, engine.Prompt{Text: "go"})
-	gone := eventually(func() bool {
-		_, err := e.Status(ctx, id)
-		return errors.Is(err, session.ErrNotFound)
-	})
+	<-deleted
+	_, err = e.Status(ctx, id)
 
 	// Assert
-	if promptErr != nil || !gone {
-		t.Fatalf("prompt %v, gone %v; want the session stopped and gone", promptErr, gone)
+	if promptErr != nil || !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("prompt %v, status %v; want the session gone", promptErr, err)
 	}
 }
 
@@ -448,13 +426,13 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	const n = 300
 	calls := make([]message.ToolCall, n)
 	for i := range calls {
-		calls[i] = testkit.Call(fmt.Sprintf("c%d", i), "echo", `{}`)
+		calls[i] = openaitest.Call(fmt.Sprintf("c%d", i), "echo", `{}`)
 	}
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		if testkit.LastMessage(msgs).Role == message.RoleTool {
-			return testkit.Text("done")
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		if openaitest.LastMessage(msgs).Role == message.RoleTool {
+			return openaitest.Text("done")
 		}
-		return testkit.Calls(calls...)
+		return openaitest.Calls(calls...)
 	})
 	echo := tacklr.NewTool(tacklr.ToolConfig{Name: "echo", Handler: func(context.Context) (string, error) { return "ok", nil }})
 	e := start(t, engine.Config{
@@ -504,8 +482,8 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	model := testkit.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- testkit.Chunk) {
-		ch <- testkit.Text("hel", "lo")
+	model := openaitest.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+		ch <- openaitest.Text("hel", "lo")
 	})
 	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Addr: "proc"})
 	id, err := e.CreateSession(t.Context(), engine.CreateSession{})

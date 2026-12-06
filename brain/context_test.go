@@ -31,7 +31,7 @@ func TestEngine_aWriteCancelledWhileEmbeddingStoresNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 		err = write(ctx, eng)
-		page, searchErr := eng.Search(context.Background(), scope, brain.SearchRequest{Query: "one two three"})
+		page, _, searchErr := eng.Search(context.Background(), scope, brain.SearchRequest{Query: "one two three"})
 		if searchErr != nil {
 			t.Fatal(searchErr)
 		}

@@ -8,8 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // GitRepo configures one git remote as a host-owned mount.
@@ -23,35 +21,34 @@ type GitRepo struct {
 	Ref string
 	// Depth limits clone history (0 = full history).
 	Depth int
-	// Dir is the host directory that holds checkouts on worker disk. Each
-	// session gets Dir/<session id, slashes escaped>/<member name>.
+	// Dir is the directory on the sandbox host that holds the checkouts.
+	// Each session gets Dir/<session id, slashes escaped>/<member name>.
 	Dir string
 }
 
-// Git clones a remote onto local disk with the git CLI and mounts the working
-// tree like Local: writes go to the checkout on disk. The worker needs git
-// (and ssh for SSH remotes) to clone. The agent edits the working tree; the
-// sandbox of run_command has no git, so the agent cannot commit or push. The
-// clone credential is not kept.
+// Git clones a remote with the git CLI onto the disk of the sandbox host,
+// which needs git (and ssh for SSH remotes), and mounts the working tree
+// like Local: writes go to the checkout. The agent edits the working tree;
+// the microVM has no git, so the agent cannot commit or push. The clone
+// credential is not kept, and git never runs with it in an existing
+// checkout, whose .git/config the agent controls.
 //
-// The first open for a session clones; later opens on the same worker reuse
-// the checkout as the agent left it. A checkout lives on the host's disk
-// only: work that is not pushed is lost with that disk.
+// A checkout is a cache of the remote: the first open for a session on a
+// host clones, and later opens on that host reuse the checkout as the
+// agent left it. Another host, or a lost disk, clones again from the
+// remote, so edits that are not on the remote are not kept.
 //
 //	vfs.Tree(vfs.At("api", vfs.Git(api)), vfs.At("docs", vfs.Git(docs)).ReadOnly())
 func Git(repo GitRepo) Open {
-	return func(ctx context.Context, sessionID string, b mount.Binding) (Provider, error) {
+	return func(ctx context.Context, slot Slot) (Provider, error) {
 		if strings.TrimSpace(repo.URL) == "" || strings.TrimSpace(repo.Dir) == "" {
 			return nil, errors.New("vfs: git URL and Dir are required")
 		}
-		session, err := sessionDir(sessionID)
+		session, err := sessionDir(slot.Session)
 		if err != nil {
 			return nil, err
 		}
-		dir := filepath.Join(repo.Dir, session, b.Params[mount.ParamName])
-		// Never run git with a credential inside an existing checkout: the agent
-		// controls its .git/config (core.fsmonitor, core.sshCommand, hooks), so
-		// git would run agent-chosen commands outside the jail.
+		dir := filepath.Join(repo.Dir, session, slot.Name)
 		if _, err := os.Stat(filepath.Join(dir, ".git")); errors.Is(err, os.ErrNotExist) {
 			if err := repo.clone(ctx, dir); err != nil {
 				return nil, err
@@ -64,7 +61,10 @@ func Git(repo GitRepo) Open {
 }
 
 // clone clones into a temp sibling of dir and renames it into place, so a
-// failed or interrupted clone never leaves a half checkout at dir.
+// failed or interrupted clone never leaves a half checkout at dir. It
+// drops the host's own credential helpers, so only Auth is offered and
+// nothing is saved, and never prompts, so a bad credential fails the
+// clone instead of hanging it.
 func (r GitRepo) clone(ctx context.Context, dir string) error {
 	parent := filepath.Dir(dir)
 	if err := os.MkdirAll(parent, 0o750); err != nil {
@@ -75,9 +75,6 @@ func (r GitRepo) clone(ctx context.Context, dir string) error {
 		return fmt.Errorf("vfs: git checkout dir: %w", err)
 	}
 	defer os.RemoveAll(tmp)
-
-	// credential.helper= drops the worker's own helpers (keychain, store), so
-	// only Auth is offered and nothing is saved.
 	args := []string{"-c", "credential.helper=", "clone", "--quiet"}
 	if r.Ref != "" {
 		args = append(args, "--branch", r.Ref)
@@ -87,7 +84,6 @@ func (r GitRepo) clone(ctx context.Context, dir string) error {
 	}
 	args = append(args, "--", r.URL, tmp)
 	cmd := exec.CommandContext(ctx, "git", args...)
-	// No prompts: a bad credential fails the clone instead of hanging it.
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=")
 	if r.Auth != nil {
 		env, cleanup, err := r.Auth.cloneEnv(ctx, r.URL)

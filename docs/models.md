@@ -1,6 +1,6 @@
 # Models
 
-An agent's model is a `tacklr.Model`. Tacklr has two:
+An agent's model is a `model.Model` (package `github.com/ryanaldo34/tacklr/model`). Tacklr has two:
 
 | Package | Talks to |
 |---|---|
@@ -76,29 +76,29 @@ Both clients map provider failures to the same errors, so the runtime and your c
 
 | Error | Means | What happens |
 |---|---|---|
-| wraps `tacklr.ErrNetwork` | A transport failure, a timeout, a rate limit, an overload, or a 5xx | The request runs again (`ModelRetry`). |
-| `tacklr.ErrContextLength` | The request is larger than the context window | The turn collapses the window and asks again, once. |
-| `tacklr.ErrModelRefused` | The model refused to answer | The request runs again (`ModelRetry`), since a content filter often clears; the last refusal ends the turn with stop reason `refusal`. |
-| `tacklr.ErrMaxTokens` | The response reached its token limit | The turn ends with stop reason `max_tokens`. |
+| wraps `model.ErrNetwork` | A transport failure, a timeout, a rate limit, an overload, or a 5xx | The request runs again (`ModelRetry`). |
+| `model.ErrContextLength` | The request is larger than the context window | The turn collapses the window and asks again, once. |
+| `model.ErrModelRefused` | The model refused to answer | The request runs again (`ModelRetry`), since a content filter often clears; the last refusal ends the turn with stop reason `refusal`. |
+| `model.ErrMaxTokens` | The response reached its token limit | The turn ends with stop reason `max_tokens`. |
 | any other error | Any other HTTP error; its message names the status and error code | The turn fails. |
 
-`AgentOptions.ModelRetry` is how a request, and a count of its tokens, runs again: a `tacklr.Retry`, as a tool's side effects use (see [Side effects](tools.md#side-effects)). By default it makes 3 attempts, on `tacklr.KindNetwork` and `tacklr.KindRefused`, waiting a second and then doubling up to 30 seconds. `tacklr.Retry{Attempts: 1}` makes one. Each attempt is a chat span of its own.
+`AgentOptions.ModelRetry` is how a request, and a count of its tokens, runs again: a `tacklr.Retry`, as a tool's side effects use (see [Side effects](tools.md#side-effects)). By default it makes 3 attempts, on `tacklr.KindNetwork`, `tacklr.KindRefused` and `tacklr.KindAuthExpired` (the one default of every `Retry`), waiting a second and then doubling up to 30 seconds. `tacklr.Retry{Attempts: 1}` makes one. Each attempt is a chat span of its own.
 
 ## Write your own model
 
-Implement `tacklr.Model`:
+Implement `model.Model`. The `model` package imports nothing of the harness, so a client depends only on it and `message`:
 
 ```go
 type Model interface {
-	Invoke(ctx context.Context, req tacklr.ModelRequest, emit func(tacklr.Delta)) (tacklr.Reply, error)
-	CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, error)
+	Invoke(ctx context.Context, req model.Request, emit func(model.Delta)) (model.Reply, error)
+	CountTokens(ctx context.Context, req model.Request) (int, error)
 	MaxContextWindow() (int, error)
-	ModelTelemetryIdentity() telemetry.ModelIdentity
 	SupportsMIME(mimeType string) bool
+	Identity() model.Identity
 }
 ```
 
-`ModelRequest` holds the messages, the tools, the system prompt, a cache key (the session id), and `CachePrefix`: the number of leading messages that stay the same from request to request (the goal and the plan document), so a provider with cache breakpoints marks `Messages[CachePrefix-1]`. The model holds no state for a request, so it must be safe to share.
+`model.Request` holds the messages, the tools (each a `model.ToolDef`: its name as the model calls it, description, JSON Schema and whether it is strict), the system prompt, a cache key (the session id), and `CachePrefix`: the number of leading messages that stay the same from request to request (the goal and the plan document), so a provider with cache breakpoints marks `Messages[CachePrefix-1]`. The model holds no state for a request, so it must be safe to share.
 
 `Invoke` sends one streaming request and returns once the response ends:
 
@@ -110,11 +110,11 @@ Put the messages in the order the model wrote them. The harness keeps that order
 
 The other methods:
 
-- `CountTokens` counts what `Invoke` would send, with the provider's API. A provider that cannot count returns an error that wraps `tacklr.ErrCannotCount`. Do not count with a local tokenizer.
-- `MaxContextWindow` returns the window in tokens, or an error that wraps `tacklr.ErrUnknownModel`.
+- `CountTokens` counts what `Invoke` would send, with the provider's API. A provider that cannot count returns an error that wraps `model.ErrCannotCount`. Do not count with a local tokenizer.
+- `MaxContextWindow` returns the window in tokens, or an error for a model it does not know.
 - `SupportsMIME` reports whether the model accepts a type of user input. Empty and `text/*` types are always true.
-- `ModelTelemetryIdentity` names the provider and the model for the model spans.
+- `Identity` names the provider and the model for the model spans.
 
-Map failures to the errors in the table above. Wrap transport failures with `tacklr.Network(err)`.
+Map failures to the errors in the table above. Wrap transport failures with `model.Network(err)`.
 
 To test a model, point it at an `httptest` server that speaks the provider's API. The tests of `anthropic` and `openai` show the pattern.

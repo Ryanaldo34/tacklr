@@ -99,6 +99,16 @@ func (r *Round) Asked(id string, ans session.Answer) (int, error) {
 	return i, nil
 }
 
+// Answer gives ans to the call of r whose ask it answers (Asked), which
+// runs next with it. It fails as Asked does.
+func (r *Round) Answer(id string, ans session.Answer) error {
+	i, err := r.Asked(id, ans)
+	if err == nil {
+		r.Calls[i].In.Answer = &ans
+	}
+	return err
+}
+
 // Record puts the outcome out of a run on in back on its call. A call
 // done with its specialist's end keeps the writes of the run that waited on it,
 // and a call its user answered the instruction of the run that asked.

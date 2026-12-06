@@ -19,7 +19,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
@@ -70,7 +69,8 @@ func startGraph(t *testing.T) (*graphFX, *httptest.Server) {
 	} {
 		g.put(n)
 	}
-	srv := testhttp.New(t, g)
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
 	g.base = srv.URL
 	return g, srv
 }
@@ -262,7 +262,13 @@ func parseGraphPath(p string) (driveID, itemID, rel, tail string) {
 }
 
 func mustGraph(srv *httptest.Server, account string) vfs.Open {
-	return vfs.Graph(vfs.NewTokenHolder(testcreds.New(mount.Credential{Name: mount.ProviderMicrosoft, Token: "tok"}), "s", mount.ProviderMicrosoft), srv.URL+"/", srv.Client(), account)
+	return vfs.Graph(srv.URL+"/", srv.Client(), account)
+}
+
+// graphSlot is the slot of member legal bound with b, with a token.
+func graphSlot(b mount.Binding) vfs.Slot {
+	creds := testcreds.New(mount.Credential{Name: "legal", Token: "tok"})
+	return vfs.Slot{Session: "s", Name: "legal", Binding: b, Token: &vfs.TokenHolder{Credentials: creds, Session: "s", Name: "legal"}}
 }
 
 // mountGraphHTTP mounts the personal drive of srv at /workspace/legal.
@@ -271,7 +277,7 @@ func mountGraphHTTP(t *testing.T, srv *httptest.Server, writable bool) *vfs.Moun
 	ms, err := vfs.Tree(vfs.At("legal", mustGraph(srv, vfs.AccountPersonal)))(t.Context(), "s", vfs.Request{Bindings: []mount.Binding{{
 		Provider: mount.ProviderMicrosoft, Writable: writable,
 		Params: map[string]string{mount.ParamName: "legal"},
-	}}})
+	}}, Credentials: testcreds.New(mount.Credential{Name: "legal", Token: "tok"})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,15 +300,15 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 	bind := func(params map[string]string) mount.Binding {
 		return mount.Binding{Params: params}
 	}
-	siteMS, err := vfs.Tree(vfs.At("lib", open))(ctx, "s", vfs.Request{Bindings: []mount.Binding{
+	siteMS, err := vfs.Tree(vfs.At("lib", open), vfs.At("unbound", open))(ctx, "s", vfs.Request{Bindings: []mount.Binding{
 		bind(map[string]string{mount.ParamName: "lib", mount.ParamSiteID: "site-1"}),
-	}})
+	}, Credentials: testcreds.New(mount.Credential{Name: "lib", Token: "tok"})})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	site, siteErr := siteMS.Route(ctx, "/workspace/lib/note.txt").ReadFile(ctx)
-	personal, personalErr := mustGraph(srv, vfs.AccountPersonal)(ctx, "s", bind(nil))
+	personal, personalErr := mustGraph(srv, vfs.AccountPersonal)(ctx, graphSlot(bind(nil)))
 	refused := map[string]struct {
 		open vfs.Open
 		b    mount.Binding
@@ -316,6 +322,9 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 		"a drive with no id":     {mustGraph(noDriveSrv, vfs.AccountPersonal), bind(nil), "drive id missing"},
 	}
 
+	if members, _ := siteMS.Route(ctx, "/workspace").ReadDir(ctx); len(members) != 1 {
+		t.Fatalf("members = %+v, want only the bound one", members)
+	}
 	if siteErr != nil || string(site) != "from-site" {
 		t.Fatalf("site binding read = %q %v", site, siteErr)
 	}
@@ -323,7 +332,7 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 		t.Fatalf("personal binding = %v %v, want /me/drive", personal, personalErr)
 	}
 	for name, c := range refused {
-		if _, err := c.open(ctx, "s", c.b); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := c.open(ctx, graphSlot(c.b)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
 	}
@@ -419,13 +428,13 @@ func TestGraph_aTokenRefusedOnceRefreshedIsExpired(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	t.Cleanup(srv.Close)
-	creds := testcreds.New(mount.Credential{Name: mount.ProviderMicrosoft, Token: "old"})
-	creds.Renews(mount.Credential{Name: mount.ProviderMicrosoft, Token: "new"})
-	open := vfs.Graph(vfs.NewTokenHolder(creds, "s", mount.ProviderMicrosoft), srv.URL+"/", srv.Client(), vfs.AccountPersonal)
+	creds := testcreds.New(mount.Credential{Name: "legal", Token: "old"})
+	creds.Renews(mount.Credential{Name: "legal", Token: "new"})
+	open := vfs.Graph(srv.URL+"/", srv.Client(), vfs.AccountPersonal)
 
-	_, err := open(t.Context(), "s", mount.Binding{})
+	_, err := open(t.Context(), vfs.Slot{Session: "s", Name: "legal", Token: &vfs.TokenHolder{Credentials: creds, Session: "root", Name: "legal"}})
 
-	want := []testcreds.Call{{Op: "get", Session: "s", Name: mount.ProviderMicrosoft}, {Op: "refresh", Session: "s", Name: mount.ProviderMicrosoft}}
+	want := []testcreds.Call{{Op: "get", Session: "root", Name: "legal"}, {Op: "refresh", Session: "root", Name: "legal"}}
 	if !errors.Is(err, vfs.ErrAuthExpired) || !slices.Equal(creds.Calls(), want) {
 		t.Fatalf("open = %v after %+v, want ErrAuthExpired after one refresh", err, creds.Calls())
 	}

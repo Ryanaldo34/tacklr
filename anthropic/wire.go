@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
 )
 
 // request is a Messages API request. counted is the same request for the
@@ -57,10 +57,10 @@ type tool struct {
 
 // toolDefinitions are the tools as the API takes them. A namespaced tool
 // is named namespace__name.
-func toolDefinitions(tools []*tacklr.Tool) []tool {
+func toolDefinitions(tools []model.ToolDef) []tool {
 	defs := make([]tool, len(tools))
 	for i, t := range tools {
-		defs[i] = tool{Name: t.QualifiedName(), Description: t.Description(), InputSchema: t.Parameters()}
+		defs[i] = tool{Name: t.Name, Description: t.Description, InputSchema: t.Parameters}
 	}
 	return defs
 }

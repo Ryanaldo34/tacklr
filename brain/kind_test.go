@@ -106,11 +106,10 @@ func TestFilterPlan_catalogRules(t *testing.T) {
 	}
 	cat := eng.Catalog()
 
-	// Each case is a distinct return path under a non-empty catalog.
 	cases := []struct {
 		name    string
 		filters brain.Filter
-		wantErr string // empty ⇒ expect success
+		wantErr string
 	}{
 		{"property requires kind", storetest.Filter(t, map[string]any{"stage": "open"}), "filter \"stage\" needs a kind; kinds: Deal, Document"},
 		{"unregistered kind", storetest.Filter(t, map[string]any{"kind": "Orphan"}), "unknown kind \"Orphan\"; kinds: Deal, Document"},
@@ -175,7 +174,7 @@ func TestSearch_catalogRestrictsKindsAndFreezesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	page, searchErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "negotiation"})
+	page, _, searchErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "negotiation"})
 	applyErr := eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Deal", IsParent: true})
 
 	if got := slices.Collect(page.Results.Objects()); searchErr != nil || !slices.Equal(idsOf(got), []uuid.UUID{docID}) {
@@ -198,7 +197,6 @@ func TestApplyKinds_migrationAddAndModify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// V1 migration: Document + Chunk
 	if err := eng.ApplyKinds(ctx,
 		brain.KindSpec{
 			Kind: "Document", IsParent: true, Description: "docs v1",
@@ -216,7 +214,6 @@ func TestApplyKinds_migrationAddAndModify(t *testing.T) {
 		t.Fatalf("durable v1: %+v err=%v", row, err)
 	}
 
-	// V2 migration: modify Document fields, add Deal (desired process set)
 	if err := eng.ApplyKinds(ctx,
 		brain.KindSpec{
 			Kind: "Document", IsParent: true, Description: "docs v2",
@@ -239,7 +236,6 @@ func TestApplyKinds_migrationAddAndModify(t *testing.T) {
 	if _, ok := eng.Catalog().Get("Deal"); !ok {
 		t.Fatal("deal missing from catalog")
 	}
-	// Process catalog is exactly the apply set (not a merge of history).
 	if len(eng.Catalog().Names()) != 3 {
 		t.Fatalf("names: %v", eng.Catalog().Names())
 	}
@@ -248,7 +244,6 @@ func TestApplyKinds_migrationAddAndModify(t *testing.T) {
 		t.Fatalf("durable v2: %+v err=%v", row, err)
 	}
 
-	// New process adopts durable state via LoadKindsFromStore.
 	eng2, err := brain.NewEngine(store)
 	if err != nil {
 		t.Fatal(err)
@@ -261,7 +256,6 @@ func TestApplyKinds_migrationAddAndModify(t *testing.T) {
 		t.Fatalf("loaded: %+v ok=%v", spec, ok)
 	}
 
-	// PersistKinds works without Engine (custom bootstrap).
 	if err := brain.PersistKinds(ctx, store, brain.KindSpec{
 		Kind: "Note", IsParent: true,
 	}); err != nil {
@@ -271,8 +265,7 @@ func TestApplyKinds_migrationAddAndModify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A search freezes the catalog: loading kinds again fails.
-	if _, err := eng2.Search(ctx, brain.Scope{Namespace: storetest.Namespace(t, "org", "freeze")}, brain.SearchRequest{Query: "x"}); err != nil {
+	if _, _, err := eng2.Search(ctx, brain.Scope{Namespace: storetest.Namespace(t, "org", "freeze")}, brain.SearchRequest{Query: "x"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := eng2.LoadKindsFromStore(ctx); err == nil {

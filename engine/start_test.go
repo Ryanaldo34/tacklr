@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -17,9 +17,9 @@ func TestFailure_namesTheStopAClientActsOn(t *testing.T) {
 	t.Parallel()
 	for err, want := range map[error]session.Failure{
 		fmt.Errorf("step: %w", context.Canceled): {Text: "context canceled", Kind: session.FailCancelled},
-		tacklr.ErrContextLength:                  {Text: tacklr.ErrContextLength.Error(), Kind: session.FailContextLength},
-		tacklr.ErrMaxTokens:                      {Text: tacklr.ErrMaxTokens.Error(), Kind: session.FailMaxTokens},
-		tacklr.ErrModelRefused:                   {Text: tacklr.ErrModelRefused.Error(), Kind: session.FailRefused},
+		model.ErrContextLength:                   {Text: model.ErrContextLength.Error(), Kind: session.FailContextLength},
+		model.ErrMaxTokens:                       {Text: model.ErrMaxTokens.Error(), Kind: session.FailMaxTokens},
+		model.ErrModelRefused:                    {Text: model.ErrModelRefused.Error(), Kind: session.FailRefused},
 		errors.New("broke"):                      {Text: "broke"},
 	} {
 		if got := failure(err); *got != want {

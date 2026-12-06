@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/vfs/mount"
-
 	"github.com/ryanaldo34/tacklr/internal/testgit"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
@@ -98,11 +96,11 @@ func TestGit_rejectsBadConfigAndCredentials(t *testing.T) {
 		}),
 	}
 	for name, repo := range cases {
-		if _, err := vfs.Git(repo)(ctx, "s3", mount.Binding{Params: map[string]string{mount.ParamName: "code"}}); err == nil {
+		if _, err := vfs.Git(repo)(ctx, vfs.Slot{Session: "s3", Name: "code"}); err == nil {
 			t.Errorf("%s: open succeeded", name)
 		}
 	}
-	if _, err := vfs.Git(good)(ctx, "..", mount.Binding{Params: map[string]string{mount.ParamName: "code"}}); err == nil {
+	if _, err := vfs.Git(good)(ctx, vfs.Slot{Session: "..", Name: "code"}); err == nil {
 		t.Error("unsafe session id accepted")
 	}
 	for name, prepare := range map[string]func(dir string) error{
@@ -118,7 +116,7 @@ func TestGit_rejectsBadConfigAndCredentials(t *testing.T) {
 		if err := prepare(repo.Dir); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := vfs.Git(repo)(ctx, "s3", mount.Binding{Params: map[string]string{mount.ParamName: "code"}}); err == nil {
+		if _, err := vfs.Git(repo)(ctx, vfs.Slot{Session: "s3", Name: "code"}); err == nil {
 			t.Errorf("%s: open succeeded", name)
 		}
 	}
@@ -134,7 +132,7 @@ func TestGit_sshKeyNeedsATempDir(t *testing.T) {
 	}
 	t.Setenv("TMPDIR", filepath.Join(repo.Dir, "missing"))
 
-	_, err := vfs.Git(repo)(t.Context(), "s", mount.Binding{Params: map[string]string{mount.ParamName: "code"}})
+	_, err := vfs.Git(repo)(t.Context(), vfs.Slot{Session: "s", Name: "code"})
 
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("open with no temp dir = %v, want ErrNotExist", err)

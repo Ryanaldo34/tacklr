@@ -3,6 +3,7 @@
 package message
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -25,10 +26,8 @@ const (
 	ToolCategoryEdit    ToolCategory = "edit"
 	ToolCategorySearch  ToolCategory = "search"
 	ToolCategoryFetch   ToolCategory = "fetch"
-	ToolCategoryMove    ToolCategory = "move"
 	ToolCategoryThink   ToolCategory = "think"
 	ToolCategoryExecute ToolCategory = "execute"
-	ToolCategoryDelete  ToolCategory = "delete"
 )
 
 const (
@@ -38,24 +37,13 @@ const (
 	ContentTypeInputFile  = "input_file"
 )
 
-// ItemStatus is the lifecycle state of an output item, such as a tool call.
-type ItemStatus string
-
-const (
-	StatusInProgress ItemStatus = "in_progress"
-	StatusCompleted  ItemStatus = "completed"
-	StatusIncomplete ItemStatus = "incomplete"
-)
-
 // ContentPart is a single content block within a message.
 // Discriminated by Type — oneOf{output_text, input_text, input_image, input_file}.
 type ContentPart struct {
-	Type        string       `json:"type"`
-	Text        string       `json:"text,omitempty"`
-	Refusal     string       `json:"refusal,omitempty"`
-	ImageURL    *ImageURL    `json:"image_url,omitempty"`
-	FileData    *FileData    `json:"file_data,omitempty"`
-	Annotations []Annotation `json:"annotations,omitempty"`
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *ImageURL `json:"image_url,omitempty"`
+	FileData *FileData `json:"file_data,omitempty"`
 }
 
 // ImageURL represents an image input by URL or data URI.
@@ -74,30 +62,18 @@ type FileData struct {
 	Filename string `json:"filename,omitempty"`
 }
 
-// Annotation attaches file/URL citations to output_text content.
-type Annotation struct {
-	Type   string         `json:"type"`
-	Text   string         `json:"text,omitempty"`
-	FileID string         `json:"file_id,omitempty"`
-	URL    *URLAnnotation `json:"url,omitempty"`
-}
-
-// URLAnnotation references a specific URL as a citation source.
-type URLAnnotation struct {
-	URL   string `json:"url"`
-	Title string `json:"title"`
-}
-
-// ToolCall represents an assistant request to invoke a tool.
+// ToolCall is a model's call of a tool: its id, the tool by its name and
+// namespace, and its JSON arguments. The harness presents a call to
+// clients with its tool's Title and Category, and a call's result event
+// with Failed set when the call failed.
 type ToolCall struct {
 	ID        string       `json:"id,omitempty"`
-	Type      string       `json:"type,omitempty"`
-	Name      string       `json:"name,omitempty"`  // programmatic tool id (model-facing)
-	Title     string       `json:"title,omitempty"` // human-readable invocation label for UIs/protocols
-	Category  ToolCategory `json:"category,omitempty"`
+	Name      string       `json:"name,omitempty"`
 	Namespace string       `json:"namespace,omitempty"`
 	Arguments string       `json:"arguments,omitempty"`
-	Status    string       `json:"status,omitempty"`
+	Title     string       `json:"title,omitempty"`
+	Category  ToolCategory `json:"category,omitempty"`
+	Failed    bool         `json:"failed,omitempty"`
 }
 
 // QualifiedName is the name a model calls a tool by: namespace__name for a
@@ -140,31 +116,20 @@ type Message struct {
 	// requests; nothing else reads it.
 	EncryptedContent string `json:"encrypted_content,omitempty"`
 
-	ContentParts     []ContentPart `json:"content_parts,omitempty"`
-	ToolCalls        []ToolCall    `json:"tool_calls,omitempty"`
-	ToolCallID       string        `json:"tool_call_id,omitempty"`
-	StructuredOutput any           `json:"-"`
+	ContentParts []ContentPart `json:"content_parts,omitempty"`
+	ToolCalls    []ToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID   string        `json:"tool_call_id,omitempty"`
 }
 
-// MIMETypes returns unique binary MIME types from ContentParts (images/files).
-// Producers set FileData.MIMEType (and image parts via FileData or data URL).
-// Text and refusal parts are ignored. Order is first-seen.
+// MIMETypes are the binary MIME types of m's image and file parts, each
+// once, in first-seen order: an image's from its FileData, else from its
+// data URL. Text parts and text files have none.
 func (m *Message) MIMETypes() []string {
-	if m == nil || len(m.ContentParts) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{})
 	var out []string
 	add := func(mime string) {
-		mime = NormalizeMIME(mime)
-		if mime == "" || IsTextMIME(mime) {
-			return
+		if mime = NormalizeMIME(mime); !IsTextMIME(mime) && !slices.Contains(out, mime) {
+			out = append(out, mime)
 		}
-		if _, ok := seen[mime]; ok {
-			return
-		}
-		seen[mime] = struct{}{}
-		out = append(out, mime)
 	}
 	for _, p := range m.ContentParts {
 		switch p.Type {

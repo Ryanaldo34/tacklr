@@ -50,7 +50,7 @@ func (r Route) changeable() error {
 		return r.err
 	case r.provider == nil || r.rel == "":
 		return ErrPermission
-	case r.spec.ReadOnly:
+	case r.readOnly:
 		return ErrReadOnly
 	}
 	return nil
@@ -105,8 +105,14 @@ func (r Route) OpenDocument(ctx context.Context) (Document, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return r.decode(ctx, f)
+}
+
+// decode decodes f, the open file of the route, with the session's codec
+// for its media type.
+func (r Route) decode(ctx context.Context, f File) (Document, error) {
 	st := f.Stat()
-	c, ok := r.sess.codecs.Lookup(st.MediaType)
+	c, ok := r.sess.codecs.codecs[st.MediaType]
 	if !ok {
 		return nil, ErrNoCodec
 	}
@@ -117,8 +123,20 @@ func (r Route) OpenDocument(ctx context.Context) (Document, error) {
 	return c.Decode(ctx, r.virtual(), st.MediaType, data)
 }
 
+// ReadText decodes the file like OpenDocument, and refuses a document with
+// no text form with ErrNotTextual.
 func (r Route) ReadText(ctx context.Context) (Textual, error) {
-	doc, err := r.OpenDocument(ctx)
+	f, err := r.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return r.text(ctx, f)
+}
+
+// text decodes f, the open file of the route, as text.
+func (r Route) text(ctx context.Context, f File) (Textual, error) {
+	doc, err := r.decode(ctx, f)
 	if err != nil {
 		return nil, err
 	}

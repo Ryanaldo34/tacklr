@@ -7,8 +7,9 @@ import (
 )
 
 // ValidateMessages validates structural invariants shared by live context and
-// a State loaded from the log. Open assistant tool calls are valid while interrupted;
-// pairing is repaired by the harness before the next model invocation.
+// a State loaded from the log. An assistant tool call without its result
+// is valid: a round's calls get their results, or a cancelled one, when it
+// commits.
 func ValidateMessages(messages []*message.Message) error {
 	for i, m := range messages {
 		if m == nil {

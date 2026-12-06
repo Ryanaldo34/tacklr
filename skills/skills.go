@@ -6,14 +6,12 @@
 package skills
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
@@ -43,16 +41,16 @@ type Provider interface {
 var ErrUnknown = errors.New("skills: unknown skill")
 
 // Dir is the skills of the local directory Root: one per child directory,
-// with a SKILL.md (front matter with name and description, then the
-// instructions). Files and symlinked directories are not skills. An empty
+// with a SKILL.md (front matter with name, the directory's, and
+// description, then the instructions). Files and symlinked directories are not skills. An empty
 // Root, or one that does not exist, has no skills.
 type Dir struct {
 	Root string
 }
 
 // List implements Provider.
-func (d Dir) List(ctx context.Context) ([]Summary, error) {
-	loaded, err := d.load(ctx)
+func (d Dir) List(context.Context) ([]Summary, error) {
+	loaded, err := d.load()
 	summaries := make([]Summary, 0, len(loaded))
 	for _, s := range loaded {
 		summaries = append(summaries, Summary{Name: s.Name, Description: s.Description})
@@ -60,24 +58,22 @@ func (d Dir) List(ctx context.Context) ([]Summary, error) {
 	return summaries, err
 }
 
-// Read implements Provider.
-func (d Dir) Read(ctx context.Context, name string) (Skill, error) {
-	loaded, err := d.load(ctx)
-	if err != nil {
-		return Skill{}, err
-	}
-	i := slices.IndexFunc(loaded, func(s Skill) bool { return s.Name == name })
-	if i < 0 {
+// Read implements Provider: it reads only the SKILL.md of name's
+// directory.
+func (d Dir) Read(_ context.Context, name string) (Skill, error) {
+	dir := strings.TrimSpace(d.Root)
+	info, err := os.Lstat(filepath.Join(dir, name))
+	if dir == "" || !fs.ValidPath(name) || strings.Contains(name, "/") || errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
 		return Skill{}, fmt.Errorf("%w %q", ErrUnknown, name)
 	}
-	return loaded[i], nil
+	if err != nil {
+		return Skill{}, fmt.Errorf("skill %q: %w", name, err)
+	}
+	return readSkill(dir, name)
 }
 
 // load parses every skill under Root, sorted by name.
-func (d Dir) load(ctx context.Context) ([]Skill, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func (d Dir) load() ([]Skill, error) {
 	dir := strings.TrimSpace(d.Root)
 	if dir == "" {
 		return nil, nil
@@ -90,27 +86,34 @@ func (d Dir) load(ctx context.Context) ([]Skill, error) {
 		return nil, fmt.Errorf("read skills directory %q: %w", dir, err)
 	}
 	var loaded []Skill
-	seen := map[string]bool{}
 	for _, entry := range entries {
 		if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name(), "SKILL.md"))
+		skill, err := readSkill(dir, entry.Name())
 		if err != nil {
-			return nil, fmt.Errorf("skill %q: read SKILL.md: %w", entry.Name(), err)
+			return nil, err
 		}
-		skill, err := parse(string(data))
-		if err != nil {
-			return nil, fmt.Errorf("skill %q: %w", entry.Name(), err)
-		}
-		if seen[skill.Name] {
-			return nil, fmt.Errorf("duplicate skill name %q", skill.Name)
-		}
-		seen[skill.Name] = true
 		loaded = append(loaded, skill)
 	}
-	slices.SortFunc(loaded, func(a, b Skill) int { return cmp.Compare(a.Name, b.Name) })
 	return loaded, nil
+}
+
+// readSkill reads the skill of directory name under dir, whose SKILL.md
+// must name it.
+func readSkill(dir, name string) (Skill, error) {
+	data, err := os.ReadFile(filepath.Join(dir, name, "SKILL.md"))
+	if err != nil {
+		return Skill{}, fmt.Errorf("skill %q: read SKILL.md: %w", name, err)
+	}
+	skill, err := parse(string(data))
+	if err == nil && skill.Name != name {
+		err = fmt.Errorf("name %q is not its directory's", skill.Name)
+	}
+	if err != nil {
+		return Skill{}, fmt.Errorf("skill %q: %w", name, err)
+	}
+	return skill, nil
 }
 
 func parse(document string) (Skill, error) {

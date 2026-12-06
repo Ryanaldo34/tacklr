@@ -7,7 +7,9 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
-// TestTextDocument_markdownBlocks projects ATX outline as Structured blocks.
+// TestTextDocument_markdownBlocks: a Markdown document's ATX outline is
+// its blocks: a preamble, nested headings, a heading in a fence left out,
+// and a repeated heading with a suffix.
 func TestTextDocument_markdownBlocks(t *testing.T) {
 	t.Parallel()
 	const md = `Preamble here.
@@ -34,7 +36,6 @@ Dup title.
 	doc := vfs.NewTextDocument("/work/README.md", "text/markdown", "utf-8", md)
 	blocks := doc.Blocks()
 
-	// Positive outline identity: preamble, hierarchy, fence-ignored heading, collision ids.
 	wantIDs := []string{"preamble", "title", "title/install", "title/api", "title/api/errors", "title/install-2"}
 	gotIDs := blockIDs(blocks)
 	if len(gotIDs) != len(wantIDs) {
@@ -67,37 +68,35 @@ func blockIDs(blocks []vfs.Block) []string {
 	return ids
 }
 
-// TestTextDocument_markdownStructureEdges: empty/non-md, ATX quirks, fences,
-// empty titles → section, root-level id collision.
+// TestTextDocument_markdownStructureEdges: code and empty Markdown have no
+// blocks. A heading may have three leading spaces, seven hashes or none
+// after the hashes is not one, a heading in a ~~~ fence is not one, an
+// empty title is "section", a repeated root heading gets a suffix, and
+// closing hashes after a space are not in the title.
 func TestTextDocument_markdownStructureEdges(t *testing.T) {
 	t.Parallel()
-	// Non-markdown → no structure
 	goDoc := vfs.NewTextDocument("/work/a.go", "text/x-go", "utf-8", "package a\n")
 	if len(goDoc.Blocks()) != 0 {
 		t.Fatalf("go blocks: %v", blockIDs(goDoc.Blocks()))
 	}
-	// Empty markdown
 	empty := vfs.NewTextDocument("/work/e.md", "text/markdown", "utf-8", "")
 	if len(empty.Blocks()) != 0 {
 		t.Fatalf("empty md blocks: %v", blockIDs(empty.Blocks()))
 	}
 
-	// Leading spaces (≤3), trailing ###, empty title → section, ~~~ fence,
-	// not-a-heading (#no space), too many #, root collision uniquify.
 	md := "   # Root\n\n" +
 		"####### not heading\n" +
 		"#nospace\n\n" +
 		"~~~\n# fenced\n~~~\n\n" +
-		"#   \n\n" + // empty title after strip → section
+		"#   \n\n" +
 		"## Child\n\n" +
-		"# Root\n\n" + // collision at root → root-2
-		"# Closed ##\n\n" + // ATX closing hashes with space are stripped
-		"# Tight##\n\n" + // no space before closing hashes: kept
+		"# Root\n\n" +
+		"# Closed ##\n\n" +
+		"# Tight##\n\n" +
 		"body under second root\n"
 	doc := vfs.NewTextDocument("/work/edges.md", "text/markdown", "utf-8", md)
 	blocks := doc.Blocks()
 	ids := blockIDs(blocks)
-	// Expect: root, section (empty title), section/child, root-2, closed, tight
 	want := []string{"root", "section", "section/child", "root-2", "closed", "tight"}
 	if len(ids) != len(want) {
 		t.Fatalf("ids=%v want %v\ntext:\n%s", ids, want, md)
@@ -107,7 +106,6 @@ func TestTextDocument_markdownStructureEdges(t *testing.T) {
 			t.Fatalf("ids=%v want %v", ids, want)
 		}
 	}
-	// Fenced heading must not appear
 	for _, id := range ids {
 		if strings.Contains(id, "fenced") {
 			t.Fatalf("fenced heading leaked: %v", ids)

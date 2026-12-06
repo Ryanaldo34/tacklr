@@ -32,7 +32,6 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 	var held int
 	parts := func(yield func(brain.Object, error) bool) {
 		for i := range total {
-			// Every part is new, so a part read but not yet embedded is held in memory.
 			held = max(held, i-emb.Texts())
 			if !yield(brain.Object{Kind: "Chunk", Content: fmt.Sprintf("part %d", i)}, nil) {
 				return
@@ -69,7 +68,6 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 	}
 	catalog := brain.WithKinds(brain.KindSpec{Kind: "Document", IsParent: true}, brain.KindSpec{Kind: "Chunk", IsPart: true})
 
-	// The provider answers a batch with the word short one vector too few.
 	emb := embedFunc(func(_ context.Context, texts []string) ([][]float32, error) {
 		n := len(texts)
 		for _, text := range texts {
@@ -82,10 +80,10 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 
 	for name, tc := range map[string]struct {
 		opts  []brain.EngineOption
-		title string // the new parent title
+		title string
 		parts iter.Seq2[brain.Object, error]
 		want  string
-		kind  string // the new parent kind; empty keeps it
+		kind  string
 	}{
 		"a part with an id":                   {nil, "v2", brain.Parts(brain.Object{ID: uuid.New(), Kind: "Chunk", Content: "x"}), "part ids come from content", ""},
 		"a part in another namespace":         {nil, "v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x", Namespace: storetest.Namespace(t, "org", "b")}), "is not the parent's", ""},

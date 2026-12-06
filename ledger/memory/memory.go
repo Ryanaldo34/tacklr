@@ -59,26 +59,27 @@ func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq
 	defer s.mu.Unlock()
 	created := map[session.ID]bool{}
 	for _, w := range writes {
-		_, ok := s.sessions[w.Session.ID]
-		ok = ok || created[w.Session.ID]
+		_, ok := s.sessions[w.ID]
+		ok = ok || created[w.ID]
 		switch {
-		case w.Create && ok:
+		case w.Create != nil && ok:
 			return nil, session.ErrExists
-		case !w.Create && !ok:
+		case w.Create == nil && !ok:
 			return nil, session.ErrNotFound
 		}
-		created[w.Session.ID] = created[w.Session.ID] || w.Create
+		created[w.ID] = created[w.ID] || w.Create != nil
 	}
 	tails := make([]session.Seq, len(writes))
 	for i, w := range writes {
-		r := s.sessions[w.Session.ID]
-		if w.Create {
-			sess := w.Session
-			sess.Tail = 0
+		r := s.sessions[w.ID]
+		if w.Create != nil {
+			sess := *w.Create
+			sess.ID, sess.Tail, sess.Ended = w.ID, 0, false
 			r = &record{session: sess}
 			s.sessions[sess.ID] = r
 		}
 		s.add(r, w.Entries)
+		r.session.Ended = r.session.Ended || w.End
 		tails[i] = r.session.Tail
 	}
 	return tails, nil
@@ -129,7 +130,7 @@ func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq, kin
 	return out, nil
 }
 
-func (s *Store) State(_ context.Context, id session.ID, at session.Seq) ([]session.Row, error) {
+func (s *Store) State(_ context.Context, id session.ID, at session.Seq, kinds ...string) ([]session.Row, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
@@ -141,7 +142,9 @@ func (s *Store) State(_ context.Context, id session.ID, at session.Seq) ([]sessi
 		if v.seq > at {
 			break
 		}
-		newest[v.row] = v.hash
+		if len(kinds) == 0 || slices.Contains(kinds, v.row.kind) {
+			newest[v.row] = v.hash
+		}
 	}
 	rows := slices.SortedFunc(maps.Keys(newest), func(a, b row) int {
 		return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.key, b.key))
@@ -160,7 +163,7 @@ func (s *Store) Owned(_ context.Context, addr string) ([]session.ID, error) {
 	defer s.mu.Unlock()
 	var ids []session.ID
 	for id, r := range s.sessions {
-		if r.session.Owner == addr {
+		if r.session.Owner == addr && !r.session.Ended {
 			ids = append(ids, id)
 		}
 	}

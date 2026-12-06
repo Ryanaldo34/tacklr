@@ -6,7 +6,7 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// SessionID is the durable agent session identifier.
+// ID is a session's durable identifier.
 type ID string
 
 // Seq is the position of an entry in a session's log: entries are
@@ -24,15 +24,13 @@ type AuthContext struct {
 	Drop []string `json:"drop,omitempty"`
 }
 
-// MountRecipe is secret-free VFS context remembered across turns.
-// It records where a mount came from (provider, alias, backend ids). File
-// contents are never stored; providers lazy-load on open/read.
+// MountRecipe is a folder the session mounts on each turn, remembered
+// across turns: its provider, alias and params, which hold no secret.
 type MountRecipe struct {
-	Provider  string            `json:"provider"`
-	Alias     string            `json:"alias"`
-	Params    map[string]string `json:"params,omitempty"`
-	SourceIDs []string          `json:"sourceIds,omitempty"`
-	Writable  bool              `json:"writable,omitempty"`
+	Provider string            `json:"provider"`
+	Alias    string            `json:"alias"`
+	Params   map[string]string `json:"params,omitempty"`
+	Writable bool              `json:"writable,omitempty"`
 }
 
 var (

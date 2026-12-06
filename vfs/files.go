@@ -8,9 +8,9 @@ import (
 )
 
 // Files is the POSIX view of a MountSession: the files that a shell sees.
-// Plain text reads and writes as bytes. A document with a codec (Word, a
-// Google Doc) reads as its projected text and refuses writes. A file with
-// no text reads as its bytes. The root lists the mounts, and refuses new
+// A document with a projecting codec (Word, a Google Doc) reads as its
+// projected text and refuses writes. Every other file, text or not, reads
+// and writes as its bytes. The root lists the mounts, and refuses new
 // entries.
 type Files struct {
 	ms *MountSession
@@ -34,28 +34,18 @@ type OpenMode struct {
 }
 
 // Stat returns the file or directory at p. The size of a document is the
-// size of its projected text.
+// size of its projected text; any other file's is the backend's.
 func (f Files) Stat(ctx context.Context, p string) (FileInfo, error) {
-	st, _, err := f.stat(ctx, p)
-	return st, err
-}
-
-// stat is Stat, and the text of the file when its codec gives one.
-func (f Files) stat(ctx context.Context, p string) (FileInfo, []byte, error) {
 	st, err := f.ms.Route(ctx, p).Stat(ctx)
-	if _, ok := f.ms.Codecs().Lookup(st.MediaType); err != nil || st.IsDir || !ok {
-		return st, nil, err
+	if err != nil || st.IsDir || !f.ms.codecs.projected(st.MediaType) {
+		return st, err
 	}
 	text, err := f.ms.Route(ctx, p).ReadText(ctx)
-	switch {
-	case errors.Is(err, ErrNotTextual):
-		return st, nil, nil
-	case err != nil:
-		return FileInfo{}, nil, err
+	if err != nil {
+		return FileInfo{}, err
 	}
-	body := []byte(text.Text())
-	st.Size = int64(len(body))
-	return st, body, nil
+	st.Size = int64(len(text.Text()))
+	return st, nil
 }
 
 // ReadDir lists the directory at p.
@@ -82,7 +72,7 @@ func (f Files) Rename(ctx context.Context, from, to string) error {
 		return err
 	}
 	defer src.Close()
-	if f.ms.Codecs().Projected(src.Stat().MediaType) || f.ms.Codecs().Projected(mediaTypeOf("", to, nil)) {
+	if f.ms.codecs.projected(src.Stat().MediaType) || f.ms.codecs.projected(mediaTypeOf("", to, nil)) {
 		return ErrReadOnly
 	}
 	data, err := readAll(src, src.Stat().Size)
@@ -95,48 +85,65 @@ func (f Files) Rename(ctx context.Context, from, to string) error {
 	return f.ms.Route(ctx, from).Remove(ctx)
 }
 
-// Open opens the file at p. Close the file to write its changes back.
+// Open opens the file at p. A document opens read-only as its projected
+// text. Any other file opened to read reads from the backend at each
+// offset; opened to write, it is read whole (up to MaxReadFileBytes) and
+// written back on Sync and Close.
 func (f Files) Open(ctx context.Context, p string, mode OpenMode) (*OpenFile, error) {
 	mode.Write = mode.Write || mode.Truncate || mode.Append
-	st, body, err := f.stat(ctx, p)
+	rt := f.ms.Route(ctx, p)
+	file, err := rt.Open(ctx)
 	switch {
 	case errors.Is(err, ErrNotExist) && mode.Create:
-		if f.ms.Codecs().Projected(mediaTypeOf("", p, nil)) {
+		if f.ms.codecs.projected(mediaTypeOf("", p, nil)) {
 			return nil, ErrReadOnly
 		}
-		if err := f.ms.Route(ctx, p).WriteFile(ctx, nil); err != nil {
+		if err := rt.WriteFile(ctx, nil); err != nil {
 			return nil, err
 		}
 		return &OpenFile{ms: f.ms, path: p, append: mode.Append}, nil
 	case err != nil:
 		return nil, err
-	case st.IsDir:
-		return nil, ErrIsDir
-	case mode.Write && !f.ms.Codecs().Identity(st.MediaType):
-		return nil, ErrReadOnly
+	}
+	o := &OpenFile{ms: f.ms, path: p, append: mode.Append, dirty: mode.Truncate, readOnly: !mode.Write}
+	st := file.Stat()
+	switch {
+	case f.ms.codecs.projected(st.MediaType):
+		defer file.Close()
+		if mode.Write {
+			return nil, ErrReadOnly
+		}
+		text, err := rt.text(ctx, file)
+		if err != nil {
+			return nil, err
+		}
+		o.body = []byte(text.Text())
+	case !mode.Write:
+		o.bin = file
 	case mode.Truncate:
-		return &OpenFile{ms: f.ms, path: p, append: mode.Append, dirty: true}, nil
-	case body != nil || st.Size == 0:
-		return &OpenFile{ms: f.ms, path: p, body: body, append: mode.Append}, nil
+		_ = file.Close()
+	default:
+		defer file.Close()
+		if o.body, err = readAll(file, st.Size); err != nil {
+			return nil, err
+		}
 	}
-	bin, err := f.ms.Route(ctx, p).Open(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &OpenFile{ms: f.ms, path: p, bin: bin}, nil
+	return o, nil
 }
 
-// OpenFile is one open file of Files. Text is a snapshot of the file's
-// bytes, written back on Sync and Close when it changed. A file with no
-// text reads from the backend at each offset and refuses writes.
+// OpenFile is one open file of Files. Opened to write, it holds the
+// file's bytes and writes them back on Sync and Close when they changed.
+// Opened to read, it reads the backend's file at each offset, or a
+// document's projected text, and refuses writes.
 type OpenFile struct {
-	mu     sync.Mutex
-	ms     *MountSession
-	path   string
-	body   []byte
-	bin    File
-	dirty  bool
-	append bool
+	mu       sync.Mutex
+	ms       *MountSession
+	path     string
+	body     []byte
+	bin      File
+	dirty    bool
+	append   bool
+	readOnly bool
 }
 
 // ReadAt reads len(p) bytes at off, and returns io.EOF after the end.
@@ -161,7 +168,7 @@ func (o *OpenFile) ReadAt(p []byte, off int64) (int, error) {
 func (o *OpenFile) WriteAt(p []byte, off int64) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.bin != nil {
+	if o.readOnly {
 		return 0, ErrReadOnly
 	}
 	if o.append {
@@ -184,7 +191,7 @@ func (o *OpenFile) Truncate(size int64) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	switch {
-	case o.bin != nil:
+	case o.readOnly:
 		return ErrReadOnly
 	case size < 0 || size > MaxReadFileBytes:
 		return ErrTooLarge

@@ -12,54 +12,6 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
-// DecodeHTMLBlocks reads the blocks of Google Docs HTML: a frameset page
-// with no body, scripts and styles it skips, a list item with no list,
-// images outside a paragraph and in an empty or nested figure, comments
-// in a paragraph, and tables that are empty, have short rows or cells with
-// tabs and newlines. HTML nested deeper than the parser allows does not
-// decode.
-func TestDecodeHTMLBlocks_readsGoogleDocsHTML(t *testing.T) {
-	t.Parallel()
-	for name, c := range map[string]struct {
-		data string
-		want []string // kind:text:object_id per block; nil: an error
-	}{
-		"a frameset page":  {"<html><frameset></frameset></html>", []string{}},
-		"script and style": {"<body><script>s()</script><style>p{}</style><p>kept</p></body>", []string{"paragraph:kept:"}},
-		"a bare list item": {"<li>one</li>", []string{"list_item:one:"}},
-		"a block image":    {`<body><img src="https://img" alt="Pic"></body>`, []string{"image:Pic:img-html-1"}},
-		"figures":          {`<figure><img data-object-id="kix.f" alt="Fig"></figure><figure></figure>`, []string{"image:Fig:kix.f", "image::img-html-1"}},
-		"inline comment":   {"<p>a<!-- note -->b<script>x</script></p>", []string{"paragraph:ab:"}},
-		"tables":           {"<table></table><table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>", []string{"table:a\tb\nc\t:"}},
-		"deep HTML":        {strings.Repeat("<div>", 600), nil},
-		"cells with tabs":  {"<table><tr><td>A\tB</td><td>C\nD</td></tr></table>", []string{"table:A B\tC D:"}},
-		"images in text":   {`<p>a<br><img src="https://i" alt="In">b</p>`, []string{"paragraph:a\nb:", "image:In:img-html-1"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			blocks, err := vfs.DecodeHTMLBlocks([]byte(c.data))
-
-			if c.want == nil {
-				if err == nil {
-					t.Fatal("want an error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := []string{}
-			for _, b := range blocks {
-				got = append(got, b.Kind+":"+b.PlainText()+":"+b.Style.Attributes["object_id"])
-			}
-			if strings.Join(got, "|") != strings.Join(c.want, "|") {
-				t.Fatalf("blocks = %q, want %q", got, c.want)
-			}
-		})
-	}
-}
-
 // TestDocsCodec_readsTheBodyOfADocumentWithoutTabs: the Docs codec reads
 // the Docs API's JSON of a document without tabs, or with nothing. Broken
 // JSON and an ended context do not decode.

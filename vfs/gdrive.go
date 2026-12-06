@@ -27,22 +27,24 @@ const (
 	driveListFields = "nextPageToken,files(" + driveMetaFields + ")"
 )
 
-// Drive opens a Google Drive folder through the Drive v3, Docs and Sheets
-// REST APIs, which authenticate with holder (required). base is the root
-// of all three APIs ("" for Google's own); httpClient nil is
-// http.DefaultClient. The binding's folderId names the folder, My Drive
-// when it is empty; it must be a folder the user can reach. A native Google
-// Doc or Sheet reads as the JSON of the Docs or Sheets API.
-func Drive(holder *TokenHolder, base string, httpClient *http.Client) Open {
-	clients := driveProvider{
-		drive:  apiClient(holder, base, "https://www.googleapis.com/", httpClient),
-		docs:   apiClient(holder, base, "https://docs.googleapis.com/", httpClient),
-		sheets: apiClient(holder, base, "https://sheets.googleapis.com/", httpClient),
-	}
-	return func(ctx context.Context, _ string, b mount.Binding) (Provider, error) {
-		p := clients
-		p.cache = newFIFO[[]byte](32)
-		root, err := p.getMeta(ctx, cmp.Or(strings.TrimSpace(b.Params[mount.ParamFolderID]), "root"))
+// Drive opens a user's Google Drive folder through the Drive v3, Docs and
+// Sheets REST APIs, which authenticate with the slot's Token: an unbound
+// member is skipped. base is the root of all three APIs ("" for Google's
+// own); httpClient nil is http.DefaultClient. The binding's folderId names
+// the folder, My Drive when it is empty; it must be a folder the user can
+// reach. A native Google Doc or Sheet reads as the JSON of the Docs or
+// Sheets API.
+func Drive(base string, httpClient *http.Client) Open {
+	return func(ctx context.Context, slot Slot) (Provider, error) {
+		if slot.Token == nil {
+			return nil, nil
+		}
+		p := &driveProvider{
+			drive:  apiClient(slot.Token, base, "https://www.googleapis.com/", httpClient),
+			docs:   apiClient(slot.Token, base, "https://docs.googleapis.com/", httpClient),
+			sheets: apiClient(slot.Token, base, "https://sheets.googleapis.com/", httpClient),
+		}
+		root, err := p.getMeta(ctx, cmp.Or(strings.TrimSpace(slot.Binding.Params[mount.ParamFolderID]), "root"))
 		if err == nil {
 			root, err = p.follow(ctx, root)
 		}
@@ -54,16 +56,20 @@ func Drive(holder *TokenHolder, base string, httpClient *http.Client) Open {
 		}
 		root.Name = "."
 		p.root = root
-		return &p, nil
+		return p, nil
 	}
 }
 
-// driveProvider is a Drive folder, root, resolved when it opens. cache
-// keeps the bytes of native files per modification time.
+// driveProvider is a Drive folder, root, resolved when it opens. It keeps
+// the bytes of the native file it read last (last, by its key), so the
+// stat of a document and its open, which both decode it, download it once.
 type driveProvider struct {
 	drive, docs, sheets rest.Client
 	root                drive.File
-	cache               *fifo[[]byte]
+
+	mu   sync.Mutex
+	key  string
+	last []byte
 }
 
 // codecs are the codecs of Drive's native Google Docs and Sheets.
@@ -236,7 +242,7 @@ func (p *driveProvider) Open(ctx context.Context, name string) (File, error) {
 	return memFile{Reader: bytes.NewReader(data), info: info}, nil
 }
 
-// native is the Docs or Sheets API JSON of a Google Doc or Sheet, kept per
+// native is the Docs or Sheets API JSON of a Google Doc or Sheet at its
 // modification time. Other native files have no codec.
 func (p *driveProvider) native(ctx context.Context, f drive.File) ([]byte, error) {
 	var c rest.Client
@@ -246,18 +252,30 @@ func (p *driveProvider) native(ctx context.Context, f drive.File) ([]byte, error
 	case mimeGoogleDocument:
 		c, get, q = p.docs, "v1/documents/", url.Values{"includeTabsContent": {"true"}}
 	case mimeGoogleSpreadsheet:
-		c, get, q = p.sheets, "v4/spreadsheets/", url.Values{"includeGridData": {"true"}, "fields": {"sheets.properties,sheets.data,namedRanges"}}
+		c, get, q = p.sheets, "v4/spreadsheets/", url.Values{"includeGridData": {"true"}, "fields": {"sheets.properties,sheets.data(startRow,startColumn,rowData.values(userEnteredValue,formattedValue)),namedRanges"}}
 	default:
 		return nil, ErrNoCodec
 	}
-	return p.cache.load(f.ID+"\x00"+f.ModifiedTime.UTC().Format(time.RFC3339Nano), func() ([]byte, error) {
-		res, err := c.Media(ctx, get+url.PathEscape(f.ID), q, nil)
-		if err != nil {
-			return nil, err
-		}
-		defer res.Body.Close()
-		return readAll(res.Body, res.ContentLength)
-	})
+	key := f.ID + "\x00" + f.ModifiedTime.UTC().Format(time.RFC3339Nano)
+	p.mu.Lock()
+	if p.key == key {
+		defer p.mu.Unlock()
+		return p.last, nil
+	}
+	p.mu.Unlock()
+	res, err := c.Media(ctx, get+url.PathEscape(f.ID), q, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	data, err := readAll(res.Body, res.ContentLength)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.key, p.last = key, data
+	return data, nil
 }
 
 // ReadDir implements Provider. A shortcut to a folder lists as a
@@ -333,41 +351,4 @@ func (p *driveProvider) Put(ctx context.Context, rel string, body []byte) error 
 	}
 	media := mediaTypeOf("", leaf, nil)
 	return google.Upload(ctx, p.drive, http.MethodPost, "upload/drive/v3/files", driveQuery(url.Values{}), drive.File{Name: leaf, MimeType: media, Parents: []string{parent.ID}}, media, body, nil)
-}
-
-// fifo is a mutexed insertion-order cache (not a promoting LRU).
-type fifo[T any] struct {
-	mu    sync.Mutex
-	cap   int
-	keys  []string
-	items map[string]T
-}
-
-func newFIFO[T any](n int) *fifo[T] {
-	return &fifo[T]{cap: n, items: make(map[string]T)}
-}
-
-// load is the value for key, from c or else from fetch, which c then
-// keeps. A new key evicts the oldest key when c is full; two loads of one
-// key at once keep it twice, and it is evicted with its first.
-func (c *fifo[T]) load(key string, fetch func() (T, error)) (T, error) {
-	c.mu.Lock()
-	v, ok := c.items[key]
-	c.mu.Unlock()
-	if ok {
-		return v, nil
-	}
-	v, err := fetch()
-	if err != nil {
-		return v, err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.keys) >= c.cap {
-		delete(c.items, c.keys[0])
-		c.keys = c.keys[1:]
-	}
-	c.keys = append(c.keys, key)
-	c.items[key] = v
-	return v, nil
 }

@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"strings"
 	"time"
 
@@ -20,17 +19,15 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ryanaldo34/tacklr/internal/pgschema"
 	"github.com/ryanaldo34/tacklr/internal/pgtrace"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// DefaultSchema holds the tables when Options.Schema is empty.
-const DefaultSchema = "tacklr"
-
 // Options configures New. Zero fields take the defaults.
 type Options struct {
-	// Schema holds the ledger tables. Default DefaultSchema.
+	// Schema holds the ledger tables. Default "tacklr".
 	Schema string
 }
 
@@ -41,17 +38,12 @@ type Store struct {
 	schema string
 }
 
-var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-
 // New returns the ledger tables of opts.Schema in pool. It does no I/O. It
 // fails when the schema is not a plain identifier.
 func New(pool *pgxpool.Pool, opts Options) (*Store, error) {
-	name := strings.TrimSpace(opts.Schema)
-	if name == "" {
-		name = DefaultSchema
-	}
-	if !identifier.MatchString(name) {
-		return nil, fmt.Errorf("ledger/postgres: schema %q is not a valid identifier", opts.Schema)
+	name, err := pgschema.Name(opts.Schema)
+	if err != nil {
+		return nil, err
 	}
 	return &Store{pool: pool, schema: pgx.Identifier{name}.Sanitize()}, nil
 }
@@ -85,10 +77,11 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_sessions (
 	parent     text NOT NULL,
 	created_at timestamptz NOT NULL,
 	tail       bigint NOT NULL DEFAULT 0,
-	owner      text NOT NULL
+	owner      text NOT NULL,
+	ended      boolean NOT NULL DEFAULT false
 );
 CREATE INDEX IF NOT EXISTS ledger_sessions_root ON {s}.ledger_sessions (root);
-CREATE INDEX IF NOT EXISTS ledger_sessions_owner ON {s}.ledger_sessions (owner);
+CREATE INDEX IF NOT EXISTS ledger_sessions_owner ON {s}.ledger_sessions (owner) WHERE NOT ended;
 CREATE INDEX IF NOT EXISTS ledger_sessions_parent ON {s}.ledger_sessions (parent) WHERE parent <> '';
 
 CREATE TABLE IF NOT EXISTS {s}.ledger_entries (
@@ -121,9 +114,9 @@ func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, err
 	sess := ledger.Session{ID: id}
 	var tail uint64
 	err := s.pool.QueryRow(ctx, s.sql(`
-		SELECT root, parent, created_at, tail, owner
+		SELECT root, parent, created_at, tail, owner, ended
 		FROM {s}.ledger_sessions WHERE id = $1`), id).
-		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner)
+		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner, &sess.Ended)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ledger.Session{}, session.ErrNotFound
 	}
@@ -139,17 +132,17 @@ func (s *Store) Append(ctx context.Context, writes ...ledger.Write) ([]session.S
 	write := func(q querier) error {
 		for i, w := range writes {
 			var err error
-			if w.Create {
+			if c := w.Create; c != nil {
 				_, err = q.Exec(ctx, s.sql(`
 					INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner)
 					VALUES ($1, $2, $3, $4, $5)`),
-					w.Session.ID, w.Session.Root, w.Session.Parent, w.Session.Created, w.Session.Owner)
+					w.ID, c.Root, c.Parent, c.Created, c.Owner)
 				if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" {
 					err = session.ErrExists
 				}
 			}
 			if err == nil {
-				tails[i], err = s.append(ctx, q, w.Session.ID, w.Entries)
+				tails[i], err = s.append(ctx, q, w)
 			}
 			if err != nil {
 				return err
@@ -158,7 +151,7 @@ func (s *Store) Append(ctx context.Context, writes ...ledger.Write) ([]session.S
 		return nil
 	}
 	var err error
-	if len(writes) == 1 && !writes[0].Create {
+	if len(writes) == 1 && writes[0].Create == nil {
 		err = write(s.pool)
 	} else {
 		err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return write(tx) })
@@ -175,16 +168,17 @@ type querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// append is Append on q.
-func (s *Store) append(ctx context.Context, q querier, id session.ID, entries []ledger.Entry) (session.Seq, error) {
-	kinds := make([]string, len(entries))
-	values := make([][]byte, len(entries))
-	ats := make([]time.Time, len(entries))
+// append is w's entries and end on q.
+func (s *Store) append(ctx context.Context, q querier, w ledger.Write) (session.Seq, error) {
+	kinds := make([]string, len(w.Entries))
+	values := make([][]byte, len(w.Entries))
+	ats := make([]time.Time, len(w.Entries))
 	var rowAt []int64
 	var rowKinds, rowKeys []string
 	var rowHashes, hashes, data [][]byte
-	for i, e := range entries {
+	for i, e := range w.Entries {
 		kinds[i], values[i], ats[i] = string(e.Kind), e.Value, e.At
+		changed := map[[2]string]int{}
 		for _, c := range e.Changes {
 			var hash []byte
 			if !c.Delete {
@@ -192,13 +186,18 @@ func (s *Store) append(ctx context.Context, q querier, id session.ID, entries []
 				hash = h[:]
 				hashes, data = append(hashes, hash), append(data, c.Value)
 			}
+			if k, ok := changed[[2]string{c.Kind, c.Key}]; ok {
+				rowHashes[k] = hash
+				continue
+			}
+			changed[[2]string{c.Kind, c.Key}] = len(rowAt)
 			rowAt, rowKinds, rowKeys, rowHashes = append(rowAt, int64(i+1)), append(rowKinds, c.Kind), append(rowKeys, c.Key), append(rowHashes, hash)
 		}
 	}
 	var tail *uint64
 	err := q.QueryRow(ctx, s.sql(`
 		WITH moved AS (
-			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($2::text[])
+			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($2::text[]), ended = ended OR $11
 			WHERE id = $1
 			RETURNING root, tail - cardinality($2::text[]) AS base, tail
 		), added AS (
@@ -216,8 +215,8 @@ func (s *Store) append(ctx context.Context, q querier, id session.ID, entries []
 			ON CONFLICT DO NOTHING
 		)
 		SELECT (SELECT tail FROM moved)`),
-		id, kinds, values, ats,
-		rowAt, rowKinds, rowKeys, rowHashes, hashes, data).Scan(&tail)
+		w.ID, kinds, values, ats,
+		rowAt, rowKinds, rowKeys, rowHashes, hashes, data, w.End).Scan(&tail)
 	switch {
 	case err != nil:
 		return 0, err
@@ -265,17 +264,18 @@ func (s *Store) entries(rows pgx.Rows) ([]ledger.Entry, error) {
 	return entries, err
 }
 
-func (s *Store) State(ctx context.Context, id session.ID, at session.Seq) ([]session.Row, error) {
+func (s *Store) State(ctx context.Context, id session.ID, at session.Seq, kinds ...string) ([]session.Row, error) {
 	rows, err := s.pool.Query(ctx, s.sql(`
 		SELECT r.kind, r.key, r.hash IS NOT NULL, v.data
 		FROM {s}.ledger_sessions s
 		LEFT JOIN LATERAL (
 			SELECT DISTINCT ON (kind, key) kind, key, hash FROM {s}.ledger_rows
-			WHERE session_id = s.id AND seq <= $2 ORDER BY kind, key, seq DESC
+			WHERE session_id = s.id AND seq <= $2 AND ($3::text[] IS NULL OR kind = ANY($3))
+			ORDER BY kind, key, seq DESC
 		) r ON true
 		LEFT JOIN {s}.ledger_values v ON v.root = s.root AND v.hash = r.hash
 		WHERE s.id = $1
-		ORDER BY r.kind COLLATE "C", r.key COLLATE "C"`), id, bigint(uint64(at)))
+		ORDER BY r.kind COLLATE "C", r.key COLLATE "C"`), id, bigint(uint64(at)), kinds)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +298,7 @@ func (s *Store) State(ctx context.Context, id session.ID, at session.Seq) ([]ses
 }
 
 func (s *Store) Owned(ctx context.Context, addr string) ([]session.ID, error) {
-	rows, err := s.pool.Query(ctx, s.sql(`SELECT id FROM {s}.ledger_sessions WHERE owner = $1 ORDER BY id`), addr)
+	rows, err := s.pool.Query(ctx, s.sql(`SELECT id FROM {s}.ledger_sessions WHERE owner = $1 AND NOT ended ORDER BY id`), addr)
 	if err != nil {
 		return nil, err
 	}

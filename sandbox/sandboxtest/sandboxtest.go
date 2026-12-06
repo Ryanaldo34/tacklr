@@ -1,8 +1,7 @@
 // Package sandboxtest starts sandbox supervisors for tests: a test
-// certificate authority, a supervisor on a loopback port, and FakeVM, a
-// stand-in for Firecracker whose guest follows a script. A test that boots
-// real Firecracker microVMs builds the guest image (make sandbox-image),
-// and needs /dev/kvm.
+// certificate authority, and a supervisor on a loopback port. A test that
+// boots real Firecracker microVMs builds the guest image (make
+// sandbox-image), and needs /dev/kvm.
 package sandboxtest
 
 import (
@@ -22,7 +21,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -72,9 +70,9 @@ type Host struct {
 
 // Start serves a supervisor on a loopback port with ca's server TLS. A
 // config with no Firecracker boots real VMs of the guest image
-// (BuildImage); one with a Firecracker (such as FakeVM) runs it with no
-// kernel or root file system. The VMs' log is in the test's output when
-// the test fails.
+// (BuildImage); one with a Firecracker boots it with no kernel or root
+// file system, for a test that boots no VM. The VMs' log is in the test's
+// output when the test fails.
 func Start(t *testing.T, ca *Authority, config supervisor.Config) Host {
 	t.Helper()
 	if config.Firecracker == "" {
@@ -110,21 +108,6 @@ func Start(t *testing.T, ca *Authority, config supervisor.Config) Host {
 	}
 	t.Cleanup(func() { require.NoError(t, stop()) })
 	return Host{Address: listener.Addr().String(), Stop: stop}
-}
-
-// FakeVM is a Firecracker for a test that boots no VM: the test binary,
-// which the supervisor starts as it starts Firecracker, and which does
-// steps (see fakeVM) as the VM's guest. The test binary's TestMain must
-// call Main. It is named firecracker.
-func FakeVM(t *testing.T, steps ...string) string {
-	t.Helper()
-	self, err := os.Executable()
-	require.NoError(t, err)
-	dir := t.TempDir()
-	path := filepath.Join(dir, fakeVMName)
-	require.NoError(t, os.Symlink(self, path))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "steps.txt"), []byte(strings.Join(steps, "\n")+"\n"), 0o600))
-	return path
 }
 
 // syncBuffer is a buffer that the VMs write their log to concurrently.

@@ -53,7 +53,7 @@ func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T)
 	}{
 		"with a timeout": {100 * time.Millisecond, func(err error) bool {
 			pgErr, ok := errors.AsType[*pgconn.PgError](err)
-			return ok && pgErr.Code == "57014" // query_canceled
+			return ok && pgErr.Code == "57014"
 		}},
 		"with the timeout off": {-1, func(err error) bool { return errors.Is(err, context.DeadlineExceeded) }},
 	} {
@@ -65,7 +65,6 @@ func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T)
 			if err := storetest.Put(store, doc); err != nil {
 				t.Fatal(err)
 			}
-			// Another transaction holds the row; the write waits behind it.
 			holder, err := pool.Begin(t.Context())
 			if err != nil {
 				t.Fatal(err)
@@ -161,7 +160,6 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 		return store
 	}
 	deal := brain.KindSpec{Kind: "Deal", IsParent: true, Description: "sales"}
-	// Another deploy holds the setup lock for longer than the statement timeout.
 	holder, err := pgtest.Admin(t).Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -175,8 +173,6 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 	for i := range errs {
 		wg.Go(func() { errs[i] = newStore(3).Setup(ctx, deal) })
 	}
-	// The holder lets go only when the server shows every setup blocked
-	// behind it for longer than the statement timeout.
 	if _, err := holder.Exec(ctx, `DO $$ BEGIN
 		LOOP
 			PERFORM pg_stat_clear_snapshot();
@@ -260,7 +256,7 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	if err := eng.Link(ctx, scope, brain.LinkRequest{From: ids[0], To: ids[1], Relation: "references"}); err != nil {
 		t.Fatal(err)
 	}
-	first, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Limit: 1})
+	first, firstRest, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Limit: 1})
 	if err != nil || !first.More {
 		t.Fatalf("first page = %+v %v, want more", first, err)
 	}
@@ -297,12 +293,12 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	_, errs["get by property"] = store.GetByProperty(ctx, scope, "path", "/a")
 	_, errs["search"] = store.Search(ctx, scope, brain.RecordSearch{Query: "q", Limit: 5})
 	_, errs["open's kind registry"] = fresh.Open(ctx, scope, id)
-	_, errs["next page"] = eng.Next(ctx, scope, first.Rest, 1)
-	_, errs["engine search"] = eng.Search(ctx, session, brain.SearchRequest{Query: "shared"})
-	_, errs["related"] = eng.Related(ctx, scope, brain.RelatedRequest{ID: id})
+	_, _, errs["next page"] = eng.Next(ctx, scope, firstRest, 1)
+	_, _, errs["engine search"] = eng.Search(ctx, session, brain.SearchRequest{Query: "shared"})
+	_, _, errs["related"] = eng.Related(ctx, scope, brain.RelatedRequest{ID: id})
 	_, errs["open"] = eng.Open(ctx, scope, id)
-	_, errs["list records"] = eng.Search(ctx, scope, brain.SearchRequest{Kind: "Document"})
-	_, errs["search within"] = eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Within: id})
+	_, _, errs["list records"] = eng.Search(ctx, scope, brain.SearchRequest{Kind: "Document"})
+	_, _, errs["search within"] = eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Within: id})
 	_, errs["resolve a path"] = eng.Resolve(ctx, scope, "/workspace/work/doc.md")
 	_, errs["engine purge deleted"] = eng.PurgeDeleted(ctx, scope, time.Now())
 	_, errs["engine save"] = eng.Save(ctx, scope, brain.Object{Kind: "Document"})

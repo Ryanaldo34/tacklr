@@ -3,6 +3,7 @@ package export_test
 import (
 	"context"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -94,8 +95,8 @@ func resetProviders(t *testing.T) {
 func emit(ctx context.Context) {
 	_, span := telemetry.Tracer().Start(ctx, "export-test")
 	span.End()
-	saves, _ := telemetry.Meter().Int64Counter("tacklr.checkpoint.save.total")
-	saves.Add(ctx, 1)
+	turns, _ := telemetry.Meter().Int64Counter("tacklr.turn.total")
+	turns.Add(ctx, 1)
 	slog.New(export.SlogHandler()).InfoContext(ctx, "exported")
 }
 
@@ -187,19 +188,24 @@ func TestInit_failsOnAnExporterItCannotBuild(t *testing.T) {
 
 // TestPrometheusMeterProvider_recordsIntoTheHostRegistry: a meter provider
 // built on a host registry records Tacklr's metrics into it, under the
-// default service name when the host gives none.
+// default service name when the host gives none; a registry that refuses
+// the exporter fails it.
 func TestPrometheusMeterProvider_recordsIntoTheHostRegistry(t *testing.T) {
 	t.Parallel()
 	reg := prometheus.NewRegistry()
-	mp := export.PrometheusMeterProvider(reg, "", "")
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
-
-	saves, _ := mp.Meter(telemetry.InstrumentationName).Int64Counter("tacklr.checkpoint.save.total")
-	saves.Add(t.Context(), 1)
-	families, err := reg.Gather()
-
+	mp, err := export.PrometheusMeterProvider(reg, "", "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+	turns, _ := mp.Meter(telemetry.InstrumentationName).Int64Counter("tacklr.turn.total")
+	turns.Add(t.Context(), 1)
+	families, err := reg.Gather()
+	_, refused := export.PrometheusMeterProvider(refusing{reg}, "", "")
+
+	if err != nil || refused == nil {
+		t.Fatalf("gather %v, a provider on a refusing registry %v; want it to fail", err, refused)
 	}
 	got := map[string]float64{}
 	service := ""
@@ -213,7 +219,12 @@ func TestPrometheusMeterProvider_recordsIntoTheHostRegistry(t *testing.T) {
 			}
 		}
 	}
-	if got["tacklr_checkpoint_save_total"] != 1 || service != "tacklr" {
-		t.Fatalf("families = %v, service %q, want one checkpoint save for service tacklr", got, service)
+	if got["tacklr_turn_total"] != 1 || service != "tacklr" {
+		t.Fatalf("families = %v, service %q, want one turn for service tacklr", got, service)
 	}
 }
+
+// refusing is a registry that refuses every collector.
+type refusing struct{ prometheus.Registerer }
+
+func (refusing) Register(prometheus.Collector) error { return errors.New("refused") }

@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"net/http"
 	"slices"
 	"strings"
 	"syscall"
@@ -36,6 +35,7 @@ import (
 	helix "github.com/helixdb/helix-db/sdks/go"
 
 	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/rest"
 )
 
 // nodeLabel is the Helix node label for knowledge objects.
@@ -81,12 +81,12 @@ const (
 
 var edgeMetaProps = []string{propEdgeNote, propEdgeStatus, propEdgeRole, propEdgeConfidence, propEdgeEvidenceID, propEdgeCreatedAt, propEdgeUpdatedAt}
 
-// minBackoff and maxBackoff bound the jittered, doubling wait between two
-// tries of poll.
-const (
-	minBackoff = 5 * time.Millisecond
-	maxBackoff = 200 * time.Millisecond
-)
+// backoff is the jittered, doubling wait after try n of poll: 5ms,
+// doubling up to 200ms.
+func backoff(n int) time.Duration {
+	wait := min(5*time.Millisecond<<min(n, 6), 200*time.Millisecond)
+	return wait/2 + rand.N(wait)
+}
 
 // Options configures Open.
 type Options struct {
@@ -158,27 +158,27 @@ func Open(ctx context.Context, client *helix.Client, opts Options) (*Graph, erro
 	return g, nil
 }
 
-// poll runs try until it reports no need to try again, waiting a jittered,
-// doubling while between tries. When ctx ends first, poll returns the last
-// try's error joined with ctx's.
+// poll runs try until it reports no need to try again, waiting backoff
+// between tries. When ctx ends first, poll returns the last try's error
+// joined with ctx's.
 func poll(ctx context.Context, try func() (again bool, err error)) error {
-	wait := minBackoff
-	for {
+	for n := 0; ; n++ {
 		again, err := try()
 		if !again {
 			return err
 		}
+		wait := time.NewTimer(backoff(n))
 		select {
 		case <-ctx.Done():
+			wait.Stop()
 			return errors.Join(err, ctx.Err())
-		case <-time.After(wait/2 + rand.N(wait)):
+		case <-wait.C:
 		}
-		wait = min(2*wait, maxBackoff)
 	}
 }
 
 // transient reports a failure that clears on its own: Helix not listening
-// yet, a reset connection, or a gateway that could not reach it.
+// yet, a reset connection, or a retryable status (rest.Retryable).
 func transient(err error) bool {
 	helixErr, ok := errors.AsType[*helix.HelixError](err)
 	if !ok {
@@ -188,10 +188,7 @@ func transient(err error) bool {
 	case helix.ErrorNetwork:
 		return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET)
 	case helix.ErrorRemote:
-		switch helixErr.StatusCode {
-		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			return true
-		}
+		return rest.Retryable(helixErr.StatusCode)
 	}
 	return false
 }
@@ -223,7 +220,7 @@ func (g *Graph) createIndexes(ctx context.Context, indexes map[string]helix.Inde
 			op = r.OperationID
 		case helix.IndexDdlExistingOperation:
 			op = r.OperationID
-		default: // already active
+		default:
 			continue
 		}
 		req := helix.ReadQuery("brain_index_operation").VarAs("op", helix.G().GetIndexOperation(string(op))).Returning("op")
@@ -241,7 +238,7 @@ func (g *Graph) createIndexes(ctx context.Context, indexes map[string]helix.Inde
 		case *helix.IndexOperationSucceeded:
 		case *helix.IndexOperationQueued, *helix.IndexOperationRunning:
 			return fmt.Errorf("index %s: %w", name, errBuilding)
-		default: // blocked or aborted: it needs an operator
+		default:
 			return fmt.Errorf("index %s build stopped: %+v", name, status)
 		}
 	}
@@ -502,7 +499,6 @@ func filterPredicates(plan brain.FilterPlan) []helix.Predicate {
 		var alts []helix.Predicate
 		switch {
 		case c.Property:
-			// A plan's values are scalars, so each has a token.
 			for _, v := range c.Values {
 				t, _ := valueToken(c.Field, v)
 				alts = append(alts, helix.PredContains(propProperties, member(t)))
@@ -571,7 +567,6 @@ func (g *Graph) Link(ctx context.Context, e brain.GraphEdge) error {
 		VarAs("dropped", helix.G().N(helix.NodeVar("from")).DropEdgeLabeled(helix.NodeVar("to"), rel).Count()).
 		VarAsIf("added", helix.VarNotEmpty("to"), helix.G().N(helix.NodeVar("from")).AddE(rel, helix.NodeVar("to"), props).Count()).
 		Returning("added")
-	// A skipped conditional entry returns [], not a count.
 	var out struct {
 		Added json.RawMessage `json:"added"`
 	}
@@ -753,15 +748,11 @@ func (g *Graph) FindLinks(ctx context.Context, sc brain.Scope, lq brain.LinkSear
 	query := q.ParamString("query", lq.Query)
 	plans := make([]*visiblePlan, len(rels))
 	for i, rel := range rels {
-		// Each relation's plan shares the request; the later plans build on
-		// the earlier ones' query.
 		p := g.planVisible(q, fmt.Sprintf("r%d_", i), scope, lq.Limit, len(sc.Namespace) > 1,
 			func(bounded *helix.Traversal) *helix.Traversal {
 				return bounded.BothE(rel).Dedup().Limit(g.maxOverfetch + 1)
 			},
 			func(name string) *helix.Traversal { return helix.G().E(helix.EdgeVar(name)) })
-		// The candidates are the covered edges leaving a readable node that
-		// are also among the edges entering one.
 		p.prepare(p.readable, helix.G().NWithLabelWhere(nodeLabel, scope.nodes()))
 		p.prepare(p.intoReadable, helix.G().N(helix.NodeVar(p.readable)).InE(rel))
 		candidates := func() *helix.Traversal {

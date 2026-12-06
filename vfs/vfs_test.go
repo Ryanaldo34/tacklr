@@ -31,33 +31,6 @@ func wordDocument(t *testing.T, body string) []byte {
 	return buf.Bytes()
 }
 
-// TestMountSession_specsNameEachMountByWholeSegments: each member's spec is
-// at its own point, and SpecAt finds the member that holds a
-// path by whole path segments.
-func TestMountSession_specsNameEachMountByWholeSegments(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	base := t.TempDir()
-	ms, err := vfs.Tree(
-		vfs.At("work", vfs.Local(base)),
-		vfs.At("ab", vfs.Local(base)).ReadOnly(),
-	)(ctx, "sess-1", vfs.Request{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ab, abErr := ms.SpecAt("/workspace/ab/x")
-	work, workErr := ms.SpecAt("/workspace/work")
-	_, shortErr := ms.SpecAt("/workspace/a/file")
-
-	if workErr != nil || work.Point != "/workspace/work" || work.ReadOnly || !ab.ReadOnly {
-		t.Fatalf("SpecAt work = %+v %v, ab = %+v, want ab read-only and work writable", work, workErr, ab)
-	}
-	if abErr != nil || ab.Point != "/workspace/ab" || !errors.Is(shortErr, vfs.ErrNotMounted) {
-		t.Fatalf("SpecAt ab = %+v %v, /workspace/a = %v, want ab and not mounted", ab, abErr, shortErr)
-	}
-}
-
 // TestMountSession_aSecondSessionReadsWhatTheFirstWrote: two sessions over
 // one local directory share its files.
 func TestMountSession_aSecondSessionReadsWhatTheFirstWrote(t *testing.T) {
@@ -155,14 +128,13 @@ func TestTextDocument_lines(t *testing.T) {
 	if cr != "a\r" {
 		t.Fatalf("crlf = %q", cr)
 	}
-	// defaults
 	d2 := vfs.NewTextDocument("/x", "", "", "hi")
 	if d2.MediaType() != "text/plain" || d2.Encoding() != "utf-8" {
 		t.Fatalf("defaults mt=%q enc=%q", d2.MediaType(), d2.Encoding())
 	}
 }
 
-// SpecAt refuses an empty or NUL path. A session with no members lists
+// A route refuses an empty or NUL path. A session with no members lists
 // nothing at / and mounts no other path.
 func TestMountSession_withNoMembersRejectsBadPaths(t *testing.T) {
 	t.Parallel()
@@ -177,10 +149,10 @@ func TestMountSession_withNoMembersRejectsBadPaths(t *testing.T) {
 	if _, err := ms.Route(ctx, "/workspace/x").Stat(ctx); !errors.Is(err, vfs.ErrNotMounted) {
 		t.Fatalf("stat in an empty session = %v, want ErrNotMounted", err)
 	}
-	if _, err := ms.SpecAt(""); !errors.Is(err, vfs.ErrInvalidPath) {
+	if _, err := ms.Route(ctx, "").Stat(ctx); !errors.Is(err, vfs.ErrInvalidPath) {
 		t.Fatalf("empty path: %v", err)
 	}
-	if _, err := ms.SpecAt("/has\x00x"); !errors.Is(err, vfs.ErrInvalidPath) {
+	if _, err := ms.Route(ctx, "/has\x00x").Stat(ctx); !errors.Is(err, vfs.ErrInvalidPath) {
 		t.Fatalf("nul path: %v", err)
 	}
 }

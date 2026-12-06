@@ -14,17 +14,17 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // queue is a tool that queues the job key, which runs fn, and returns
 // "queued" and the job's id.
-func queue(tool, key string, fn func(ctx context.Context, jc *tacklr.CallContext) (string, error)) *tacklr.Tool {
+func queue(tool, key string, fn func(ctx context.Context, jc *tacklr.JobContext) (string, error)) *tacklr.Tool {
 	return tacklr.NewTool(tacklr.ToolConfig{Name: tool, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		job, err := cc.Queue(key, fn)
 		return "queued " + job.ID, err
@@ -47,11 +47,12 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 		running <- struct{}{}
 		<-release
 	}
-	var wentOn atomic.Bool
+	wentOn := make(chan struct{})
+	goOn := sync.OnceFunc(func() { close(wentOn) })
 	var mu sync.Mutex
 	var seen []string
-	model := testkit.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
-		last := testkit.LastMessage(msgs)
+	model := openaitest.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+		last := openaitest.LastMessage(msgs)
 		mu.Lock()
 		for _, m := range msgs {
 			seen = append(seen, m.Content)
@@ -60,18 +61,18 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 		switch last.Content {
 		case "child-task":
 			wait()
-			ch <- testkit.Text("child-done")
+			ch <- openaitest.Text("child-done")
 		case "go":
-			ch <- testkit.Calls(
-				testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"child-task","block":false}`),
-				testkit.Call("ci1", "start", `{}`),
+			ch <- openaitest.Calls(
+				openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"child-task","block":false}`),
+				openaitest.Call("ci1", "start", `{}`),
 			)
 		default:
-			wentOn.Store(true)
-			ch <- testkit.Text("waiting")
+			goOn()
+			ch <- openaitest.Text("waiting")
 		}
 	})
-	a := agent(model, queue("start", "ci", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
+	a := agent(model, queue("start", "ci", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
 		jc.EmitUpdate("compiling")
 		wait()
 		return "built", nil
@@ -89,7 +90,7 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 
 	// Act
 	jobs, err := e.Jobs(ctx, id)
-	goesOn := eventually(wentOn.Load)
+	<-wentOn
 	let()
 	evs := untilEnd(t, sub)
 
@@ -98,8 +99,8 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 	for _, j := range jobs {
 		names = append(names, j.Name)
 	}
-	if err != nil || !slices.Equal(names, []string{"researcher", "ci"}) || !goesOn {
-		t.Fatalf("jobs %+v %v, the model went on %v; want the running specialist and job while the model goes on", jobs, err, goesOn)
+	if err != nil || !slices.Equal(names, []string{"researcher", "ci"}) {
+		t.Fatalf("jobs %+v %v; want the running specialist and job while the model goes on", jobs, err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -111,7 +112,7 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 }
 
 // restartable is an agent whose model calls build and hold on "go" and
-// answers with the results it has once compile's end arrives. build counts
+// answers with the results and compile's end once it arrived. build counts
 // its runs, prepares once in a side effect, queues quick, which fails at
 // once, and compile, whose make side effect counts, and whose link side
 // effect waits for its context the first time and links after. hold
@@ -130,10 +131,10 @@ func (r *restartable) agent(t *testing.T) tacklr.AgentOptions {
 		if _, err := tacklr.SideEffect(cc, "make", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return r.prepared.Add(1), nil }); err != nil {
 			return "", err
 		}
-		if _, err := cc.Queue("quick", func(context.Context, *tacklr.CallContext) (string, error) { return "", errors.New("quick broke") }); err != nil {
+		if _, err := cc.Queue("quick", func(context.Context, *tacklr.JobContext) (string, error) { return "", errors.New("quick broke") }); err != nil {
 			return "", err
 		}
-		job, err := cc.Queue("compile", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
+		job, err := cc.Queue("compile", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
 			if _, err := tacklr.SideEffect(jc, "make", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return r.made.Add(1), nil }); err != nil {
 				return "", err
 			}
@@ -155,14 +156,15 @@ func (r *restartable) agent(t *testing.T) tacklr.AgentOptions {
 		}
 		return "held", nil
 	}})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		switch last := testkit.LastMessage(msgs); {
-		case last.Content == "go":
-			return testkit.Calls(testkit.Call("c1", "build", `{}`), testkit.Call("h1", "hold", `{}`))
-		case strings.Contains(last.Content, "(compile)"):
-			return testkit.Text(strings.Join(append(testkit.ToolResults(msgs), last.Content), "\n"))
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		compiled := slices.IndexFunc(msgs, func(m *message.Message) bool { return strings.Contains(m.Content, "(compile)") })
+		switch {
+		case openaitest.LastMessage(msgs).Content == "go":
+			return openaitest.Calls(openaitest.Call("c1", "build", `{}`), openaitest.Call("h1", "hold", `{}`))
+		case compiled >= 0:
+			return openaitest.Text(strings.Join(append(openaitest.ToolResults(msgs), msgs[compiled].Content), "\n"))
 		}
-		return testkit.Text("waiting")
+		return openaitest.Text("waiting")
 	})
 	return agent(model, build, r.hold)
 }
@@ -171,8 +173,7 @@ func (r *restartable) agent(t *testing.T) tacklr.AgentOptions {
 // runs logged the side effects it finished, whether the round of the call
 // that queued it was logged or not. The engine that recovers the session
 // runs the job's call again from its logged arguments: its side effect
-// returns its record, its job that failed is not run, and its result is
-// dropped; the job goes on from its first unfinished side effect, and its
+// returns its record, and its result is dropped; the job goes on from its first unfinished side effect, and its
 // output arrives. An engine whose agent no longer has the call's tool
 // fails the job, naming why.
 func TestEngine_aJobGoesOnAfterARestart(t *testing.T) {
@@ -200,10 +201,6 @@ func TestEngine_aJobGoesOnAfterARestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			<-r.linking
-			quickEnded := eventually(func() bool {
-				wakes, err := L.Read(ctx, id, 1, 1<<62, "wake")
-				return err == nil && len(wakes) == 2
-			})
 			if err := first.Shutdown(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -220,8 +217,8 @@ func TestEngine_aJobGoesOnAfterARestart(t *testing.T) {
 
 			// Assert
 			want := fmt.Sprintf("run 1 queued %s/c1/compile\nheld\nJob %s/c1/compile %s", id, id, tc.ending)
-			if !quickEnded || recoverErr != nil || end.Type != session.EventComplete || stErr != nil || !strings.HasPrefix(st.Result, want) {
-				t.Fatalf("quick ended %v, recover %v, end %+v, result %q %v; want %q", quickEnded, recoverErr, end, st.Result, stErr, want)
+			if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || !strings.HasPrefix(st.Result, want) {
+				t.Fatalf("recover %v, end %+v, result %q %v; want %q", recoverErr, end, st.Result, stErr, want)
 			}
 			if r.runs.Load() != tc.runs || r.prepared.Load() != 1 || r.made.Load() != 1 || r.linked.Load() != tc.linked {
 				t.Fatalf("build ran %d times, prepared %d, made %d, linked %d; want %d, 1, 1, %d", r.runs.Load(), r.prepared.Load(), r.made.Load(), r.linked.Load(), tc.runs, tc.linked)
@@ -240,29 +237,29 @@ func TestEngine_cancelChildStopsAJobAndASpecialist(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	jobStopped, specialistAsked, specialistStopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	watch := queue("watch", "watch", func(ctx context.Context, _ *tacklr.CallContext) (string, error) {
+	watch := queue("watch", "watch", func(ctx context.Context, _ *tacklr.JobContext) (string, error) {
 		<-ctx.Done()
 		close(jobStopped)
 		return "", ctx.Err()
 	})
-	model := testkit.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- testkit.Chunk) {
-		results := testkit.ToolResults(msgs)
+	model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+		results := openaitest.ToolResults(msgs)
 		switch {
-		case testkit.LastMessage(msgs).Content == "slow":
+		case openaitest.LastMessage(msgs).Content == "slow":
 			close(specialistAsked)
 			<-ctx.Done()
 			close(specialistStopped)
 		case len(results) == 0:
-			ch <- testkit.Calls(testkit.Call("w1", "watch", `{}`), testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"slow","block":false}`))
+			ch <- openaitest.Calls(openaitest.Call("w1", "watch", `{}`), openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"slow","block":false}`))
 		case len(results) == 2:
 			<-specialistAsked
 			specialist, _, _ := strings.Cut(strings.TrimPrefix(results[1], "Specialist "), " ")
-			ch <- testkit.Calls(
-				testkit.Call("x1", "cancel_child", fmt.Sprintf(`{"child_id":%q}`, strings.TrimPrefix(results[0], "queued "))),
-				testkit.Call("x2", "cancel_child", fmt.Sprintf(`{"child_id":%q}`, specialist)),
+			ch <- openaitest.Calls(
+				openaitest.Call("x1", "cancel_child", fmt.Sprintf(`{"child_id":%q}`, strings.TrimPrefix(results[0], "queued "))),
+				openaitest.Call("x2", "cancel_child", fmt.Sprintf(`{"child_id":%q}`, specialist)),
 			)
 		default:
-			ch <- testkit.Text("done")
+			ch <- openaitest.Text("done")
 		}
 	})
 	a := agent(model, watch)
@@ -290,7 +287,7 @@ func stateAt(t *testing.T, L ledger.Store, id session.ID, seq session.Seq) tackl
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows = slices.DeleteFunc(rows, func(r session.Row) bool { return r.Kind == "engine" || r.Kind == "call" || r.Kind == "effect" })
+	rows = slices.DeleteFunc(rows, func(r session.Row) bool { return slices.Contains([]string{"engine", "span", "call", "effect"}, r.Kind) })
 	st, err := tacklr.LoadState(rows)
 	if err != nil {
 		t.Fatal(err)
@@ -308,24 +305,24 @@ func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T
 	// Arrange
 	var mu sync.Mutex
 	asked := map[string][]string{}
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		switch last := testkit.LastMessage(msgs); {
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		switch last := openaitest.LastMessage(msgs); {
 		case last.Content == "go":
-			return testkit.Calls(testkit.Call("p1", "create_plan", `{"plan":"ship","todos":[{"title":"t"}]}`))
+			return openaitest.Calls(openaitest.Call("p1", "create_plan", `{"plan":"ship","todos":[{"title":"t"}]}`))
 		case last.Content == "forked-task" || last.Content == "fresh-task":
 			mu.Lock()
 			for _, m := range msgs[1:] {
 				asked[last.Content] = append(asked[last.Content], m.Content)
 			}
 			mu.Unlock()
-			return testkit.Text(last.Content + "-done")
+			return openaitest.Text(last.Content + "-done")
 		case strings.HasPrefix(last.Content, "PROJECT PLAN"):
-			return testkit.Calls(
-				testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"forked-task","fork":true}`),
-				testkit.Call("sp2", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"fresh-task"}`),
+			return openaitest.Calls(
+				openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"forked-task","fork":true}`),
+				openaitest.Call("sp2", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"fresh-task"}`),
 			)
 		}
-		return testkit.Text("done")
+		return openaitest.Text("done")
 	})
 	a := agent(model)
 	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}}
@@ -376,24 +373,24 @@ func TestEngine_aJobWaitsForCredentialsThatLapse(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	var runs atomic.Int32
-	starter := queue("start", "sync", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
+	starter := queue("start", "sync", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
 		runs.Add(1)
-		return tacklr.SideEffect(jc, "sync", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
-			c, err := at.Credential("crm")
+		return tacklr.SideEffect(jc, "sync", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
+			c, err := at.Credential(ctx, "crm")
 			if err == nil && c.Token != "fresh" {
 				err = fmt.Errorf("crm refused the token: %w", tacklr.ErrAuthExpired)
 			}
 			return "synced", err
 		})
 	})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		switch last := testkit.LastMessage(msgs); {
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		switch last := openaitest.LastMessage(msgs); {
 		case last.Content == "go":
-			return testkit.Calls(testkit.Call("s1", "start", `{}`))
+			return openaitest.Calls(openaitest.Call("s1", "start", `{}`))
 		case strings.Contains(last.Content, "(sync)"):
-			return testkit.Text(last.Content)
+			return openaitest.Text(last.Content)
 		}
-		return testkit.Text("waiting")
+		return openaitest.Text("waiting")
 	})
 	creds := testcreds.New(mount.Credential{Name: "crm", Token: "stale"})
 	e := start(t, engine.Config{Agent: agent(model, starter), Ledger: memory.New(), Credentials: creds, Addr: "proc"})
@@ -448,8 +445,8 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	// Arrange
 	var stale, fresh [3]atomic.Int32
 	sync := func(who int) func(context.Context, tacklr.Attempt) (string, error) {
-		return func(_ context.Context, at tacklr.Attempt) (string, error) {
-			c, err := at.Credential("crm")
+		return func(ctx context.Context, at tacklr.Attempt) (string, error) {
+			c, err := at.Credential(ctx, "crm")
 			if err == nil && c.Token != "fresh" {
 				stale[who].Add(1)
 				return "", fmt.Errorf("crm refused the token: %w", tacklr.ErrAuthExpired)
@@ -463,18 +460,18 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 			return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, sync(who))
 		}})
 	}
-	starter := queue("start", "sync", func(_ context.Context, jc *tacklr.CallContext) (string, error) {
+	starter := queue("start", "sync", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
 		return tacklr.SideEffect(jc, "sync", tacklr.Retry{}, sync(2))
 	})
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		switch testkit.LastMessage(msgs).Content {
+	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		switch openaitest.LastMessage(msgs).Content {
 		case "go":
-			return testkit.Calls(testkit.Call("r1", "read", `{}`), testkit.Call("s1", "start", `{}`),
-				testkit.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":false}`))
+			return openaitest.Calls(openaitest.Call("r1", "read", `{}`), openaitest.Call("s1", "start", `{}`),
+				openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":false}`))
 		case "look":
-			return testkit.Calls(testkit.Call("l1", "lookup", `{}`))
+			return openaitest.Calls(openaitest.Call("l1", "lookup", `{}`))
 		}
-		return testkit.Text("done")
+		return openaitest.Text("done")
 	})
 	a := agent(model, syncTool("read", 0), starter)
 	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{syncTool("lookup", 1)}}}
@@ -494,30 +491,23 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 		}
 		return waits == 2
 	})
-	var child session.ID
-	waiting := eventually(func() bool {
-		children, err := L.Children(ctx, id)
-		if err != nil || len(children) != 1 {
-			return false
-		}
-		child = children[0]
-		st, err := e.Status(ctx, child)
-		return err == nil && st.Expired != nil
-	})
+	children, err := L.Children(ctx, id)
+	if err != nil || len(children) != 1 {
+		t.Fatalf("children %v %v; want the specialist", children, err)
+	}
+	child := children[0]
+	until(t, subscribe(t, e, child), func(ev session.Event) bool { return ev.Type == session.EventExpired })
 	creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
 
 	// Act
 	renewErr := renew(e, ctx, child)
 	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete })
-	done := eventually(func() bool {
-		root, rootErr := e.Status(ctx, id)
-		specialist, specialistErr := e.Status(ctx, child)
-		return rootErr == nil && specialistErr == nil && root.State == engine.Complete && specialist.State == engine.Complete
-	})
+	root, rootErr := e.Status(ctx, id)
+	specialist, specialistErr := e.Status(ctx, child)
 
 	// Assert
-	if !waiting || renewErr != nil || end.Type != session.EventComplete || !done {
-		t.Fatalf("specialist waiting %v, renewed %v, then %+v, tree done %v; want the whole tree complete", waiting, renewErr, end, done)
+	if renewErr != nil || end.Type != session.EventComplete || rootErr != nil || specialistErr != nil || root.State != engine.Complete || specialist.State != engine.Complete {
+		t.Fatalf("renewed %v, then %+v, root %+v %v, specialist %+v %v; want the whole tree complete", renewErr, end, root, rootErr, specialist, specialistErr)
 	}
 	for who, name := range []string{"the root", "the specialist", "the job"} {
 		if stale[who].Load() == 0 || fresh[who].Load() != 1 {

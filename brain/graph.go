@@ -222,7 +222,7 @@ type EdgeSearchHit struct {
 // a node per first-class object and labeled edges between them. A backend owns its
 // retrieval: its Embedder (node text and edge notes), channels, ranking and
 // fusion, filters, and the scope and readers rules. helixgraph implements
-// it, and brain/graphtest is the contract a graph must pass. A backend
+// it, and storetest.RunGraph is the contract a graph must pass. A backend
 // without a feature returns ErrUnsupported from that method.
 //
 // Engine validates and normalizes every call first: ids are set, the

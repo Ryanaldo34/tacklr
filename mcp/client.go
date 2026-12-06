@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"net/http"
 	"os/exec"
@@ -18,46 +17,34 @@ import (
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// client wraps a connection to a single MCP server.
+// client is a connection to one MCP server.
 type client struct {
 	config  session.MCPServer
-	log     *slog.Logger
-	sdk     *mcpsdk.Client
 	session *mcpsdk.ClientSession
 }
 
-func newClient(cfg session.MCPServer, log *slog.Logger) *client {
-	return &client{config: cfg, log: log}
-}
-
-// connect connects to the server over its transport; a stdio server's
-// command gets env as its environment.
+// connect connects to the server over its transport, which the agent
+// validated (session.MCPServer.Validate): HTTP, SSE, or a stdio command
+// with env as its environment.
 func (c *client) connect(ctx context.Context, env []string) error {
-	c.sdk = mcpsdk.NewClient(&mcpsdk.Implementation{
-		Name:    "tackle-harness",
-		Version: "v1.0.0",
-	}, nil)
-
-	session, err := c.sdk.Connect(ctx, c.transport(env), nil)
-	if err != nil {
-		return c.interpretError("connect", err)
-	}
-	c.session = session
-	return nil
-}
-
-// transport is the server's transport, which the engine validated: HTTP,
-// SSE, or a stdio command with env as its environment.
-func (c *client) transport(env []string) mcpsdk.Transport {
+	var transport mcpsdk.Transport
 	switch c.config.Type {
 	case session.MCPHTTP:
-		return &mcpsdk.StreamableClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
+		transport = &mcpsdk.StreamableClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
 	case session.MCPSSE:
-		return &mcpsdk.SSEClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
+		transport = &mcpsdk.SSEClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
+	default:
+		cmd := exec.Command(c.config.Command, c.config.Args...)
+		cmd.Env = env
+		transport = &mcpsdk.CommandTransport{Command: cmd}
 	}
-	cmd := exec.Command(c.config.Command, c.config.Args...)
-	cmd.Env = env
-	return &mcpsdk.CommandTransport{Command: cmd}
+	sdk := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "tacklr", Version: "v1.0.0"}, nil)
+	s, err := sdk.Connect(ctx, transport, nil)
+	if err != nil {
+		return c.fail("connect", err)
+	}
+	c.session = s
+	return nil
 }
 
 // defaultMCPHostEnvironment are the host variables every stdio server gets.
@@ -85,98 +72,57 @@ func (m Client) environment(host []string, config session.MCPServer) []string {
 	return out
 }
 
-func (c *client) listTools(ctx context.Context) ([]*mcpsdk.Tool, error) {
-	var all []*mcpsdk.Tool
-	cursor := ""
-	for {
-		params := &mcpsdk.ListToolsParams{}
-		if cursor != "" {
-			params.Cursor = cursor
-		}
-		res, err := c.session.ListTools(ctx, params)
-		if err != nil {
-			return nil, c.interpretError("list tools", err)
-		}
-		all = append(all, res.Tools...)
-		if res.NextCursor == "" {
-			break
-		}
-		cursor = res.NextCursor
-	}
-	return all, nil
-}
-
-// callTool calls tool name with args, a JSON object. Args that are not
-// one fail before the call.
+// callTool calls tool name with raw, a JSON object, and returns its text,
+// or its structured result as JSON when it has no text. It fails for
+// arguments that are not a JSON object, a call that fails, and a tool
+// that reports an error, with its texts.
 func (c *client) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	op := fmt.Sprintf("call tool %q", name)
 	var args map[string]any
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &args); err != nil {
-			return "", fmt.Errorf("mcp server %q: tool %q: arguments are not a JSON object: %w", c.config.Name, name, err)
+			return "", c.fail(op, fmt.Errorf("arguments are not a JSON object: %w", err))
 		}
 	}
-	res, err := c.session.CallTool(ctx, &mcpsdk.CallToolParams{
-		Name:      name,
-		Arguments: args,
-	})
+	res, err := c.session.CallTool(ctx, &mcpsdk.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
-		return "", c.interpretError(fmt.Sprintf("call tool %q", name), err)
+		return "", c.fail(op, err)
 	}
-	if res.IsError {
-		var parts []string
-		for _, content := range res.Content {
-			if tc, ok := content.(*mcpsdk.TextContent); ok {
-				parts = append(parts, tc.Text)
-			}
-		}
-		return "", fmt.Errorf("mcp server %q: tool %q error: %s", c.config.Name, name, strings.Join(parts, "; "))
-	}
-
-	var text string
+	var texts []string
 	for _, content := range res.Content {
 		if tc, ok := content.(*mcpsdk.TextContent); ok {
-			text += tc.Text
+			texts = append(texts, tc.Text)
 		}
 	}
+	if res.IsError {
+		return "", c.fail(op, errors.New(strings.Join(texts, "; ")))
+	}
+	text := strings.Join(texts, "")
 	if text == "" && res.StructuredContent != nil {
-		// The SDK decoded it from JSON, so it encodes again.
 		b, _ := json.Marshal(res.StructuredContent)
 		text = string(b)
 	}
 	return text, nil
 }
 
-func (c *client) interpretError(operation string, err error) error {
-	if rpcErr, ok := errors.AsType[*mcpjsonrpc.Error](err); ok {
-		suffix := ""
-		if len(rpcErr.Data) > 0 {
-			suffix = fmt.Sprintf(" (data: %s)", string(rpcErr.Data))
-		}
-		return fmt.Errorf("mcp server %q: %s: JSON-RPC error %d: %s%s: %w",
-			c.config.Name, operation, rpcErr.Code, rpcErr.Message, suffix, err)
+// fail is err of operation op on the server: a JSON-RPC error with its
+// code and data.
+func (c *client) fail(op string, err error) error {
+	if rpc, ok := errors.AsType[*mcpjsonrpc.Error](err); ok {
+		err = fmt.Errorf("JSON-RPC error %d %s: %w", rpc.Code, rpc.Data, err)
 	}
-
-	if httpErr, ok := errors.AsType[*httpError](err); ok {
-		return fmt.Errorf("mcp server %q: %s: HTTP error (status %d): %s: %w",
-			c.config.Name, operation, httpErr.Status, httpErr.Body, err)
-	}
-
-	if errors.Is(err, mcpsdk.ErrConnectionClosed) {
-		return fmt.Errorf("mcp server %q: %s: connection closed: %w", c.config.Name, operation, err)
-	}
-
-	return fmt.Errorf("mcp server %q: %s: %w", c.config.Name, operation, err)
+	return fmt.Errorf("mcp server %q: %s: %w", c.config.Name, op, err)
 }
 
-// close ends a connected client's session.
+// close ends the client's session. A server that does not allow the
+// session's DELETE (405) closed it.
 func (c *client) close() error {
 	err := c.session.Close()
-	if err == nil {
-		return nil
-	}
 	if httpErr, ok := errors.AsType[*httpError](err); ok && httpErr.Status == http.StatusMethodNotAllowed {
-		c.log.Warn("mcp server close returned 405, treating as successful", "server", c.config.Name)
 		return nil
 	}
-	return c.interpretError("close", err)
+	if err != nil {
+		return c.fail("close", err)
+	}
+	return nil
 }

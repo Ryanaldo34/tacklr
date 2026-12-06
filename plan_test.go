@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -42,9 +42,9 @@ func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *test
 	for _, td := range todos {
 		statuses = append(statuses, td.Status)
 	}
-	if err != nil || r.Calls[0].Out.Text() != "Plan created successfully" || len(window) != 2 || !isPlan(window[1]) || !strings.HasSuffix(window[1].Content, "CoS: ship it") ||
+	if err != nil || text(r.Calls[0].Out) != "Plan created successfully" || len(window) != 2 || !isPlan(window[1]) || !strings.HasSuffix(window[1].Content, "CoS: ship it") ||
 		!slices.Equal(statuses, []tacklr.TodoStatus{tacklr.TodoStatusCompleted, tacklr.TodoStatusInProgress, tacklr.TodoStatusPending}) {
-		t.Fatalf("create = %v %q, window %q, todos %+v; want the plan after the goal and the first open todo started", err, r.Calls[0].Out.Text(), contents(window), todos)
+		t.Fatalf("create = %v %q, window %q, todos %+v; want the plan after the goal and the first open todo started", err, text(r.Calls[0].Out), contents(window), todos)
 	}
 	var streamed []tacklr.Todo
 	for _, ev := range out.events() {
@@ -88,8 +88,8 @@ func TestEditPlan_addsAndDeletesTodos(t *testing.T) {
 
 	edited, err := runRound(t, h, call("e2", "edit_plan", `{"toAdd":[{"todo":{"title":"c","status":"pending"},"order":1}],"toDelete":["a"]}`))
 
-	if err != nil || edited.Calls[0].Out.Text() != "Plan edited successfully" || !slices.Equal(titles(h.st.Todos), []string{"c", "b"}) || h.st.Document != "ship" {
-		t.Fatalf("edit = %v %q with todos %v, want c added and a deleted", err, edited.Calls[0].Out.Text(), titles(h.st.Todos))
+	if err != nil || text(edited.Calls[0].Out) != "Plan edited successfully" || !slices.Equal(titles(h.st.Todos), []string{"c", "b"}) || h.st.Document != "ship" {
+		t.Fatalf("edit = %v %q with todos %v, want c added and a deleted", err, text(edited.Calls[0].Out), titles(h.st.Todos))
 	}
 }
 
@@ -97,12 +97,12 @@ func TestEditPlan_addsAndDeletesTodos(t *testing.T) {
 // document hands off the window with the new document.
 func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t, []testkit.Chunk{testkit.Text("the handoff")})
+	model, _ := scripted(t, []openaitest.Chunk{openaitest.Text("the handoff")})
 	h := planned(t, "revise", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"})
 
 	revised, err := runRound(t, h, call("e3", "edit_plan", `{"plan":"new full plan"}`))
 
-	if window := h.st.Window; err != nil || revised.Calls[0].Out.Text() != "Plan edited successfully" || len(window) != 4 || !strings.HasSuffix(window[1].Content, "new full plan") || window[2].Content != "the handoff" {
+	if window := h.st.Window; err != nil || text(revised.Calls[0].Out) != "Plan edited successfully" || len(window) != 4 || !strings.HasSuffix(window[1].Content, "new full plan") || window[2].Content != "the handoff" {
 		t.Fatalf("revise = %v, window %q; want a handoff with the revised plan", err, contents(window))
 	}
 }
@@ -112,12 +112,12 @@ func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 // without running; the other calls of the reply run.
 func TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t, []testkit.Chunk{testkit.Calls(call("c1", "complete_todo", `{"title":"a"}`), call("l1", "list_plan", "{}"))})
+	model, _ := scripted(t, []openaitest.Chunk{openaitest.Calls(call("c1", "complete_todo", `{"title":"a"}`), call("l1", "list_plan", "{}"))})
 	h := planned(t, "plan-alone", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"})
 
 	r, err := h.Infer(t.Context(), newStream(t).out)
 
-	if err != nil || !r.Calls[0].Out.Done() || !strings.Contains(r.Calls[0].Out.Text(), "complete_todo cannot run in parallel with other calls") || r.Calls[1].Out.Done() {
+	if err != nil || !r.Calls[0].Out.Done() || !strings.Contains(text(r.Calls[0].Out), "complete_todo: cannot run in parallel with other calls") || r.Calls[1].Out.Done() {
 		t.Fatalf("round = %+v %v; want complete_todo corrected and list_plan left to run", r.Calls, err)
 	}
 }

@@ -83,7 +83,7 @@ func (s *Store) GetMany(ctx context.Context, scope brain.Scope, ids []uuid.UUID)
 // GetTree implements brain.Store in one query: the object, a part's
 // record, and the record's parts.
 func (s *Store) GetTree(ctx context.Context, scope brain.Scope, id uuid.UUID, limit int) (brain.Tree, error) {
-	var lim *int // LIMIT NULL is no limit
+	var lim *int
 	if limit > 0 {
 		lim = &limit
 	}

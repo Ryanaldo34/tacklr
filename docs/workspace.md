@@ -23,21 +23,20 @@ sup, err := supervisor.New(supervisor.Config{
 
 Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. The session's first `run_command` starts its worker with the session ID. Each call sends its own bindings, and the supervisor opens the tree with them on the first call and again whenever they change. A call whose worker ends fails, and the next call starts a new worker. Each run is one side effect of its call, which never runs again on its own: its script may have written to the workspace. A call that runs again after a crash gets the run's recorded output back.
 
-A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its files out of the knowledge store. A member with a binding in the turn takes writes only when its binding is `Writable`. The root, `/workspace` and each member's own directory hold the members: a change to them is `ErrPermission`.
+A member's option: `.ReadOnly()` refuses writes. A member with a binding in the turn takes writes only when its binding is `Writable`. The root, `/workspace` and each member's own directory hold the members: a change to them is `ErrPermission`.
 
 ## Sources
 
 | Source | Package | Notes |
 |---|---|---|
 | `vfs.Local(dir)` | `vfs` | A directory that every session shares. Paths cannot leave it. |
-| `vfs.SessionLocal(dir)` | `vfs` | A directory for each session (and each specialist) under `dir`. |
 | `vfs.S3(api, bucket)` | `vfs/awss3` for `api` | An S3 bucket, or a prefix of it. |
 | `vfs.Blob(api, container)` | `vfs/azureblob` for `api` | An Azure Blob container. |
-| `vfs.Drive(holder, base, client)` | `vfs` | A user's Google Drive, with native Docs and Sheets. |
-| `vfs.Graph(holder, base, client, account)` | `vfs` | A user's OneDrive or a SharePoint library. |
-| `vfs.Union(opens...)` | `vfs` | A read-only merge of several sources, for example skill packs. |
+| `vfs.Drive(base, client)` | `vfs` | A user's Google Drive, with native Docs and Sheets. |
+| `vfs.Graph(base, client, account)` | `vfs` | A user's OneDrive or a SharePoint library. |
+| `vfs.Git(repo)` | `vfs` | A clone of a git remote on the sandbox host's disk. |
 
-`vfs.Local` and `vfs.SessionLocal` are directories on the sandbox host, so a session's files there stay on that host. The S3 and Azure Blob adapters are in their own packages, so a supervisor links a cloud SDK only when it uses it. The Google and Microsoft adapters use the REST APIs over `net/http` and link no vendor SDK.
+`vfs.Local` is a directory on the sandbox host, so its files stay on that host. A `vfs.Git` checkout is a cache of its remote on the sandbox host: the first run of a session on a host clones, later runs there reuse the checkout as the agent left it, and another host clones again, so only what is on the remote lasts. The S3 and Azure Blob adapters are in their own packages, so a supervisor links a cloud SDK only when it uses it. The Google and Microsoft adapters use the REST APIs over `net/http` and link no vendor SDK.
 
 ## Users' own folders
 
@@ -57,18 +56,17 @@ err := sessions.Prompt(ctx, id, engine.Prompt{
 
 `mount.ParamName` is the directory name under `/workspace`. A binding with the same name replaces the earlier one, and `AuthContext.Drop` removes folders by name or provider. A change applies from that prompt on.
 
-The supervisor gets the tokens from your store itself: give it your `mount.Credentials` (see [Sessions in production](session.md#credentials)) in `supervisor.Config.Credentials`. The session runtime sends it only the session's id, the id of its tree's root, and the bindings, so no token travels to the sandbox host, and none reaches the VM. In your supervisor's `Workspace`, build the member from the turn's binding, with a token holder of the request's credentials for the root session, named by the folder's name, so two folders of one provider can be two accounts:
+The supervisor gets the tokens from your store itself: give it your `mount.Credentials` (see [Sessions in production](session.md#credentials)) in `supervisor.Config.Credentials`. The session runtime sends it only the session's id, the id of its tree's root, and the bindings, so no token travels to the sandbox host, and none reaches the VM. In your supervisor's `Workspace`, mount each folder a user may bind at its name:
 
 ```go
-func open(ctx context.Context, id string, req vfs.Request) (*vfs.MountSession, error) {
-	members := []vfs.Member{vfs.At("work", vfs.SessionLocal("/srv/tacklr/work"))}
-	if _, ok := vfs.BindingByName(req.Bindings, "drive"); ok {
-		h := vfs.NewTokenHolder(req.Credentials, req.Root, "drive")
-		members = append(members, vfs.At("drive", vfs.Drive(h, "", nil)))
-	}
-	return vfs.Tree(members...)(ctx, id, req)
-}
+Workspace: vfs.Tree(
+	vfs.At("work", vfs.Local("/srv/tacklr/work")),
+	vfs.At("drive", vfs.Drive("", nil)),
+	vfs.At("sharepoint", vfs.Graph("", nil, vfs.AccountOrganization)),
+),
 ```
+
+A member is bound when a binding's name (or provider) is the member's name. `vfs.Tree` gives a bound member a `vfs.TokenHolder` of the supervisor's credentials for the root session, named by the member's name, so two folders of one provider can be two accounts. A Drive or Graph member with no binding in the turn is not mounted.
 
 The holder gets the token with `Get` on the first request, and refreshes it with `Refresh` a minute before it expires and after the source refuses it, in place: a script that runs on goes on with the new token. Each get and refresh is a span in the trace of the run (see [Telemetry](telemetry.md)).
 
@@ -85,9 +83,8 @@ An `organization` account needs a `siteId` or a `driveId`, and a SharePoint libr
 
 The agent has one tool for files, `run_command`. A session's first call boots its Firecracker microVM on the sandbox host, which stays up for the session's later calls until the session's harness closes; a call whose VM ends fails, and the next call boots a new one. Each call runs its script with bash in `/workspace`, as an unprivileged user, with native tools (coreutils, git, Python, jq) and no network. The guest mounts `/workspace` over 9P2000.L on a vsock connection, and the supervisor serves it from the tree (`vfs.Files`), so a script reads and writes the sources directly.
 
-- Text, Markdown, JSON, YAML and code read and write as bytes.
-- Google Docs, Sheets, Word (`.docx`) and Excel (`.xlsx`) read as their text and cannot be written. Word and Excel need `WithCodecs(adapters.Codecs()...)` on the tree.
-- Other types, such as images, read and write as bytes.
+- Google Docs, Sheets, Word (`.docx`) and Excel (`.xlsx`) read as their text and cannot be written, moved, or created. Word and Excel need `WithCodecs(adapters.Codecs()...)` on the tree.
+- Every other file (text, code, images, any other type) reads and writes as its bytes, with the size the source reports. Reads go to the source at each offset, so a file of any size reads; a write holds the whole file, up to 32 MiB.
 - A write goes to the source when the script closes the file. Nothing is cached between calls, and only the workspace is sure to last from one call to the next.
 
 `run_command` asks no permission on its own. To have the user allow each script, attach the middleware: `sandbox.RunCommand(client).With(tacklr.AskPermission)` (see [Tools](tools.md#middleware)). Without a sandbox client, the agent has no file access. To add the tool yourself, add `sandbox.RunCommand(client)` to `AgentOptions.Tools`.

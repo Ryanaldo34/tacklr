@@ -117,7 +117,7 @@ func (b *walkBuilder) truncated(out map[string]json.RawMessage) bool {
 // count reads a Count variable.
 func count(raw json.RawMessage) int {
 	var n int
-	_ = json.Unmarshal(raw, &n) // a Count is always a number
+	_ = json.Unmarshal(raw, &n)
 	return n
 }
 

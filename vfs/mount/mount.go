@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 	"time"
 )
@@ -51,14 +50,12 @@ type Credentials interface {
 	Refresh(ctx context.Context, session string, stale Credential) (Credential, error)
 }
 
-// Binding is one user-owned cloud folder under /workspace/<alias>.
-// Alias is params["name"] or a leftover single-segment Point (not
-// /workspace), and the name of the folder's credential. Provider is the
-// bind kind (gdrive, msgraph). Writable is opt-in; the Go zero value stays
-// read-only. It holds no secret.
+// Binding is one user-owned cloud folder under /workspace/<alias>. Alias
+// is params["name"], the folder's name and the name of its credential.
+// Provider is the bind kind (gdrive, msgraph). Writable is opt-in; the Go
+// zero value stays read-only. It holds no secret.
 type Binding struct {
 	Provider string            `json:"provider"`
-	Point    string            `json:"point,omitempty"`
 	Params   map[string]string `json:"params,omitempty"`
 	Writable bool              `json:"writable,omitempty"`
 }
@@ -81,16 +78,7 @@ const (
 	ParamAccount = "account"
 )
 
-// Alias is the binding's folder name under /workspace: its name parameter,
-// else its absolute point without the leading "/" ("/contracts" is
-// contracts). It is "" when the binding has neither.
+// Alias is the binding's folder name under /workspace: its name parameter.
 func (b Binding) Alias() string {
-	if name := strings.TrimSpace(b.Params[ParamName]); name != "" {
-		return name
-	}
-	point := strings.TrimSpace(b.Point)
-	if !path.IsAbs(point) {
-		return ""
-	}
-	return strings.TrimPrefix(path.Clean(point), "/")
+	return strings.TrimSpace(b.Params[ParamName])
 }

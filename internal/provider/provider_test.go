@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/internal/testhttp"
+	"github.com/ryanaldo34/tacklr/model"
 )
 
 // answer is a handler that answers status and body. A length longer than
@@ -104,15 +104,15 @@ func TestStream_eachFailureIsTheStreamsError(t *testing.T) {
 			api, ok := errors.AsType[*provider.APIStatusError](err)
 			return ok && api.Status == http.StatusInternalServerError
 		}},
-		"a provider that is gone": {gone: true, handler: answer(http.StatusOK, "", 0), want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
+		"a provider that is gone": {gone: true, handler: answer(http.StatusOK, "", 0), want: func(err error) bool { return errors.Is(err, model.ErrNetwork) }},
 		"a stream that stops early": {handler: answer(http.StatusOK, text, 0), want: func(err error) bool {
-			return errors.Is(err, provider.ErrIncompleteStream) && errors.Is(err, tacklr.ErrNetwork)
+			return errors.Is(err, provider.ErrIncompleteStream) && errors.Is(err, model.ErrNetwork)
 		}},
 		"done before the end": {handler: answer(http.StatusOK, text+"data: [DONE]\n", 0), want: func(err error) bool {
-			return errors.Is(err, provider.ErrIncompleteStream) && errors.Is(err, tacklr.ErrNetwork)
+			return errors.Is(err, provider.ErrIncompleteStream) && errors.Is(err, model.ErrNetwork)
 		}},
 		"a stream cut off": {handler: answer(http.StatusOK, text, 10_000), want: func(err error) bool {
-			return errors.Is(err, provider.ErrIncompleteStream) && errors.Is(err, tacklr.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
+			return errors.Is(err, provider.ErrIncompleteStream) && errors.Is(err, model.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
 		}},
 		"an event that is not JSON": {handler: answer(http.StatusOK, text+"data: {nope\n", 0), want: func(err error) bool { return errors.Is(err, provider.ErrMalformedStream) }},
 		"a handler's error":         {handler: answer(http.StatusOK, text+`data: {"type":"fail","text":"refused"}`+"\n", 0), want: func(err error) bool { return err.Error() == "refused" }},
@@ -151,7 +151,7 @@ func TestCount_isTheAnswersInputTokens(t *testing.T) {
 		"a count": {handler: answer(http.StatusOK, `{"input_tokens":42}`, 0), want: func(n int, err error) bool { return err == nil && n == 42 }},
 		"an API without the endpoint": {handler: answer(http.StatusMethodNotAllowed, "", 0), want: func(_ int, err error) bool {
 			_, ok := errors.AsType[*provider.APIStatusError](err)
-			return ok && errors.Is(err, tacklr.ErrCannotCount) && strings.Contains(err.Error(), "http://127.0.0.1")
+			return ok && errors.Is(err, model.ErrCannotCount) && strings.Contains(err.Error(), "http://127.0.0.1")
 		}},
 		"an error answer": {handler: answer(http.StatusBadRequest, "too long", 0), want: func(_ int, err error) bool {
 			return err.Error() == "provider HTTP 400 (code): too long"
@@ -160,11 +160,11 @@ func TestCount_isTheAnswersInputTokens(t *testing.T) {
 			return err != nil && strings.Contains(err.Error(), "decode token count")
 		}},
 		"a body cut off": {handler: answer(http.StatusOK, `{"input_tokens":`, 100), want: func(_ int, err error) bool {
-			return errors.Is(err, tacklr.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
+			return errors.Is(err, model.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
 		}},
-		"an API that is gone": {gone: true, handler: answer(http.StatusOK, "", 0), want: func(_ int, err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
+		"an API that is gone": {gone: true, handler: answer(http.StatusOK, "", 0), want: func(_ int, err error) bool { return errors.Is(err, model.ErrNetwork) }},
 		"a URL that does not parse": {url: "http://bad\x7f", handler: answer(http.StatusOK, "", 0), want: func(_ int, err error) bool {
-			return err != nil && !errors.Is(err, tacklr.ErrNetwork) && strings.Contains(err.Error(), "build provider request")
+			return err != nil && !errors.Is(err, model.ErrNetwork) && strings.Contains(err.Error(), "build provider request")
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -188,7 +188,7 @@ func TestReady_needsAKeyThenAModel(t *testing.T) {
 
 	noKey, noModel, ready := provider.Ready("", "m"), provider.Ready("k", ""), provider.Ready("k", "m")
 
-	if !errors.Is(noKey, tacklr.ErrApiKeyNotSet) || !errors.Is(noModel, tacklr.ErrModelNotSet) || ready != nil {
+	if !errors.Is(noKey, provider.ErrApiKeyNotSet) || !errors.Is(noModel, provider.ErrModelNotSet) || ready != nil {
 		t.Errorf("no key = %v, no model = %v, ready = %v", noKey, noModel, ready)
 	}
 }
@@ -211,7 +211,7 @@ func TestAPIStatusError_saysItsStatusCodeMessageAndClass(t *testing.T) {
 		err := tc.err
 		got := err.Error()
 
-		if got != want || err.ProviderHTTPStatus() != err.Status || err.ProviderErrorCode() != err.Code || err.ErrorClass() != tc.class || errors.Is(fmt.Errorf("wrapped: %w", err), tacklr.ErrNetwork) != tc.network {
+		if got != want || err.ProviderHTTPStatus() != err.Status || err.ProviderErrorCode() != err.Code || err.ErrorClass() != tc.class || errors.Is(fmt.Errorf("wrapped: %w", err), model.ErrNetwork) != tc.network {
 			t.Errorf("error = %q (status %d, code %q, class %s), want %q of class %s, network %v", got, err.ProviderHTTPStatus(), err.ProviderErrorCode(), err.ErrorClass(), want, tc.class, tc.network)
 		}
 	}

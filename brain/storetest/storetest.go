@@ -1,6 +1,11 @@
-// Package storetest is the contract every brain store must meet. Run it from
-// a store's own tests (MemoryStore and postgres.Store do), so a new store or
-// store method cannot ship without the same tenant, tree and search rules.
+// Package storetest is the contract every brain store and graph backend
+// must meet. Run it from a backend's own tests (Run for MemoryStore and
+// postgres.Store, RunGraph for MemoryGraph and helixgraph), so a new
+// backend or method cannot ship without the same tenant, tree, walk and
+// search rules.
+//
+// Graph cases write fresh object ids, namespaces and search words, so they
+// never see each other's data, even on one long-lived graph.
 //
 // Two tenants share one store. Each case asserts what a caller gets under
 // its own scope: its own rows, and ErrNotFound for another tenant's ids.
@@ -28,15 +33,18 @@ import (
 // Dimension is the length of every vector Embedder returns.
 const Dimension = 3
 
-// Embedder embeds a text as the vector of the first word of a synonym group
-// in it (car and automobile share one vector, banana and fruit another;
-// anything else is a third), counts every text it embeds, and fails on a
-// text with the word poison.
+// Embedder embeds a text as the vector of the first word of it that has
+// one: car and automobile share (1, 0, 0), banana and fruit (0, 1, 0); the
+// markers veca, vecb and vecc are (1, 0, 0), (0.6, 0, 0.8) and
+// (0.9, 0, 0.1); anything else is (0, 0, 1). Markers are ordinary words to
+// text search. It counts every text it embeds, and fails on a text with
+// the word poison.
 type Embedder struct{ texts atomic.Int64 }
 
 var synonyms = map[string][]float32{
 	"car": {1, 0, 0}, "automobile": {1, 0, 0},
 	"banana": {0, 1, 0}, "fruit": {0, 1, 0},
+	"veca": {1, 0, 0}, "vecb": {0.6, 0, 0.8}, "vecc": {0.9, 0, 0.1},
 }
 
 // Embed implements brain.Embedder.
@@ -128,7 +136,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		doc := newDoc(teamNS, "team plan")
 		_, err := s.PutTree(ctx, brain.Scope{Namespace: teamNS}, indexed(doc), parts(newChunk(doc, "shared roadmap text", 0)))
 		must(t, err)
-		// The same attrs in another order name another tenant (team=x).
 		other := brain.Scope{Namespace: brain.Namespace{{Name: "team", Value: "x"}, f.a[0]}}
 
 		_, getErr := s.Get(ctx, other, doc.ID)
@@ -208,7 +215,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		_, reorderErr := s.PutTree(ctx, f.scopeA, indexed(parent), parts(moved, added))
 		reordered := treeParts(ctx, s, f.scopeA, f.docA)
 		embedded := emb.Texts() - before
-		// A tree of the same parent commits while this one reads its parts.
 		racing := func(yield func(brain.Indexed, error) bool) {
 			if !yield(newChunk(parent, "loser text", 0), nil) {
 				return
@@ -219,7 +225,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		_, conflictErr := s.PutTree(ctx, f.scopeA, indexed(parent), racing)
 		won := treeParts(ctx, s, f.scopeA, f.docA)
 		bySynonym, _ := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "winner", Limit: 10})
-		// A reused part is purged while this tree reads its parts.
 		purging := func(yield func(brain.Indexed, error) bool) {
 			must(t, s.SoftDelete(ctx, f.scopeA, won[0].ID, time.Now().UTC()))
 			_, err := s.PurgeDeleted(ctx, f.scopeA, time.Now().Add(time.Minute))
@@ -322,8 +327,6 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 	t.Run("search filters narrow hits the same way in every store", func(t *testing.T) {
 		t.Parallel()
 		ctx, s, f := arrange(t, newStore, nil)
-		// Filters test the record a row belongs to, so the records carry the
-		// fields and the hits are their parts.
 		openDoc := newDoc(f.a, "open deal")
 		openDoc.ID = f.docA
 		openDoc.Properties = map[string]any{"stage": "open", "amount": 10.0, "urgent": true, "label": "true"}
@@ -362,7 +365,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			{map[string]any{"meta": "x"}, nil},
 			{map[string]any{"created_after": "2000-01-01"}, both},
 		} {
-			hits, err := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Filters: plan(t, tc.filter), Limit: 10})
+			hits, err := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Filters: plan(t, Filter(t, tc.filter)), Limit: 10})
 			got := sortedIDs(scoredIDs(hits))
 			if err != nil || !slices.Equal(got, sortedIDs(tc.want)) {
 				t.Errorf("filter %v = %v %v, want %v", tc.filter, got, err, tc.want)
@@ -386,7 +389,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			_, err := s.Put(ctx, f.scopeA, indexed(doc))
 			must(t, err)
 		}
-		open, all := plan(t, map[string]any{"stage": "open"}), plan(t, map[string]any{"updated_after": "2000-01-01"})
+		open, all := plan(t, Filter(t, map[string]any{"stage": "open"})), plan(t, Filter(t, map[string]any{"updated_after": "2000-01-01"}))
 
 		within, withinErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Within: f.docA, Limit: 10})
 		exactWithin, exactErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Exact: true, Within: f.docA, Limit: 10})
@@ -605,10 +608,10 @@ func Filter(t testing.TB, m map[string]any) brain.Filter {
 	return f
 }
 
-// plan is the open-mode plan of the filter m decodes to.
-func plan(t testing.TB, m map[string]any) brain.FilterPlan {
+// plan is f's open-mode plan.
+func plan(t testing.TB, f brain.Filter) brain.FilterPlan {
 	t.Helper()
-	p, err := Filter(t, m).Plan(nil)
+	p, err := f.Plan(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

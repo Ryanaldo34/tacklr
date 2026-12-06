@@ -150,10 +150,10 @@ func TestAnErrorReplyIsTheMappedError(t *testing.T) {
 	require.Equal(t, "HTTP 429", (&rest.Error{Code: http.StatusTooManyRequests}).Error())
 }
 
-// TestAClientWithoutATokenSendsItsHeaderAndNeverRefreshes: a client with
-// no Token sends its Header and no bearer token, and a 401 is its reply,
-// whose body MapError gets when it is not the error JSON.
-func TestAClientWithoutATokenSendsItsHeaderAndNeverRefreshes(t *testing.T) {
+// TestAClientWithoutATokenSendsOnlyItsHeaderAndGetsTheRefusal: a client
+// with no Token sends its Header and no bearer token, and a 401 is its
+// reply, whose body MapError gets when it is not the error JSON.
+func TestAClientWithoutATokenSendsOnlyItsHeaderAndGetsTheRefusal(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -165,4 +165,16 @@ func TestAClientWithoutATokenSendsItsHeaderAndNeverRefreshes(t *testing.T) {
 	err := client.Call(t.Context(), http.MethodPost, "search", nil, map[string]string{}, nil)
 
 	require.Equal(t, &rest.Error{Code: http.StatusUnauthorized, Body: []byte("key ")}, err)
+}
+
+// TestRetryableIsATimeoutARateLimitOrAServerFailure: only those statuses
+// may succeed when the same request goes again.
+func TestRetryableIsATimeoutARateLimitOrAServerFailure(t *testing.T) {
+	t.Parallel()
+	got := map[int]bool{}
+	for _, code := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusGatewayTimeout} {
+		got[code] = rest.Retryable(code)
+	}
+
+	require.Equal(t, map[int]bool{400: false, 401: false, 408: true, 429: true, 500: true, 504: true}, got)
 }

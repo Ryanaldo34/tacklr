@@ -26,7 +26,7 @@ func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	kinds := func(req brain.SearchRequest) []string {
-		page, err := eng.Search(t.Context(), scope, req)
+		page, _, err := eng.Search(t.Context(), scope, req)
 		if err != nil {
 			t.Fatal(err)
 		}

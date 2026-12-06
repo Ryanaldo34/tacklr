@@ -11,6 +11,7 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 
 	"github.com/ryanaldo34/tacklr/internal/google/drive"
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
@@ -19,7 +20,7 @@ import (
 // user binding.
 func mountDrive(t *testing.T, api *testdrive.FX, writable bool) *vfs.MountSession {
 	t.Helper()
-	return mountDriveWith(t, testdrive.Open(t, api, nil), mount.Binding{
+	return mountDriveWith(t, testdrive.Open(t, api), mount.Binding{
 		Provider: "gdrive", Writable: writable,
 		Params: map[string]string{mount.ParamFolderID: "root-a"},
 	})
@@ -37,11 +38,11 @@ func mountDriveWith(t *testing.T, open vfs.Open, b mount.Binding) *vfs.MountSess
 
 func mountDriveErr(t *testing.T, open vfs.Open, b mount.Binding) (*vfs.MountSession, error) {
 	t.Helper()
-	if b.Params == nil {
-		b.Params = map[string]string{}
-	}
-	b.Params[mount.ParamName] = "contracts"
-	return vfs.Tree(vfs.At("contracts", open))(t.Context(), "s", vfs.Request{Bindings: []mount.Binding{b}})
+	b.Provider = "contracts"
+	return vfs.Tree(vfs.At("contracts", open))(t.Context(), "s", vfs.Request{
+		Bindings:    []mount.Binding{b},
+		Credentials: testcreds.New(mount.Credential{Name: "contracts", Token: "tok"}),
+	})
 }
 
 // TestDrive_aFolderIDMustNameAFolderThatResolves: a binding mounts My
@@ -55,7 +56,7 @@ func TestDrive_aFolderIDMustNameAFolderThatResolves(t *testing.T) {
 	fx.Add("", drive.File{ID: "root", Name: "My Drive", MimeType: "application/vnd.google-apps.folder"}, nil)
 	fx.Add("root-a", drive.File{ID: "dangle", Name: "dangle", MimeType: "application/vnd.google-apps.shortcut", ShortcutDetails: &drive.ShortcutDetails{TargetID: "gone"}}, nil)
 	fx.Add("root-a", drive.File{ID: "loop", Name: "loop", MimeType: "application/vnd.google-apps.shortcut", ShortcutDetails: &drive.ShortcutDetails{TargetID: "loop"}}, nil)
-	open := testdrive.Open(t, fx, nil)
+	open := testdrive.Open(t, fx)
 	at := func(folderID string) error {
 		_, err := mountDriveErr(t, open, mount.Binding{Params: map[string]string{mount.ParamFolderID: folderID}})
 		return err

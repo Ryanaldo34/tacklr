@@ -1,6 +1,6 @@
 // Package brain is Tacklr's knowledge-base retrieval engine.
 //
-// Canonical architecture (Engrams, two jobs, search, graph, tools): docs/knowledge.md.
+// Architecture (search, graph, tools): docs/knowledge.md.
 //
 // # Public surface
 //
@@ -12,7 +12,7 @@
 // names the relations Link may write and the kinds at their ends.
 // MemoryStore is an in-process store for tests and offline hosts. Durable
 // backends are injected: brain/postgres.Store and brain/helixgraph.Graph (or
-// any backend that passes brain/storetest or brain/graphtest). The harness
+// any backend that passes brain/storetest). The harness
 // registers the tools when AgentOptions.Brain is set: search, open and
 // related always, save for AgentOptions.BrainWriteKinds, and link when the
 // engine has a graph.
@@ -23,8 +23,8 @@
 // write of a record goes to the store, then the graph, then the audit
 // record.
 //
-// A store implements Store and passes brain/storetest; a graph implements
-// Graph and passes brain/graphtest. The backend owns its retrieval: its own
+// A store implements Store and passes storetest.Run; a graph implements
+// Graph and passes storetest.RunGraph. The backend owns its retrieval: its own
 // Embedder, channels, ranking and fusion, filters, and the scope and readers
 // rules. Engine owns orchestration and domain rules: validation, the kind
 // catalog and the text that represents an object (Indexed), content-derived

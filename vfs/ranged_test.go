@@ -34,7 +34,6 @@ func TestRemoteFile_offsetReadsShareTheReadAheadWindowAndReadStreamsTheObject(t 
 	var requests atomic.Int32
 	f := newRemoteFile(t.Context(), FileInfo{Size: int64(len(data))}, fetchFrom(data, &requests))
 
-	// Sequential small reads inside one window cost one request.
 	for off := 0; off < readAhead; off += 4096 {
 		buf := make([]byte, 4096)
 		if n, err := f.ReadAt(buf, int64(off)); err != nil || !bytes.Equal(buf[:n], data[off:off+n]) {

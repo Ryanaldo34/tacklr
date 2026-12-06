@@ -10,6 +10,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,11 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
-
 	"github.com/ryanaldo34/tacklr/internal/google/drive"
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
@@ -136,15 +133,12 @@ func (d *FX) Fail(f Fault) {
 	d.faults = append(d.faults, &f)
 }
 
-// Open opens Drive against this fixture over httptest. holder nil is a
-// holder of a fixed token.
-func Open(t testing.TB, fx *FX, holder *vfs.TokenHolder) vfs.Open {
+// Open opens Drive against this fixture over httptest.
+func Open(t testing.TB, fx *FX) vfs.Open {
 	t.Helper()
-	if holder == nil {
-		holder = vfs.NewTokenHolder(testcreds.New(mount.Credential{Name: mount.ProviderGoogleDrive, Token: "tok"}), "s", mount.ProviderGoogleDrive)
-	}
-	srv := testhttp.New(t, fx)
-	return vfs.Drive(holder, srv.URL+"/", srv.Client())
+	srv := httptest.NewServer(fx)
+	t.Cleanup(srv.Close)
+	return vfs.Drive(srv.URL+"/", srv.Client())
 }
 
 // ServeHTTP answers the Drive v3, Docs v1 and Sheets v4 calls of the vfs
@@ -242,8 +236,6 @@ func (d *FX) serveList(w http.ResponseWriter, r *http.Request, parent string) {
 		}
 	}
 	slices.SortFunc(nodes, func(a, b *Node) int { return strings.Compare(a.Meta.ID, b.Meta.ID) })
-	// Drive may return fewer files than pageSize; the fake pages by two, so
-	// every listing follows nextPageToken.
 	from, _ := strconv.Atoi(r.URL.Query().Get("pageToken"))
 	to := min(from+2, len(nodes))
 	files := []drive.File{}

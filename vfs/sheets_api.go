@@ -107,7 +107,6 @@ func gridCell(cd *sheets.CellData) Cell {
 	if c.Input == "" {
 		c.Input = c.Value
 	}
-	c.Format = cellFormatFromSheets(cd.UserEnteredFormat)
 	return c
 }
 
@@ -134,138 +133,11 @@ func extendedInput(v *sheets.ExtendedValue) string {
 	return ""
 }
 
-func cellFormatFromSheets(f *sheets.CellFormat) CellFormat {
-	if f == nil {
-		return CellFormat{}
-	}
-	out := CellFormat{}
-	if f.NumberFormat != nil {
-		out.Number = f.NumberFormat.Pattern
-		out.mark(fmtNumber)
-	}
-	if tf := f.TextFormat; tf != nil {
-		out.Bold = tf.Bold
-		out.Italic = tf.Italic
-		out.Strike = tf.Strikethrough
-		out.Underline = tf.Underline
-		out.mark(fmtBold)
-		out.mark(fmtItalic)
-		out.mark(fmtStrike)
-		out.mark(fmtUnderline)
-		if c := colorHex(tf.ForegroundColor, tf.ForegroundColorStyle); c != "" {
-			out.Color = c
-			out.mark(fmtColor)
-		}
-	}
-	if c := colorHex(f.BackgroundColor, f.BackgroundColorStyle); c != "" {
-		out.Fill = c
-		out.mark(fmtFill)
-	}
-	if a := normalizeAlign(f.HorizontalAlignment); a != "" {
-		out.Align = a
-		out.mark(fmtAlign)
-	}
-	if a := normalizeVAlign(f.VerticalAlignment); a != "" {
-		out.VAlign = a
-		out.mark(fmtVAlign)
-	}
-	if w := sheetsWrap(f.WrapStrategy); w != "" {
-		out.Wrap = w
-		out.mark(fmtWrap)
-	}
-	if b := borderFromSheets(f.Borders); b != nil {
-		out.Border = b
-		out.mark(fmtBorder)
-	}
-	return out
-}
-
-func sheetsWrap(s string) string {
-	switch strings.ToUpper(s) {
-	case "WRAP":
-		return "wrap"
-	case "OVERFLOW_CELL":
-		return "overflow"
-	case "CLIP":
-		return "clip"
-	default:
-		return ""
-	}
-}
-
-func borderFromSheets(b *sheets.Borders) *CellBorder {
-	if b == nil {
-		return nil
-	}
-	type edge struct {
-		name string
-		b    *sheets.Border
-	}
-	edges := []edge{{"top", b.Top}, {"bottom", b.Bottom}, {"left", b.Left}, {"right", b.Right}}
-	style, color := "", ""
-	var names []string
-	for _, e := range edges {
-		if e.b == nil || e.b.Style == "" || e.b.Style == "NONE" {
-			continue
-		}
-		st := sheetsBorderStyle(e.b.Style)
-		col := colorHex(e.b.Color, e.b.ColorStyle)
-		if style == "" {
-			style, color = st, col
-		} else if st != style {
-			continue
-		}
-		names = append(names, e.name)
-	}
-	if style == "" {
-		return nil
-	}
-	out := &CellBorder{Style: style, Color: color}
-	if len(names) < 4 {
-		out.Edges = strings.Join(names, ",")
-	}
-	return out
-}
-
-// sheetsBorderStyle is the vfs name of a Sheets border style other than
-// NONE. SOLID and unknown styles are thin.
-func sheetsBorderStyle(s string) string {
-	switch s {
-	case "SOLID_MEDIUM":
-		return "medium"
-	case "SOLID_THICK":
-		return "thick"
-	case "DASHED":
-		return "dashed"
-	case "DOTTED":
-		return "dotted"
-	case "DOUBLE":
-		return "double"
-	default:
-		return "thin"
-	}
-}
-
 func gridOrigin(startRow, startCol int64) (row, col int, err error) {
 	if startRow < 0 || startCol < 0 || startRow > int64(MaxSheetCells) || startCol > int64(MaxSheetCells) {
 		return 0, 0, fmt.Errorf("%w (max %d cells)", ErrTooLarge, MaxSheetCells)
 	}
 	return int(startRow), int(startCol), nil
-}
-
-func colorHex(c *sheets.Color, style *sheets.ColorStyle) string {
-	if style != nil && style.RGBColor != nil {
-		c = style.RGBColor
-	}
-	if c == nil {
-		return ""
-	}
-	return FormatRGB(round255(c.Red), round255(c.Green), round255(c.Blue))
-}
-
-// round255 is a 0..1 color component as 0..255, clamped.
-func round255(v float64) uint8 {
-	return uint8(min(max(v*255+0.5, 0), 255))
 }
 
 // numberString is a number cell input: an integer has no fraction.

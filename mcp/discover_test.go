@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,11 +26,12 @@ func pingServer() *mcpsdk.Server {
 	return srv
 }
 
-// TestConnect_skipsServersThatFail: a command that does not start, a
-// server that does not answer or does not speak MCP, and one that connects
-// but cannot list its tools are skipped; the streamable HTTP and SSE
-// servers that answer keep their tools.
-func TestConnect_skipsServersThatFail(t *testing.T) {
+// TestConnect_failsNamingEachServerThatDoesNotAnswer: a command that does
+// not start, a server that does not answer or does not speak MCP, and one
+// that connects but cannot list its tools each fail the connect, which
+// names them; the streamable HTTP and SSE servers that answer give their
+// tools.
+func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
 	t.Parallel()
 	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "nope", http.StatusInternalServerError)
@@ -54,32 +54,39 @@ func TestConnect_skipsServersThatFail(t *testing.T) {
 	}))
 	t.Cleanup(noList.Close)
 
-	tools, cleanup := Client{}.Connect(t.Context(), []session.MCPServer{
+	answering := []session.MCPServer{
+		{Type: session.MCPHTTP, Name: "good", URL: good.URL},
+		{Type: session.MCPSSE, Name: "events", URL: events.URL},
+	}
+
+	_, _, failed := Client{}.Connect(t.Context(), append([]session.MCPServer{
 		{Name: "missing command", Command: "/nonexistent/mcp-server"},
 		{Type: session.MCPHTTP, Name: "nothing listening", URL: "http://127.0.0.1:1"},
 		{Type: session.MCPHTTP, Name: "broken", URL: broken.URL},
 		{Type: session.MCPHTTP, Name: "nolist", URL: noList.URL},
-		{Type: session.MCPHTTP, Name: "good", URL: good.URL},
-		{Type: session.MCPSSE, Name: "events", URL: events.URL},
-	})
-	t.Cleanup(cleanup)
+	}, answering...))
+	tools, closeAll, err := Client{}.Connect(t.Context(), answering)
 
+	for _, name := range []string{"missing command", "nothing listening", "broken", `"nolist": list tools`} {
+		if failed == nil || !strings.Contains(failed.Error(), name) {
+			t.Errorf("connect = %v, want it to name %s", failed, name)
+		}
+	}
 	var got []string
 	for _, tool := range tools {
 		got = append(got, tool.Server+"/"+tool.Name)
 	}
-	if strings.Join(got, ",") != "good/ping,events/ping" {
-		t.Fatalf("tools = %v, want good's and events' ping", got)
+	if err != nil || strings.Join(got, ",") != "good/ping,events/ping" || closeAll() != nil {
+		t.Fatalf("tools = %v (%v), want good's and events' ping", got, err)
 	}
 }
 
-// TestConnect_closingReportsOnlyAServerThatFailsToEndItsSession: closing the
-// connections ends each server's session. A server that does not allow the
-// session DELETE (405) counts as closed; a server that fails it is reported
-// with its status.
-func TestConnect_closingReportsOnlyAServerThatFailsToEndItsSession(t *testing.T) {
+// TestConnect_closingFailsWithAServerThatFailsToEndItsSession: closing
+// the connections ends each server's session. A server that does not
+// allow the session DELETE (405) counts as closed; one that fails it fails
+// the close with its status.
+func TestConnect_closingFailsWithAServerThatFailsToEndItsSession(t *testing.T) {
 	t.Parallel()
-	var logs bytes.Buffer
 	srv := pingServer()
 	mcpHandler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
 	deleting := func(status int) string {
@@ -93,22 +100,19 @@ func TestConnect_closingReportsOnlyAServerThatFailsToEndItsSession(t *testing.T)
 		t.Cleanup(hs.Close)
 		return hs.URL
 	}
-	tools, cleanup := Client{Logger: slog.New(slog.NewJSONHandler(&logs, nil))}.Connect(t.Context(), []session.MCPServer{
-		{Type: session.MCPHTTP, Name: "refuses", URL: deleting(http.StatusMethodNotAllowed)},
-		{Type: session.MCPHTTP, Name: "fails", URL: deleting(http.StatusInternalServerError)},
-	})
-
-	cleanup()
-
-	failed := map[string]string{}
-	for line := range strings.Lines(logs.String()) {
-		var rec struct{ Server, Error string }
-		if json.Unmarshal([]byte(line), &rec) == nil && rec.Error != "" {
-			failed[rec.Server] = rec.Error
-		}
+	_, refusing, err := Client{}.Connect(t.Context(), []session.MCPServer{{Type: session.MCPHTTP, Name: "refuses", URL: deleting(http.StatusMethodNotAllowed)}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(tools) != 2 || len(failed) != 1 || !strings.Contains(failed["fails"], "500") {
-		t.Fatalf("tools %v, failures reported on close %v, want only fails reported with its 500", tools, failed)
+	_, failing, err := Client{}.Connect(t.Context(), []session.MCPServer{{Type: session.MCPHTTP, Name: "fails", URL: deleting(http.StatusInternalServerError)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refused, failed := refusing(), failing()
+
+	if refused != nil || failed == nil || !strings.Contains(failed.Error(), "mcp HTTP error (status 500)") {
+		t.Fatalf("close of the server that refuses %v, of the one that fails %v; want nil, then its 500", refused, failed)
 	}
 }
 
@@ -175,9 +179,12 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 	}))
 	t.Cleanup(hs.Close)
 
-	tools, cleanup := Client{}.Connect(t.Context(), []session.MCPServer{
+	tools, closeAll, err := Client{}.Connect(t.Context(), []session.MCPServer{
 		{Type: session.MCPHTTP, Name: "svc", URL: hs.URL, Headers: []session.MCPHeader{{Name: "Authorization", Value: "Bearer shhh"}}},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	byName := map[string]session.MCPTool{}
 	for _, tool := range tools {
 		byName[tool.Name] = tool
@@ -189,7 +196,7 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 	_, toolErr := call("fail")
 	_, rpcErr := call("rpc")
 	_, argsErr := byName["obj"].Call(t.Context(), json.RawMessage(`[1]`))
-	cleanup()
+	_ = closeAll()
 	_, closedErr := call("obj")
 
 	if byName["obj"].Description != "FromTitle" || byName["obj"].Server != "svc" {
@@ -202,10 +209,10 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 		err  error
 		want string
 	}{
-		"a tool error":                     {toolErr, `tool "fail" error: nope; denied`},
-		"arguments that are not an object": {argsErr, `tool "obj": arguments are not a JSON object`},
-		"a json-rpc error":                 {rpcErr, `call tool "rpc": JSON-RPC error -32602: invalid params (data: {"detail":"missing field"})`},
-		"a closed connection":              {closedErr, `call tool "obj": connection closed`},
+		"a tool error":                     {toolErr, `mcp server "svc": call tool "fail": nope; denied`},
+		"arguments that are not an object": {argsErr, `mcp server "svc": call tool "obj": arguments are not a JSON object`},
+		"a json-rpc error":                 {rpcErr, `mcp server "svc": call tool "rpc": JSON-RPC error -32602 {"detail":"missing field"}: calling "tools/call": invalid params`},
+		"a closed connection":              {closedErr, `mcp server "svc": call tool "obj": connection closed`},
 	} {
 		if tc.err == nil || !strings.Contains(tc.err.Error(), tc.want) {
 			t.Errorf("%s = %v, want %q", name, tc.err, tc.want)

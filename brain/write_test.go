@@ -76,7 +76,6 @@ func TestPut_catalogEnforced(t *testing.T) {
 			"tier":     "gold",
 			"note":     "not one of the examples",
 			"when2":    nil,
-			"slug":     "memo",
 			"vfs_path": "/workspace/work/memo.md",
 		},
 	})
@@ -102,7 +101,7 @@ func TestObject_entityIndexTextListsTheIndexedFieldsInKeyOrder(t *testing.T) {
 	deal := brain.Object{
 		Kind: "Deal", Title: " Acme renewal ", Summary: "enterprise opportunity", Content: "the renewal terms",
 		Properties: map[string]any{
-			"stage": "open", "amount": 120000.0, "hot": true, "message_id": "msg-1", brain.PropSlug: "acme", "count": 7,
+			"stage": "open", "amount": 120000.0, "hot": true, "message_id": "msg-1", brain.PropVFSPath: "/acme.md", "count": 7,
 			"share": float32(0.5), "rank": int32(3), "views": int64(4000), "seats": json.Number("12"), "owner": "  ", "lost": nil,
 			"meta": map[string]any{"a": 1},
 		},
@@ -165,7 +164,6 @@ func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 			t.Errorf("link with %s = %v, want %v", name, tc.err, tc.want)
 		}
 	}
-	// Soft-deleted objects are refused; SoftDelete needs a visible id.
 	now := time.Now().UTC()
 	gone := b
 	gone.DeletedAt = &now

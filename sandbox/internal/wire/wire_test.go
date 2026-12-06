@@ -30,7 +30,7 @@ func TestReadRefusesFramesItCannotTrust(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := Read(bytes.NewReader(c.input))
+			_, err := Read[GuestMessage](bytes.NewReader(c.input))
 
 			require.EqualError(t, err, c.err)
 		})
@@ -38,24 +38,23 @@ func TestReadRefusesFramesItCannotTrust(t *testing.T) {
 }
 
 func TestWriteRefusesAMessageLargerThanTheLimit(t *testing.T) {
-	err := Write(io.Discard, Message{Type: strings.Repeat("x", MaxBody)})
+	err := Write(io.Discard, GuestMessage{Type: strings.Repeat("x", MaxBody)})
 
 	require.EqualError(t, err, "wire: frame body of 1048587 bytes is larger than 1048576")
 }
 
 func TestReadReturnsTheFramesWriteWrote(t *testing.T) {
 	var stream bytes.Buffer
-	code := 3
-	done := Message{Type: TypeDone, Code: &code, Error: "x"}
+	done := ClientMessage{Type: TypeDone, Code: 3, Expired: []string{"drive"}}
 
-	require.NoError(t, Write(&stream, done))
-	require.NoError(t, WriteData(&stream, KindStderr, []byte("warn")))
-	control, controlErr := Read(&stream)
-	data, dataErr := Read(&stream)
-	_, endErr := Read(&stream)
+	require.NoError(t, WriteFrame(&stream, Frame[ClientMessage]{Kind: KindControl, Message: done}))
+	require.NoError(t, WriteFrame(&stream, Frame[ClientMessage]{Kind: KindStderr, Data: []byte("warn")}))
+	control, controlErr := Read[ClientMessage](&stream)
+	data, dataErr := Read[ClientMessage](&stream)
+	_, endErr := Read[ClientMessage](&stream)
 
 	require.NoError(t, errors.Join(controlErr, dataErr))
-	require.Equal(t, Frame{Kind: KindControl, Message: done}, control)
-	require.Equal(t, Frame{Kind: KindStderr, Data: []byte("warn")}, data)
+	require.Equal(t, Frame[ClientMessage]{Kind: KindControl, Message: done}, control)
+	require.Equal(t, Frame[ClientMessage]{Kind: KindStderr, Data: []byte("warn")}, data)
 	require.ErrorIs(t, endErr, io.EOF)
 }

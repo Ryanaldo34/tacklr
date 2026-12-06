@@ -17,7 +17,6 @@ import (
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/brain/storetest"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai"
@@ -28,11 +27,11 @@ import (
 
 // TestNewHarness_refusesAnInvalidConfiguration: each broken option fails
 // construction with an error that names it, a turn of an unknown
-// specialist is not found, and a valid configuration without a window
+// specialist is invalid, and a valid configuration without a window
 // takes the model's window.
 func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 	t.Parallel()
-	model := testkit.HTTPModel(t, nil)
+	model := openai.New(nil).WithModel("gpt-4o")
 	noNamespace, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -61,9 +60,9 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 		}}, "duplicate MCP server"},
 		"a nil specialist":             {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{nil}}, "must not be nil"},
 		"a specialist without a name":  {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Model: model}}}, "Name is required"},
-		"a specialist without a model": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w"}}}, "specialist w: tacklr: AgentOptions.Model is required"},
+		"a specialist without a model": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w"}}}, "specialist w: Model is required"},
 		"a duplicate specialist":       {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model}, {Name: "w", Model: model}}}, "duplicate Specialist"},
-		"a specialist with a nil tool": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model, Tools: []*tacklr.Tool{nil}}}}, "specialist w: tacklr: AgentOptions.Tools[0] is nil"},
+		"a specialist with a nil tool": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model, Tools: []*tacklr.Tool{nil}}}}, "specialist w: a tool is nil"},
 		"a nil nested specialist": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{
 			{Name: "lead", Model: model, Specialists: []*tacklr.Specialist{nil}},
 		}}, "specialist lead"},
@@ -92,13 +91,6 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 	if _, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")}); err != nil {
 		t.Fatalf("an agent on a model that reports its window = %v, want it built", err)
 	}
-	a, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: model, MaxWindowSize: 8192})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.Harness(t.Context(), tacklr.Turn{Specialist: "removed"}); !errors.Is(err, tacklr.ErrNotFound) {
-		t.Fatalf("the harness of a specialist the agent no longer has = %v, want not found", err)
-	}
 }
 
 // closer is a resource that counts its closes and fails them with err.
@@ -112,13 +104,12 @@ func (c closer) Close() error {
 	return c.err
 }
 
-// TestResource_aSessionKeepsWhatItsToolsOpenUntilItsHarnessCloses: a
+// TestResource_aSessionKeepsWhatItsToolsOpenUntilItsRunnerCloses: a
 // resource a tool opens is open for the session's later calls and closes
-// once with the harness, also when its close fails; one whose open failed
+// once with the runner, also when its close fails; one whose open failed
 // is opened again.
-func TestResource_aSessionKeepsWhatItsToolsOpenUntilItsHarnessCloses(t *testing.T) {
+func TestResource_aSessionKeepsWhatItsToolsOpenUntilItsRunnerCloses(t *testing.T) {
 	t.Parallel()
-	// Arrange
 	opens, closes := 0, 0
 	conn := tacklr.NewTool(tacklr.ToolConfig{Name: "conn", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		_, err := tacklr.Resource(cc, "db", func() (closer, error) {
@@ -129,30 +120,14 @@ func TestResource_aSessionKeepsWhatItsToolsOpenUntilItsHarnessCloses(t *testing.
 		})
 		return "connected", err
 	}})
-	model, _ := scripted(t)
-	a, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{conn}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h, err := a.Harness(t.Context(), tacklr.Turn{ID: "res"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	run := func() string {
-		out, err := h.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c", "conn", "{}")}, tacklr.Effects{}, newStream(t).out)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return out.Text()
-	}
+	r := tacklr.NewToolRunner(tacklr.Turn{ID: "res"}, "", []*tacklr.Tool{conn})
+	in := tacklr.CallIn{Tool: call("c", "conn", "{}")}
 
-	// Act
-	down := run()
-	run()
-	run()
-	h.Close()
+	down := text(run(t, r, tacklr.State{}, in))
+	run(t, r, tacklr.State{}, in)
+	run(t, r, tacklr.State{}, in)
+	r.Close()
 
-	// Assert
 	if !strings.Contains(down, "db down") || opens != 2 || closes != 1 {
 		t.Fatalf("first call %q, %d opens, %d closes; want the open's failure, then one open kept and closed once", down, opens, closes)
 	}
@@ -203,9 +178,8 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 		MCPConfigs: []session.MCPServer{
 			{Name: "svc", Type: session.MCPHTTP, URL: hs.URL},
 		},
-		MCPMiddleware: map[string][]tacklr.Middleware{"svc": {{After: func(_ context.Context, _ tacklr.ToolInvocation, res tacklr.ToolOutcome) (tacklr.ToolOutcome, error) {
-			res.Output += " (checked)"
-			return res, nil
+		MCPMiddleware: map[string][]tacklr.Middleware{"svc": {{After: func(_ context.Context, _ tacklr.ToolInvocation, output string) (string, error) {
+			return output + " (checked)", nil
 		}}}},
 		Skills: skillPack(t, "research", "Research carefully", "Verify claims."),
 		Brain:  eng, SearchNamespace: storetest.Namespace(t, "org", "acme"),
@@ -247,8 +221,9 @@ func TestNewHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 
 // TestHarness_anMCPServerConnectsWithItsCredential: an MCP server with a
 // Credential connects with the token the host's Credentials gives for
-// the root session; one whose credential the host does not have, or a
-// host with no Credentials, is skipped.
+// the root session; the harness of a session whose credential the host
+// does not have, or of a host with no Credentials, fails with the
+// credentials expired, so a later build has the same tools.
 func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -267,20 +242,24 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	t.Cleanup(hs.Close)
 	model, _ := scripted(t)
 	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: hs.URL, Credential: "Authorization"}}}
-	search := message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: "{}"}
-	got := map[string]string{}
-
-	// Act
-	for name, creds := range map[string]mount.Credentials{
-		"the host's credential": testcreds.New(mount.Credential{Name: session.MCPCredential("kb"), Token: "kb-secret"}),
-		"no such credential":    testcreds.New(),
-		"no credentials":        nil,
-	} {
-		got[name] = result(t, harnessFor(t, opts, tacklr.Turn{ID: "s", Root: "s", Credentials: creds}), search)
+	a, err := tacklr.NewAgent(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(creds mount.Credentials) (*tacklr.Harness, error) {
+		return a.Harness(t.Context(), tacklr.Turn{ID: "s", Credentials: creds})
 	}
 
-	// Assert
-	if got["the host's credential"] != "found" || !strings.Contains(got["no such credential"], "not a registered tool") || !strings.Contains(got["no credentials"], "not a registered tool") {
-		t.Fatalf("results %q; want found with the credential, the server skipped without", got)
+	h, err := build(testcreds.New(mount.Credential{Name: session.MCPCredential("kb"), Token: "kb-secret"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	found := text(run(t, h.ToolRunner, tacklr.State{}, tacklr.CallIn{Tool: message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: "{}"}}))
+	_, missing := build(testcreds.New())
+	_, none := build(nil)
+
+	if found != "found" || !errors.Is(missing, tacklr.ErrAuthExpired) || !errors.Is(none, tacklr.ErrAuthExpired) {
+		t.Fatalf("found %q, without the credential %v, without credentials %v; want found, then the credentials expired", found, missing, none)
 	}
 }

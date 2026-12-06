@@ -45,7 +45,7 @@ func (l *effectLog) effects() tacklr.Effects {
 	}}
 }
 
-// runOn runs a call of tool on a harness that has it, with the side
+// runOn runs a call of tool on a runner that has it, with the side
 // effects log holds, and returns the call's result.
 func runOn(t *testing.T, tool *tacklr.Tool, log *effectLog) (string, error) {
 	t.Helper()
@@ -55,13 +55,12 @@ func runOn(t *testing.T, tool *tacklr.Tool, log *effectLog) (string, error) {
 // runWith is runOn in a session of root's tree whose host keeps creds.
 func runWith(t *testing.T, tool *tacklr.Tool, log *effectLog, creds mount.Credentials) (string, error) {
 	t.Helper()
-	model, _ := scripted(t)
-	h := harnessFor(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{tool}}, tacklr.Turn{ID: "effects", Root: "root", Credentials: creds})
-	out, err := h.Harness.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", tool.Name(), `{}`)}, log.effects(), newStream(t).out)
+	r := tacklr.NewToolRunner(tacklr.Turn{ID: "effects", Root: "root", Credentials: creds}, "", []*tacklr.Tool{tool})
+	out, _, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", tool.Name(), `{}`)}, log.effects(), newStream(t).out)
 	if err != nil {
 		return "", err
 	}
-	return out.Text(), nil
+	return text(out), nil
 }
 
 // tool is a tool named name whose handler is fn.
@@ -232,7 +231,7 @@ func TestSideEffect_anUnloggedEndRunsAgainOnTheCallsNextRun(t *testing.T) {
 		callErr error
 		want    string
 	}{
-		"expired credentials": {err: tacklr.ErrAuthExpired, callErr: tacklr.ErrAuthExpired},
+		"expired credentials": {err: &mount.Expired{Credentials: []string{"crm"}}, callErr: tacklr.ErrAuthExpired},
 		"a cancel":            {err: context.Canceled, want: context.Canceled.Error()},
 		"a refused value":     {logErr: errors.New("ledger down"), want: "ledger down"},
 		"a refused error":     {err: tacklr.ErrNetwork, logErr: errors.New("ledger down"), want: "ledger down"},
@@ -290,8 +289,8 @@ func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T)
 			creds := testcreds.New(mount.Credential{Name: "crm", Token: "old"}, mount.Credential{Name: "mail", Token: "old"})
 			creds.Renews(mount.Credential{Name: tc.want, Token: "new"})
 			syncs := tool("sync", func(cc *tacklr.CallContext) (string, error) {
-				return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
-					c, err := at.Credential(tc.want)
+				return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
+					c, err := at.Credential(ctx, tc.want)
 					if err != nil || c.Token == "old" {
 						return "", cmp.Or(err, tc.expired)
 					}
@@ -339,8 +338,8 @@ func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 			t.Parallel()
 			// Arrange
 			syncs := tool("sync", func(cc *tacklr.CallContext) (string, error) {
-				return tacklr.SideEffect(cc, "sync", tc.retry, func(_ context.Context, at tacklr.Attempt) (string, error) {
-					if _, err := at.Credential("crm"); err != nil {
+				return tacklr.SideEffect(cc, "sync", tc.retry, func(ctx context.Context, at tacklr.Attempt) (string, error) {
+					if _, err := at.Credential(ctx, "crm"); err != nil {
 						return "", err
 					}
 					return "", &mount.Expired{Credentials: []string{"crm"}}
@@ -382,8 +381,8 @@ func TestSideEffect_aRefreshThatFailsIsTheAttemptsError(t *testing.T) {
 	// Arrange
 	creds := unreachable{Store: testcreds.New(mount.Credential{Name: "crm", Token: "old"}), err: errors.New("the token store is down")}
 	syncs := tool("sync", func(cc *tacklr.CallContext) (string, error) {
-		_, err := tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
-			if _, err := at.Credential("crm"); err != nil {
+		_, err := tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
+			if _, err := at.Credential(ctx, "crm"); err != nil {
 				return "", err
 			}
 			return "", mount.ErrAuthExpired

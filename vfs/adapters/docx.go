@@ -46,7 +46,6 @@ func zipPart(data []byte, name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Close of a part reader only repeats a read error.
 	defer r.Close()
 	return io.ReadAll(r)
 }
@@ -102,7 +101,6 @@ func parseDOCX(data []byte) ([]vfs.Block, error) {
 					}
 				}
 			case "t":
-				// A run exists only in a paragraph.
 				if run == nil {
 					continue
 				}

@@ -39,7 +39,7 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 	}
 	var firstPart uuid.UUID
 	for i := range 12 {
-		pos := 11 - i // written in reverse; Open lists them by position
+		pos := 11 - i
 		part := brain.Object{ID: uuid.New(), Kind: "Chunk", Title: "part", Content: "c", Namespace: ns, ParentID: &parent.ID, Position: &pos}
 		if pos == 0 {
 			firstPart = part.ID

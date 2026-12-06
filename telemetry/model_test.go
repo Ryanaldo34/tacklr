@@ -174,16 +174,15 @@ func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 	o := observe(t)
 	code := strings.Repeat("c", 80)
 	rateLimited := fmt.Errorf("invoke: %w", &provider.APIStatusError{Status: http.StatusTooManyRequests, Body: "slow down", Code: code})
-	gpt := telemetry.ModelIdentity{Provider: telemetry.GenAIProviderOpenAI, Model: "gpt-4o"}
-	call := func(model telemetry.ModelIdentity, phase string) telemetry.ModelCall {
-		return telemetry.ModelCall{Model: model, Phase: phase, Session: "s1", Agent: "agent-1"}
+	call := func(provider, model, phase string) telemetry.ModelCall {
+		return telemetry.ModelCall{Provider: provider, Model: model, Phase: phase, Session: "s1", Agent: "agent-1"}
 	}
 
-	_, ok := telemetry.StartModelSpan(t.Context(), call(gpt, "turn"))
+	_, ok := telemetry.StartModelSpan(t.Context(), call(telemetry.GenAIProviderOpenAI, "gpt-4o", "turn"))
 	ok.End(nil, telemetry.TokenUsage{Input: 10, Output: 5, Reasoning: 2, Cached: 4, CacheWrite: 3})
-	_, limited := telemetry.StartModelSpan(t.Context(), call(gpt, "handoff"))
+	_, limited := telemetry.StartModelSpan(t.Context(), call(telemetry.GenAIProviderOpenAI, "gpt-4o", "handoff"))
 	limited.End(rateLimited, telemetry.TokenUsage{})
-	_, cancelled := telemetry.StartModelSpan(t.Context(), call(telemetry.ModelIdentity{Model: "llama"}, "compress"))
+	_, cancelled := telemetry.StartModelSpan(t.Context(), call("", "llama", "compress"))
 	cancelled.End(context.Canceled, telemetry.TokenUsage{})
 	_, bare := telemetry.StartModelSpan(t.Context(), telemetry.ModelCall{Phase: "compress"})
 	bare.End(nil, telemetry.TokenUsage{})
@@ -255,24 +254,20 @@ func TestErrorType_isTheContextsOrTheClassTheErrorNames(t *testing.T) {
 
 // TestToolSpan_recordsTheCallsOutcome: a tool call is an execute_tool
 // span of its name, call id and type, with the session and agent that
-// made it, the instruction it ran under and whether an After rewrote its
-// result: it ends ok, as an error (whose text is on its tool.failed log),
-// parked on an ask (whose reason is on its tool.instruction log), or
-// expired on the user's credentials. The tool metrics count each under
-// the agent. An event needs a name.
+// made it and the attributes it ends with: it ends ok, as an error (whose
+// text is on its tool.failed log), parked on an ask, or expired on the
+// user's credentials. The tool metrics count each outcome under the
+// agent.
 func TestToolSpan_recordsTheCallsOutcome(t *testing.T) {
 	o := observe(t)
 	_, okTool := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "grep", CallID: "call-1", Type: telemetry.ToolTypeFunction, Session: "s1", Agent: "agent-1"})
-	okTool.Instruction, okTool.Rewritten = "run", true
-	okTool.Finish("success", nil)
+	okTool.End(telemetry.OutcomeOK, nil, attribute.String(telemetry.AttrToolInstruction, "run"), attribute.Bool(telemetry.AttrToolRewritten, true))
 	_, failedTool := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "read", Namespace: "docs", CallID: "call-2", Type: telemetry.ToolTypeExtension, Session: "s1", Agent: "agent-1"})
-	failedTool.Finish("error", errors.New("boom"))
+	failedTool.End(telemetry.OutcomeError, errors.New("boom"))
 	_, parked := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "deploy", CallID: "call-3", Type: telemetry.ToolTypeFunction, Session: "s1", Agent: "agent-1"})
-	parked.Instruction, parked.Reason = "ask", "deploys to production"
-	parked.Finish(telemetry.OutcomeParked, nil)
+	parked.End(telemetry.OutcomeParked, nil, attribute.String(telemetry.AttrToolInstruction, "ask"))
 	_, expired := telemetry.StartToolSpan(t.Context(), telemetry.Tool{Name: "sync", CallID: "call-4", Type: telemetry.ToolTypeFunction, Session: "s1", Agent: "agent-1"})
-	expired.Finish(telemetry.OutcomeExpired, errors.New("expired"))
-	telemetry.EmitEvent(t.Context(), "")
+	expired.End(telemetry.OutcomeExpired, errors.New("expired"))
 
 	session := attribute.String(telemetry.AttrGenAIConversationID, "s1")
 	o.span(t, "execute_tool grep", session, attribute.String(telemetry.AttrGenAIToolCallID, "call-1"), attribute.String(telemetry.AttrOutcome, telemetry.OutcomeOK), attribute.String(telemetry.AttrToolInstruction, "run"), attribute.Bool(telemetry.AttrToolRewritten, true))
@@ -282,13 +277,13 @@ func TestToolSpan_recordsTheCallsOutcome(t *testing.T) {
 	o.span(t, "execute_tool deploy", attribute.String(telemetry.AttrOutcome, telemetry.OutcomeParked), attribute.String(telemetry.AttrToolInstruction, "ask"))
 	o.span(t, "execute_tool sync", attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
 	agent := attribute.String(telemetry.LabelAgent, "agent-1")
-	for _, status := range []string{"success", "error", telemetry.OutcomeParked, telemetry.OutcomeExpired} {
+	for _, status := range []string{telemetry.OutcomeOK, telemetry.OutcomeError, telemetry.OutcomeParked, telemetry.OutcomeExpired} {
 		if got := o.count(t, telemetry.MetricToolCalls, agent, attribute.String(telemetry.LabelStatus, status)); got != 1 {
 			t.Errorf("%s calls = %d, want 1", status, got)
 		}
 	}
-	if events := strings.Join(o.events.names(), " "); events != telemetry.EventToolFailed+"/WARN "+telemetry.EventToolInstruction+"/INFO" {
-		t.Errorf("events = %v, want the failed tool's and the ask's reason", events)
+	if events := strings.Join(o.events.names(), " "); events != telemetry.EventToolFailed+"/WARN" {
+		t.Errorf("events = %v, want the failed tool's", events)
 	}
 }
 

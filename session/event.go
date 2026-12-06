@@ -19,13 +19,20 @@ const (
 	EventExpired      EventType = "expired"
 	EventToolUpdate   EventType = "tool_update"
 	EventPlanUpdate   EventType = "plan_update"
+	// The session's lifecycle, as the engine applies it: a cancel it took,
+	// a renewal of the credentials it or a job waited for, the end of a
+	// job or a specialist it took (Job, and its output as Content), its
+	// close, and its end, after which it takes no wake but a close.
+	EventCancelled EventType = "cancelled"
+	EventRenewed   EventType = "renewed"
+	EventDelivered EventType = "delivered"
+	EventClosed    EventType = "closed"
+	EventEnded     EventType = "ended"
 )
 
-// Event is the harness interior event bus. Protocols map these events
-// to wire formats; the harness does not own protocol framing.
+// Event is one thing a session did, for its subscribers.
 type Event struct {
 	Type      EventType
-	TurnID    string
 	MessageID string
 	Content   string
 	Data      []byte
@@ -42,6 +49,9 @@ type Event struct {
 	// Expired is the user credentials the session waits for, on its
 	// expired event.
 	Expired *mount.Expired `json:"expired,omitempty"`
+	// Job is the id of the job or specialist whose end a delivered event
+	// is.
+	Job string `json:"job,omitempty"`
 }
 
 // Live reports whether ev goes only to the subscribers that listen now and

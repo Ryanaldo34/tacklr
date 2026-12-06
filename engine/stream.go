@@ -68,17 +68,17 @@ func (s *sess) logged() {
 
 // Subscribe is the session's events after after, then each new one as the
 // session emits it: the events it logs, and the model's deltas between
-// them, which are never logged. Only the session's owner streams it: it
-// fails with session.ErrNotFound, and with an *OwnerError.
+// them, which are never logged. A subscriber keeps the session in
+// memory. Only the session's owner streams it: it fails with
+// session.ErrNotFound, and with an *OwnerError.
 func (e *Engine) Subscribe(ctx context.Context, id session.ID, after session.Seq) (*Subscription, error) {
-	s, err := e.open(ctx, id, true)
+	s, err := e.client(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	events := make(chan session.Event)
 	sub := &subscriber{ready: make(chan struct{}, 1)}
-	s.mu.Lock()
 	if s.subs == nil {
 		s.subs = map[*subscriber]struct{}{}
 	}
@@ -93,6 +93,7 @@ func (e *Engine) Subscribe(ctx context.Context, id session.ID, after session.Seq
 		err := s.follow(ctx, sub, after, events)
 		s.mu.Lock()
 		delete(s.subs, sub)
+		s.evict()
 		s.mu.Unlock()
 		out.mu.Lock()
 		out.err = err
@@ -176,7 +177,6 @@ func (s *Subscription) Err() error {
 }
 
 // Close stops the subscription.
-func (s *Subscription) Close() error {
+func (s *Subscription) Close() {
 	s.cancel()
-	return nil
 }

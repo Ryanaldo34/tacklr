@@ -101,7 +101,6 @@ func (p *Proxy) Clear() { p.Set() }
 
 // ServeHTTP applies the first rule that matches r, or forwards it.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// A body the client does not send in full fails at the backend.
 	body, _ := io.ReadAll(r.Body)
 	fault, ok := p.claim(r, body)
 	if !ok {
@@ -113,7 +112,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(f.status)
 		_, _ = io.WriteString(w, f.body)
 	case refuse, reset:
-		// httptest serves HTTP/1.1, where Hijack does not fail.
 		conn, _, _ := http.NewResponseController(w).Hijack()
 		if tcp, ok := conn.(*net.TCPConn); ok && f.kind == reset {
 			_ = tcp.SetLinger(0)
@@ -152,8 +150,6 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, limit int64) {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(p.target)
-			// Signed requests (S3, Azure) sign the Host header the client
-			// sent.
 			pr.Out.Host = pr.In.Host
 		},
 		FlushInterval: -1,

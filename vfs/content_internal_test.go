@@ -1,9 +1,45 @@
 package vfs
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 )
+
+// typesCodec is a host codec that claims the media types it lists.
+type typesCodec []string
+
+func (c typesCodec) MediaTypes() []string { return c }
+func (typesCodec) Decode(context.Context, string, string, []byte) (Document, error) {
+	return nil, errors.New("typesCodec decodes nothing")
+}
+
+// TestCodecs_textTypesAreBytesAndHostCodecsAreChecked: the text types are
+// TextCodec's and not projected, an unregistered type is not projected,
+// and a host codec with no codec value, no types, a blank type or a type
+// another codec has is refused.
+func TestCodecs_textTypesAreBytesAndHostCodecsAreChecked(t *testing.T) {
+	t.Parallel()
+	for _, mt := range []string{"text/plain", "text/markdown", "text/x-go", "application/json", "application/yaml", "", octetStream} {
+		if builtinCodecs.projected(mt) {
+			t.Fatalf("projected(%q) = true", mt)
+		}
+	}
+	if c := builtinCodecs.codecs["text/x-go"]; c != (TextCodec{}) {
+		t.Fatalf("codec of text/x-go = %v", c)
+	}
+	for name, codec := range map[string]Codec{
+		"nil":       nil,
+		"no types":  typesCodec(nil),
+		"blank":     typesCodec{""},
+		"duplicate": typesCodec{"text/plain"},
+	} {
+		if _, err := builtinCodecs.with(codec); err == nil {
+			t.Fatalf("%s codec registered", name)
+		}
+	}
+}
 
 // TestMediaTypeOf_takesTheDeclaredTypeElseTheNameElseTheBytes: a type a
 // backend declares wins without its parameters, and octet-stream or no
@@ -37,25 +73,5 @@ func TestMediaTypeOf_takesTheDeclaredTypeElseTheNameElseTheBytes(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s: mediaTypeOf(%q, %q) = %q, want %q", name, c.declared, c.file, got, c.want)
 		}
-	}
-}
-
-// TestFIFO_dropsTheOldestKeyWhenFull: a full cache drops its oldest key
-// for a new one and keeps the others.
-func TestFIFO_dropsTheOldestKeyWhenFull(t *testing.T) {
-	t.Parallel()
-	c := newFIFO[int](2)
-	load := func(key string, v int) int {
-		got, _ := c.load(key, func() (int, error) { return v, nil })
-		return got
-	}
-	load("a", 1)
-	load("b", 2)
-	load("c", 3)
-
-	c3, a4 := load("c", 0), load("a", 4)
-
-	if c3 != 3 || a4 != 4 {
-		t.Fatalf("c = %d, a = %d, want c kept (3) and a dropped and loaded again (4)", c3, a4)
 	}
 }

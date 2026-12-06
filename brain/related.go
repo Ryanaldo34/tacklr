@@ -41,21 +41,21 @@ type RelatedRequest struct {
 // from a cursor, so no neighbor is out of reach. Without a graph Related
 // returns the children only. When the graph fails, Related returns the
 // children, unless only graph relations were asked for.
-func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (Page, error) {
+func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (Page, Rest, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	walk, children, err := e.walkFrom(req.ID, req.Relations, req.Direction, req.Depth, req.Edges)
 	if err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	plan, err := req.Filters.Plan(e.catalog)
 	if err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	tree, err := e.store.GetTree(ctx, scope, req.ID, 0)
 	if err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	limit := e.normalizeLimit(req.Limit)
 	rest := Rest{filter: plan}
@@ -74,17 +74,17 @@ func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (
 		case children:
 			slog.WarnContext(ctx, "graph walk failed; returning children only", "error", err)
 		default:
-			return Page{}, fmt.Errorf("brain: graph walk: %w", err)
+			return Page{}, Rest{}, fmt.Errorf("brain: graph walk: %w", err)
 		}
 	}
-	page, err := e.page(ctx, scope, rest, limit)
+	page, rest, err := e.page(ctx, scope, rest, limit)
 	if err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	if req.Count {
 		page.Counts = counts
 	}
-	return page, nil
+	return page, rest, nil
 }
 
 // walkFrom checks and normalizes a walk from id: the graph relations among

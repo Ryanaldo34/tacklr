@@ -1,7 +1,6 @@
 package session_test
 
 import (
-	"slices"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -11,29 +10,28 @@ import (
 
 // TestAuthContext_dropsRebindsAndTheTurnBindsEachRecipe: an auth context
 // drops a recipe by its provider and rebinds another by its alias; a
-// binding with no alias rebinds none. The rebound recipe keeps the source
-// ids it found before, and a turn binds it with its params.
+// binding with no alias rebinds none. A turn binds the rebound recipe with
+// its params.
 func TestAuthContext_dropsRebindsAndTheTurnBindsEachRecipe(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	start := []session.MountRecipe{
-		{Provider: "gdrive", Alias: "docs", Params: map[string]string{mount.ParamName: "docs", mount.ParamFolderID: "fld-1"},
-			SourceIDs: []string{mount.ParamFolderID + ":fld-1", "file:abc"}},
+		{Provider: "gdrive", Alias: "docs", Params: map[string]string{mount.ParamName: "docs", mount.ParamFolderID: "fld-0"}},
 		{Provider: "local", Alias: "scratch", Params: map[string]string{mount.ParamName: "scratch"}},
 	}
 	rebind := session.AuthContext{Drop: []string{"local"}, Bindings: []mount.Binding{{
 		Provider: "gdrive",
 		Params:   map[string]string{mount.ParamName: "docs", mount.ParamFolderID: "fld-1"},
 		Writable: true,
-	}, {Provider: "gdrive", Point: "relative"}}}
+	}, {Provider: "gdrive"}}}
 
 	// Act
 	recipes := rebind.Apply(start)
 	binds := session.Bind(recipes)
 
 	// Assert
-	if len(recipes) != 1 || recipes[0].Alias != "docs" || !slices.Equal(recipes[0].SourceIDs, []string{mount.ParamFolderID + ":fld-1", "file:abc"}) {
-		t.Fatalf("recipes = %+v, want docs alone with its source ids kept", recipes)
+	if len(recipes) != 1 || recipes[0].Alias != "docs" || start[0].Params[mount.ParamFolderID] != "fld-0" {
+		t.Fatalf("recipes = %+v, the start %+v; want docs alone, and the start as it was", recipes, start)
 	}
 	if len(binds) != 1 || binds[0].Provider != "gdrive" || binds[0].Params[mount.ParamFolderID] != "fld-1" || !binds[0].Writable {
 		t.Fatalf("bindings = %+v, want docs with its folder and writable", binds)

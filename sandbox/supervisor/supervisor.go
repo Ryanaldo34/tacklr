@@ -24,9 +24,9 @@
 // supervisor stops the run, and its done names the folders.
 //
 // The guest is not trusted. The supervisor reads at most wire.MaxBody per
-// frame from it, accepts only ready (once, first), and the output and done
-// of a run the client started, and sends on only the fields of those
-// messages. If the guest sends anything else, the supervisor kills the VM.
+// frame from it, and accepts only guest-link messages (wire.GuestMessage):
+// ready (once, first), and the output and done of a run the client
+// started. If the guest sends anything else, the supervisor kills the VM.
 // A 9P request reaches only the session's tree, through vfs.Files.
 //
 // A worker lives as long as its stream. When the stream ends, the
@@ -97,10 +97,10 @@ type Config struct {
 	Authorize func(client *x509.Certificate) error
 	// Workspace opens a session's tree for its workers: the host's tree, as
 	// its session runtime builds it, with the bindings the client sends with
-	// each run and Credentials (vfs.Request). A user's folder takes its
-	// token from a vfs.TokenHolder of the request's Credentials, by its
-	// binding's Provider. The supervisor serves the guest's /workspace from
-	// it; the guest never holds a credential. Nil is an empty tree.
+	// each run and Credentials (vfs.Request), from which vfs.Tree gives each
+	// user's folder the token named by the folder's name. The supervisor
+	// serves the guest's /workspace from it; the guest never holds a
+	// credential. Nil is an empty tree.
 	Workspace vfs.OpenVFS
 	// Credentials is the host's source of its users' credentials, by the
 	// root of the session's tree a client names. Nil has none.
@@ -116,9 +116,9 @@ type Config struct {
 
 // Supervisor starts and watches the workers of one host.
 type Supervisor struct {
-	config  Config
-	machine machine
-	tls     *tls.Config
+	config Config
+	start  func(context.Context) (*process, error)
+	tls    *tls.Config
 }
 
 // New checks config and returns a Supervisor.
@@ -154,7 +154,7 @@ func New(config Config) (*Supervisor, error) {
 	serverTLS.MinVersion = tls.VersionTLS13
 	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
 	config.Credentials = telemetry.Credentials(config.Credentials)
-	return &Supervisor{config: config, machine: m, tls: serverTLS}, nil
+	return &Supervisor{config: config, start: func(ctx context.Context) (*process, error) { return startProcess(ctx, m) }, tls: serverTLS}, nil
 }
 
 // Serve accepts mTLS connections on listener until ctx ends. When ctx
@@ -192,7 +192,7 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	open, err := wire.Read(r.Body)
+	open, err := wire.Read[wire.ClientMessage](r.Body)
 	if err != nil || open.Message.Type != wire.TypeOpen {
 		http.Error(w, "the stream must start with open", http.StatusBadRequest)
 		return
@@ -201,102 +201,146 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	stream := http.NewResponseController(w)
 	_ = stream.Flush()
 	var sends sync.Mutex
-	send := func(f wire.Frame) {
+	send := func(m wire.Frame[wire.ClientMessage]) {
 		sends.Lock()
 		defer sends.Unlock()
-		if writeFrame(w, f) == nil {
+		if wire.WriteFrame(w, m) == nil {
 			_ = stream.Flush()
 		}
 	}
-	p, err := startProcess(s.machine)
+	vm, kill := context.WithCancel(r.Context())
+	defer kill()
+	p, err := s.start(vm)
 	if err != nil {
-		status := http.StatusInternalServerError
-		send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeRefused, Code: &status, Error: "the worker could not start"}})
+		send(control(wire.ClientMessage{Type: wire.TypeRefused, Status: http.StatusInternalServerError, Error: "the worker could not start"}))
 		return
 	}
-	defer p.close()
-	empty, _ := vfs.Tree()(context.Background(), open.Message.Session, vfs.Request{})
+	session, root := open.Message.Session, open.Message.Root
+	empty, _ := vfs.Tree()(context.Background(), session, vfs.Request{})
 	ws := newWorkspace(r.Context(), vfs.NewFiles(empty))
+	boot, booted := context.WithTimeout(p.ended, s.config.BootTimeout)
+	defer booted()
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		if conn, err := p.accept(p.workspace, s.config.BootTimeout); err == nil {
+		if conn, err := accept(boot, p.workspace); err == nil {
 			_ = p9.NewServer(ws).Handle(conn, conn)
 		}
 	}()
 	defer func() {
-		p.kill()
+		kill()
 		<-served
+		p.close()
 	}()
-	if p.conn, err = p.accept(p.control, s.config.BootTimeout); err != nil {
-		p.kill()
-		<-p.exited
-		send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeExit, Exit: p.exit()}})
+	guest, err := accept(boot, p.control)
+	if err != nil {
+		kill()
+		<-p.ended.Done()
+		send(control(wire.ClientMessage{Type: wire.TypeExit, Exit: p.status}))
 		return
 	}
-	s.relay(r, send, p, ws, open.Message.Session, open.Message.Root)
+	defer guest.Close()
+	relay{
+		client: r.Body,
+		send:   send,
+		guest:  guest,
+		vm:     p,
+		kill:   kill,
+		ws:     ws,
+		open: func(ctx context.Context, bindings []mount.Binding) (*vfs.MountSession, error) {
+			return s.config.Workspace(ctx, session, vfs.Request{Bindings: bindings, Credentials: s.config.Credentials, Root: root})
+		},
+		stopTimeout: s.config.StopTimeout,
+	}.run(r.Context())
 }
 
-// relay moves frames between the client's stream r and the guest until
-// one of them ends. Before it sends on a run whose bindings the tree must
-// open with, it opens the tree with them and serves ws from it; if the
-// tree cannot open, the run is done with that error. The first lapsed
-// credential of a run stops it, and the run's done names the folders
-// whose credentials lapsed.
-func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, ws *workspace, session, root string) {
+// relay is one worker's links: the client's stream (client and send) and
+// the guest's control connection, the VM (vm, which kill ends), and the
+// guest's /workspace (ws). open opens the session's tree with a run's
+// bindings. stopTimeout is the time a guest that closed its connection
+// has to power off.
+type relay struct {
+	client      io.Reader
+	send        func(wire.Frame[wire.ClientMessage])
+	guest       net.Conn
+	vm          *process
+	kill        context.CancelFunc
+	ws          *workspace
+	open        func(ctx context.Context, bindings []mount.Binding) (*vfs.MountSession, error)
+	stopTimeout time.Duration
+}
+
+// run moves frames between the client and the guest until ctx, the
+// stream's, ends, the client's stream ends or breaks the protocol, or the
+// VM ends, which it sends the exit of. A guest that breaks the protocol is
+// killed, and one that closes its connection is killed at the stop
+// timeout. A run opens the tree again, in the run's trace, when its
+// bindings differ from the last that opened it; a tree that cannot open
+// is the run's done, with its error. The first lapsed credential of a run
+// stops it, and the run's done names the folders whose credentials lapsed.
+func (l relay) run(ctx context.Context) {
 	done := make(chan struct{})
 	defer close(done)
-	client := receive(r.Body, done)
-	worker := receive(p.conn, done)
-	var stopTimeout <-chan time.Time
+	client := receive[wire.ClientMessage](l.client, done)
+	guest := receive[wire.GuestMessage](l.guest, done)
+	var stopping <-chan struct{}
+	endGrace := context.CancelFunc(func() {})
+	defer func() { endGrace() }()
 	var stream protocol
+	var opened bool
+	var bindings []mount.Binding
 	for {
 		select {
 		case c := <-client:
-			forward, reopen, valid := stream.fromClient(c.frame)
-			if c.err != nil || !valid {
+			if c.err != nil || !stream.fromClient(c.frame) {
 				return
 			}
-			bindings := c.frame.Message.Bindings
-			ctx := telemetry.Carrier(c.frame.Message.Trace).Context(r.Context())
-			ws.inRun(ctx)
-			if reopen {
-				ms, err := s.config.Workspace(ctx, session, vfs.Request{Bindings: bindings, Credentials: s.config.Credentials, Root: root})
+			run := c.frame.Message
+			runCtx := telemetry.Carrier(run.Trace).Context(ctx)
+			l.ws.inRun(runCtx)
+			if !opened || !reflect.DeepEqual(run.Bindings, bindings) {
+				ms, err := l.open(runCtx, run.Bindings)
 				if err != nil {
-					code := -1
-					send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeDone, Code: &code, Error: "the workspace could not open: " + err.Error()}})
+					l.send(control(wire.ClientMessage{Type: wire.TypeDone, Code: -1, Error: "the workspace could not open: " + err.Error()}))
 					continue
 				}
-				ws.serve(vfs.NewFiles(ms))
+				l.ws.serve(vfs.NewFiles(ms))
+				opened, bindings = true, run.Bindings
 			}
-			stream.run(bindings)
-			_ = writeFrame(p.conn, forward)
-		case g := <-worker:
+			stream.running = true
+			_ = wire.Write(l.guest, wire.GuestMessage{Type: wire.TypeRun, Script: run.Script})
+		case g := <-guest:
 			if errors.Is(g.err, io.EOF) {
-				worker = nil
-				stopTimeout = time.After(s.config.StopTimeout)
+				guest = nil
+				grace, cancel := context.WithTimeout(ctx, l.stopTimeout)
+				endGrace, stopping = cancel, grace.Done()
 				continue
 			}
-			forward, valid := stream.fromWorker(g.frame)
-			if g.err != nil || !valid {
-				p.kill()
-				worker = nil
+			if g.err != nil || !stream.fromGuest(g.frame) {
+				l.kill()
+				guest = nil
 				continue
 			}
-			if forward.Message.Type == wire.TypeDone {
-				forward.Message.Expired = ws.takeExpired()
+			m := g.frame.Message
+			switch {
+			case g.frame.Kind != wire.KindControl:
+				l.send(wire.Frame[wire.ClientMessage]{Kind: g.frame.Kind, Data: g.frame.Data})
+			case m.Type == wire.TypeReady:
+				l.send(control(wire.ClientMessage{Type: wire.TypeReady}))
+			default:
+				l.send(control(wire.ClientMessage{Type: wire.TypeDone, Code: m.Code, Error: m.Error, Expired: l.ws.takeExpired()}))
 			}
-			send(forward)
-		case <-ws.expired:
+		case <-l.ws.expired:
 			if stream.running {
-				_ = writeFrame(p.conn, wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeStop}})
+				_ = wire.Write(l.guest, wire.GuestMessage{Type: wire.TypeStop})
 			}
-		case <-stopTimeout:
-			p.kill()
-		case <-p.exited:
-			send(wire.Frame{Kind: wire.KindControl, Message: wire.Message{Type: wire.TypeExit, Exit: p.exit()}})
+		case <-stopping:
+			l.kill()
+			stopping = nil
+		case <-l.vm.ended.Done():
+			l.send(control(wire.ClientMessage{Type: wire.TypeExit, Exit: l.vm.status}))
 			return
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		}
 	}
@@ -304,80 +348,53 @@ func (s *Supervisor) relay(r *http.Request, send func(wire.Frame), p *process, w
 
 // protocol is what each side of one worker's stream may send now. The
 // client sends a run when none goes on. The guest sends ready once and
-// first, then the output and done of the run that goes on. Each frame it
-// lets through carries only the fields of its type. It keeps the bindings
-// that the session's tree last opened with, so a run opens the tree again
-// only when its own differ.
+// first, then the output and done of the run that goes on.
 type protocol struct {
-	ready    bool
-	running  bool
-	opened   bool
-	bindings []mount.Binding
+	ready   bool
+	running bool
 }
 
-// fromClient returns the frame to send to the guest for a frame from the
-// client, whether the tree must open with the run's bindings first, and
-// false if the client may not send f now.
-func (p *protocol) fromClient(f wire.Frame) (wire.Frame, bool, bool) {
-	m := f.Message
-	if f.Kind != wire.KindControl || m.Type != wire.TypeRun || p.running {
-		return wire.Frame{}, false, false
-	}
-	forward, _ := control(wire.Message{Type: wire.TypeRun, Script: m.Script})
-	return forward, !p.opened || !reflect.DeepEqual(m.Bindings, p.bindings), true
+// fromClient reports whether the client may send f now.
+func (p *protocol) fromClient(f wire.Frame[wire.ClientMessage]) bool {
+	return f.Kind == wire.KindControl && f.Message.Type == wire.TypeRun && !p.running
 }
 
-// run records that the run of bindings goes on, on the tree they opened.
-func (p *protocol) run(bindings []mount.Binding) {
-	p.running, p.opened, p.bindings = true, true, bindings
-}
-
-// fromWorker returns the frame to send to the client for a frame from the
-// guest, and false if the guest may not send f now.
-func (p *protocol) fromWorker(f wire.Frame) (wire.Frame, bool) {
-	m := f.Message
+// fromGuest reports whether the guest may send f now, and records it.
+func (p *protocol) fromGuest(f wire.Frame[wire.GuestMessage]) bool {
 	switch {
-	case f.Kind != wire.KindControl && p.running:
-		return f, true
-	case m.Type == wire.TypeReady && !p.ready:
+	case f.Kind != wire.KindControl:
+		return p.running
+	case f.Message.Type == wire.TypeReady && !p.ready:
 		p.ready = true
-		return control(wire.Message{Type: wire.TypeReady})
-	case m.Type == wire.TypeDone && p.running && m.Code != nil:
+		return true
+	case f.Message.Type == wire.TypeDone && p.running:
 		p.running = false
-		return control(wire.Message{Type: wire.TypeDone, Code: m.Code, Error: m.Error})
+		return true
 	}
-	return wire.Frame{}, false
+	return false
 }
 
-// control is m as a frame the protocol lets through.
-func control(m wire.Message) (wire.Frame, bool) {
-	return wire.Frame{Kind: wire.KindControl, Message: m}, true
-}
-
-// writeFrame writes f as its kind.
-func writeFrame(w io.Writer, f wire.Frame) error {
-	if f.Kind == wire.KindControl {
-		return wire.Write(w, f.Message)
-	}
-	return wire.WriteData(w, f.Kind, f.Data)
+// control is m as a frame.
+func control(m wire.ClientMessage) wire.Frame[wire.ClientMessage] {
+	return wire.Frame[wire.ClientMessage]{Kind: wire.KindControl, Message: m}
 }
 
 // received is one result of a read: a frame, or the error that ended the
 // reads.
-type received struct {
-	frame wire.Frame
+type received[M wire.Message] struct {
+	frame wire.Frame[M]
 	err   error
 }
 
 // receive reads frames from r and sends each result on the channel. It
 // stops after the first error, or when done closes.
-func receive(r io.Reader, done <-chan struct{}) <-chan received {
-	results := make(chan received)
+func receive[M wire.Message](r io.Reader, done <-chan struct{}) <-chan received[M] {
+	results := make(chan received[M])
 	go func() {
 		for {
-			f, err := wire.Read(r)
+			f, err := wire.Read[M](r)
 			select {
-			case results <- received{frame: f, err: err}:
+			case results <- received[M]{frame: f, err: err}:
 			case <-done:
 				return
 			}

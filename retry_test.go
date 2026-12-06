@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
+	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 )
 
 // TestInfer_aModelRequestRunsAgainAsModelRetrySays: a request the model
@@ -17,7 +19,7 @@ import (
 // cancel during the backoff ends the request with the cancel.
 func TestInfer_aModelRequestRunsAgainAsModelRetrySays(t *testing.T) {
 	t.Parallel()
-	refused := testkit.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)
+	refused := openaitest.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)
 	for name, tc := range map[string]struct {
 		retry    tacklr.Retry
 		cancel   bool
@@ -25,30 +27,25 @@ func TestInfer_aModelRequestRunsAgainAsModelRetrySays(t *testing.T) {
 		requests int
 	}{
 		"by default":                {retry: tacklr.Retry{Backoff: time.Millisecond}, requests: 2},
-		"once":                      {retry: tacklr.Retry{Attempts: 1}, want: tacklr.ErrModelRefused, requests: 1},
+		"once":                      {retry: tacklr.Retry{Attempts: 1}, want: model.ErrModelRefused, requests: 1},
 		"a cancel during a backoff": {retry: tacklr.Retry{Backoff: time.Hour}, cancel: true, want: context.Canceled, requests: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			// Arrange
-			model, provider := scripted(t, []testkit.Chunk{refused}, []testkit.Chunk{testkit.Text("back")})
-			h := newHarness(t, "retry", tacklr.AgentOptions{Model: model, ModelRetry: tc.retry, MaxWindowSize: 8192})
-			prompt(t, h, "go")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			if tc.cancel {
-				go func() {
-					for len(provider.sent()) == 0 {
-						time.Sleep(time.Millisecond)
-					}
-					cancel()
-				}()
-			}
+			provider := &provider{replies: [][]openaitest.Chunk{{refused}, {openaitest.Text("back")}}}
+			model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, tools []string, ch chan<- openaitest.Chunk) {
+				if tc.cancel {
+					defer cancel()
+				}
+				provider.respond(ctx, msgs, tools, ch)
+			})
+			h := newHarness(t, "retry", tacklr.AgentOptions{Model: model, ModelRetry: tc.retry, MaxWindowSize: 8192})
+			prompt(t, h, "go")
 
-			// Act
 			round, err := h.Infer(ctx, newStream(t).out)
 
-			// Assert
 			if !errors.Is(err, tc.want) || len(provider.sent()) != tc.requests {
 				t.Fatalf("infer %v after %d requests; want %v after %d", err, len(provider.sent()), tc.want, tc.requests)
 			}

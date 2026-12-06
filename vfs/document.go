@@ -10,10 +10,10 @@ type Document interface {
 }
 
 // Textual is document content that has a plaintext form (source, Markdown,
-// Engrams, Word, Google Docs). Images and other binaries do not
-// implement it — callers use a comma-ok assert.
+// Word, Google Docs). Images and other binaries do not implement it —
+// callers use a comma-ok assert.
 //
-// Text() is that plaintext (FUSE / encode). Line numbers are
+// Text() is that plaintext, what the shell reads. Line numbers are
 // 1-based. Lines(start, end) is half-open [start, end).
 type Textual interface {
 	Document

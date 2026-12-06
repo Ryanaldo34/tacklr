@@ -37,10 +37,11 @@ type MCPHeader struct {
 // MCPClient connects a harness to its MCP servers. Package mcp is the
 // implementation; a harness with MCP servers requires one.
 type MCPClient interface {
-	// Connect connects to each server and returns the tools of those that
-	// answered, and a func that closes the connections. A server that
-	// fails is logged and skipped.
-	Connect(ctx context.Context, servers []MCPServer) ([]MCPTool, func())
+	// Connect connects to the servers and returns their tools, and a
+	// func that closes the connections and returns the errors of those
+	// that failed to close. It fails with the error of each server that
+	// failed to connect or to list its tools, once it closed the others.
+	Connect(ctx context.Context, servers []MCPServer) ([]MCPTool, func() error, error)
 }
 
 // MCPTool is one tool an MCP server offers.

@@ -6,12 +6,6 @@ import (
 	"strings"
 )
 
-// DecodeHTMLBlocks maps pretty HTML to Block IR (headings, paragraphs, lists,
-// tables, marks, existing images). It does not assign stable block IDs.
-func DecodeHTMLBlocks(data []byte) ([]Block, error) {
-	return decodeDocsHTML(data)
-}
-
 func projectHTMLSpans(blocks []Block, tabs []DocTab) (string, []Span) {
 	titleOf := map[string]string{}
 	for _, t := range tabs {
@@ -85,7 +79,6 @@ func projectHTMLSpans(blocks []Block, tabs []DocTab) (string, []Span) {
 			closeLists(0)
 			openTab(tabID)
 		}
-		// The last item of a list closes it, so no list is open here.
 		start := line
 		switch bl.Kind {
 		case BlockKindHeading:

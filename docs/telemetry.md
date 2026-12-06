@@ -48,8 +48,8 @@ There are no other spans besides Postgres's. A token is never in a span or a log
 
 | Hop | What carries the trace |
 |-----|------------------------|
-| Your backend → session | `engine.Wake.Trace`: the engine writes the context of each call into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it |
-| Turn → its steps | The engine keeps the turn's trace in the session's state, across a park and a crash. Each step runs in the turn's span; a run that goes on with a turn after a crash starts a `continue` span linked to the span it lost |
+| Your backend → session | The engine writes the context of each call (`Prompt`, `Resume`, `Cancel`, `Close`, `Renewed`) into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it |
+| Turn → its steps | The engine logs the context of the turn's span with the step that starts it, so it outlives a park and a crash. Each step runs in the turn's span; a run that goes on with a turn after a crash starts a `continue` span linked to the span it lost |
 | Turn → specialist | The child's first wake, its task, carries the turn's context, and starts the child's turn in it |
 | Turn → job | The job's `run_job` span starts in the turn's span; its end, a wake to the session, carries the job's context |
 | `run_command` → supervisor | Each run carries the call's trace context to the supervisor, which reads and refreshes the folders' credentials in it |
@@ -74,7 +74,7 @@ ledgerpg.Configure(cfg) // a span for each statement
 pool, _ := pgxpool.NewWithConfig(ctx, cfg)
 ```
 
-- `export.Init` installs the SDK's tracer, meter and logger providers, the W3C propagator (trace context and baggage), and the OTLP exporters when an endpoint is set (gRPC by default, or HTTP). With no endpoint the tracer still makes spans, so the trace's context reaches the next process, and nothing is exported. The default target is one OTLP endpoint (Grafana Alloy or the OpenTelemetry Collector, then Tempo, Loki, Mimir and Grafana). `export.PrometheusMeterProvider` serves metrics for a scrape instead.
+- `export.Init` installs the W3C propagator (trace context and baggage) and the SDK's tracer provider and, with an endpoint, meter and logger providers that export there over OTLP (gRPC by default, or HTTP); `DisableMetrics` and `DisableLogs` leave those as they are. With no endpoint the tracer still makes spans, so the trace's context reaches the next process, nothing is exported, and the meter and logger providers are no-ops. The default target is one OTLP endpoint (Grafana Alloy or the OpenTelemetry Collector, then Tempo, Loki, Mimir and Grafana). `export.PrometheusMeterProvider` serves metrics for a scrape instead; it fails when your registry refuses its collector.
 
 ## Logs
 
@@ -104,7 +104,7 @@ Tacklr's own diagnostics are `slog` records with their context (`slog.WarnContex
 | `tacklr.turn.active` | up-down counter | `gen_ai.agent.name`, `tacklr.turn.kind` |
 | `gen_ai.client.operation.duration` | histogram (s) | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `tacklr.model.phase`, `error.type` |
 | `gen_ai.client.token.usage` | histogram ({token}) | the same, `gen_ai.token.type` (input, output, reasoning) |
-| `tacklr.tool.calls`, `tacklr.tool.duration` | counter, histogram (s) | `gen_ai.agent.name`, `gen_ai.tool.name`, `tacklr.tool.namespace`, `status` |
+| `tacklr.tool.calls`, `tacklr.tool.duration` | counter, histogram (s) | `gen_ai.agent.name`, `gen_ai.tool.name`, `tacklr.tool.namespace`, `status` (the call's `tacklr.outcome`: ok, error, parked, expired) |
 | `tacklr.park.total` | counter | `gen_ai.agent.name`, `kind` (permission, question) |
 | `tacklr.context.handoff.total`, `tacklr.context.compress.total` | counter | `gen_ai.agent.name`, `outcome` |
 | `tacklr.commit.total` | counter | `outcome` |
@@ -113,4 +113,4 @@ The engine records a turn's metrics with its span: a turn a run goes on with aft
 
 ## For contributors
 
-Package `telemetry` depends only on the OpenTelemetry API. `telemetry/export` installs the SDK and the exporters in a program. Start the model and tool spans with the package's starters (`StartModelSpan` with a `ModelCall`, `StartToolSpan` with a `Tool`), which take the session and the agent as fields, and carry a trace across a boundary with `telemetry.Inject` and `Carrier.Context`. `TestEngine_aTurnIsOneTraceThroughEverySystemItTouches` in `engine` checks the whole trace.
+Package `telemetry` depends only on the OpenTelemetry API. `telemetry/export` installs the SDK and the exporters in a program. Start the model and tool spans with the package's starters (`StartModelSpan` with a `ModelCall`, `StartToolSpan` with a `Tool`, ended with the outcome the harness decides), which take the session and the agent as fields, and carry a trace across a boundary with `telemetry.Inject` and `Carrier.Context`. `TestEngine_aTurnIsOneTraceThroughEverySystemItTouches` in `engine` checks the whole trace.

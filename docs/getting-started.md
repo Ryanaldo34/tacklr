@@ -76,7 +76,7 @@ sup, err := supervisor.New(supervisor.Config{
 	Firecracker: firecracker, Kernel: kernel, Rootfs: rootfs, // make sandbox-image
 	TLS: serverTLS,
 	Workspace: vfs.Tree(
-		vfs.At("work", vfs.SessionLocal("/srv/tacklr/work")),     // /workspace/work, one directory per session
+		vfs.At("work", vfs.Local("/srv/tacklr/work")),            // /workspace/work
 		vfs.At("docs", vfs.Local("/srv/tacklr/docs")).ReadOnly(), // /workspace/docs, shared and read-only
 	),
 })

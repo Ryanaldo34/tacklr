@@ -55,9 +55,9 @@ type Near struct {
 // Near asks the graph for the records the walk reaches, at most FrontierK
 // of each hop (Page.Truncated when a hop had more), and ranks the store's
 // records and the graph's objects among them only; links do not rank.
-func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (Page, error) {
+func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (Page, Rest, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	f := req.Filters
 	if kind := strings.TrimSpace(req.Kind); kind != "" {
@@ -66,17 +66,17 @@ func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (Pa
 	query := strings.TrimSpace(req.Query)
 	switch {
 	case query == "" && req.Within != uuid.Nil:
-		return Page{}, fmt.Errorf("%w: within needs a query; related lists a record's parts", ErrInvalid)
+		return Page{}, Rest{}, fmt.Errorf("%w: within needs a query; related lists a record's parts", ErrInvalid)
 	case query == "" && f.empty():
-		return Page{}, fmt.Errorf("%w: give a query, or a kind or filters to list records", ErrInvalid)
+		return Page{}, Rest{}, fmt.Errorf("%w: give a query, or a kind or filters to list records", ErrInvalid)
 	case req.Near != nil && query == "":
-		return Page{}, fmt.Errorf("%w: near needs a query; related lists a record's neighborhood", ErrInvalid)
+		return Page{}, Rest{}, fmt.Errorf("%w: near needs a query; related lists a record's neighborhood", ErrInvalid)
 	case req.Near != nil && req.Within != uuid.Nil:
-		return Page{}, fmt.Errorf("%w: give within or near, not both", ErrInvalid)
+		return Page{}, Rest{}, fmt.Errorf("%w: give within or near, not both", ErrInvalid)
 	}
 	filters, err := f.Plan(e.catalog)
 	if err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	if !e.catalog.Empty() {
 		e.catalog.Freeze()
@@ -104,12 +104,12 @@ func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (Pa
 	var near Reached
 	if req.Near != nil {
 		if near, err = e.reach(ctx, scope, *req.Near); err != nil || len(near.IDs) == 0 {
-			return Page{Results: Results{}, Truncated: near.Truncated}, err
+			return Page{Results: Results{}, Truncated: near.Truncated}, Rest{}, err
 		}
 	}
 	sources, err := e.searchSources(ctx, scope, host, text, exact, f, req.Near == nil, filters, near.IDs)
 	if err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	refs := rrf(defaultRRFk, sources, ref.key, func(r *ref) *float64 { return &r.Score },
 		func(a, b ref) int { return strings.Compare(a.key(), b.key()) })
@@ -138,10 +138,10 @@ func (e *Engine) reach(ctx context.Context, scope Scope, near Near) (Reached, er
 }
 
 // list pages the records filters match under host, newest first.
-func (e *Engine) list(ctx context.Context, scope, host Scope, filters FilterPlan, limit int) (Page, error) {
+func (e *Engine) list(ctx context.Context, scope, host Scope, filters FilterPlan, limit int) (Page, Rest, error) {
 	hits, err := e.store.Search(ctx, host, RecordSearch{Filters: filters, Limit: e.cfg.MaxResultSetSize, Now: e.cfg.Now()})
 	if err != nil {
-		return Page{}, fmt.Errorf("brain: list records: %w", err)
+		return Page{}, Rest{}, fmt.Errorf("brain: list records: %w", err)
 	}
 	refs := make([]ref, len(hits))
 	for i, h := range hits {
@@ -152,14 +152,14 @@ func (e *Engine) list(ctx context.Context, scope, host Scope, filters FilterPlan
 
 // searchWithin ranks the parts of within's record (a part names its record)
 // for text; each result is a part with the snippet that matched.
-func (e *Engine) searchWithin(ctx context.Context, scope, host Scope, within uuid.UUID, text string, exact bool, filters FilterPlan, limit int) (Page, error) {
+func (e *Engine) searchWithin(ctx context.Context, scope, host Scope, within uuid.UUID, text string, exact bool, filters FilterPlan, limit int) (Page, Rest, error) {
 	obj, err := e.store.Get(ctx, host, within)
 	var hits []ScoredID
 	if err == nil {
 		hits, err = e.store.Search(ctx, host, RecordSearch{Query: text, Filters: filters, Exact: exact, Within: *cmp.Or(obj.ParentID, &obj.ID), Limit: e.cfg.MaxResultSetSize, Now: e.cfg.Now()})
 	}
 	if err != nil {
-		return Page{}, fmt.Errorf("brain: within %s: %w", within, err)
+		return Page{}, Rest{}, fmt.Errorf("brain: within %s: %w", within, err)
 	}
 	return e.page(ctx, scope, Rest{refs: e.partRefs(hits, text)}, limit)
 }

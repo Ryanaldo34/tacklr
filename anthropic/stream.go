@@ -6,17 +6,16 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/model"
 )
 
 // stream turns a Messages API event stream into a reply: text and
 // thinking stream as deltas, and each block is a message of the reply
 // when it stops.
 type stream struct {
-	emit  func(tacklr.Delta)
-	reply tacklr.Reply
+	emit  func(model.Delta)
+	reply model.Reply
 
 	id     string
 	blocks map[int]*block
@@ -120,10 +119,10 @@ func (s *stream) delta(ev event) {
 	switch d.Type {
 	case "text_delta":
 		b.text.WriteString(d.Text)
-		s.send(tacklr.DeltaText, ev.Index, d.Text)
+		s.send(model.DeltaText, ev.Index, d.Text)
 	case "thinking_delta":
 		b.text.WriteString(d.Thinking)
-		s.send(tacklr.DeltaReasoning, ev.Index, d.Thinking)
+		s.send(model.DeltaReasoning, ev.Index, d.Thinking)
 	case "signature_delta":
 		b.signature += d.Signature
 	case "input_json_delta":
@@ -132,9 +131,9 @@ func (s *stream) delta(ev event) {
 }
 
 // send streams a delta of block index.
-func (s *stream) send(kind tacklr.DeltaKind, index int, text string) {
+func (s *stream) send(kind model.DeltaKind, index int, text string) {
 	if text != "" {
-		s.emit(tacklr.Delta{Kind: kind, MessageID: s.blockID(index), Content: text})
+		s.emit(model.Delta{Kind: kind, MessageID: s.blockID(index), Content: text})
 	}
 }
 
@@ -167,14 +166,7 @@ func (s *stream) complete(index int, b *block) {
 		}{"redacted_thinking", b.data}))
 	case "tool_use":
 		namespace, name := message.SplitQualified(b.name)
-		m.ToolCalls = []message.ToolCall{{
-			ID:        b.id,
-			Type:      "tool_use",
-			Name:      name,
-			Namespace: namespace,
-			Arguments: string(toolInput(b.input.String())),
-			Status:    string(message.StatusCompleted),
-		}}
+		m.ToolCalls = []message.ToolCall{{ID: b.id, Name: name, Namespace: namespace, Arguments: string(toolInput(b.input.String()))}}
 	default:
 		return
 	}
@@ -186,14 +178,14 @@ func (s *stream) complete(index int, b *block) {
 func (s *stream) finish() error {
 	switch s.stop {
 	case "refusal":
-		return fmt.Errorf("%w: %s", tacklr.ErrModelRefused, cmp.Or(s.reason, "the model refused"))
+		return fmt.Errorf("%w: %s", model.ErrModelRefused, cmp.Or(s.reason, "the model refused"))
 	case "max_tokens":
-		return fmt.Errorf("%w: the response reached max_tokens", tacklr.ErrMaxTokens)
+		return fmt.Errorf("%w: the response reached max_tokens", model.ErrMaxTokens)
 	case "model_context_window_exceeded":
-		return fmt.Errorf("%w: the response reached the context window", tacklr.ErrContextLength)
+		return fmt.Errorf("%w: the response reached the context window", model.ErrContextLength)
 	default:
 		u := s.usage
-		s.reply.Usage = telemetry.TokenUsage{
+		s.reply.Usage = model.Usage{
 			Input:      u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens,
 			Output:     u.OutputTokens,
 			Cached:     u.CacheReadInputTokens,

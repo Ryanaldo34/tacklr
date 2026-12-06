@@ -7,12 +7,15 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/telemetry"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -21,9 +24,6 @@ import (
 // SDK, over stdio, streamable HTTP or SSE. Set AgentOptions.MCP to Client{}.
 // It is the host's: its fields are trusted, and no session sets them.
 type Client struct {
-	// Logger reports servers that fail to connect, list or close; nil is
-	// slog.Default.
-	Logger *slog.Logger
 	// HostEnv names the host environment variables each stdio server
 	// inherits, beside HOME, LANG, LC_ALL, PATH and TMPDIR.
 	HostEnv []string
@@ -32,50 +32,54 @@ type Client struct {
 	InheritHostEnv bool
 }
 
-// Connect implements session.MCPClient: it connects to each server and
-// returns the tools of those that answered, sorted by name per server, and
-// a func that closes the connections. A server that fails to connect or
-// list its tools is logged and skipped.
-func (m Client) Connect(ctx context.Context, servers []session.MCPServer) ([]session.MCPTool, func()) {
-	log := cmp.Or(m.Logger, slog.Default())
-	var clients []*client
-	var tools []session.MCPTool
-	for _, cfg := range servers {
-		c := newClient(cfg, log)
-		if err := c.connect(ctx, m.environment(os.Environ(), cfg)); err != nil {
-			log.Warn("failed to connect to MCP server, skipping", "server", cfg.Name, "error", err)
-			continue
-		}
-		found, err := c.tools(ctx)
-		if err != nil {
-			_ = c.close()
-			log.Warn("failed to list MCP tools, skipping server", "server", cfg.Name, "error", err)
-			continue
-		}
-		tools = append(tools, found...)
-		clients = append(clients, c)
+// Connect implements session.MCPClient: it connects to the servers at
+// once and returns their tools, sorted by name per server, in the
+// servers' order.
+func (m Client) Connect(ctx context.Context, servers []session.MCPServer) ([]session.MCPTool, func() error, error) {
+	clients := make([]*client, len(servers))
+	found := make([][]session.MCPTool, len(servers))
+	errs := make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, cfg := range servers {
+		wg.Go(func() {
+			c := &client{config: cfg}
+			if errs[i] = c.connect(ctx, m.environment(os.Environ(), cfg)); errs[i] != nil {
+				return
+			}
+			clients[i] = c
+			found[i], errs[i] = c.tools(ctx)
+		})
 	}
-	return tools, func() {
+	wg.Wait()
+	closeAll := func() error {
+		var errs []error
 		for _, c := range clients {
-			if err := c.close(); err != nil {
-				log.Warn("failed to close MCP client", "server", c.config.Name, "error", err)
+			if c != nil {
+				errs = append(errs, c.close())
 			}
 		}
+		return errors.Join(errs...)
 	}
+	if err := errors.Join(errs...); err != nil {
+		_ = closeAll()
+		return nil, nil, err
+	}
+	return slices.Concat(found...), closeAll, nil
 }
 
 // tools lists the tools on a connected client, sorted by name.
 func (c *client) tools(ctx context.Context) ([]session.MCPTool, error) {
-	mcpTools, err := c.listTools(ctx)
-	if err != nil {
-		return nil, err
+	var all []*mcpsdk.Tool
+	for t, err := range c.session.Tools(ctx, nil) {
+		if err != nil {
+			return nil, c.fail("list tools", err)
+		}
+		all = append(all, t)
 	}
-	c.log.Info("discovered MCP tools", "server", c.config.Name, "count", len(mcpTools))
-	slices.SortFunc(mcpTools, func(a, b *mcpsdk.Tool) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	out := make([]session.MCPTool, 0, len(mcpTools))
-	for _, t := range mcpTools {
+	slog.InfoContext(ctx, "discovered MCP tools", "area", telemetry.AreaHarness, "server", c.config.Name, "count", len(all))
+	slices.SortFunc(all, func(a, b *mcpsdk.Tool) int { return strings.Compare(a.Name, b.Name) })
+	out := make([]session.MCPTool, 0, len(all))
+	for _, t := range all {
 		schema, _ := t.InputSchema.(map[string]any)
 		out = append(out, session.MCPTool{
 			Server:      c.config.Name,

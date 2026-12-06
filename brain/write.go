@@ -264,7 +264,7 @@ func (obj Object) EntityIndexText(spec KindSpec) string {
 }
 
 func skipIndexProperty(name string, spec KindSpec) bool {
-	if isReservedStoreProp(name) {
+	if name == PropVFSPath {
 		return true
 	}
 	f, ok := spec.Field(name)
@@ -384,9 +384,7 @@ func (obj Object) Validate(cat *KindCatalog) error {
 		}
 		f, ok := byName[name]
 		if !ok {
-			// slug / vfs_path are store-owned (Engram filename + Provider lookup).
-			// They are not required on every KindSpec and are not front-matter-only.
-			if isReservedStoreProp(name) {
+			if name == PropVFSPath {
 				continue
 			}
 			return fmt.Errorf("brain: property %q is not defined on kind %q", name, spec.Kind)
@@ -394,7 +392,6 @@ func (obj Object) Validate(cat *KindCatalog) error {
 		if err := checkFieldValue(v, f.Type); err != nil {
 			return fmt.Errorf("brain: property %q: %w", name, err)
 		}
-		// Only a string field has an enum, and its value is a string.
 		if s, ok := v.(string); ok && len(f.Enum) > 0 && !slices.Contains(f.Enum, strings.TrimSpace(s)) {
 			return fmt.Errorf("brain: property %q: value %q is not in enum", name, strings.TrimSpace(s))
 		}
@@ -402,19 +399,7 @@ func (obj Object) Validate(cat *KindCatalog) error {
 	return nil
 }
 
-// Reserved store properties persisted on objects without a KindSpec field.
-// slug is the Engram filename stem. vfs_path is Provider-internal (full virtual
-// path); it is not a Markdown front-matter key.
-const (
-	PropSlug    = "slug"
-	PropVFSPath = "vfs_path"
-)
-
-func isReservedStoreProp(name string) bool {
-	switch name {
-	case PropSlug, PropVFSPath:
-		return true
-	default:
-		return false
-	}
-}
+// PropVFSPath is the property that holds a file's virtual path on the
+// object it was saved as. Any kind may carry it without a KindSpec field,
+// and it stays out of the index text.
+const PropVFSPath = "vfs_path"
