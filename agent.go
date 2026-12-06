@@ -353,7 +353,8 @@ func (a *Harness) emitToolResult(emit func(session.Event), tc message.ToolCall, 
 	return msg
 }
 
-// initMCP connects the MCP servers and appends their tools. An
+// initMCP connects the MCP servers and appends their tools: each call is
+// one side effect, run again as the server's MCPRetry says. An
 // unreachable server is skipped.
 func (a *Harness) initMCP(ctx context.Context) {
 	if len(a.opts.MCPConfigs) == 0 {
@@ -362,14 +363,17 @@ func (a *Harness) initMCP(ctx context.Context) {
 	tools, closeAll := a.opts.MCP.Connect(ctx, a.opts.MCPConfigs)
 	a.mcpCleanup = closeAll
 	for _, t := range tools {
+		retry := a.opts.MCPRetry[t.Server]
 		a.tools = append(a.tools, &Tool{
 			name:        t.Name,
 			description: t.Description,
 			namespace:   t.Server,
 			parameters:  t.Schema,
 			middleware:  a.opts.MCPMiddleware[t.Server],
-			handlerFunc: func(ctx context.Context, args json.RawMessage, _ *CallContext) (ToolOutcome, error) {
-				out, err := t.Call(ctx, args)
+			handlerFunc: func(_ context.Context, args json.RawMessage, cc *CallContext) (ToolOutcome, error) {
+				out, err := SideEffect(cc, "call", retry, func(ctx context.Context, _ string) (string, error) {
+					return t.Call(ctx, args)
+				})
 				return ToolOutcome{Output: out}, err
 			},
 		})

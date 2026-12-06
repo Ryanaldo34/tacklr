@@ -479,14 +479,18 @@ func TestEngine_aSpecialistsResultIsKeptInTheBrain(t *testing.T) {
 }
 
 // expiring is an agent whose model calls read and count at once, then
-// answers done. read reads the docs folder, and fails with expired unless
-// its token is "fresh", once its source renewed the token as "renewed";
-// reads counts read's runs, and counts count's.
-func expiring(t *testing.T, expired error) (a tacklr.AgentOptions, reads, counts *atomic.Int32) {
+// answers done. read logs its visit, a side effect, then reads the docs
+// folder, and fails with expired unless its token is "fresh", once its
+// source renewed the token as "renewed"; reads counts read's runs, visits
+// its visits, and counts count's.
+func expiring(t *testing.T, expired error) (a tacklr.AgentOptions, reads, visits, counts *atomic.Int32) {
 	t.Helper()
-	reads, counts = new(atomic.Int32), new(atomic.Int32)
+	reads, visits, counts = new(atomic.Int32), new(atomic.Int32), new(atomic.Int32)
 	read := tacklr.NewTool(tacklr.ToolConfig{Name: "read", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		reads.Add(1)
+		if _, err := tacklr.SideEffect(cc, "visit", tacklr.Retry{}, func(context.Context, string) (int32, error) { return visits.Add(1), nil }); err != nil {
+			return "", err
+		}
 		if b := cc.Bindings(); b[0].Auth.Token != "fresh" {
 			b[0].Auth.Token = "renewed"
 			cc.Renewed(b[0])
@@ -504,7 +508,7 @@ func expiring(t *testing.T, expired error) (a tacklr.AgentOptions, reads, counts
 		}
 		return testkit.Calls(testkit.Call("c1", "read", `{}`), testkit.Call("c2", "count", `{}`))
 	})
-	return agent(model, read, count), reads, counts
+	return agent(model, read, count), reads, visits, counts
 }
 
 // waitsForCredentials prompts the session with the stale docs token, and
@@ -522,13 +526,14 @@ func waitsForCredentials(t *testing.T, e *engine.Engine, id session.ID) session.
 // TestEngine_aSessionWaitsForCredentialsThatExpired: a call whose tool
 // ends with the user's credentials expired does not fail the turn: the
 // session logs that it waits for them, and its status shows what. A
-// resume that brings new credentials for the provider runs the call again;
-// the call that ran keeps its result.
+// resume that brings new credentials for the provider runs the call again,
+// which gets back the side effect it logged before the wait; the call
+// that ran keeps its result.
 func TestEngine_aSessionWaitsForCredentialsThatExpired(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	want := &mount.Expired{Providers: []string{mount.ProviderGoogleDrive}, Folders: []string{"docs"}}
-	a, reads, counts := expiring(t, want)
+	a, reads, visits, counts := expiring(t, want)
 	e := engineOf(t, a)
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
@@ -544,8 +549,8 @@ func TestEngine_aSessionWaitsForCredentialsThatExpired(t *testing.T) {
 	if !reflect.DeepEqual(expired.Expired, want) || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, want) {
 		t.Fatalf("expired %+v, status %+v %v; want the drive folder named, and the session running", expired.Expired, waiting, statusErr)
 	}
-	if resumeErr != nil || last(end).Type != session.EventComplete || !slices.Equal(results(end), []string{"read"}) || reads.Load() != 2 || counts.Load() != 1 {
-		t.Fatalf("resume %v, then %+v, read %d times, count %d; want read run again and the turn complete, count run once", resumeErr, last(end), reads.Load(), counts.Load())
+	if resumeErr != nil || last(end).Type != session.EventComplete || !slices.Equal(results(end), []string{"read"}) || reads.Load() != 2 || visits.Load() != 1 || counts.Load() != 1 {
+		t.Fatalf("resume %v, then %+v, read %d times, visited %d, count %d; want read run again and the turn complete, visit and count run once", resumeErr, last(end), reads.Load(), visits.Load(), counts.Load())
 	}
 }
 
@@ -556,7 +561,7 @@ func TestEngine_aSessionWaitsForCredentialsThatExpired(t *testing.T) {
 func TestEngine_aSessionComesBackWaitingForCredentials(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	a, reads, _ := expiring(t, fmt.Errorf("read: %w", tacklr.ErrAuthExpired))
+	a, reads, _, _ := expiring(t, fmt.Errorf("read: %w", tacklr.ErrAuthExpired))
 	cfg := engine.Config{Agent: a, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"}
 	first := start(t, cfg)
 	ctx := t.Context()
@@ -604,7 +609,7 @@ func TestEngine_aCancelOrACloseEndsAWaitForCredentials(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			// Arrange
-			a, _, _ := expiring(t, fmt.Errorf("read: %w", tacklr.ErrAuthExpired))
+			a, _, _, _ := expiring(t, fmt.Errorf("read: %w", tacklr.ErrAuthExpired))
 			e := engineOf(t, a)
 			ctx := t.Context()
 			id := create(t, e, engine.CreateSession{})

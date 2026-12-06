@@ -429,7 +429,7 @@ func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if round.Calls[0].Out, err = h.RunCall(t.Context(), st, nil, round.Calls[0].In, out); err != nil {
+	if round.Calls[0].Out, err = h.RunCall(t.Context(), st, nil, round.Calls[0].In, tacklr.Effects{}, out); err != nil {
 		t.Fatal(err)
 	}
 	if st, _, err = h.Commit(t.Context(), st, tacklr.CommitIn{Round: round}, out); err != nil {

@@ -47,8 +47,7 @@ var (
 
 // ErrNetwork is a transport failure: the dial, the read, a timeout, or an
 // upstream 408, 429, or 5xx. Wrap it at the call that hit the network.
-// The engine runs a step that failed with it again. Any other error stops
-// on the first attempt.
+// It is KindNetwork, which a Retry runs again by default.
 var ErrNetwork = errors.New("network")
 
 // ErrModelRefused, ErrMaxTokens and ErrContextLength are why a model's

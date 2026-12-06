@@ -63,25 +63,35 @@ func WebSearch(client *Exa) *tacklr.Tool {
 		Category:    message.ToolCategorySearch,
 		Access:      tacklr.ToolReadAccess,
 		Timeout:     webSearchToolTimeout,
-		Handler: func(ctx context.Context, args webSearchArgs, cc *tacklr.CallContext) (string, error) {
+		Handler: func(args webSearchArgs, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("Searching the web…")
-			return runWebSearch(ctx, client, args)
+			return runWebSearch(args, func(key string, req SearchRequest) (*SearchResponse, error) {
+				return tacklr.SideEffect(cc, key, exaRetry, func(ctx context.Context, _ string) (*SearchResponse, error) {
+					return client.Search(ctx, req)
+				})
+			})
 		},
 	})
 }
 
 var siteOperator = regexp.MustCompile(`(?i)\bsite:([^\s]+)`)
 
-func runWebSearch(ctx context.Context, client *Exa, args webSearchArgs) (string, error) {
+// exaRetry runs a search or a fetch that failed on the network again.
+var exaRetry = tacklr.Retry{Attempts: 3}
+
+// runWebSearch is web_search's run on args: search sends a request, as
+// the side effect key. A filtered search Exa rejects or that finds
+// nothing runs again on the open web, as the side effect "open".
+func runWebSearch(args webSearchArgs, search func(key string, req SearchRequest) (*SearchResponse, error)) (string, error) {
 	req, notes, err := coerceSearch(args)
 	if err != nil {
 		return "", err
 	}
-	resp, err := client.Search(ctx, req)
+	resp, err := search("search", req)
 	if errors.Is(err, tacklr.ErrCorrection) {
 		notes = append(notes, "Provider rejected those filters; retried on the open web.")
 		req.Category, req.IncludeDomains, req.ExcludeDomains = "", nil, nil
-		resp, err = client.Search(ctx, req)
+		resp, err = search("open", req)
 	}
 	if err != nil {
 		return "", err
@@ -89,7 +99,7 @@ func runWebSearch(ctx context.Context, client *Exa, args webSearchArgs) (string,
 	if emptySearch(resp) && hasSearchFilters(req) {
 		notes = append(notes, "No hits with those filters; retried on the open web.")
 		req.Category, req.IncludeDomains, req.ExcludeDomains = "", nil, nil
-		resp, err = client.Search(ctx, req)
+		resp, err = search("open", req)
 		if err != nil {
 			return "", err
 		}
@@ -345,19 +355,24 @@ func WebFetch(client *Exa) *tacklr.Tool {
 		Category:    message.ToolCategoryFetch,
 		Access:      tacklr.ToolReadAccess,
 		Timeout:     webFetchToolTimeout,
-		Handler: func(ctx context.Context, args webFetchArgs, cc *tacklr.CallContext) (string, error) {
+		Handler: func(args webFetchArgs, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("Fetching page content…")
-			return runWebFetch(ctx, client, args)
+			return runWebFetch(args, func(req ContentsRequest) (*ContentsResponse, error) {
+				return tacklr.SideEffect(cc, "fetch", exaRetry, func(ctx context.Context, _ string) (*ContentsResponse, error) {
+					return client.Contents(ctx, req)
+				})
+			})
 		},
 	})
 }
 
-func runWebFetch(ctx context.Context, client *Exa, args webFetchArgs) (string, error) {
+// runWebFetch is web_fetch's run on args: fetch sends the request.
+func runWebFetch(args webFetchArgs, fetch func(req ContentsRequest) (*ContentsResponse, error)) (string, error) {
 	req, err := buildExaContentsRequest(args)
 	if err != nil {
 		return "", err
 	}
-	resp, err := client.Contents(ctx, req)
+	resp, err := fetch(req)
 	if err != nil {
 		return "", err
 	}

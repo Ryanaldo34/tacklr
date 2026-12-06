@@ -27,7 +27,8 @@ const (
 // a handoff and of a plan's install.
 const eventAttrOpenTodos = "todos.open"
 
-// call is the model request req for phase, in its chat span: emit gets
+// call is the model request req for phase, run again as ModelRetry says,
+// each attempt in its chat span: emit gets
 // each delta of the reply as it streams (nil: none), and the reply, with
 // the usage the provider reported, is its own. Only a turn's request may
 // call tools: the others keep them on the wire, so the request prefix
@@ -40,18 +41,23 @@ func (a *Harness) call(ctx context.Context, phase string, req ModelRequest, emit
 			pairs++
 		}
 	}
-	ctx, span := telemetry.StartModelSpan(ctx, telemetry.ModelCall{Model: a.opts.Model.ModelTelemetryIdentity(), Phase: phase, Session: a.turn.ID, Agent: a.agent})
-	telemetry.EmitEvent(ctx, "gen_ai.request",
-		attribute.Int("context.messages", len(msgs)),
-		attribute.Int("context.tool_pairs", pairs),
-		attribute.Bool("after_tools", phase == phaseTurn && len(msgs) > 0 && msgs[len(msgs)-1].Role == message.RoleTool),
-	)
 	if emit == nil {
 		emit = func(Delta) {}
 	}
 	req.ToolChoiceNone = phase != phaseTurn
-	reply, err := a.opts.Model.Invoke(ctx, req, emit)
-	span.End(err, reply.Usage)
+	var reply Reply
+	err := a.opts.modelRetry().Run(ctx, func(ctx context.Context) error {
+		ctx, span := telemetry.StartModelSpan(ctx, telemetry.ModelCall{Model: a.opts.Model.ModelTelemetryIdentity(), Phase: phase, Session: a.turn.ID, Agent: a.agent})
+		telemetry.EmitEvent(ctx, "gen_ai.request",
+			attribute.Int("context.messages", len(msgs)),
+			attribute.Int("context.tool_pairs", pairs),
+			attribute.Bool("after_tools", phase == phaseTurn && len(msgs) > 0 && msgs[len(msgs)-1].Role == message.RoleTool),
+		)
+		var err error
+		reply, err = a.opts.Model.Invoke(ctx, req, emit)
+		span.End(err, reply.Usage)
+		return err
+	})
 	return reply, err
 }
 

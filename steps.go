@@ -158,7 +158,8 @@ func (a *Harness) infer(ctx context.Context, st State, emit func(session.Event))
 }
 
 // RunCall is the Tool step: the run of the call in, on the session's State
-// st with the turn's mounts and their credentials. A call whose job ended
+// st with the turn's mounts and their credentials, and with its side
+// effects as the session's log holds them (SideEffect). A call whose job ended
 // (in.JobEnd) is done with the job's output. Any other call runs once it
 // may (runTool): an ask_user call, or one its middleware asks permission
 // for, asks its user first, and runs again with the answer (in.Answer).
@@ -168,8 +169,8 @@ func (a *Harness) infer(ctx context.Context, st State, emit func(session.Event))
 // once the call is done. It fails only with ErrAuthExpired, for a tool
 // that ended with the user's credentials expired: the call has no
 // outcome. Once it returns, the run's CallContext changes nothing: a tool
-// goroutine that outlived the run writes and emits nothing.
-func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, emit func(session.Event)) (CallOut, error) {
+// goroutine that outlived the run writes, emits and records nothing.
+func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, effects Effects, emit func(session.Event)) (CallOut, error) {
 	tc := in.Tool
 	if end := in.JobEnd; end != nil {
 		status := "success"
@@ -178,12 +179,13 @@ func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Bindin
 		}
 		return CallOut{Result: a.emitToolResult(emit, tc, end.Output, status)}, nil
 	}
-	cc := &CallContext{in: in, st: st, bindings: bindings, emit: emit, sessionID: a.turn.ID, specialists: a.opts.Specialists, maxJobs: a.turn.MaxJobs, resources: a.resources}
+	cc := &CallContext{in: in, st: st, bindings: bindings, emit: emit, sessionID: a.turn.ID, specialists: a.opts.Specialists, maxJobs: a.turn.MaxJobs, resources: a.resources, effects: effects}
 	toolType := telemetry.ToolTypeFunction
 	if tc.Namespace != "" {
 		toolType = telemetry.ToolTypeExtension
 	}
 	toolCtx, toolSpan := telemetry.StartToolSpan(ctx, telemetry.Tool{Name: tc.Name, Namespace: tc.Namespace, CallID: tc.ID, Type: toolType, Session: a.turn.ID, Agent: a.agent})
+	cc.ctx = toolCtx
 	outcome, ask, err := a.runTool(toolCtx, cc, toolSpan)
 	out := cc.seal()
 	switch {
@@ -221,8 +223,9 @@ func (a *Harness) RunCall(ctx context.Context, st State, bindings []mount.Bindin
 // the user's allow-always for the tool turns an ask into a run. A call
 // its user answered skips them: it runs once allowed, and an
 // always-answer is remembered with the call's writes. The instruction is
-// kept on cc's outcome and span. Once the tool returned its output, each
-// After runs on it, in order.
+// kept on cc's outcome and span. A side effect that failed the call
+// (SideEffect) makes its error the call's, whatever the tool returned.
+// Once the tool returned its output, each After runs on it, in order.
 func (a *Harness) runTool(ctx context.Context, cc *CallContext, span *telemetry.ToolSpan) (ToolOutcome, *session.Ask, error) {
 	tc := cc.in.Tool
 	tool := a.findTool(tc.Name, tc.Namespace)
@@ -292,6 +295,9 @@ func (a *Harness) runTool(ctx context.Context, cc *CallContext, span *telemetry.
 		return ToolOutcome{}, nil, Correction(ErrToolPermissionDenied, msg)
 	}
 	outcome, err := tool.invoke(ctx, tc.Arguments, cc)
+	if fatal := cc.failure(); fatal != nil {
+		return ToolOutcome{}, nil, fatal
+	}
 	if err != nil || cc.out.Await != "" {
 		return outcome, nil, err
 	}

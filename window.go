@@ -159,7 +159,12 @@ func (a *Harness) bound(count requestCount, msgs, round []*message.Message) int 
 // the bound when the provider cannot count.
 func (a *Harness) measure(ctx context.Context, count requestCount, msgs, round []*message.Message, prefix int) (int, error) {
 	if !a.cannotCount.Load() {
-		n, err := a.opts.Model.CountTokens(ctx, a.request(slices.Concat(msgs, round), prefix))
+		var n int
+		err := a.opts.modelRetry().Run(ctx, func(ctx context.Context) error {
+			var err error
+			n, err = a.opts.Model.CountTokens(ctx, a.request(slices.Concat(msgs, round), prefix))
+			return err
+		})
 		if err == nil {
 			return n, nil
 		}

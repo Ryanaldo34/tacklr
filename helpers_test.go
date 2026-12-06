@@ -157,7 +157,7 @@ func (h *harness) save(ctx context.Context, keeps []tacklr.Keep) error {
 
 // RunCall runs in on the session's State, with no bindings.
 func (h *harness) RunCall(ctx context.Context, in tacklr.CallIn, emit func(session.Event)) (tacklr.CallOut, error) {
-	return h.Harness.RunCall(ctx, h.st, nil, in, emit)
+	return h.Harness.RunCall(ctx, h.st, nil, in, tacklr.Effects{}, emit)
 }
 
 // stream records a step's events.

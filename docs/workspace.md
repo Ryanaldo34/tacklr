@@ -21,7 +21,7 @@ sup, err := supervisor.New(supervisor.Config{
 })
 ```
 
-Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. The session's first `run_command` starts its worker with the session ID. Each call sends its own bindings, and the supervisor opens the tree with them on the first call and again whenever they change. A call whose worker ends fails, and the next call starts a new worker.
+Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. The session's first `run_command` starts its worker with the session ID. Each call sends its own bindings, and the supervisor opens the tree with them on the first call and again whenever they change. A call whose worker ends fails, and the next call starts a new worker. Each run is one side effect of its call, which never runs again on its own: its script may have written to the workspace. A call that runs again after a crash gets the run's recorded output back.
 
 A member's options: `.ReadOnly()` refuses writes, and `.NotIndexed()` keeps its files out of the knowledge store. A member with a binding in the turn takes writes only when its binding is `Writable`. The root, `/workspace` and each member's own directory hold the members: a change to them is `ErrPermission`.
 

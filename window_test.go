@@ -59,7 +59,7 @@ func planned(t *testing.T, id string, opts tacklr.AgentOptions, todos ...tacklr.
 func overPressure(t *testing.T, count func([]*message.Message) (int, error), v vectors, reply ...[]testkit.Chunk) *harness {
 	t.Helper()
 	model, _ := counted(t, count, reply...)
-	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 1000, Brain: embedded(t, v), SearchNamespace: storetest.Namespace(t, "org", "acme")}
+	opts := tacklr.AgentOptions{Model: model, ModelRetry: tacklr.Retry{Attempts: 1}, MaxWindowSize: 1000, Brain: embedded(t, v), SearchNamespace: storetest.Namespace(t, "org", "acme")}
 	h := planned(t, "collapse", opts, tacklr.Todo{Title: "t"})
 	prompt(t, h, strings.Repeat("a", 350))
 	prompt(t, h, strings.Repeat("b", 350)+" "+collapsedToken)
@@ -195,7 +195,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 func TestHandoff_fallsBackToThePlanWhenTheModelGivesNoHandoff(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []testkit.Chunk{testkit.Fail(http.StatusBadGateway, "handoff stream failed")})
-	h := planned(t, "fallback", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "First"}, tacklr.Todo{Title: "Ship", Description: "finish"})
+	h := planned(t, "fallback", tacklr.AgentOptions{Model: model, ModelRetry: tacklr.Retry{Attempts: 1}, MaxWindowSize: 8192}, tacklr.Todo{Title: "First"}, tacklr.Todo{Title: "Ship", Description: "finish"})
 
 	_, err := runRound(t, h, call("c1", "complete_todo", `{"title":"First"}`))
 
@@ -276,7 +276,7 @@ func TestInfer_aRequestOverTheWindowCollapsesItAndAsksOnceMore(t *testing.T) {
 			t.Parallel()
 			// Arrange
 			model, _ := scripted(t, tc.replies...)
-			h := newHarness(t, "refit", tacklr.AgentOptions{Model: model, MaxWindowSize: 100_000})
+			h := newHarness(t, "refit", tacklr.AgentOptions{Model: model, ModelRetry: tacklr.Retry{Attempts: 1}, MaxWindowSize: 100_000})
 			prompt(t, h, "go")
 			out := newStream(t).out
 			if tc.answer {

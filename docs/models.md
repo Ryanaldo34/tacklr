@@ -76,11 +76,13 @@ Both clients map provider failures to the same errors, so the runtime and your c
 
 | Error | Means | What happens |
 |---|---|---|
-| wraps `tacklr.ErrNetwork` | A transport failure, a timeout, a rate limit, an overload, or a 5xx | The runtime retries the step. |
+| wraps `tacklr.ErrNetwork` | A transport failure, a timeout, a rate limit, an overload, or a 5xx | The request runs again (`ModelRetry`). |
 | `tacklr.ErrContextLength` | The request is larger than the context window | The turn collapses the window and asks again, once. |
-| `tacklr.ErrModelRefused` | The model refused to answer | The turn ends with stop reason `refusal`. |
+| `tacklr.ErrModelRefused` | The model refused to answer | The request runs again (`ModelRetry`), since a content filter often clears; the last refusal ends the turn with stop reason `refusal`. |
 | `tacklr.ErrMaxTokens` | The response reached its token limit | The turn ends with stop reason `max_tokens`. |
 | any other error | Any other HTTP error; its message names the status and error code | The turn fails. |
+
+`AgentOptions.ModelRetry` is how a request, and a count of its tokens, runs again: a `tacklr.Retry`, as a tool's side effects use (see [Side effects](tools.md#side-effects)). By default it makes 3 attempts, on `tacklr.KindNetwork` and `tacklr.KindRefused`, waiting a second and then doubling up to 30 seconds. `tacklr.Retry{Attempts: 1}` makes one. Each attempt is a chat span of its own.
 
 ## Write your own model
 

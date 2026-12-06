@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -21,6 +22,10 @@ const (
 	// kindCall is one call of a Tools step that ran: it puts the call's
 	// input and outcome (rowCall) until the step's own entry.
 	kindCall ledger.Kind = "call"
+	// kindEffect is one side effect of a call that ended, or one of its
+	// failed attempts (tacklr.SideEffect): it puts the side effect's
+	// record (rowEffect).
+	kindEffect ledger.Kind = "effect"
 )
 
 // The kinds of the State rows the engine owns, beside the harness's.
@@ -30,7 +35,18 @@ const (
 	// rowCall is one call of the Tools step the session waits on that ran
 	// (a ran), keyed by its index; the step's own entry deletes them.
 	rowCall = "call"
+	// rowEffect is the record of one side effect of a call of the open
+	// round (a callEffect), keyed by the call's id and the side effect's key;
+	// a step's entry deletes those of the calls that are no longer open.
+	rowEffect = "effect"
 )
+
+// callEffect is a row of a side effect of a call: the call's id and the
+// side effect's record.
+type callEffect struct {
+	Call   string        `json:"call"`
+	Effect tacklr.Effect `json:"effect"`
+}
 
 // queued is a wake in the mailbox: the Seq of its entry, and the wake.
 type queued struct {

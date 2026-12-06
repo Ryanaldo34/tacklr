@@ -52,7 +52,7 @@ func TestCallContext_givesAToolItsSessionCredentialsAndPlan(t *testing.T) {
 
 	var first, second turnView
 	for _, v := range []*turnView{&first, &second} {
-		out, err := h.Harness.RunCall(t.Context(), h.st, bindings, tacklr.CallIn{Tool: call("p", "probe", `{}`)}, newStream(t).out)
+		out, err := h.Harness.RunCall(t.Context(), h.st, bindings, tacklr.CallIn{Tool: call("p", "probe", `{}`)}, tacklr.Effects{}, newStream(t).out)
 		if err != nil {
 			t.Fatal(err)
 		}

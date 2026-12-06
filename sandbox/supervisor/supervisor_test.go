@@ -466,7 +466,7 @@ func toolCaller(t *testing.T, tool *tacklr.Tool) (func(arguments string, binding
 	require.NoError(t, err)
 	t.Cleanup(h.Close)
 	return func(arguments string, bindings []mount.Binding) (string, error) {
-		c, err := h.RunCall(t.Context(), tacklr.State{}, bindings, tacklr.CallIn{Tool: message.ToolCall{ID: "c1", Name: tool.Name(), Arguments: arguments}}, func(session.Event) {})
+		c, err := h.RunCall(t.Context(), tacklr.State{}, bindings, tacklr.CallIn{Tool: message.ToolCall{ID: "c1", Name: tool.Name(), Arguments: arguments}}, tacklr.Effects{}, func(session.Event) {})
 		if err != nil {
 			return "", err
 		}

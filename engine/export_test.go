@@ -10,7 +10,7 @@ import (
 func NewWithBackoff(ctx context.Context, cfg Config, backoff time.Duration) (*Engine, error) {
 	e, err := New(ctx, cfg)
 	if err == nil {
-		e.backoffBase = backoff
+		e.reload.Backoff = backoff
 	}
 	return e, err
 }

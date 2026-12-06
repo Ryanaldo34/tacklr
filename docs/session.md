@@ -83,11 +83,11 @@ A job is a **child session** of one of the agent's `Specialists`, with a log of 
 
 ## Retries and idempotency
 
-A step that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx) or a model refusal runs again after a backoff, up to 3 times. Any other error stops the step on its first attempt, and the turn sees it.
+A model request, or a count of its tokens, that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx) or a model refusal runs again after a backoff, up to 3 times: `AgentOptions.ModelRetry` changes this (see [Models](models.md#errors)). A tool's error is its call's result; a tool runs its own retries in its side effects (see [Side effects](tools.md#side-effects)).
 
 A step that fails on the ledger or the secret storage is not the step's failure: the session's run stops, waits, reads its log again and goes on, until the store is back.
 
-A step can run more than once before its entry is appended, for example when the process dies. Model requests and tool calls change nothing that a later step reads, so this is safe for them. A tool with a side effect outside Tacklr should use `CallContext.CurrentToolCallID` as its idempotency key.
+A step can run more than once before its entry is appended, for example when the process dies. Model requests and commits change nothing outside the session. A tool call runs again from the top, but each of its side effects that ended returns its logged outcome instead of running again, and one that was retrying goes on with the attempts it has left. Wrap every external effect of a tool in `tacklr.SideEffect`, and pass the key it gets to an API that takes an idempotency key.
 
 ## Limits
 
@@ -95,7 +95,7 @@ A step can run more than once before its entry is appended, for example when the
 |---|---|
 | Tool calls of one reply that run at once | 32 |
 | Jobs one session runs at once | 1,000 |
-| Attempts of a step that fails on the network | 3 |
-| Wait between attempts, and before a stopped run loads its log again | 1 second, doubling up to 30 seconds |
+| Attempts of a model request that fails on the network, by default | 3 |
+| Wait between attempts, by default, and before a stopped run loads its log again | 1 second, doubling up to 30 seconds |
 
 A tool's `Timeout` bounds each of its calls. Give the agent its workspace and shell with `sandbox.RunCommand` among its tools; see [Workspace](workspace.md).

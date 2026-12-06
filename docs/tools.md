@@ -81,7 +81,47 @@ The string the handler returns is the tool's result, which goes into the context
 | `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. A call reads its own writes first. Values are stored as JSON, so `StateGet` returns what JSON decodes (a struct comes back as a `map[string]any`). The host sets initial values with `CreateSession.State`, and later with `Prompt.State` or `Resume.State`. |
 | `Schedule(ctx, JobRequest)` | Starts a job: a child session of one of the agent's `Specialists`. With `Wait`, the job's output is the call's result. |
 | `Jobs`, `CancelJob` | List and stop the session's running jobs. |
-| `CurrentToolCallID` | The call's id. A tool runs once, start to finish; it runs again only after a crash before its call was logged. Use the id as the idempotency key for a side effect. |
+| `CurrentToolCallID` | The call's id. A tool runs once, start to finish; it runs again only after a crash before its call was logged. Run its external effects with `SideEffect`, which gives each one a stable key of its own. |
+
+## Side effects
+
+A tool's call runs again from the top when the process crashed before its result was logged. Wrap each external effect of a tool (the send, the charge, the fetch) in `tacklr.SideEffect`, so it runs once for the call:
+
+```go
+func SideEffect[T any](cc *tacklr.CallContext, key string, retry tacklr.Retry, fn func(ctx context.Context, key string) (T, error)) (T, error)
+```
+
+Once `fn` ended, its outcome, the value or the terminal error, is logged before `SideEffect` returns. When the call runs again, each `SideEffect` whose key has a logged outcome returns it without running `fn`; one with none runs. Wrap only the external effect: keep the rest of the tool in its body, and make the body do the same between side effects on each run, since a rerun goes through it again.
+
+```go
+send := tacklr.NewTool(tacklr.ToolConfig{
+	Name: "send_email",
+	Handler: func(args struct {
+		To      string `json:"to"`
+		Subject string `json:"subject"`
+		Body    string `json:"body"`
+	}, cc *tacklr.CallContext) (string, error) {
+		if !strings.Contains(args.To, "@") {
+			return "", tacklr.Correctionf(tacklr.ErrInvalid, "%q is not an email address", args.To)
+		}
+		id, err := tacklr.SideEffect(cc, "send", tacklr.Retry{Attempts: 3}, func(ctx context.Context, key string) (string, error) {
+			return mailer.Send(ctx, args.To, args.Subject, args.Body, key)
+		})
+		if err != nil {
+			return "", err
+		}
+		return "Sent, message " + id, nil
+	},
+})
+```
+
+- **Keys.** The key names the side effect in its call, so give each one its own: a key used twice in one run fails the call. Side effects with keys of their own may run from goroutines at once. A logged outcome no side effect asks for on a rerun is not used.
+- **Idempotency key.** `fn` gets a key stable across reruns (the session's id, the call's id and the key). Pass it to an API that takes an idempotency key.
+- **Values.** The value is logged as JSON; one JSON cannot hold fails the call.
+- **Errors.** `tacklr.Retry` names what follows an error by its kind (`tacklr.KindOf`): an error that wraps `tacklr.ErrNetwork`, or an attempt that ran out of `Timeout`, runs again after a backoff (`RetryOn`, a second doubling up to 30 seconds by default) until `Attempts` ran; one that wraps `tacklr.ErrFailed` (`FailOn`) fails the whole call at once, whatever the tool returns; any other error, and the last attempt's, is terminal and goes to the tool, which decides. A terminal error is logged, and reaches the tool as a `*tacklr.EffectError` with the error's text and kind, on the first run and every rerun alike. Each failed attempt is logged too, so a rerun goes on with the attempts left. A cancel, and the user's credentials expired, end the side effect unlogged: it runs again on the call's next run.
+- **The zero `Retry`** runs `fn` once. Use it for anything that is not safe to repeat.
+
+A tool with no `SideEffect` runs whole again after such a crash.
 
 ## Ask the user
 

@@ -6,7 +6,7 @@ This page explains the words the rest of the documentation uses.
 
 A **session** is one long-lived conversation with an agent. You create it with `Engine.CreateSession`, send it prompts, and close it with `Close`. Between prompts it waits and uses no compute.
 
-A session is durable. Its runtime records the result of each step, so after a crash or a deploy the session continues from the last finished step on any machine. A step that finished never runs again.
+A session is durable. Its runtime records the result of each step, so after a crash or a deploy the session continues from the last finished step on any machine. A step that finished never runs again. A tool call that was cut off runs again from the top, and each of its side effects that ended returns its recorded outcome instead of running again (see [Side effects](tools.md#side-effects)).
 
 `*engine.Engine` is the only API your backend needs:
 

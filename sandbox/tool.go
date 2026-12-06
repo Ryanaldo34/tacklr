@@ -27,7 +27,10 @@ type runCommandArgs struct {
 // whose script hit a folder whose credentials expired ends with
 // ErrAuthExpired naming them. The tokens the supervisor refreshed during a
 // run go to the session (CallContext.Renewed), so its next run sends them.
-// The turn's context bounds each call. It asks no permission itself: a
+// Each run is one side effect (tacklr.SideEffect) that never runs again
+// on its own, since its script may have written to the workspace: a call
+// that runs again after a crash gets the logged output back. The turn's
+// context bounds each call. It asks no permission itself: a
 // host that wants one attaches it, as in
 // RunCommand(client).With(tacklr.AskPermission).
 func RunCommand(client *Client) *tacklr.Tool {
@@ -42,36 +45,38 @@ The sandbox has bash, coreutils, grep, sed and findutils, and no network. Docume
 Returns stdout/stderr. A non-zero exit is still a successful tool result (exit=N in the output). Fails if no command is given.`,
 		Category: message.ToolCategoryExecute,
 		Access:   tacklr.ToolExecuteAccess,
-		Handler: func(ctx context.Context, args runCommandArgs, cc *tacklr.CallContext) (string, error) {
+		Handler: func(args runCommandArgs, cc *tacklr.CallContext) (string, error) {
 			command := strings.TrimSpace(args.Command)
 			if command == "" {
 				return "", tacklr.Correctionf(tacklr.ErrInvalid, "run_command: command is required. Pass a bash script, for example ls work")
 			}
 			cc.EmitUpdate("Running " + command)
-			warm, _ := tacklr.Resource(cc, key, func() (*warmWorker, error) { return &warmWorker{}, nil })
-			warm.mu.Lock()
-			defer warm.mu.Unlock()
-			if warm.worker == nil {
-				var err error
-				if warm.worker, err = client.Start(ctx, cc.SessionID()); err != nil {
+			return tacklr.SideEffect(cc, "run", tacklr.Retry{}, func(ctx context.Context, _ string) (string, error) {
+				warm, _ := tacklr.Resource(cc, key, func() (*warmWorker, error) { return &warmWorker{}, nil })
+				warm.mu.Lock()
+				defer warm.mu.Unlock()
+				if warm.worker == nil {
+					var err error
+					if warm.worker, err = client.Start(ctx, cc.SessionID()); err != nil {
+						return "", err
+					}
+				}
+				budget := outputCap
+				stdout, stderr := &capped{left: &budget}, &capped{left: &budget}
+				code, renewed, err := warm.worker.Run(ctx, command, cc.Bindings(), stdout, stderr)
+				cc.Renewed(renewed...)
+				if err != nil {
+					if _, ran := errors.AsType[*RunError](err); !ran {
+						warm.worker = nil
+					}
 					return "", err
 				}
-			}
-			budget := outputCap
-			stdout, stderr := &capped{left: &budget}, &capped{left: &budget}
-			code, renewed, err := warm.worker.Run(ctx, command, cc.Bindings(), stdout, stderr)
-			cc.Renewed(renewed...)
-			if err != nil {
-				if _, ran := errors.AsType[*RunError](err); !ran {
-					warm.worker = nil
+				out := stdout.Bytes()
+				if len(out) > 0 && out[len(out)-1] != '\n' {
+					out = append(out, '\n')
 				}
-				return "", err
-			}
-			out := stdout.Bytes()
-			if len(out) > 0 && out[len(out)-1] != '\n' {
-				out = append(out, '\n')
-			}
-			return fmt.Sprintf("exit=%d truncated=%v\n--- stdout ---\n%s--- stderr ---\n%s", code, stdout.truncated || stderr.truncated, out, stderr.Bytes()), nil
+				return fmt.Sprintf("exit=%d truncated=%v\n--- stdout ---\n%s--- stderr ---\n%s", code, stdout.truncated || stderr.truncated, out, stderr.Bytes()), nil
+			})
 		},
 	})
 }

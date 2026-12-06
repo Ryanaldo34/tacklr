@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -225,6 +226,62 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	}
 	if requests.Load() != 2 || fastRuns.Load() != 1 || slowRuns.Load() != 2 {
 		t.Fatalf("%d model requests, fast ran %d times, slow %d; want 2, 1 and 2", requests.Load(), fastRuns.Load(), slowRuns.Load())
+	}
+}
+
+// TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects: an
+// engine that stops while a call waits to run a side effect again has
+// logged the side effects that ended and the attempts that failed. The
+// call runs again from the top on the engine that recovers the session:
+// the side effect that ended returns its logged value, and the one that
+// failed goes on with the attempts it has left.
+func TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	var charges, mails atomic.Int32
+	pay := tacklr.NewTool(tacklr.ToolConfig{Name: "pay", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		receipt, err := tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, string) (int32, error) {
+			return charges.Add(1), nil
+		})
+		if err != nil {
+			return "", err
+		}
+		_, err = tacklr.SideEffect(cc, "mail", tacklr.Retry{Attempts: 2, Backoff: time.Hour}, func(context.Context, string) (struct{}, error) {
+			mails.Add(1)
+			return struct{}{}, fmt.Errorf("mail: %w", tacklr.ErrNetwork)
+		})
+		return fmt.Sprintf("receipt %d, %v", receipt, err), nil
+	}})
+	var requests atomic.Int32
+	cfg := engine.Config{Agent: agent(caller(t, "pay", &requests), pay), Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"}
+	first := start(t, cfg)
+	ctx := t.Context()
+	id := create(t, first, engine.CreateSession{})
+	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	logged := eventually(func() bool {
+		effects, err := cfg.Ledger.Read(ctx, id, 1, math.MaxInt64, "effect")
+		return err == nil && len(effects) == 2
+	})
+	if err := first.Shutdown(ctx); err != nil || !logged {
+		t.Fatalf("shutdown %v, side effects logged %v", err, logged)
+	}
+
+	// Act
+	second := start(t, cfg)
+	recoverErr := second.Recover(ctx)
+	end := until(t, subscribe(t, second, id), func(ev session.Event) bool {
+		return ev.Type == session.EventComplete || ev.Type == session.EventError
+	})
+	st, stErr := second.Status(ctx, id)
+
+	// Assert
+	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != "done: receipt 1, mail: network" {
+		t.Fatalf("recover %v, end %+v, status %+v %v; want the turn ended with the first receipt and the mail's last failure", recoverErr, end, st, stErr)
+	}
+	if charges.Load() != 1 || mails.Load() != 2 {
+		t.Fatalf("charged %d times, mailed %d; want 1 and 2", charges.Load(), mails.Load())
 	}
 }
 

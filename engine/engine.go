@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -64,13 +65,6 @@ const (
 	maxToolCalls = 32
 	// maxChildren bounds a session's running jobs.
 	maxChildren = 1000
-	// stepAttempts is how many times a step that failed on the network
-	// runs.
-	stepAttempts = 3
-	// retryBackoff is the first wait before a step, or a run that
-	// stopped, runs again; it doubles up to retryBackoffMax.
-	retryBackoff    = time.Second
-	retryBackoffMax = 30 * time.Second
 )
 
 // OwnerError is an operation on a session another process owns: Owner is
@@ -93,8 +87,9 @@ type Engine struct {
 	ctx   context.Context
 	stop  context.CancelFunc
 	wg    sync.WaitGroup
-	// backoffBase is the first retry wait: retryBackoff, shorter in tests.
-	backoffBase time.Duration
+	// reload is how a session's run that stopped runs again, from its log:
+	// until the stores are back, whatever the error.
+	reload tacklr.Retry
 
 	mu       sync.Mutex
 	sessions map[session.ID]*sess
@@ -118,21 +113,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, err
 	}
 	run, stop := context.WithCancel(context.Background())
-	return &Engine{cfg: cfg, agent: agent, ctx: run, stop: stop, backoffBase: retryBackoff, sessions: map[session.ID]*sess{}}, nil
-}
-
-// backoff waits before the n-th retry, from 1: backoffBase, doubled for
-// each retry up to retryBackoffMax, or until ctx ends. It reports whether
-// ctx is still live.
-func (e *Engine) backoff(ctx context.Context, n int) bool {
-	d := e.backoffBase
-	for range n - 1 {
-		d = min(d*2, retryBackoffMax)
-	}
-	wait, cancel := context.WithTimeout(ctx, d)
-	defer cancel()
-	<-wait.Done()
-	return ctx.Err() == nil
+	return &Engine{cfg: cfg, agent: agent, ctx: run, stop: stop, reload: tacklr.Retry{Attempts: math.MaxInt, RetryOn: []tacklr.ErrorKind{tacklr.KindOther, tacklr.KindNetwork, tacklr.KindFailed, tacklr.KindCorrection, tacklr.KindRefused}, FailOn: []tacklr.ErrorKind{}}, sessions: map[session.ID]*sess{}}, nil
 }
 
 // Recover takes back the sessions the ledger records this process as the

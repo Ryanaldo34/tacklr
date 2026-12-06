@@ -57,9 +57,12 @@ type sess struct {
 	state *sessionState
 	// st is the session's State, and saved the State as of its last step
 	// entry; ran are the calls of the Tools step it waits on that ended,
-	// by index, under mu. Only its run, or a load, touches st and saved.
+	// by index, and effects the records of the side effects of the open
+	// round's calls, by call id and key, under mu. Only its run, or a
+	// load, touches st and saved.
 	st, saved tacklr.State
 	ran       map[int]ran
+	effects   map[string]map[string]tacklr.Effect
 	// secrets are the session's credentials, which the last request that
 	// brought some left; stale says it brought MCP servers, so the harness
 	// is built again before its next step.
@@ -74,8 +77,8 @@ type sess struct {
 var errStopped = errors.New("engine: shut down")
 
 // load reads the session from the ledger as of its tail: its state, its
-// State, the calls of the Tools step it waits on that ended, its secrets
-// and its mailbox. Call it with s.mu held.
+// State, the calls of the Tools step it waits on that ended, the side
+// effects of its open round's calls, its secrets and its mailbox. Call it with s.mu held.
 func (s *sess) load(ctx context.Context) error {
 	L := s.e.cfg.Ledger
 	rec, err := L.Session(ctx, s.id)
@@ -89,6 +92,7 @@ func (s *sess) load(ctx context.Context) error {
 	var state *sessionState
 	var own []session.Row
 	done := map[int]ran{}
+	effects := map[string]map[string]tacklr.Effect{}
 	for _, row := range rows {
 		switch row.Kind {
 		case rowEngine:
@@ -98,6 +102,13 @@ func (s *sess) load(ctx context.Context) error {
 			err = json.Unmarshal(row.Value, &c)
 			i, _ := strconv.Atoi(row.Key)
 			done[i] = c
+		case rowEffect:
+			var e callEffect
+			err = json.Unmarshal(row.Value, &e)
+			if effects[e.Call] == nil {
+				effects[e.Call] = map[string]tacklr.Effect{}
+			}
+			effects[e.Call][e.Effect.Key] = e.Effect
 		default:
 			own = append(own, row)
 		}
@@ -128,7 +139,7 @@ func (s *sess) load(ctx context.Context) error {
 		}
 	}
 	s.rec, s.tail, s.recent, s.recentFrom = rec, rec.Tail, nil, rec.Tail+1
-	s.state, s.st, s.saved, s.ran, s.mail, s.secrets = state, st, st, done, mail, secrets
+	s.state, s.st, s.saved, s.ran, s.effects, s.mail, s.secrets = state, st, st, done, effects, mail, secrets
 	return nil
 }
 
@@ -297,38 +308,38 @@ func (s *sess) closeHarness() {
 }
 
 // loop runs the session until it suspends. A run the ledger, the secret
-// storage or a brain write stopped starts again from the ledger after a
-// backoff; one the engine's shutdown stopped, or one whose session is
-// gone or no longer reads, stops for good.
+// storage or a brain write stopped starts again (Engine.reload) after a
+// backoff, from the session read from the ledger again; one the engine's
+// shutdown stopped, or one whose session is gone or no longer reads,
+// stops for good and forgets the session.
 func (s *sess) loop() {
-	for failures := 1; ; failures++ {
+	ctx, forget := context.WithCancel(s.e.ctx)
+	defer forget()
+	runs := 0
+	err := s.e.reload.Run(ctx, func(context.Context) error {
+		if runs++; runs > 1 {
+			s.mu.Lock()
+			err := s.load(ctx)
+			s.mu.Unlock()
+			if err != nil {
+				slog.Error("session reload failed", "area", telemetry.AreaRuntime, "session", s.id, "error", err)
+				forget()
+				return err
+			}
+		}
 		err := s.runOnce()
-		if err == nil || !s.restart(err, failures) {
-			return
+		if err != nil {
+			slog.Error("session run stopped", "area", telemetry.AreaRuntime, "session", s.id, "error", err)
 		}
-	}
-}
-
-// restart is what follows the failures-th run in a row that stopped, with
-// err: after a backoff, the session is read from the ledger again, and it
-// reports whether the session runs again. A shutdown or a failed read
-// forgets the session.
-func (s *sess) restart(err error, failures int) bool {
-	slog.Error("session run stopped", "area", telemetry.AreaRuntime, "session", s.id, "error", err)
-	if !errors.Is(err, errStopped) && s.e.backoff(s.e.ctx, failures) {
-		s.mu.Lock()
-		err = s.load(s.e.ctx)
-		s.mu.Unlock()
-		if err == nil {
-			return true
-		}
-		slog.Error("session reload failed", "area", telemetry.AreaRuntime, "session", s.id, "error", err)
+		return err
+	})
+	if err == nil {
+		return
 	}
 	s.e.drop(s)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closeHarness()
-	return false
 }
 
 // runOnce is one run of the session, from its state, until it suspends.

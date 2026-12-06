@@ -26,6 +26,10 @@ type AgentOptions struct {
 	MaxWindowSize uint
 	SystemPrompt  string
 	Model         Model
+	// ModelRetry is how a model request, and a count of its tokens, runs
+	// again when it fails (see Retry). Zero Attempts is 3, and nil RetryOn
+	// is KindNetwork and KindRefused: a content filter often clears.
+	ModelRetry Retry
 	// Name is the label used in logs. It does not select behavior.
 	Name string
 	// Tools are host tools, including optional tools from web, shell and
@@ -44,6 +48,12 @@ type AgentOptions struct {
 	// its name: each tool of the server runs it (see Middleware). A name
 	// that is none of MCPConfigs' fails NewAgent.
 	MCPMiddleware map[string][]Middleware
+	// MCPRetry is how a call of each of MCPConfigs' servers' tools, one
+	// side effect (SideEffect), runs again when it fails, by the server's
+	// name. A server with none runs each call once: its tools' side
+	// effects are unknown. A name that is none of MCPConfigs' fails
+	// NewAgent.
+	MCPRetry map[string]Retry
 	// Skills is where the agent's skills come from (skills.Dir for a local
 	// directory, or the host's own Provider). The system prompt lists each
 	// skill's name and description; read_skill reads one through it. Nil:
@@ -144,6 +154,16 @@ func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
 		return nil, err
 	}
 	return a, nil
+}
+
+// modelRetry is ModelRetry with its defaults.
+func (opts AgentOptions) modelRetry() Retry {
+	r := opts.ModelRetry
+	r.Attempts = cmp.Or(r.Attempts, 3)
+	if r.RetryOn == nil {
+		r.RetryOn = []ErrorKind{KindNetwork, KindRefused}
+	}
+	return r
 }
 
 // sized is opts with MaxWindowSize from its model when it is zero. It
@@ -332,7 +352,7 @@ func (a *Agent) ForgetSession(ctx context.Context, id string) error {
 
 // Validate checks the construction contract: a model, a SearchNamespace
 // with Brain, no nil tool, valid MCP servers named apart, and
-// MCPMiddleware only for them. It changes nothing and makes no call.
+// MCPMiddleware and MCPRetry only for them. It changes nothing and makes no call.
 func (opts AgentOptions) Validate() error {
 	if opts.Model == nil {
 		return fmt.Errorf("tacklr: AgentOptions.Model is required")
@@ -347,9 +367,17 @@ func (opts AgentOptions) Validate() error {
 			return fmt.Errorf("tacklr: AgentOptions.Tools[%d] is nil", i)
 		}
 	}
+	known := func(name string) bool {
+		return slices.ContainsFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Name == name })
+	}
 	for name := range opts.MCPMiddleware {
-		if !slices.ContainsFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Name == name }) {
+		if !known(name) {
 			return fmt.Errorf("tacklr: AgentOptions.MCPMiddleware: %q is none of MCPConfigs' servers", name)
+		}
+	}
+	for name := range opts.MCPRetry {
+		if !known(name) {
+			return fmt.Errorf("tacklr: AgentOptions.MCPRetry: %q is none of MCPConfigs' servers", name)
 		}
 	}
 	return validateMCP(opts)

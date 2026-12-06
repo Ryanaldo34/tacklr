@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -300,63 +299,6 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 	}
 	if promptErr == nil || sub.Err() == nil {
 		t.Errorf("prompt %v, subscription %v; want both failed", promptErr, sub.Err())
-	}
-}
-
-// TestEngine_aStepThatFailsOnTheNetworkRunsAgain: a model request refused
-// once runs again after a backoff and the turn goes on; a cancel during the
-// backoff stops the turn.
-func TestEngine_aStepThatFailsOnTheNetworkRunsAgain(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	var blips, downs atomic.Int32
-	model := testkit.ScriptedModel(t, func(msgs []*message.Message) testkit.Chunk {
-		switch testkit.LastMessage(msgs).Content {
-		case "blip":
-			if blips.Add(1) == 1 {
-				return testkit.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)
-			}
-			return testkit.Text("back")
-		}
-		downs.Add(1)
-		return testkit.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)
-	})
-	cfg := engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Sealer: sealer(t), Addr: "proc"}
-	quick := start(t, cfg)
-	slow := startWithBackoff(t, cfg, time.Hour)
-	ctx := t.Context()
-	turn := func(e *engine.Engine, text string, then func(id session.ID)) session.Event {
-		t.Helper()
-		id, err := e.CreateSession(ctx, engine.CreateSession{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		sub, err := e.Subscribe(ctx, id, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := e.Prompt(ctx, id, engine.Prompt{Text: text}); err != nil {
-			t.Fatal(err)
-		}
-		then(id)
-		return until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
-	}
-
-	// Act
-	back := turn(quick, "blip", func(session.ID) {})
-	stopped := turn(slow, "down", func(id session.ID) {
-		eventually(func() bool { return downs.Load() > 0 })
-		if err := slow.Cancel(ctx, id); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	// Assert
-	if back.Type != session.EventComplete || blips.Load() != 2 {
-		t.Fatalf("end %+v after %d requests; want the turn ended on the second", back, blips.Load())
-	}
-	if stopped.Failure == nil || stopped.Failure.Kind != session.FailCancelled || downs.Load() != 1 {
-		t.Fatalf("end %+v after %d requests; want the turn cancelled during its backoff", stopped, downs.Load())
 	}
 }
 

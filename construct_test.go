@@ -49,6 +49,7 @@ func TestNewHarness_refusesAnInvalidConfiguration(t *testing.T) {
 		"no model":                           {tacklr.AgentOptions{}, "Model is required"},
 		"a model that reports no window":     {tacklr.AgentOptions{Model: model}, "context window"},
 		"middleware of no MCP server":        {tacklr.AgentOptions{Model: model, MCPMiddleware: map[string][]tacklr.Middleware{"kb": nil}}, `"kb" is none of MCPConfigs' servers`},
+		"a retry of no MCP server":           {tacklr.AgentOptions{Model: model, MCPRetry: map[string]tacklr.Retry{"kb": {}}}, `MCPRetry: "kb" is none of MCPConfigs' servers`},
 		"a nil tool":                         {tacklr.AgentOptions{Model: model, Tools: []*tacklr.Tool{nil}}, "Tools[0] is nil"},
 		"a brain without a search namespace": {tacklr.AgentOptions{Model: model, Brain: noNamespace}, "SearchNamespace is required"},
 		"an invalid MCP transport":           {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{{Name: "stdio"}}}, "stdio"},
@@ -136,7 +137,7 @@ func TestResource_aSessionKeepsWhatItsToolsOpenUntilItsHarnessCloses(t *testing.
 		t.Fatal(err)
 	}
 	run := func() string {
-		out, err := h.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c", "conn", "{}")}, newStream(t).out)
+		out, err := h.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c", "conn", "{}")}, tacklr.Effects{}, newStream(t).out)
 		if err != nil {
 			t.Fatal(err)
 		}

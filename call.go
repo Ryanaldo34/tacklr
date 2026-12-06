@@ -25,6 +25,8 @@ import (
 // the call's round commits. A tool may use it from goroutines; once
 // RunCall returned, its writes and updates go nowhere.
 type CallContext struct {
+	// ctx is the run's context, which side effects run in.
+	ctx         context.Context
 	in          CallIn
 	st          State
 	bindings    []mount.Binding
@@ -33,11 +35,16 @@ type CallContext struct {
 	specialists []*Specialist
 	maxJobs     int
 	resources   *resources
+	effects     Effects
 
 	mu  sync.Mutex
 	out CallOut
 	// sealed is set once RunCall returned.
 	sealed bool
+	// used are the keys of the run's side effects, and fatal the error
+	// that failed the call whatever its tool returns.
+	used  map[string]bool
+	fatal error
 }
 
 // seal ends the run and is its outcome. Later writes land on an outcome
@@ -60,9 +67,9 @@ func (cc *CallContext) view() State {
 }
 
 // CurrentToolCallID is this call's id. A call's tool runs once, and again
-// only after a crash that came before its outcome was logged: a tool with
-// external side effects (a write, a send, a charge) passes the id as its
-// idempotency key so that run does not repeat them.
+// only after a crash that came before its outcome was logged. A tool runs
+// its external effects in SideEffect, which runs each once and gives it
+// its own stable key.
 func (cc *CallContext) CurrentToolCallID() string {
 	return cc.in.Tool.ID
 }

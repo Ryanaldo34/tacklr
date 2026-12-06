@@ -137,6 +137,16 @@ func TestCoerceSearch_fillsDefaultsAndCapsLimits(t *testing.T) {
 // TestWebSearch_formatsWhatExaFinds: web_search lists each result with what
 // Exa returned for it, and Exa's synthesized answer, or says it found
 // nothing.
+// searchOn sends each search to client.
+func searchOn(t *testing.T, client *Exa) func(string, SearchRequest) (*SearchResponse, error) {
+	return func(_ string, req SearchRequest) (*SearchResponse, error) { return client.Search(t.Context(), req) }
+}
+
+// fetchOn sends each fetch to client.
+func fetchOn(t *testing.T, client *Exa) func(ContentsRequest) (*ContentsResponse, error) {
+	return func(req ContentsRequest) (*ContentsResponse, error) { return client.Contents(t.Context(), req) }
+}
+
 func TestWebSearch_formatsWhatExaFinds(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -158,7 +168,7 @@ func TestWebSearch_formatsWhatExaFinds(t *testing.T) {
 			_, _ = w.Write([]byte(tc.answer))
 		})
 
-		got, err := runWebSearch(t.Context(), client, webSearchArgs{Query: "capital of France"})
+		got, err := runWebSearch(webSearchArgs{Query: "capital of France"}, searchOn(t, client))
 
 		for _, want := range tc.want {
 			if err != nil || !strings.Contains(got, want) {
@@ -205,11 +215,11 @@ func TestWebSearch_retriesOnTheOpenWebWhenTheFiltersFail(t *testing.T) {
 			}
 		})
 
-		got, err := runWebSearch(t.Context(), client, tc.args)
+		got, err := runWebSearch(tc.args, searchOn(t, client))
 
 		if tc.retryStatus != 0 {
-			if !errors.Is(err, tacklr.ErrFailed) || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("%s = %v, want ErrFailed naming %q", name, err, tc.want)
+			if !errors.Is(err, tacklr.ErrNetwork) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s = %v, want ErrNetwork naming %q", name, err, tc.want)
 			}
 			continue
 		}
@@ -224,7 +234,7 @@ func TestWebSearch_retriesOnTheOpenWebWhenTheFiltersFail(t *testing.T) {
 func TestWebSearch_failsWithoutARequestOnArgumentsItCannotSend(t *testing.T) {
 	t.Parallel()
 
-	_, err := runWebSearch(t.Context(), nil, webSearchArgs{Query: " "})
+	_, err := runWebSearch(webSearchArgs{Query: " "}, nil)
 
 	if err == nil || !strings.Contains(err.Error(), "query is required") {
 		t.Errorf("search with a blank query = %v, want query is required", err)
@@ -232,8 +242,10 @@ func TestWebSearch_failsWithoutARequestOnArgumentsItCannotSend(t *testing.T) {
 }
 
 // TestWebSearch_mapsProviderFailuresToToolErrors: a query Exa rejects asks
-// the model for a correction, a provider that refuses the key, is down,
-// fails, limits the rate or answers what does not decode is ErrFailed, and a client with no key keeps its own error. A failure says
+// the model for a correction, a provider that is down, fails or limits
+// the rate is ErrNetwork, one that refuses the key or answers what does
+// not decode is ErrFailed, and a client with no key keeps its own error.
+// A failure says
 // its body, cut to a short length, or else its status.
 func TestWebSearch_mapsProviderFailuresToToolErrors(t *testing.T) {
 	t.Parallel()
@@ -254,14 +266,14 @@ func TestWebSearch_mapsProviderFailuresToToolErrors(t *testing.T) {
 		"a query exa rejects":             {answering(http.StatusBadRequest, `{"error":"bad query filters"}`), tacklr.ErrCorrection, "Simplify filters"},
 		"a domain filter on publications": {answering(http.StatusBadRequest, "not supported for category=publication"), tacklr.ErrCorrection, "category=publication cannot filter by domain"},
 		"a refused key":                   {answering(http.StatusUnauthorized, "no"), tacklr.ErrFailed, "status 401: no"},
-		"a rate limit":                    {answering(http.StatusTooManyRequests, `{"error":"rate limited"}`), tacklr.ErrFailed, "search provider failed"},
-		"a provider that does not answer": {down, tacklr.ErrFailed, "connection refused"},
+		"a rate limit":                    {answering(http.StatusTooManyRequests, `{"error":"rate limited"}`), tacklr.ErrNetwork, "search provider failed"},
+		"a provider that does not answer": {down, tacklr.ErrNetwork, "connection refused"},
 		"a response that is not json":     {answering(http.StatusOK, "not-json"), tacklr.ErrFailed, "search provider failed"},
-		"a failure with no body":          {answering(http.StatusInternalServerError, ""), tacklr.ErrFailed, "status 500: Internal Server Error"},
-		"a long failure":                  {answering(http.StatusBadGateway, strings.Repeat("x", 600)), tacklr.ErrFailed, "status 502: " + strings.Repeat("x", 512) + "…"},
+		"a failure with no body":          {answering(http.StatusInternalServerError, ""), tacklr.ErrNetwork, "status 500: Internal Server Error"},
+		"a long failure":                  {answering(http.StatusBadGateway, strings.Repeat("x", 600)), tacklr.ErrNetwork, "status 502: " + strings.Repeat("x", 512) + "…"},
 		"a client with no key":            {NewExa(""), nil, "API key is required"},
 	} {
-		_, err := runWebSearch(t.Context(), tc.client, webSearchArgs{Query: "census ACS"})
+		_, err := runWebSearch(webSearchArgs{Query: "census ACS"}, searchOn(t, tc.client))
 
 		if err == nil || (tc.is != nil && !errors.Is(err, tc.is)) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s = %v, want %v naming %q", name, err, tc.is, tc.want)
@@ -324,8 +336,8 @@ func TestWebFetch_readsPagesAndReportsOnesExaCouldNotRead(t *testing.T) {
 		_, _ = w.Write([]byte(`{"results":[{"title":"City Code","url":"https://example.gov/code","text":"Section 1.2 setbacks"}]}`))
 	})
 
-	page, pageErr := runWebFetch(t.Context(), client, webFetchArgs{URLs: []string{"https://example.gov/code"}})
-	missing, missingErr := runWebFetch(t.Context(), client, webFetchArgs{URLs: []string{"https://example.gov/missing"}})
+	page, pageErr := runWebFetch(webFetchArgs{URLs: []string{"https://example.gov/code"}}, fetchOn(t, client))
+	missing, missingErr := runWebFetch(webFetchArgs{URLs: []string{"https://example.gov/missing"}}, fetchOn(t, client))
 
 	if pageErr != nil || !strings.Contains(page, "City Code") || !strings.Contains(page, "Section 1.2 setbacks") {
 		t.Errorf("fetch = %q %v, want the page", page, pageErr)
@@ -337,7 +349,7 @@ func TestWebFetch_readsPagesAndReportsOnesExaCouldNotRead(t *testing.T) {
 
 // TestWebFetch_failsOnArgumentsItCannotSendAndOnProviderErrors: no URLs, too
 // many, an unknown mode or a client with no key fail before a request, and
-// a provider that fails is ErrFailed.
+// a provider that fails is ErrNetwork.
 func TestWebFetch_failsOnArgumentsItCannotSendAndOnProviderErrors(t *testing.T) {
 	t.Parallel()
 	page := []string{"https://example.gov/code"}
@@ -352,9 +364,9 @@ func TestWebFetch_failsOnArgumentsItCannotSendAndOnProviderErrors(t *testing.T) 
 		"too many urls":    {down, webFetchArgs{URLs: []string{"https://a", "https://b", "https://c", "https://d", "https://e", "https://f"}}, nil, "at most 5"},
 		"an unknown mode":  {down, webFetchArgs{URLs: page, ContentMode: "raw"}, nil, "invalid content_mode"},
 		"no key":           {NewExa(""), webFetchArgs{URLs: page}, nil, "API key is required"},
-		"a provider error": {down, webFetchArgs{URLs: page}, tacklr.ErrFailed, "search provider failed"},
+		"a provider error": {down, webFetchArgs{URLs: page}, tacklr.ErrNetwork, "search provider failed"},
 	} {
-		_, err := runWebFetch(t.Context(), tc.client, tc.args)
+		_, err := runWebFetch(tc.args, fetchOn(t, tc.client))
 
 		if err == nil || (tc.is != nil && !errors.Is(err, tc.is)) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s = %v, want %v naming %q", name, err, tc.is, tc.want)
@@ -411,7 +423,7 @@ func TestWebTools_runInAHarnessAndReportProgress(t *testing.T) {
 	run := func(name, args string) (string, []string) {
 		var mu sync.Mutex
 		var updates []string
-		c, err := h.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: message.ToolCall{ID: name, Name: name, Arguments: args}}, func(ev session.Event) {
+		c, err := h.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: message.ToolCall{ID: name, Name: name, Arguments: args}}, tacklr.Effects{}, func(ev session.Event) {
 			if ev.Type == session.EventToolUpdate {
 				mu.Lock()
 				defer mu.Unlock()

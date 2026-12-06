@@ -274,6 +274,7 @@ func (t *Tool) invokeRaw(ctx context.Context, argsJson string, cc *CallContext) 
 
 	callCtx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
+	cc.ctx = callCtx
 
 	type result struct {
 		outcome ToolOutcome
