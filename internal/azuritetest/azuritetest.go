@@ -30,35 +30,33 @@ const (
 	key     = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
 )
 
-var (
-	serverOnce sync.Once
-	serverURL  *url.URL
-	serverErr  error
-)
-
-// server returns the shared server's base URL, starting it on first use.
-func server(t testing.TB) *url.URL {
-	t.Helper()
-	serverOnce.Do(func() {
-		ctx := context.Background()
-		ctr, err := testcontainers.Run(ctx, Image,
-			testcontainers.WithCmd("azurite-blob", "--blobHost", "0.0.0.0", "--blobPort", "10000", "--skipApiVersionCheck"),
-			testcontainers.WithExposedPorts("10000/tcp"),
-			testcontainers.WithWaitStrategy(wait.ForListeningPort("10000/tcp")),
-		)
-		if err != nil {
-			serverErr = err
-			return
-		}
-		var endpoint string
-		if endpoint, serverErr = ctr.PortEndpoint(ctx, "10000/tcp", "http"); serverErr == nil {
-			serverURL, serverErr = url.Parse(endpoint)
-		}
-	})
-	if serverErr != nil {
-		t.Fatalf("Azurite: %v", serverErr)
+// server starts the shared server on first use, and is its base URL.
+var server = sync.OnceValues(func() (*url.URL, error) {
+	ctx := context.Background()
+	ctr, err := testcontainers.Run(ctx, Image,
+		testcontainers.WithCmd("azurite-blob", "--blobHost", "0.0.0.0", "--blobPort", "10000", "--skipApiVersionCheck"),
+		testcontainers.WithExposedPorts("10000/tcp"),
+		testcontainers.WithWaitStrategy(wait.ForListeningPort("10000/tcp")),
+	)
+	if err != nil {
+		return nil, err
 	}
-	return serverURL
+	endpoint, err := ctr.PortEndpoint(ctx, "10000/tcp", "http")
+	if err != nil {
+		return nil, err
+	}
+	return url.Parse(endpoint)
+})
+
+// serverURL is the shared server's base URL. It fails t if the server
+// cannot start.
+func serverURL(t testing.TB) *url.URL {
+	t.Helper()
+	u, err := server()
+	if err != nil {
+		t.Fatalf("Azurite: %v", err)
+	}
+	return u
 }
 
 // client is a client of the Azurite account at endpoint, the server or a
@@ -82,7 +80,7 @@ func client(t testing.TB, endpoint string, retries int32) *azblob.Client {
 // that no other test uses.
 func Start(t testing.TB) (*azblob.Client, string) {
 	t.Helper()
-	c := client(t, server(t).String(), 8)
+	c := client(t, serverURL(t).String(), 8)
 	name := "t" + strings.ToLower(rand.Text())
 	if _, err := c.CreateContainer(t.Context(), name, nil); err != nil {
 		t.Fatalf("create container %s: %v", name, err)
@@ -94,6 +92,6 @@ func Start(t testing.TB) (*azblob.Client, string) {
 // with a client that goes through it.
 func Proxy(t testing.TB) (*faultproxy.Proxy, *azblob.Client) {
 	t.Helper()
-	p := faultproxy.Start(t, server(t))
+	p := faultproxy.Start(t, serverURL(t))
 	return p, client(t, p.URL(), -1)
 }

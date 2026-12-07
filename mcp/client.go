@@ -5,236 +5,160 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
-	"net/http"
-	"os"
+	"maps"
 	"os/exec"
+	"runtime/debug"
 	"slices"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/telemetry"
 
 	mcpjsonrpc "github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var errTransportNotSupported = errors.New("mcp transport not supported")
+// The attributes of an MCP request's span.
+const (
+	attrMethod = "mcp.method.name"
+	attrServer = "tacklr.mcp.server"
+)
 
-// client wraps a connection to a single MCP server.
+// implementation is the client as it introduces itself to a server:
+// tacklr, at the version of its module the binary links.
+var implementation = func() *mcpsdk.Implementation {
+	info, _ := debug.ReadBuildInfo()
+	modules := append([]*debug.Module{&info.Main}, info.Deps...)
+	i := slices.IndexFunc(modules, func(m *debug.Module) bool { return m.Path == "github.com/ryanaldo34/tacklr" })
+	return &mcpsdk.Implementation{Name: "tacklr", Version: modules[i].Version}
+}()
+
+// client is a connection to one MCP server.
 type client struct {
 	config  session.MCPServer
-	log     *slog.Logger
-	sdk     *mcpsdk.Client
 	session *mcpsdk.ClientSession
 }
 
-func newClient(cfg session.MCPServer, log *slog.Logger) *client {
-	return &client{config: cfg, log: log}
-}
-
-func (c *client) connect(ctx context.Context) error {
-	transport, err := c.buildTransport()
-	if err != nil {
-		return err
-	}
-
-	c.sdk = mcpsdk.NewClient(&mcpsdk.Implementation{
-		Name:    "tackle-harness",
-		Version: "v1.0.0",
-	}, nil)
-
-	session, err := c.sdk.Connect(ctx, transport, nil)
-	if err != nil {
-		return c.interpretError("connect", err)
-	}
-	c.session = session
-	return nil
-}
-
-func (c *client) buildTransport() (mcpsdk.Transport, error) {
+// connect connects to the server over its transport, which the agent
+// validated (session.MCPServer.Validate): HTTP, SSE, or a stdio command
+// with env as its environment.
+func (c *client) connect(ctx context.Context, env []string) error {
+	var transport mcpsdk.Transport
 	switch c.config.Type {
-	case "", session.MCPStdio:
-		if c.config.Command == "" {
-			return nil, fmt.Errorf("mcp server %q: command is required for stdio transport", c.config.Name)
-		}
-		cmd := exec.Command(c.config.Command, c.config.Args...)
-		cmd.Env = commandEnvironment(c.config)
-		return &mcpsdk.CommandTransport{Command: cmd}, nil
 	case session.MCPHTTP:
-		if c.config.URL == "" {
-			return nil, fmt.Errorf("mcp server %q: url is required for http transport", c.config.Name)
-		}
-		return &mcpsdk.StreamableClientTransport{
-			Endpoint:   c.config.URL,
-			HTTPClient: buildHTTPClient(c.config),
-		}, nil
+		transport = &mcpsdk.StreamableClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
 	case session.MCPSSE:
-		if c.config.URL == "" {
-			return nil, fmt.Errorf("mcp server %q: url is required for sse transport", c.config.Name)
-		}
-		return &mcpsdk.SSEClientTransport{
-			Endpoint:   c.config.URL,
-			HTTPClient: buildHTTPClient(c.config),
-		}, nil
+		transport = &mcpsdk.SSEClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
 	default:
-		return nil, fmt.Errorf("mcp server %q: unsupported transport %q: %w", c.config.Name, c.config.Type, errTransportNotSupported)
+		cmd := exec.Command(c.config.Command, c.config.Args...)
+		cmd.Env = env
+		transport = &mcpsdk.CommandTransport{Command: cmd}
 	}
-}
-
-var defaultMCPHostEnvironment = []string{
-	"HOME",
-	"LANG",
-	"LC_ALL",
-	"PATH",
-	"SystemRoot",
-	"TEMP",
-	"TMP",
-	"TMPDIR",
-}
-
-func commandEnvironment(config session.MCPServer) []string {
-	if config.InheritHostEnv {
-		return appendExplicitEnvironment(os.Environ(), config.Env)
-	}
-
-	names := append([]string(nil), defaultMCPHostEnvironment...)
-	names = append(names, config.HostEnv...)
-	values := make(map[string]string, len(names)+len(config.Env))
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		if name == "" || strings.Contains(name, "=") {
-			continue
+	return c.traced(ctx, "initialize", "", func(ctx context.Context) error {
+		s, err := mcpsdk.NewClient(implementation, nil).Connect(ctx, transport, nil)
+		if err != nil {
+			return c.fail("connect", err)
 		}
-		if value, ok := os.LookupEnv(name); ok {
+		c.session = s
+		return nil
+	})
+}
+
+// traced runs fn, request method of the server about target (a tool, or
+// none), in its client span.
+func (c *client) traced(ctx context.Context, method, target string, fn func(ctx context.Context) error) error {
+	attrs := []attribute.KeyValue{attribute.String(attrMethod, method), attribute.String(attrServer, c.config.Name)}
+	if target != "" {
+		attrs = append(attrs, attribute.String(telemetry.AttrGenAIToolName, target))
+	}
+	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanName(method, target), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
+	defer span.End()
+	err := fn(ctx)
+	if err != nil {
+		span.SetAttributes(attribute.String(telemetry.AttrErrorType, telemetry.ErrorClassOther))
+		span.SetStatus(codes.Error, telemetry.ErrorClassOther)
+	}
+	return err
+}
+
+// defaultMCPHostEnvironment are the host variables every stdio server gets.
+var defaultMCPHostEnvironment = []string{"HOME", "LANG", "LC_ALL", "PATH", "TMPDIR"}
+
+// environment is the sorted environment of a stdio server's command, from
+// host (KEY=value entries): every host variable when m inherits the
+// host's, else only the default ones and those m names, then the server's
+// own variables over them.
+func (m Client) environment(host []string, config session.MCPServer) []string {
+	allowed := append(slices.Clone(defaultMCPHostEnvironment), m.HostEnv...)
+	values := map[string]string{}
+	for _, entry := range host {
+		if name, value, _ := strings.Cut(entry, "="); m.InheritHostEnv || slices.Contains(allowed, name) {
 			values[name] = value
 		}
 	}
 	for _, env := range config.Env {
-		if env.Name != "" && !strings.Contains(env.Name, "=") {
-			values[env.Name] = env.Value
-		}
+		values[env.Name] = env.Value
 	}
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	out := make([]string, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, key+"="+values[key])
+	out := make([]string, 0, len(values))
+	for _, name := range slices.Sorted(maps.Keys(values)) {
+		out = append(out, name+"="+values[name])
 	}
 	return out
 }
 
-func appendExplicitEnvironment(base []string, explicit []session.MCPEnv) []string {
-	values := make(map[string]string, len(base)+len(explicit))
-	for _, entry := range base {
-		name, value, ok := strings.Cut(entry, "=")
-		if ok {
-			values[name] = value
-		}
-	}
-	for _, env := range explicit {
-		if env.Name != "" && !strings.Contains(env.Name, "=") {
-			values[env.Name] = env.Value
-		}
-	}
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	out := make([]string, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, key+"="+values[key])
-	}
-	return out
-}
-
-func (c *client) listTools(ctx context.Context) ([]*mcpsdk.Tool, error) {
-	var all []*mcpsdk.Tool
-	cursor := ""
-	for {
-		params := &mcpsdk.ListToolsParams{}
-		if cursor != "" {
-			params.Cursor = cursor
-		}
-		res, err := c.session.ListTools(ctx, params)
-		if err != nil {
-			return nil, c.interpretError("list tools", err)
-		}
-		all = append(all, res.Tools...)
-		if res.NextCursor == "" {
-			break
-		}
-		cursor = res.NextCursor
-	}
-	return all, nil
-}
-
-func (c *client) callTool(ctx context.Context, name string, args map[string]any) (string, error) {
-	res, err := c.session.CallTool(ctx, &mcpsdk.CallToolParams{
-		Name:      name,
-		Arguments: args,
-	})
-	if err != nil {
-		return "", c.interpretError(fmt.Sprintf("call tool %q", name), err)
-	}
-	if res.IsError {
-		var parts []string
-		for _, content := range res.Content {
-			if tc, ok := content.(*mcpsdk.TextContent); ok {
-				parts = append(parts, tc.Text)
+// callTool calls tool name with raw, a JSON object, and returns its text,
+// or its structured result as JSON when it has no text. It fails for
+// arguments that are not a JSON object, a call that fails, and a tool
+// that reports an error, with its texts.
+func (c *client) callTool(ctx context.Context, name string, raw json.RawMessage) (text string, err error) {
+	op := fmt.Sprintf("call tool %q", name)
+	err = c.traced(ctx, "tools/call", name, func(ctx context.Context) error {
+		var args map[string]any
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &args); err != nil {
+				return c.fail(op, fmt.Errorf("arguments are not a JSON object: %w", err))
 			}
 		}
-		return "", fmt.Errorf("mcp server %q: tool %q error: %s", c.config.Name, name, strings.Join(parts, "; "))
-	}
-
-	var text string
-	for _, content := range res.Content {
-		if tc, ok := content.(*mcpsdk.TextContent); ok {
-			text += tc.Text
+		res, err := c.session.CallTool(ctx, &mcpsdk.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			return c.fail(op, err)
 		}
-	}
-	if text == "" && res.StructuredContent != nil {
-		// The SDK decoded it from JSON, so it encodes again.
-		b, _ := json.Marshal(res.StructuredContent)
-		text = string(b)
-	}
-	return text, nil
+		var texts []string
+		for _, content := range res.Content {
+			if tc, ok := content.(*mcpsdk.TextContent); ok {
+				texts = append(texts, tc.Text)
+			}
+		}
+		if res.IsError {
+			return c.fail(op, errors.New(strings.Join(texts, "; ")))
+		}
+		text = strings.Join(texts, "")
+		if text == "" && res.StructuredContent != nil {
+			b, _ := json.Marshal(res.StructuredContent)
+			text = string(b)
+		}
+		return nil
+	})
+	return text, err
 }
 
-func (c *client) interpretError(operation string, err error) error {
-	if rpcErr, ok := errors.AsType[*mcpjsonrpc.Error](err); ok {
-		suffix := ""
-		if len(rpcErr.Data) > 0 {
-			suffix = fmt.Sprintf(" (data: %s)", string(rpcErr.Data))
-		}
-		return fmt.Errorf("mcp server %q: %s: JSON-RPC error %d: %s%s: %w",
-			c.config.Name, operation, rpcErr.Code, rpcErr.Message, suffix, err)
+// fail is err of operation op on the server: a JSON-RPC error with its
+// code and data.
+func (c *client) fail(op string, err error) error {
+	if rpc, ok := errors.AsType[*mcpjsonrpc.Error](err); ok {
+		err = fmt.Errorf("JSON-RPC error %d %s: %w", rpc.Code, rpc.Data, err)
 	}
-
-	if httpErr, ok := errors.AsType[*httpError](err); ok {
-		return fmt.Errorf("mcp server %q: %s: HTTP error (status %d): %s: %w",
-			c.config.Name, operation, httpErr.Status, httpErr.Body, err)
-	}
-
-	if errors.Is(err, mcpsdk.ErrConnectionClosed) {
-		return fmt.Errorf("mcp server %q: %s: connection closed: %w", c.config.Name, operation, err)
-	}
-
-	return fmt.Errorf("mcp server %q: %s: %w", c.config.Name, operation, err)
+	return fmt.Errorf("mcp server %q: %s: %w", c.config.Name, op, err)
 }
 
-// close ends a connected client's session.
+// close ends the client's session.
 func (c *client) close() error {
-	err := c.session.Close()
-	if err == nil {
-		return nil
+	if err := c.session.Close(); err != nil {
+		return c.fail("close", err)
 	}
-	if httpErr, ok := errors.AsType[*httpError](err); ok && httpErr.Status == http.StatusMethodNotAllowed {
-		c.log.Warn("mcp server close returned 405, treating as successful", "server", c.config.Name)
-		return nil
-	}
-	return c.interpretError("close", err)
+	return nil
 }

@@ -8,15 +8,16 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/ryanaldo34/tacklr/internal/pgtest"
 	"github.com/ryanaldo34/tacklr/internal/pgtrace"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // traced is a pool whose statements are traced, and the spans it ends.
@@ -25,8 +26,8 @@ func traced(t *testing.T) (*pgxpool.Pool, *tracetest.SpanRecorder) {
 	cfg, err := pgxpool.ParseConfig(pgtest.Conn(t))
 	require.NoError(t, err)
 	spans := tracetest.NewSpanRecorder()
-	telemetry.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
-	t.Cleanup(func() { telemetry.SetTracerProvider(nil) })
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+	t.Cleanup(func() { otel.SetTracerProvider(tracenoop.NewTracerProvider()) })
 	cfg.ConnConfig.Tracer = pgtrace.Tracer()
 	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	require.NoError(t, err)
@@ -54,8 +55,10 @@ func TestAStatementIsASpanOfTheTraceInItsContext(t *testing.T) {
 	pool, spans := traced(t)
 	ctx := remote(t.Context())
 
+	_, untraced := pool.Exec(t.Context(), "SELECT 2")
 	_, err := pool.Exec(ctx, "SELECT 1")
 
+	require.NoError(t, untraced)
 	require.NoError(t, err)
 	ended := spans.Ended()
 	require.Len(t, ended, 1)
@@ -69,27 +72,17 @@ func TestAStatementIsASpanOfTheTraceInItsContext(t *testing.T) {
 	require.Equal(t, codes.Unset, s.Status().Code)
 }
 
-func TestAStatementWithNoTraceHasNoSpan(t *testing.T) {
+func TestAStatementWithCTEsIsNamedForTheStatementTheyLeadTo(t *testing.T) {
 	pool, spans := traced(t)
+	ctx := remote(t.Context())
 
-	_, err := pool.Exec(t.Context(), "SELECT 1")
+	_, err := pool.Exec(ctx, "WITH t(n) AS (SELECT 1), u AS MATERIALIZED (SELECT (n) FROM t)\n(SELECT n FROM u)")
 
 	require.NoError(t, err)
-	require.Empty(t, spans.Ended())
-}
-
-func TestAStatementUnderTheCallersSpanLeavesThatSpanOpen(t *testing.T) {
-	pool, spans := traced(t)
-	ctx, caller := telemetry.Tracer().Start(t.Context(), "caller")
-
-	_, err := pool.Exec(ctx, "SELECT 1")
-
-	require.NoError(t, err)
-	require.True(t, caller.IsRecording())
 	ended := spans.Ended()
 	require.Len(t, ended, 1)
-	require.Equal(t, caller.SpanContext().SpanID(), ended[0].Parent().SpanID())
-	caller.End()
+	require.Equal(t, "SELECT", ended[0].Name())
+	require.Equal(t, "SELECT", attr(ended[0], "db.operation.name").AsString())
 }
 
 func TestAFailedStatementHasItsErrorType(t *testing.T) {

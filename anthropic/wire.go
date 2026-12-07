@@ -2,11 +2,10 @@ package anthropic
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
 )
 
 // request is a Messages API request. counted is the same request for the
@@ -29,26 +28,6 @@ type request struct {
 func (r request) counted() request {
 	r.MaxTokens, r.Stream, r.OutputConfig, r.CacheControl = 0, false, nil, nil
 	return r
-}
-
-// summary is a short line of the request's shape for a failure's log
-// event: its number of turns, and the role and block types of the last
-// turns, which the request added.
-func (r request) summary() string {
-	from := max(0, len(r.Messages)-25)
-	parts := make([]string, 0, len(r.Messages)-from)
-	for i, t := range r.Messages[from:] {
-		types := make([]string, len(t.Content))
-		for j, b := range t.Content {
-			var head struct {
-				Type string `json:"type"`
-			}
-			_ = json.Unmarshal(b, &head)
-			types[j] = head.Type
-		}
-		parts = append(parts, fmt.Sprintf("%d:%s[%s]", from+i, t.Role, strings.Join(types, ",")))
-	}
-	return fmt.Sprintf("%d turns: %s", len(r.Messages), strings.Join(parts, "; "))
 }
 
 type cacheControl struct {
@@ -78,10 +57,10 @@ type tool struct {
 
 // toolDefinitions are the tools as the API takes them. A namespaced tool
 // is named namespace__name.
-func toolDefinitions(tools []*tacklr.Tool) []tool {
+func toolDefinitions(tools []model.ToolDef) []tool {
 	defs := make([]tool, len(tools))
 	for i, t := range tools {
-		defs[i] = tool{Name: t.QualifiedName(), Description: t.Description(), InputSchema: t.Parameters()}
+		defs[i] = tool{Name: t.Name, Description: t.Description, InputSchema: t.Parameters}
 	}
 	return defs
 }
@@ -148,11 +127,15 @@ func encode(v any) json.RawMessage {
 // in a system-reminder tag. Reasoning, text and tool calls of one reply
 // form one assistant turn, in the order the model wrote them, and the
 // results of its calls open the next user turn. A result whose call is
-// not in the turn before it is dropped: the API rejects it.
-func turns(msgs []*message.Message) []turn {
+// not in the turn before it is dropped: the API rejects it. The text of
+// the developer message that ends the cacheable prefix (msgs[prefix-1],
+// the plan document) is a cache breakpoint. calls are the tool_use ids of
+// the last assistant turn, and results how many tool_result blocks open
+// the last user turn: a result goes before any other block of its turn.
+func turns(msgs []*message.Message, prefix int) []turn {
 	var out []turn
-	calls := map[string]bool{} // tool_use ids of the last assistant turn
-	results := 0               // tool_result blocks that open the last user turn
+	calls := map[string]bool{}
+	results := 0
 	add := func(role string, block json.RawMessage) {
 		if len(out) == 0 || out[len(out)-1].Role != role {
 			out = append(out, turn{Role: role})
@@ -167,16 +150,12 @@ func turns(msgs []*message.Message) []turn {
 		if len(out) == 0 || out[len(out)-1].Role != "user" {
 			add("user", block)
 		} else {
-			// Results come before any other block of the turn.
 			last := &out[len(out)-1]
 			last.Content = append(last.Content[:results], append([]json.RawMessage{block}, last.Content[results:]...)...)
 		}
 		results++
 	}
-	for _, m := range msgs {
-		if m == nil {
-			continue
-		}
+	for i, m := range msgs {
 		switch m.Role {
 		case message.RoleUser:
 			for _, b := range userBlocks(m) {
@@ -185,7 +164,7 @@ func turns(msgs []*message.Message) []turn {
 		case message.RoleDeveloper, message.RoleSystem:
 			if text := strings.TrimSpace(m.Content); text != "" {
 				block := textBlock{Type: "text", Text: "<system-reminder>\n" + text + "\n</system-reminder>"}
-				if tacklr.IsPlanDocument(m) {
+				if i == prefix-1 {
 					block.CacheControl = &ephemeral
 				}
 				add("user", encode(block))
@@ -199,8 +178,8 @@ func turns(msgs []*message.Message) []turn {
 				add("assistant", encode(textBlock{Type: "text", Text: m.Content}))
 			}
 			for _, tc := range m.ToolCalls {
-				add("assistant", encode(toolUseBlock{Type: "tool_use", ID: tc.WireID(), Name: qualifiedName(tc), Input: toolInput(tc.Arguments)}))
-				calls[tc.WireID()] = true
+				add("assistant", encode(toolUseBlock{Type: "tool_use", ID: tc.ID, Name: message.QualifiedName(tc.Namespace, tc.Name), Input: toolInput(tc.Arguments)}))
+				calls[tc.ID] = true
 			}
 		case message.RoleTool:
 			if len(out) > 0 && (out[len(out)-1].Role == "assistant" || results > 0) && calls[m.ToolCallID] {
@@ -221,13 +200,6 @@ func thinkingBlock(raw string) (json.RawMessage, bool) {
 		return nil, false
 	}
 	return json.RawMessage(raw), true
-}
-
-func qualifiedName(tc message.ToolCall) string {
-	if tc.Namespace == "" {
-		return tc.Name
-	}
-	return tc.Namespace + "__" + tc.Name
 }
 
 // toolInput is a call's arguments as the API takes them: a JSON object.
@@ -254,40 +226,20 @@ func userBlocks(m *message.Message) []json.RawMessage {
 }
 
 // mediaPart is an image or a document block for p, from its data, URL
-// or Files API id.
+// or Files API id; p is valid (message.Message.MIMETypes).
 func mediaPart(p message.ContentPart) (mediaBlock, bool) {
-	kind := "image"
-	if p.Type == message.ContentTypeInputFile {
-		kind = "document"
-	} else if p.Type != message.ContentTypeInputImage {
-		return mediaBlock{}, false
-	}
-	fd := p.FileData
-	if fd == nil && p.ImageURL != nil {
-		fd = &message.FileData{URL: p.ImageURL.URL}
-	}
-	if fd == nil {
-		return mediaBlock{}, false
-	}
-	switch {
-	case fd.FileID != "":
-		return mediaBlock{Type: kind, Source: source{Type: "file", FileID: fd.FileID}}, true
-	case fd.Data != "":
-		return base64Block(kind, message.DataURL(fd.MIMEType, fd.Data))
-	case strings.HasPrefix(fd.URL, "data:"):
-		return base64Block(kind, fd.URL)
-	case fd.URL != "":
-		return mediaBlock{Type: kind, Source: source{Type: "url", URL: fd.URL}}, true
+	switch p.Type {
+	case message.ContentTypeInputImage:
+		mime, data, _ := message.ParseDataURL(p.ImageURL.URL)
+		if data == "" {
+			return mediaBlock{Type: "image", Source: source{Type: "url", URL: p.ImageURL.URL}}, true
+		}
+		return mediaBlock{Type: "image", Source: source{Type: "base64", MediaType: mime, Data: data}}, true
+	case message.ContentTypeInputFile:
+		if fd := p.FileData; fd.FileID != "" {
+			return mediaBlock{Type: "document", Source: source{Type: "file", FileID: fd.FileID}}, true
+		}
+		return mediaBlock{Type: "document", Source: source{Type: "base64", MediaType: message.NormalizeMIME(p.FileData.MIMEType), Data: p.FileData.Data}}, true
 	}
 	return mediaBlock{}, false
-}
-
-// base64Block is a block whose source is a base64 data URL.
-func base64Block(kind, dataURL string) (mediaBlock, bool) {
-	meta, data, ok := strings.Cut(strings.TrimPrefix(dataURL, "data:"), ",")
-	mime, isBase64 := strings.CutSuffix(meta, ";base64")
-	if !ok || !isBase64 || data == "" {
-		return mediaBlock{}, false
-	}
-	return mediaBlock{Type: kind, Source: source{Type: "base64", MediaType: message.NormalizeMIME(mime), Data: data}}, true
 }

@@ -1,11 +1,8 @@
 package brain
 
 import (
-	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -14,305 +11,95 @@ import (
 )
 
 const (
-	// SessionTailName is the namespace attribute appended for session messages.
-	// Tool callers cannot set it.
+	// SessionTailName is the namespace attribute that names the session a
+	// saved window belongs to. Only a scope whose SessionID names it reads
+	// what is saved under it (Scope.CanRead), and tool callers cannot set it.
 	SessionTailName = "session"
+	// KindSessionWindow is the kind of one saved context window, a record
+	// whose parts are its messages.
+	KindSessionWindow = "SessionWindow"
 	// KindSessionMessage is the kind of one saved context message.
 	KindSessionMessage = "SessionMessage"
 )
 
-// SessionMessage is one exact message saved from a context window before a plan handoff.
-// Body is the message JSON. SearchText is the visible text the store indexes
-// (and embeds, when it has an Embedder) for retrieval.
+// SessionMessage is one exact message saved from a context window, under
+// its ID. Body is the message JSON. SearchText is its visible text, which
+// search matches.
 type SessionMessage struct {
+	ID         uuid.UUID
 	Role       string
 	Body       []byte
 	SearchText string
 }
 
 // ForSession is the host namespace with the session id as the last attribute.
-// The session id is stored raw, including ".". Lookup uses the attribute list.
 func (host Namespace) ForSession(sessionID string) Namespace {
-	out := host.Clone()
-	return append(out, Attr{Name: SessionTailName, Value: sessionID})
+	return append(host.Clone(), Attr{Name: SessionTailName, Value: sessionID})
 }
 
-// SaveSessionMessages writes one pre-handoff context window under host.
-// The store indexes each message; an embedding failure does not fail the save.
-func (e *Engine) SaveSessionMessages(ctx context.Context, host Namespace, sessionID, generationKey string, messages []SessionMessage) (int, error) {
-	if err := checkScope(ctx, host); err != nil {
-		return 0, err
+// session is the value of n's SessionTailName attr.
+func (n Namespace) session() (string, bool) {
+	for _, a := range n {
+		if a.Name == SessionTailName {
+			return a.Value, true
+		}
 	}
-	gen, err := e.store.SaveSessionMessages(ctx, host, sessionID, generationKey, messages)
-	if err != nil {
-		return 0, err
-	}
-	return gen, e.record(ctx, Scope{Namespace: host, SessionID: sessionID}, AuditEvent{Op: AuditSessionSave, Count: len(messages)})
+	return "", false
 }
 
-// DeleteSessionMessages removes every saved message for sessionID under host.
-func (e *Engine) DeleteSessionMessages(ctx context.Context, host Namespace, sessionID string) error {
+// SaveSessionMessages saves one context window of sessionID under
+// host.ForSession(sessionID): a KindSessionWindow record with id, with one
+// KindSessionMessage part per message with its ID, in order. A
+// part's title is its role, its summary the SearchText, and its content the
+// exact Body. Only scopes whose
+// SessionID is sessionID read the window, and their searches rank its
+// messages. PurgeDeleted removes windows last saved before its cutoff, and
+// Erase under the session's namespace removes the session's windows.
+// Saving an id again saves the same window. sessionID and id are required
+// (ErrInvalid otherwise); each message has its own ID and a JSON Body. An
+// embedding failure fails the save.
+func (e *Engine) SaveSessionMessages(ctx context.Context, host Namespace, sessionID string, id uuid.UUID, messages []SessionMessage) error {
 	if err := checkScope(ctx, host); err != nil {
 		return err
 	}
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
+	switch {
+	case sessionID == "":
 		return fmt.Errorf("%w: session id is required", ErrInvalid)
+	case id == uuid.Nil:
+		return fmt.Errorf("%w: window id is required", ErrInvalid)
 	}
-	if err := e.store.DeleteSessionMessages(ctx, host, sessionID); err != nil {
+	scope := Scope{Namespace: host.ForSession(sessionID), SessionID: sessionID}
+	now := time.Now().UTC()
+	window := Object{
+		ID: id, Kind: KindSessionWindow,
+		Namespace: scope.Namespace, CreatedAt: now, UpdatedAt: now,
+	}
+	parts := func(yield func(Indexed, error) bool) {
+		for i, msg := range messages {
+			text := strings.TrimSpace(msg.SearchText)
+			part := Object{
+				ID: msg.ID, Kind: KindSessionMessage, Title: msg.Role, Summary: text, Content: string(msg.Body),
+				ParentID: &window.ID, Position: new(i), Namespace: window.Namespace, CreatedAt: now, UpdatedAt: now,
+			}
+			if !yield(Indexed{Object: part, Text: text}, nil) {
+				return
+			}
+		}
+	}
+	if _, err := e.store.PutTree(ctx, scope, Indexed{Object: window}, parts); err != nil {
 		return err
 	}
-	return e.record(ctx, Scope{Namespace: host, SessionID: sessionID}, AuditEvent{Op: AuditSessionDelete})
+	return e.record(ctx, scope, AuditEvent{Op: AuditSessionSave, ObjectIDs: []uuid.UUID{window.ID}, Count: len(messages)})
 }
 
-// PurgeSessionMessages removes saved messages under host older than cutoff,
-// for every session (retention for sessions that are never closed). It
-// returns how many rows it removed.
-func (e *Engine) PurgeSessionMessages(ctx context.Context, host Namespace, before time.Time) (int, error) {
-	if err := checkScope(ctx, host); err != nil {
-		return 0, err
-	}
-	n, err := e.store.PurgeSessionMessages(ctx, host, before)
-	if err != nil {
-		return 0, err
-	}
-	return n, e.record(ctx, Scope{Namespace: host}, AuditEvent{Op: AuditSessionPurge, Count: n})
-}
-
-// sessionSearchID is the session whose messages join this search.
-// Kind allow-lists injected for objects must not hide those rows, so visibility
-// uses the caller's filters, not the prepared object filters.
-func sessionSearchID(scope Scope, filters Filter) string {
-	id := strings.TrimSpace(scope.SessionID)
-	if id == "" || !filters.allowsSessionMessages() {
-		return ""
-	}
-	return id
-}
-
+// allowsSessionMessages reports whether a search with f also ranks the
+// session's messages: f is empty or names only their kind.
 func (f Filter) allowsSessionMessages() bool {
-	if f.Title.set() || f.CreatedAfter != "" || f.CreatedBefore != "" || f.UpdatedAfter != "" || f.UpdatedBefore != "" || len(f.Props) > 0 {
+	if f.Title.set() || !f.unbounded() || len(f.Props) > 0 {
 		return false
 	}
 	if f.Kind.Eq != "" && f.Kind.Eq != KindSessionMessage {
 		return false
 	}
 	return len(f.Kind.In) == 0 || slices.Contains(f.Kind.In, KindSessionMessage)
-}
-
-type sessionRow struct {
-	id            uuid.UUID
-	sessionID     string
-	generation    int
-	generationKey string
-	position      int
-	role          string
-	body          []byte
-	searchText    string
-	namespace     Namespace
-	embedding     []float32
-	model         string
-	created       time.Time
-	updated       time.Time
-}
-
-func (row sessionRow) object() Object {
-	pos := row.position
-	return Object{
-		ID:             row.id,
-		Kind:           KindSessionMessage,
-		Title:          row.role,
-		Content:        string(row.body),
-		Properties:     sessionProps(row),
-		Position:       &pos,
-		Namespace:      row.namespace.Clone(),
-		Embedding:      slices.Clone(row.embedding),
-		EmbeddingModel: row.model,
-		CreatedAt:      row.created,
-		UpdatedAt:      row.updated,
-	}
-}
-
-func sessionProps(row sessionRow) map[string]any {
-	return map[string]any{
-		"role":       row.role,
-		"generation": row.generation,
-		"index":      row.position,
-	}
-}
-
-func (s *MemoryStore) initSessionLocked() {
-	if s.sessionMsgs == nil {
-		s.sessionMsgs = map[uuid.UUID]sessionRow{}
-	}
-	if s.sessionKeys == nil {
-		s.sessionKeys = map[string]map[string]int{}
-	}
-}
-
-// SaveSessionMessages implements Store. It embeds each message's SearchText
-// in batches; a failed batch is logged and saves without vectors.
-func (s *MemoryStore) SaveSessionMessages(ctx context.Context, host Namespace, sessionID, generationKey string, messages []SessionMessage) (int, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	generationKey = strings.TrimSpace(generationKey)
-	if sessionID == "" {
-		return 0, fmt.Errorf("%w: session id is required", ErrInvalid)
-	}
-	if generationKey == "" {
-		return 0, fmt.Errorf("%w: generation key is required", ErrInvalid)
-	}
-	if len(messages) == 0 {
-		return 0, fmt.Errorf("%w: window is empty", ErrInvalid)
-	}
-	for i, msg := range messages {
-		if len(msg.Body) > 0 && !json.Valid(msg.Body) {
-			return 0, fmt.Errorf("%w: message %d body is not JSON", ErrInvalid, i)
-		}
-	}
-	if err := host.Validate(); err != nil {
-		return 0, err
-	}
-	vecs, err := s.embedMessages(ctx, messages)
-	if err != nil {
-		return 0, err
-	}
-	ns := host.ForSession(sessionID)
-	key := ns.Key()
-	now := time.Now().UTC()
-	model := s.embedding.Model()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.initSessionLocked()
-	if gen, ok := s.sessionKeys[key][generationKey]; ok {
-		return gen, nil
-	}
-	gen := 1
-	for _, row := range s.sessionMsgs {
-		if row.sessionID == sessionID && row.generation >= gen {
-			gen = row.generation + 1
-		}
-	}
-	for i, msg := range messages {
-		id := uuid.New()
-		var rowModel string
-		if vecs[i] != nil {
-			rowModel = model
-		}
-		s.sessionMsgs[id] = sessionRow{
-			id:            id,
-			sessionID:     sessionID,
-			generation:    gen,
-			generationKey: generationKey,
-			position:      i,
-			role:          msg.Role,
-			body:          slices.Clone(msg.Body),
-			searchText:    msg.SearchText,
-			namespace:     ns.Clone(),
-			embedding:     vecs[i],
-			model:         rowModel,
-			created:       now,
-			updated:       now,
-		}
-	}
-	if s.sessionKeys[key] == nil {
-		s.sessionKeys[key] = map[string]int{}
-	}
-	s.sessionKeys[key][generationKey] = gen
-	return gen, nil
-}
-
-// embedMessages returns one vector per message (nil when it has no text or
-// its batch failed). Only a done ctx fails it.
-func (s *MemoryStore) embedMessages(ctx context.Context, messages []SessionMessage) ([][]float32, error) {
-	vecs := make([][]float32, len(messages))
-	if !s.embedding.Enabled() {
-		return vecs, nil
-	}
-	var pending []int
-	for i, m := range messages {
-		if strings.TrimSpace(m.SearchText) != "" {
-			pending = append(pending, i)
-		}
-	}
-	for batch := range slices.Chunk(pending, cmp.Or(s.embedding.BatchSize, 128)) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		texts := make([]string, len(batch))
-		for j, i := range batch {
-			texts[j] = strings.TrimSpace(messages[i].SearchText)
-		}
-		got, err := s.embedding.Embed(ctx, texts)
-		if err != nil {
-			slog.ErrorContext(ctx, "session message embed failed", "error", err)
-			continue
-		}
-		for j, i := range batch {
-			vecs[i] = got[j]
-		}
-	}
-	return vecs, nil
-}
-
-// appendSessionParts adds this session's messages to an object candidate list.
-// Caller holds s.mu. Filters already decided whether SessionID is set.
-func (s *MemoryStore) appendSessionParts(scope Scope, parts []Object) []Object {
-	for _, row := range s.sessionRows(scope) {
-		obj := row.object()
-		id := obj.ID
-		obj.Content = row.searchText
-		obj.ParentID = &id
-		parts = append(parts, obj)
-	}
-	return parts
-}
-
-// DeleteSessionMessages implements Store.
-func (s *MemoryStore) DeleteSessionMessages(_ context.Context, host Namespace, sessionID string) error {
-	if err := host.Validate(); err != nil {
-		return err
-	}
-	ns := host.ForSession(strings.TrimSpace(sessionID))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.initSessionLocked()
-	for id, row := range s.sessionMsgs {
-		if row.namespace.Equal(ns) {
-			delete(s.sessionMsgs, id)
-		}
-	}
-	delete(s.sessionKeys, ns.Key())
-	return nil
-}
-
-// PurgeSessionMessages implements Store.
-func (s *MemoryStore) PurgeSessionMessages(_ context.Context, host Namespace, before time.Time) (int, error) {
-	if err := host.Validate(); err != nil {
-		return 0, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.initSessionLocked()
-	n := 0
-	for id, row := range s.sessionMsgs {
-		if host.Covers(row.namespace) && row.created.Before(before) {
-			delete(s.sessionMsgs, id)
-			n++
-		}
-	}
-	return n, nil
-}
-
-func (s *MemoryStore) sessionRows(scope Scope) []sessionRow {
-	if s.sessionMsgs == nil || strings.TrimSpace(scope.SessionID) == "" {
-		return nil
-	}
-	ns := scope.Namespace.ForSession(scope.SessionID)
-	out := make([]sessionRow, 0)
-	for _, row := range s.sessionMsgs {
-		if row.namespace.Equal(ns) {
-			out = append(out, row)
-		}
-	}
-	return out
 }

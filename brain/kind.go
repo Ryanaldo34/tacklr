@@ -2,12 +2,9 @@ package brain
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
-	"sync"
 )
 
 // FieldType is the closed set of property types for kind schemas.
@@ -26,19 +23,19 @@ type FieldSpec struct {
 	Type        FieldType `json:"type"`
 	Description string    `json:"description,omitempty"`
 	Required    bool      `json:"required,omitempty"`
-	Operators   []string  `json:"operators,omitempty"`  // always eq, or eq+in (see KindSpec.Normalize)
 	Examples    []string  `json:"examples,omitempty"`   // documentation only; not enforced
 	Enum        []string  `json:"enum,omitempty"`       // closed set for string fields; enforced on Put
 	SkipIndex   bool      `json:"skip_index,omitempty"` // omit from entity index text; still stored and filterable
 }
 
-// KindSpec is the host-facing definition of a knowledge object kind.
+// KindSpec is a host-defined kind of knowledge object. Agents read it as
+// JSON when they open an object of the kind.
 type KindSpec struct {
-	Kind        string
-	Description string
-	IsParent    bool
-	IsPart      bool
-	Fields      []FieldSpec
+	Kind        string      `json:"kind"`
+	Description string      `json:"description,omitempty"`
+	IsParent    bool        `json:"is_parent"`
+	IsPart      bool        `json:"is_part"`
+	Fields      []FieldSpec `json:"fields,omitempty"`
 }
 
 // Field returns the named field when present.
@@ -51,297 +48,80 @@ func (s KindSpec) Field(name string) (FieldSpec, bool) {
 	return FieldSpec{}, false
 }
 
-// KindCatalog is the process-local enforcement view of registered kinds.
-// Empty means open mode. Specs are treated as immutable after registration.
-type KindCatalog struct {
-	mu     sync.RWMutex
-	kinds  map[string]KindSpec
-	frozen bool
-}
-
-func newKindCatalog() *KindCatalog {
-	return &KindCatalog{kinds: make(map[string]KindSpec)}
-}
-
-func (c *KindCatalog) Empty() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return len(c.kinds) == 0
-}
-
-func (c *KindCatalog) Freeze() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.frozen = true
-}
-
-func (c *KindCatalog) Get(kind string) (KindSpec, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	s, ok := c.kinds[kind]
-	return s, ok
-}
-
-func (c *KindCatalog) Names() []string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return slices.Sorted(maps.Keys(c.kinds))
-}
+// KindCatalog is an engine's registered kinds by name, fixed when NewEngine
+// builds it. Empty is open mode: an object may have any kind.
+type KindCatalog map[string]KindSpec
 
 // RecordKinds are the registered kinds a record can have (not part kinds),
 // sorted: the kinds a search or a save names.
-func (c *KindCatalog) RecordKinds() []string {
+func (c KindCatalog) RecordKinds() []string {
 	var out []string
-	for _, spec := range c.All() {
+	for name, spec := range c {
 		if !spec.IsPart {
-			out = append(out, spec.Kind)
+			out = append(out, name)
 		}
 	}
 	slices.Sort(out)
 	return out
 }
 
-func (c *KindCatalog) All() []KindSpec {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	names := slices.Sorted(maps.Keys(c.kinds))
-	out := make([]KindSpec, len(names))
-	for i, n := range names {
-		out[i] = c.kinds[n]
-	}
-	return out
-}
-
-func (c *KindCatalog) register(specs ...KindSpec) error {
-	batch, err := normalizeKindBatch(specs)
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.frozen {
-		return fmt.Errorf("%w: kind catalog is frozen", ErrInvalid)
-	}
-	maps.Copy(c.kinds, batch)
-	return nil
-}
-
-func (c *KindCatalog) replace(specs []KindSpec) error {
-	batch, err := normalizeKindBatch(specs)
-	if err != nil {
-		return err
-	}
-	return c.replaceNormalized(batch)
-}
-
-func (c *KindCatalog) replaceNormalized(batch map[string]KindSpec) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.frozen {
-		return fmt.Errorf("%w: kind catalog is frozen", ErrInvalid)
-	}
-	c.kinds = batch
-	return nil
-}
-
-func (c *KindCatalog) ensureNotFrozen() error {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.frozen {
-		return fmt.Errorf("%w: kind catalog is frozen", ErrInvalid)
-	}
-	return nil
-}
-
-func normalizeKindBatch(specs []KindSpec) (map[string]KindSpec, error) {
-	out := make(map[string]KindSpec, len(specs))
+// newKindCatalog validates specs into a catalog. It fails on an invalid
+// or a repeated kind.
+func newKindCatalog(specs []KindSpec) (KindCatalog, error) {
+	out := make(KindCatalog, len(specs))
 	for _, s := range specs {
-		ns, err := s.Normalize()
-		if err != nil {
+		if err := s.Validate(); err != nil {
 			return nil, err
 		}
-		if _, dup := out[ns.Kind]; dup {
-			return nil, fmt.Errorf("brain: duplicate kind %q", ns.Kind)
+		if _, dup := out[s.Kind]; dup {
+			return nil, fmt.Errorf("brain: duplicate kind %q", s.Kind)
 		}
-		out[ns.Kind] = ns
+		out[s.Kind] = s
 	}
 	return out, nil
 }
 
-// Normalize validates a kind and fills default operators (eq / eq+in).
-func (spec KindSpec) Normalize() (KindSpec, error) {
-	spec.Kind = strings.TrimSpace(spec.Kind)
+// Validate checks that spec names a kind and that each field has a unique
+// property key that is not reserved for the object or the core filters, a
+// known type, and an enum only on a string field.
+func (spec KindSpec) Validate() error {
 	if spec.Kind == "" {
-		return KindSpec{}, fmt.Errorf("brain: kind is required")
+		return fmt.Errorf("brain: kind is required")
 	}
-	if strings.Contains(spec.Kind, "/") || strings.Contains(spec.Kind, "..") {
-		return KindSpec{}, fmt.Errorf("brain: kind %q must not contain '/' or '..'", spec.Kind)
-	}
-	spec.Description = strings.TrimSpace(spec.Description)
-
 	seen := make(map[string]struct{}, len(spec.Fields))
-	fields := make([]FieldSpec, 0, len(spec.Fields))
 	for _, f := range spec.Fields {
-		f.Name = strings.TrimSpace(f.Name)
-		if f.Name == "" {
-			return KindSpec{}, fmt.Errorf("brain: kind %q field: name is required", spec.Kind)
+		if !validPropertyKey(f.Name) {
+			return fmt.Errorf("brain: kind %q field %q is not a valid property key", spec.Kind, f.Name)
 		}
-		if isObjectColumn(f.Name) {
-			return KindSpec{}, fmt.Errorf("brain: kind %q field: %q collides with an object column", spec.Kind, f.Name)
-		}
-		if isCoreFilterKey(f.Name) {
-			return KindSpec{}, fmt.Errorf("brain: kind %q field: %q collides with a core filter key", spec.Kind, f.Name)
-		}
-		if sanitizeJSONKey(f.Name) != f.Name {
-			return KindSpec{}, fmt.Errorf("brain: kind %q field: %q is not a valid property key", spec.Kind, f.Name)
+		switch f.Name {
+		case filterKind, filterTitle, filterCreatedAfter, filterCreatedBefore, filterUpdatedAfter, filterUpdatedBefore, "summary", "content":
+			return fmt.Errorf("brain: kind %q field %q is reserved", spec.Kind, f.Name)
 		}
 		switch f.Type {
 		case FieldTypeString, FieldTypeNumber, FieldTypeBoolean, FieldTypeDateTime:
-		case "":
-			return KindSpec{}, fmt.Errorf("brain: kind %q field %q: type is required", spec.Kind, f.Name)
 		default:
-			return KindSpec{}, fmt.Errorf("brain: kind %q field %q: unknown type %q", spec.Kind, f.Name, f.Type)
+			return fmt.Errorf("brain: kind %q field %q: unknown type %q", spec.Kind, f.Name, f.Type)
 		}
 		if _, dup := seen[f.Name]; dup {
-			return KindSpec{}, fmt.Errorf("brain: kind %q: duplicate field %q", spec.Kind, f.Name)
+			return fmt.Errorf("brain: kind %q: duplicate field %q", spec.Kind, f.Name)
 		}
 		seen[f.Name] = struct{}{}
-		enum, err := normalizeFieldEnum(spec.Kind, f)
-		if err != nil {
-			return KindSpec{}, err
-		}
-		f.Enum = enum
-		// Operators are the closed set the filters implement.
-		if f.Type == FieldTypeBoolean {
-			f.Operators = []string{"eq"}
-		} else {
-			f.Operators = []string{"eq", "in"}
-		}
-		fields = append(fields, f)
-	}
-	spec.Fields = fields
-	return spec, nil
-}
-
-func normalizeFieldEnum(kind string, f FieldSpec) ([]string, error) {
-	if len(f.Enum) == 0 {
-		return nil, nil
-	}
-	if f.Type != FieldTypeString {
-		return nil, fmt.Errorf("brain: kind %q field %q: enum is only valid on string fields", kind, f.Name)
-	}
-	out := make([]string, 0, len(f.Enum))
-	seen := make(map[string]struct{}, len(f.Enum))
-	for _, v := range f.Enum {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			return nil, fmt.Errorf("brain: kind %q field %q: enum value is required", kind, f.Name)
-		}
-		if _, dup := seen[v]; dup {
-			return nil, fmt.Errorf("brain: kind %q field %q: duplicate enum value %q", kind, f.Name, v)
-		}
-		seen[v] = struct{}{}
-		out = append(out, v)
-	}
-	return out, nil
-}
-
-func isObjectColumn(k string) bool {
-	switch k {
-	case "title", "summary", "content":
-		return true
-	default:
-		return false
-	}
-}
-
-func isCoreFilterKey(k string) bool {
-	switch k {
-	case filterKind, filterTitle, filterCreatedAfter, filterCreatedBefore, filterUpdatedAfter, filterUpdatedBefore:
-		return true
-	default:
-		return false
-	}
-}
-
-func (spec KindSpec) normalizedObjectKind() ObjectKind {
-	raw, _ := json.Marshal(spec.Fields) // FieldSpec is plain JSON; marshal cannot fail
-	return ObjectKind{
-		Kind:             spec.Kind,
-		Description:      spec.Description,
-		IsPart:           spec.IsPart,
-		IsParent:         spec.IsParent,
-		FilterableFields: raw,
-	}
-}
-
-// kindSpec parses a registry row into a KindSpec. The catalog normalizes it.
-func (k ObjectKind) kindSpec() (KindSpec, error) {
-	var fields []FieldSpec
-	if len(k.FilterableFields) > 0 {
-		if err := json.Unmarshal(k.FilterableFields, &fields); err != nil {
-			return KindSpec{}, fmt.Errorf("brain: kind %q filterable_fields: %w", k.Kind, err)
+		if len(f.Enum) > 0 && f.Type != FieldTypeString {
+			return fmt.Errorf("brain: kind %q field %q: enum is only valid on string fields", spec.Kind, f.Name)
 		}
 	}
-	return KindSpec{
-		Kind: k.Kind, Description: k.Description,
-		IsParent: k.IsParent, IsPart: k.IsPart, Fields: fields,
-	}, nil
+	return nil
 }
 
-// Info builds the agent-facing schema payload for one kind.
-func (spec KindSpec) Info() ObjectKindInfo {
-	return spec.normalizedObjectKind().info()
-}
-
-func (k ObjectKind) info() ObjectKindInfo {
-	return ObjectKindInfo(k)
-}
-
-// PersistKinds upserts validated kind specs into store (additive).
+// PersistKinds validates specs and upserts them into the store's kind
+// registry, which a host reads back with Store.ListKinds for WithKinds.
 func PersistKinds(ctx context.Context, store Store, specs ...KindSpec) error {
-	batch, err := normalizeKindBatch(specs)
+	catalog, err := newKindCatalog(specs)
 	if err != nil {
 		return err
 	}
-	return putKindBatch(ctx, store, batch)
-}
-
-// ApplyKinds is the host migration entry point: desired process catalog + optional durable upsert.
-func (e *Engine) ApplyKinds(ctx context.Context, specs ...KindSpec) error {
-	batch, err := normalizeKindBatch(specs)
-	if err != nil {
-		return err
-	}
-	if err := e.catalog.ensureNotFrozen(); err != nil {
-		return err
-	}
-	if err := putKindBatch(ctx, e.store, batch); err != nil {
-		return err
-	}
-	return e.catalog.replaceNormalized(batch)
-}
-
-// LoadKindsFromStore replaces the process catalog from the store.
-func (e *Engine) LoadKindsFromStore(ctx context.Context) error {
-	rows, err := e.store.ListKinds(ctx)
-	if err != nil {
-		return err
-	}
-	specs := make([]KindSpec, 0, len(rows))
-	for _, row := range rows {
-		spec, err := row.kindSpec()
-		if err != nil {
-			return err
-		}
-		specs = append(specs, spec)
-	}
-	return e.catalog.replace(specs)
-}
-
-func putKindBatch(ctx context.Context, w Store, batch map[string]KindSpec) error {
-	for _, name := range slices.Sorted(maps.Keys(batch)) {
-		if err := w.PutKind(ctx, batch[name].normalizedObjectKind()); err != nil {
+	for _, name := range slices.Sorted(maps.Keys(catalog)) {
+		if err := store.PutKind(ctx, catalog[name]); err != nil {
 			return fmt.Errorf("brain: persist kind %q: %w", name, err)
 		}
 	}

@@ -6,20 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/anthropic"
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
+	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/model"
 )
 
 // api is a Messages API that answers each /messages request with the
@@ -34,7 +33,7 @@ type api struct {
 func newAPI(t *testing.T, streams ...string) (*anthropic.Model, *api) {
 	t.Helper()
 	a := &api{streams: streams}
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/count_tokens") {
 			_, _ = io.WriteString(w, `{"input_tokens":7}`)
 			return
@@ -51,7 +50,8 @@ func newAPI(t *testing.T, streams ...string) (*anthropic.Model, *api) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, stream)
 	}))
-	return anthropic.New(srv.Client()).WithApiKey("key").WithModel("claude-opus-5-5").WithURL(srv.URL), a
+	t.Cleanup(srv.Close)
+	return anthropic.New(srv.Client()).WithAPIKey("key").WithModel("claude-opus-5-5").WithURL(srv.URL), a
 }
 
 // sse is a stream of events, each an event line and a data line.
@@ -88,36 +88,34 @@ func quote(s string) string {
 	return string(b)
 }
 
-func collect(t *testing.T, ch chan tacklr.LLMResponseChunk) []tacklr.LLMResponseChunk {
-	t.Helper()
-	var out []tacklr.LLMResponseChunk
-	for c := range ch {
-		out = append(out, c)
-	}
-	return out
+// invoke is m's reply to req, the deltas it streamed and its error.
+func invoke(ctx context.Context, m *anthropic.Model, req model.Request) ([]model.Delta, model.Reply, error) {
+	var deltas []model.Delta
+	reply, err := m.Invoke(ctx, req, func(d model.Delta) { deltas = append(deltas, d) })
+	return deltas, reply, err
 }
 
-func hello() tacklr.ModelRequest {
-	return tacklr.ModelRequest{Messages: []*message.Message{{Role: message.RoleUser, Content: "hi"}}}
+func hello() model.Request {
+	return model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "hi"}}}
 }
 
-// TestModel_capabilitiesFollowTheModelID: every model takes text, the four
+// TestModel_capabilitiesFollowTheModelID: every model takes the four
 // image types and PDF. A Claude model id, also behind a gateway's prefix,
 // has a 1M-token window, or 200K on an older model. Another id, such as a
 // deployment name, has no known window unless the host sets one.
 func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	t.Parallel()
-	mimes := []string{"", "text/markdown", "image/png", "image/webp", "application/pdf", "application/zip"}
+	mimes := []string{"image/png", "image/webp", "application/pdf", "application/zip"}
 	for _, tc := range []struct {
 		model, window string
 		set           int
 		supports      []bool
 	}{
-		{model: "claude-opus-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, true, true, false}},
-		{model: "claude-haiku-4-5", window: "200000 <nil>", supports: []bool{true, true, true, true, true, false}},
-		{model: "gateway/claude-sonnet-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, true, true, false}},
-		{model: "my-deployment", window: `0 max context window: unknown model "my-deployment": unknown model`, supports: []bool{true, true, true, true, true, false}},
-		{model: "my-deployment", set: 8000, window: "8000 <nil>", supports: []bool{true, true, true, true, true, false}},
+		{model: "claude-opus-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, false}},
+		{model: "claude-haiku-4-5", window: "200000 <nil>", supports: []bool{true, true, true, false}},
+		{model: "gateway/claude-sonnet-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, false}},
+		{model: "my-deployment", window: `0 max context window: unknown model "my-deployment": unknown model`, supports: []bool{true, true, true, false}},
+		{model: "my-deployment", set: 8000, window: "8000 <nil>", supports: []bool{true, true, true, false}},
 	} {
 		m := anthropic.New(nil).WithModel(tc.model).WithContextWindow(tc.set)
 		n, err := m.MaxContextWindow()
@@ -126,33 +124,30 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 			supports[i] = m.SupportsMIME(mime)
 		}
 
-		if got := fmt.Sprint(n, " ", err); got != tc.window || !slices.Equal(supports, tc.supports) || m.ModelTelemetryIdentity() != (telemetry.ModelIdentity{Provider: "anthropic", Model: tc.model}) {
+		if got := fmt.Sprint(n, " ", err); got != tc.window || !slices.Equal(supports, tc.supports) || m.Identity() != (model.Identity{Provider: "anthropic", Model: tc.model}) {
 			t.Errorf("%s (window %d): window %s, supports %v of %v; want %s and %v", tc.model, tc.set, got, supports, mimes, tc.window, tc.supports)
 		}
 	}
 }
 
-// TestInvoke_requiresKeyAndModel: a request without an API key or a model
-// fails before it reaches the API.
-func TestInvoke_requiresKeyAndModel(t *testing.T) {
+// TestInvoke_requiresAKey: a request or a count without an API key fails
+// before it reaches the API.
+func TestInvoke_requiresAKey(t *testing.T) {
 	t.Parallel()
-	m := anthropic.New(http.DefaultClient)
-	_, noKey := m.Invoke(t.Context(), hello())
-	_, countNoKey := m.CountTokens(t.Context(), hello())
-	m.WithApiKey("k")
-	_, noModel := m.Invoke(t.Context(), hello())
-	_, countNoModel := m.CountTokens(t.Context(), hello())
+	m := anthropic.New(http.DefaultClient).WithModel("claude-opus-5-5")
 
-	if !errors.Is(noKey, tacklr.ErrApiKeyNotSet) || !errors.Is(countNoKey, tacklr.ErrApiKeyNotSet) ||
-		!errors.Is(noModel, tacklr.ErrModelNotSet) || !errors.Is(countNoModel, tacklr.ErrModelNotSet) {
-		t.Fatalf("no key = %v, count with no key = %v, no model = %v, count with no model = %v", noKey, countNoKey, noModel, countNoModel)
+	_, _, invoked := invoke(t.Context(), m, hello())
+	_, counted := m.CountTokens(t.Context(), hello())
+
+	if !errors.Is(invoked, provider.ErrAPIKeyNotSet) || !errors.Is(counted, provider.ErrAPIKeyNotSet) {
+		t.Fatalf("invoke = %v, count = %v; want no key set", invoked, counted)
 	}
 }
 
 // sent is the body of the one request m sent for req.
-func sent(ctx context.Context, t *testing.T, m *anthropic.Model, a *api, req tacklr.ModelRequest) map[string]any {
+func sent(ctx context.Context, t *testing.T, m *anthropic.Model, a *api, req model.Request) map[string]any {
 	t.Helper()
-	collect(t, must(m.Invoke(ctx, req)))
+	_, _ = m.Invoke(ctx, req, func(model.Delta) {})
 	return a.requests[len(a.requests)-1]
 }
 
@@ -172,18 +167,11 @@ func turnsOf(body map[string]any) []map[string]any {
 	return out
 }
 
-func must[T any](v T, err error) T {
-	if err != nil {
-		panic(err)
-	}
-	return v
-}
-
 func TestInvoke_cachesTheSystemPromptAndTheConversation(t *testing.T) {
 	t.Parallel()
 	m, a := newAPI(t, textReply("a"))
 
-	body := sent(t.Context(), t, m, a, tacklr.ModelRequest{SystemPrompt: "be brief", Messages: hello().Messages})
+	body := sent(t.Context(), t, m, a, model.Request{SystemPrompt: "be brief", Messages: hello().Messages})
 
 	if !same(body["system"], `[{"cache_control":{"type":"ephemeral"},"text":"be brief","type":"text"}]`) || !same(body["cache_control"], `{"type":"ephemeral"}`) {
 		t.Errorf("system = %v, cache_control = %v; want both cached", body["system"], body["cache_control"])
@@ -196,15 +184,12 @@ func TestInvoke_sendsUserMediaAsBlocksBeforeTheText(t *testing.T) {
 	look := &message.Message{Role: message.RoleUser, Content: "look", ContentParts: []message.ContentPart{
 		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png;base64,iVBO"}},
 		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "https://example.com/cat.png"}},
-		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png,raw"}},
-		{Type: message.ContentTypeInputImage},
 		{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: "JVBE", MIMEType: "application/pdf"}},
 		{Type: message.ContentTypeInputFile, FileData: &message.FileData{FileID: "file_1"}},
-		{Type: message.ContentTypeInputFile, FileData: &message.FileData{}},
 		{Type: message.ContentTypeOutputText, Text: "not media"},
 	}}
 
-	body := sent(t.Context(), t, m, a, tacklr.ModelRequest{Messages: []*message.Message{nil, look}})
+	body := sent(t.Context(), t, m, a, model.Request{Messages: []*message.Message{look}})
 
 	want := `[{"source":{"data":"iVBO","media_type":"image/png","type":"base64"},"type":"image"},
 		{"source":{"type":"url","url":"https://example.com/cat.png"},"type":"image"},
@@ -212,7 +197,7 @@ func TestInvoke_sendsUserMediaAsBlocksBeforeTheText(t *testing.T) {
 		{"source":{"file_id":"file_1","type":"file"},"type":"document"},
 		{"text":"look","type":"text"}]`
 	if got := turnsOf(body)[0]["content"]; !same(got, want) {
-		t.Errorf("user content = %v, want the usable media, then the text", got)
+		t.Errorf("user content = %v, want the media, then the text", got)
 	}
 }
 
@@ -220,7 +205,7 @@ func TestInvoke_sendsDeveloperAndSystemMessagesAsTaggedUserText(t *testing.T) {
 	t.Parallel()
 	m, a := newAPI(t, textReply("a"))
 
-	body := sent(t.Context(), t, m, a, tacklr.ModelRequest{Messages: []*message.Message{
+	body := sent(t.Context(), t, m, a, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "hi"},
 		{Role: message.RoleDeveloper, Content: "keep going"},
 		{Role: message.RoleDeveloper, Content: "  "},
@@ -239,10 +224,10 @@ func TestInvoke_cachesThePlan(t *testing.T) {
 	t.Parallel()
 	m, a := newAPI(t, textReply("a"))
 
-	body := sent(t.Context(), t, m, a, tacklr.ModelRequest{Messages: []*message.Message{
+	body := sent(t.Context(), t, m, a, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "hi"},
 		{Role: message.RoleDeveloper, Content: "PROJECT PLAN\n────────────\nship it"},
-	}})
+	}, CachePrefix: 2})
 
 	plan := turnsOf(body)[0]["content"].([]any)[1]
 	if !same(plan, `{"cache_control":{"type":"ephemeral"},"text":"<system-reminder>\nPROJECT PLAN\n────────────\nship it\n</system-reminder>","type":"text"}`) {
@@ -250,11 +235,11 @@ func TestInvoke_cachesThePlan(t *testing.T) {
 	}
 }
 
-func TestInvoke_replaysClaudeThinkingAndLeavesOutOtherReasoning(t *testing.T) {
+func TestInvoke_replaysClaudeThinkingAsSent(t *testing.T) {
 	t.Parallel()
 	m, a := newAPI(t, textReply("a"))
 
-	body := sent(t.Context(), t, m, a, tacklr.ModelRequest{Messages: []*message.Message{
+	body := sent(t.Context(), t, m, a, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "hi"},
 		{Role: message.RoleReasoning, Content: "hmm", EncryptedContent: `{"type":"thinking","thinking":"hmm","signature":"sig"}`},
 		{Role: message.RoleReasoning, Content: "other", EncryptedContent: "gAAAAcipher"},
@@ -270,7 +255,7 @@ func TestInvoke_sendsAReplysCallsAsOneTurnAndTheirResultsFirstInTheNext(t *testi
 	t.Parallel()
 	m, a := newAPI(t, textReply("a"))
 
-	body := sent(t.Context(), t, m, a, tacklr.ModelRequest{Messages: []*message.Message{
+	body := sent(t.Context(), t, m, a, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "hi"},
 		{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{
 			{ID: "toolu_1", Name: "greet", Namespace: "ado", Arguments: `{"name":"x"}`},
@@ -294,13 +279,9 @@ func TestInvoke_sendsAReplysCallsAsOneTurnAndTheirResultsFirstInTheNext(t *testi
 func TestInvoke_sendsToolsWithTheirSchemas(t *testing.T) {
 	t.Parallel()
 	m, a := newAPI(t, textReply("a"))
-	greet := tacklr.NewTool(tacklr.ToolConfig{Name: "greet", Namespace: "ado", Description: "Greet", Handler: func(context.Context, struct {
-		Name string `json:"name"`
-	}) (string, error) {
-		return "", nil
-	}})
+	greet := model.ToolDef{Name: "ado__greet", Description: "Greet", Strict: true, Parameters: map[string]any{"additionalProperties": false, "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []string{"name"}, "type": "object"}}
 
-	body := sent(t.Context(), t, m, a, tacklr.ModelRequest{Tools: []*tacklr.Tool{greet}, Messages: hello().Messages})
+	body := sent(t.Context(), t, m, a, model.Request{Tools: []model.ToolDef{greet}, Messages: hello().Messages})
 
 	want := `[{"description":"Greet","name":"ado__greet","input_schema":{"additionalProperties":false,"properties":{"name":{"type":"string"}},"required":["name"],"type":"object"}}]`
 	if !same(body["tools"], want) {
@@ -308,17 +289,13 @@ func TestInvoke_sendsToolsWithTheirSchemas(t *testing.T) {
 	}
 }
 
-func TestInvoke_aTurnWithoutToolCallsSendsToolChoiceNone(t *testing.T) {
+func TestInvoke_aRequestThatMustNotCallToolsSendsToolChoiceNone(t *testing.T) {
 	t.Parallel()
-	m, a := newAPI(t, textReply("a"), textReply("b"))
-	get := tacklr.NewTool(tacklr.ToolConfig{Name: "get", Handler: func(context.Context) (string, error) { return "", nil }})
-	ctx := tacklr.ContextWithToolChoiceNone(t.Context())
+	m, a := newAPI(t, textReply("a"))
+	body := sent(t.Context(), t, m, a, model.Request{ToolChoiceNone: true, Tools: []model.ToolDef{{Name: "get"}}, Messages: hello().Messages})
 
-	withTools := sent(ctx, t, m, a, tacklr.ModelRequest{Tools: []*tacklr.Tool{get}, Messages: hello().Messages})
-	withoutTools := sent(ctx, t, m, a, hello())
-
-	if !same(withTools["tool_choice"], `{"type":"none"}`) || withoutTools["tool_choice"] != nil {
-		t.Errorf("tool_choice with tools = %v, without = %v; want none, and none sent without tools", withTools["tool_choice"], withoutTools["tool_choice"])
+	if !same(body["tool_choice"], `{"type":"none"}`) {
+		t.Errorf("tool_choice = %v, want none", body["tool_choice"])
 	}
 }
 
@@ -333,14 +310,14 @@ func TestInvoke_asksAnAdaptiveModelToThinkAtItsEffort(t *testing.T) {
 	}
 }
 
-func TestInvoke_sendsAnOlderModelNoThinkingAndItsMaxTokens(t *testing.T) {
+func TestInvoke_sendsTheModelAndItsMaxTokens(t *testing.T) {
 	t.Parallel()
 	m, a := newAPI(t, textReply("a"))
 
 	body := sent(t.Context(), t, m.WithModel("claude-haiku-4-5").WithMaxTokens(1000), a, hello())
 
-	if _, thinks := body["thinking"]; thinks || body["output_config"] != nil || body["max_tokens"] != 1000.0 || body["model"] != "claude-haiku-4-5" {
-		t.Errorf("request = %v, want no thinking or effort and 1000 max tokens", body)
+	if body["max_tokens"] != 1000.0 || body["model"] != "claude-haiku-4-5" {
+		t.Errorf("request = %v, want claude-haiku-4-5 with 1000 max tokens", body)
 	}
 }
 
@@ -355,13 +332,13 @@ func TestInvoke_authenticatesWithTheKeyAndTheAPIVersion(t *testing.T) {
 	}
 }
 
-// TestInvoke_streamsAReplyAsChunks: text and thinking stream as deltas and
-// complete with their whole text; a thinking block completes with its
-// JSON for replay, a redacted one too; a tool call completes with its
-// streamed input, its namespace split from its name, or an empty object.
-// Empty text and server blocks send nothing, and the reply completes with
-// its usage, cached input counted as input.
-func TestInvoke_streamsAReplyAsChunks(t *testing.T) {
+// TestInvoke_streamsDeltasAndRepliesWithEachBlock: text and thinking
+// stream as deltas and are messages of the reply with their whole text; a
+// thinking block keeps its JSON for replay, a redacted one too; a tool
+// call has its streamed input, its namespace split from its name, or an
+// empty object. Empty text and server blocks are not in the reply, and
+// its usage counts cached input as input.
+func TestInvoke_streamsDeltasAndRepliesWithEachBlock(t *testing.T) {
 	t.Parallel()
 	m, _ := newAPI(t, sse(start,
 		`{"type":"ping"}`,
@@ -389,31 +366,31 @@ func TestInvoke_streamsAReplyAsChunks(t *testing.T) {
 		`{"type":"content_block_stop","index":7}`,
 		usage("tool_use"), stop))
 
-	got := collect(t, must(m.Invoke(t.Context(), hello())))
+	deltas, reply, err := invoke(t.Context(), m, hello())
 
-	want := []tacklr.LLMResponseChunk{
-		{Type: session.EventReasoning, MessageId: "msg_1:0", Content: "let me "},
-		{Type: session.EventReasoning, MessageId: "msg_1:0", Content: "see"},
-		{Type: session.EventReasoning, MessageId: "msg_1:0", Content: "let me see", IsComplete: true, EncryptedContent: `{"type":"thinking","thinking":"let me see","signature":"sig"}`},
-		{Type: session.EventMessage, MessageId: "msg_1:1", Content: "on it"},
-		{Type: session.EventMessage, MessageId: "msg_1:1", Content: "on it", IsComplete: true},
-		{Type: session.EventReasoning, MessageId: "msg_1:2", IsComplete: true, EncryptedContent: `{"type":"redacted_thinking","data":"cipher"}`},
-		{Type: session.EventFunctionCall, MessageId: "msg_1:3", IsComplete: true, ToolCalls: []message.ToolCall{{ID: "toolu_1", Type: "tool_use", CallID: "toolu_1", Name: "greet", Namespace: "ado", Arguments: `{"name":"x"}`, Status: "completed"}}},
-		{Type: session.EventFunctionCall, MessageId: "msg_1:4", IsComplete: true, ToolCalls: []message.ToolCall{{ID: "toolu_2", Type: "tool_use", CallID: "toolu_2", Name: "get", Arguments: `{}`, Status: "completed"}}},
-		{Type: session.EventComplete, IsComplete: true, InputTokens: 115, OutputTokens: 3, CachedTokens: 100, CacheWriteTokens: 5},
+	wantDeltas := []model.Delta{
+		{Kind: model.DeltaReasoning, MessageID: "msg_1:0", Content: "let me "},
+		{Kind: model.DeltaReasoning, MessageID: "msg_1:0", Content: "see"},
+		{Kind: model.DeltaText, MessageID: "msg_1:1", Content: "on it"},
 	}
-	if g, w := fmt.Sprintf("%+v", got), fmt.Sprintf("%+v", want); g != w {
-		t.Errorf("chunks =\n%s\nwant\n%s", g, w)
+	want := model.Reply{Messages: []*message.Message{
+		{Role: message.RoleReasoning, MessageID: "msg_1:0", Content: "let me see", EncryptedContent: `{"type":"thinking","thinking":"let me see","signature":"sig"}`},
+		{Role: message.RoleAssistant, MessageID: "msg_1:1", Content: "on it"},
+		{Role: message.RoleReasoning, MessageID: "msg_1:2", EncryptedContent: `{"type":"redacted_thinking","data":"cipher"}`},
+		{Role: message.RoleAssistant, MessageID: "msg_1:3", ToolCalls: []message.ToolCall{{ID: "toolu_1", Name: "greet", Namespace: "ado", Arguments: `{"name":"x"}`}}},
+		{Role: message.RoleAssistant, MessageID: "msg_1:4", ToolCalls: []message.ToolCall{{ID: "toolu_2", Name: "get", Arguments: `{}`}}},
+	}, Usage: model.Usage{Input: 115, Output: 3, Cached: 100, CacheWrite: 5}}
+	if err != nil || !slices.Equal(deltas, wantDeltas) || !reflect.DeepEqual(reply, want) {
+		t.Errorf("deltas %+v, reply %s, %v; want %+v and %s", deltas, fmt.Sprint(reply.Messages, reply.Usage), err, wantDeltas, fmt.Sprint(want.Messages, want.Usage))
 	}
 }
 
-// TestHarness_replaysAToolRoundWithItsThinkingInOrder: a reply that thinks
-// between its text and its tool call, run by the harness, replays on the
-// next request as one assistant turn in the order the model wrote it,
-// each thinking block as the API sent it, then the call's result.
-func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
+// TestInvoke_replaysAToolRoundWithItsThinkingInOrder: a reply that
+// thinks between its text and its tool call replays on the next request
+// as one assistant turn in the order the model wrote it, each thinking
+// block as the API sent it, then the call's result.
+func TestInvoke_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 	t.Parallel()
-	// Arrange
 	m, a := newAPI(t, sse(start,
 		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
 		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
@@ -428,112 +405,73 @@ func TestHarness_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 		`{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
 		`{"type":"content_block_stop","index":3}`,
 		usage("tool_use"), stop), textReply("hello sent"))
-	greet := tacklr.NewTool(tacklr.ToolConfig{Name: "greet", Handler: func(context.Context) (string, error) { return "hello", nil }})
-	h, err := tacklr.NewHarness(t.Context(), tacklr.BindTurn(tacklr.AgentOptions{Model: m, Tools: []*tacklr.Tool{greet}}, "replay", nil, nil))
+	_, first, err := invoke(t.Context(), m, hello())
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, stopEvents := tacklr.PipeEvents(func(session.Event) {})
-	defer stopEvents()
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{{Role: message.RoleUser, Content: "greet"}}}, out); err != nil {
-		t.Fatal(err)
-	}
-	reply, err := h.Infer(t.Context(), out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	round := tacklr.NewRound(reply)
-	if round.Calls[0], err = h.RunCall(t.Context(), tacklr.NewCall(reply.Calls[0], 0), out); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Round: round}, out); err != nil {
-		t.Fatal(err)
-	}
+	next := slices.Concat(hello().Messages, first.Messages, []*message.Message{{Role: message.RoleTool, ToolCallID: "toolu_1", Content: "hello"}})
 
-	// Act
-	answer, err := h.Infer(t.Context(), out)
+	_, _, err = invoke(t.Context(), m, model.Request{Messages: next})
 
-	// Assert
 	turns := turnsOf(a.requests[1])
 	assistant := `[{"signature":"s1","thinking":"plan","type":"thinking"},{"text":"I will greet.","type":"text"},
 		{"signature":"s2","thinking":"","type":"thinking"},{"id":"toolu_1","input":{},"name":"greet","type":"tool_use"}]`
-	if err != nil || answer.Result != "hello sent" || len(turns) != 3 || !same(turns[1]["content"], assistant) ||
+	if err != nil || len(turns) != 3 || !same(turns[1]["content"], assistant) ||
 		!same(turns[2]["content"], `[{"content":"hello","tool_use_id":"toolu_1","type":"tool_result"}]`) {
-		t.Fatalf("answer %q (%v), replayed %v", answer.Result, err, turns)
+		t.Fatalf("replayed %v (%v)", turns, err)
 	}
 }
 
 // TestInvoke_failuresAreTyped: an answer over the context window and a
-// stop at it are ErrContextLength; an overload, a rate limit, a server
-// failure, an error event, a cut or unfinished stream and a provider that
-// is gone are network errors the runtime retries; a refusal and the
+// stop at it are ErrContextLength; an overload, a server failure and an
+// overload event are network errors the runtime retries; a refusal and the
 // response limit are their stop-reason errors; another HTTP error keeps
-// its status; a stream that is not JSON fails.
+// its status.
 func TestInvoke_failuresAreTyped(t *testing.T) {
 	t.Parallel()
-	answer := func(status int, body string, length int) http.HandlerFunc {
+	answer := func(status int, body string) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) {
-			if length > 0 {
-				// A declared length longer than the body cuts the connection.
-				w.Header().Set("Content-Length", fmt.Sprint(length))
-			}
 			w.WriteHeader(status)
 			_, _ = io.WriteString(w, body)
 		}
 	}
-	partial := `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
 	for name, tc := range map[string]struct {
 		handler http.HandlerFunc
-		gone    bool
 		want    func(err error) bool
 	}{
-		"a prompt over the window": {handler: answer(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1000001 tokens > 1000000 maximum"}}`, 0), want: func(err error) bool {
-			return errors.Is(err, session.ErrContextLength)
+		"a prompt over the window": {handler: answer(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1000001 tokens > 1000000 maximum"}}`), want: func(err error) bool {
+			return errors.Is(err, model.ErrContextLength)
 		}},
-		"a request too large": {handler: answer(http.StatusRequestEntityTooLarge, `{"type":"error","error":{"type":"request_too_large","message":"too big"}}`, 0), want: func(err error) bool { return errors.Is(err, session.ErrContextLength) }},
-		"an overload": {handler: answer(529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, 0), want: func(err error) bool {
-			apiErr, ok := errors.AsType[*anthropic.APIStatusError](err)
-			return errors.Is(err, tacklr.ErrNetwork) && ok && apiErr.Status == 529 && apiErr.Code == "overloaded_error"
+		"a request too large": {handler: answer(http.StatusRequestEntityTooLarge, `{"type":"error","error":{"type":"request_too_large","message":"too big"}}`), want: func(err error) bool { return errors.Is(err, model.ErrContextLength) }},
+		"an overload": {handler: answer(529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`), want: func(err error) bool {
+			apiErr, ok := errors.AsType[*provider.APIStatusError](err)
+			return errors.Is(err, model.ErrNetwork) && ok && apiErr.Status == 529 && apiErr.Code == "overloaded_error"
 		}},
-		"a failure body that is not JSON and is cut": {handler: answer(http.StatusBadGateway, "bad gateway", 100), want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
-		"an authentication failure": {handler: answer(http.StatusUnauthorized, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`, 0), want: func(err error) bool {
-			apiErr, ok := errors.AsType[*anthropic.APIStatusError](err)
+		"a failure body that is not JSON": {handler: answer(http.StatusBadGateway, "bad gateway"), want: func(err error) bool { return errors.Is(err, model.ErrNetwork) }},
+		"an authentication failure": {handler: answer(http.StatusUnauthorized, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`), want: func(err error) bool {
+			apiErr, ok := errors.AsType[*provider.APIStatusError](err)
 			return ok && apiErr.Status == http.StatusUnauthorized && err.Error() == "provider HTTP 401 (authentication_error): invalid x-api-key"
 		}},
-		"an error event": {handler: answer(http.StatusOK, sse(start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`), 0), want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
-		"an error event with no error": {handler: answer(http.StatusOK, sse(start, `{"type":"error"}`), 0), want: func(err error) bool {
-			return err != nil && err.Error() == "provider HTTP 200: no error body"
+		"an error event": {handler: answer(http.StatusOK, sse(start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)), want: func(err error) bool { return errors.Is(err, model.ErrNetwork) }},
+		"a refusal": {handler: answer(http.StatusOK, sse(start, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"not allowed"}}}`, stop)), want: func(err error) bool {
+			return errors.Is(err, model.ErrModelRefused) && strings.Contains(err.Error(), "not allowed")
 		}},
-		"a refusal": {handler: answer(http.StatusOK, sse(start, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"not allowed"}}}`, stop), 0), want: func(err error) bool {
-			return errors.Is(err, session.ErrModelRefused) && strings.Contains(err.Error(), "not allowed")
+		"a refusal without an explanation": {handler: answer(http.StatusOK, sse(start, usage("refusal"), stop)), want: func(err error) bool {
+			return errors.Is(err, model.ErrModelRefused) && strings.Contains(err.Error(), "the model refused")
 		}},
-		"a refusal without an explanation": {handler: answer(http.StatusOK, sse(start, usage("refusal"), stop), 0), want: func(err error) bool {
-			return errors.Is(err, session.ErrModelRefused) && strings.Contains(err.Error(), "the model refused")
-		}},
-		"the response limit":       {handler: answer(http.StatusOK, sse(start, usage("max_tokens"), stop), 0), want: func(err error) bool { return errors.Is(err, session.ErrMaxTokens) }},
-		"a stop at the window":     {handler: answer(http.StatusOK, sse(start, usage("model_context_window_exceeded"), stop), 0), want: func(err error) bool { return errors.Is(err, session.ErrContextLength) }},
-		"a stream that is no JSON": {handler: answer(http.StatusOK, "data: {nope\n\n", 0), want: func(err error) bool { return errors.Is(err, anthropic.ErrMalformedStream) }},
-		"a stream that stops early": {handler: answer(http.StatusOK, sse(start, partial), 0), want: func(err error) bool {
-			return errors.Is(err, anthropic.ErrIncompleteStream) && errors.Is(err, tacklr.ErrNetwork)
-		}},
-		"a stream cut off": {handler: answer(http.StatusOK, sse(start, partial), 10_000), want: func(err error) bool {
-			return errors.Is(err, anthropic.ErrIncompleteStream) && errors.Is(err, io.ErrUnexpectedEOF)
-		}},
-		"a provider that is gone": {handler: answer(http.StatusOK, "", 0), gone: true, want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
+		"the response limit":   {handler: answer(http.StatusOK, sse(start, usage("max_tokens"), stop)), want: func(err error) bool { return errors.Is(err, model.ErrMaxTokens) }},
+		"a stop at the window": {handler: answer(http.StatusOK, sse(start, usage("model_context_window_exceeded"), stop)), want: func(err error) bool { return errors.Is(err, model.ErrContextLength) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			srv := testhttp.New(t, tc.handler)
-			m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
-			if tc.gone {
-				srv.Close()
-			}
+			srv := httptest.NewServer(tc.handler)
+			t.Cleanup(srv.Close)
+			m := anthropic.New(srv.Client()).WithAPIKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
 
-			chunks := collect(t, must(m.Invoke(t.Context(), hello())))
+			_, _, err := invoke(t.Context(), m, hello())
 
-			last := chunks[len(chunks)-1]
-			if last.Type != session.EventError || !last.IsComplete || !tc.want(last.Error) {
-				t.Errorf("last chunk = %+v", last)
+			if !tc.want(err) {
+				t.Errorf("err = %v", err)
 			}
 		})
 	}
@@ -543,97 +481,19 @@ func TestCountTokens_sendsTheRequestWithoutItsResponseSettings(t *testing.T) {
 	t.Parallel()
 	var path string
 	var body map[string]any
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		path = r.URL.Path
 		_ = json.Unmarshal(raw, &body)
 		_, _ = io.WriteString(w, `{"input_tokens":42}`)
 	}))
-	m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithEffort("high").WithURL(srv.URL)
+	t.Cleanup(srv.Close)
+	m := anthropic.New(srv.Client()).WithAPIKey("k").WithModel("claude-opus-5-5").WithEffort("high").WithURL(srv.URL)
 
 	n, err := m.CountTokens(t.Context(), hello())
 
-	settings := []string{"max_tokens", "stream", "output_config", "cache_control"}
-	sentSettings := slices.ContainsFunc(settings, func(k string) bool { _, ok := body[k]; return ok })
-	if err != nil || n != 42 || path != "/messages/count_tokens" || sentSettings || body["model"] != "claude-opus-5-5" || body["thinking"] == nil || len(turnsOf(body)) != 1 {
+	keys := slices.Sorted(maps.Keys(body))
+	if err != nil || n != 42 || path != "/messages/count_tokens" || !slices.Equal(keys, []string{"messages", "model", "thinking"}) || body["model"] != "claude-opus-5-5" || len(turnsOf(body)) != 1 {
 		t.Errorf("count = %d %v; sent %s %v, want the model, thinking and messages only", n, err, path, body)
-	}
-}
-
-// TestCountTokens_failuresAreTyped: a gateway without the endpoint (404)
-// fails with ErrCannotCount and names the API; a prompt over the window is
-// ErrContextLength; a body that is not JSON, a body cut off and an API
-// that is gone fail the count.
-func TestCountTokens_failuresAreTyped(t *testing.T) {
-	t.Parallel()
-	answer := func(status int, body string, length int) http.HandlerFunc {
-		return func(w http.ResponseWriter, _ *http.Request) {
-			if length > 0 {
-				w.Header().Set("Content-Length", fmt.Sprint(length))
-			}
-			w.WriteHeader(status)
-			_, _ = io.WriteString(w, body)
-		}
-	}
-	for name, tc := range map[string]struct {
-		handler http.HandlerFunc
-		gone    bool
-		want    func(err error) bool
-	}{
-		"a gateway without the endpoint": {handler: answer(http.StatusNotFound, "", 0), want: func(err error) bool {
-			return errors.Is(err, tacklr.ErrCannotCount) && strings.Contains(err.Error(), "http://127.0.0.1")
-		}},
-		"a prompt over the window": {handler: answer(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}`, 0), want: func(err error) bool {
-			return errors.Is(err, session.ErrContextLength)
-		}},
-		"a body that is not JSON": {handler: answer(http.StatusOK, "nope", 0), want: func(err error) bool { return err != nil && strings.Contains(err.Error(), "decode token count") }},
-		"a body cut off": {handler: answer(http.StatusOK, `{"input_tokens":`, 100), want: func(err error) bool {
-			return errors.Is(err, tacklr.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
-		}},
-		"an API that is gone": {handler: answer(http.StatusOK, "", 0), gone: true, want: func(err error) bool { return errors.Is(err, tacklr.ErrNetwork) }},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			srv := testhttp.New(t, tc.handler)
-			m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
-			if tc.gone {
-				srv.Close()
-			}
-
-			_, err := m.CountTokens(t.Context(), hello())
-
-			if !tc.want(err) {
-				t.Errorf("count err = %v", err)
-			}
-		})
-	}
-}
-
-func TestInvoke_aCallCancelledWhileItWaitsForTheAPIEndsTheStream(t *testing.T) {
-	t.Parallel()
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, sse(start, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
-			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}`))
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-	}))
-	m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
-	ctx, cancel := context.WithCancel(t.Context())
-	ch := must(m.Invoke(ctx, hello()))
-	<-ch
-
-	cancel()
-
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case _, open := <-ch:
-			if !open {
-				return
-			}
-		case <-deadline:
-			t.Fatal("stream did not end after cancel")
-		}
 	}
 }

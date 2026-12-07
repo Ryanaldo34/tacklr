@@ -13,6 +13,7 @@ import (
 	"github.com/hugelgupf/p9/p9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/adapters"
 )
@@ -31,7 +32,7 @@ func serve9P(t *testing.T) (string, p9.File) {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		serveWorkspace(t.Context(), vfs.NewFiles(ms), server)
+		p9.NewServer(newWorkspace(t.Context(), vfs.NewFiles(ms))).Handle(server, server)
 	}()
 	client, err := p9.NewClient(conn)
 	require.NoError(t, err)
@@ -95,7 +96,7 @@ func TestWorkspaceReadsAFileAndListsADirectory(t *testing.T) {
 	require.Contains(t, document, "Title")
 	require.NoError(t, attrErr)
 	require.Equal(t, uint64(4), attr.Size)
-	require.Equal(t, uint32(guestUID), uint32(attr.UID))
+	require.Equal(t, uint32(wire.GuestUID), uint32(attr.UID))
 	require.NoError(t, openErr)
 	require.NoError(t, readdirErr)
 	var listed []string
@@ -110,7 +111,7 @@ func TestWorkspaceReadsAFileAndListsADirectory(t *testing.T) {
 
 func TestWorkspaceWritesBackAFileThatItsFidsShare(t *testing.T) {
 	dir, root := serve9P(t)
-	created, _, _, err := walk(t, root, "work").Create("new.txt", p9.WriteOnly, 0o644, guestUID, guestGID)
+	created, _, _, err := walk(t, root, "work").Create("new.txt", p9.WriteOnly, 0o644, wire.GuestUID, wire.GuestGID)
 	require.NoError(t, err)
 	_, err = created.WriteAt([]byte("hello world"), 0)
 	require.NoError(t, err)
@@ -141,14 +142,20 @@ func TestWorkspaceWritesBackAFileThatItsFidsShare(t *testing.T) {
 	require.Equal(t, "HELLO", string(written))
 }
 
-func TestWorkspaceMakesMovesAndRemovesFiles(t *testing.T) {
+func TestWorkspaceMakesMovesEmptiesAndRemovesFiles(t *testing.T) {
 	dir, root := serve9P(t)
 	work := walk(t, root, "work")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "large.bin"), make([]byte, vfs.MaxReadFileBytes+1), 0o600))
 
-	_, mkdirErr := work.Mkdir("out", 0o755, guestUID, guestGID)
+	_, mkdirErr := work.Mkdir("out", 0o755, wire.GuestUID, wire.GuestGID)
 	renameErr := work.RenameAt("names.txt", walk(t, root, "work", "out"), "moved.txt")
 	removeErr := walk(t, root, "work").UnlinkAt("Spec.docx", 0)
+	emptyErr := walk(t, root, "work", "large.bin").SetAttr(p9.SetAttrMask{Size: true}, p9.SetAttr{Size: 0})
 
+	require.NoError(t, emptyErr)
+	large, err := os.Stat(filepath.Join(dir, "large.bin"))
+	require.NoError(t, err)
+	require.Zero(t, large.Size())
 	require.NoError(t, mkdirErr)
 	require.NoError(t, renameErr)
 	require.NoError(t, removeErr)
@@ -166,48 +173,32 @@ func TestWorkspaceRefusesWhatTheTreeCannotDo(t *testing.T) {
 	_, _, missingErr := root.Walk([]string{"work", "missing.txt"})
 	_, _, documentErr := walk(t, root, "work", "Spec.docx").Open(p9.WriteOnly)
 	documentTruncateErr := walk(t, root, "work", "Spec.docx").SetAttr(p9.SetAttrMask{Size: true}, p9.SetAttr{})
-	rootFile, _, _, rootCreateErr := walk(t, root).Create("top.txt", p9.WriteOnly, 0o644, guestUID, guestGID)
-	_, rootMkdirErr := root.Mkdir("top", 0o755, guestUID, guestGID)
+	_, rootMkdirErr := root.Mkdir("top", 0o755, wire.GuestUID, wire.GuestGID)
 	renameErr := work.RenameAt("missing.txt", walk(t, root, "work"), "other.txt")
 	unlinkErr := work.UnlinkAt("missing.txt", 0)
-	_, symlinkErr := work.Symlink("names.txt", "link", guestUID, guestGID)
+	_, symlinkErr := work.Symlink("names.txt", "link", wire.GuestUID, wire.GuestGID)
 	reader := walk(t, root, "work", "names.txt")
 	_, _, err := reader.Open(p9.ReadOnly)
 	require.NoError(t, err)
-	status, lockErr := (&node{}).Lock(1, p9.WriteLock, 0, 0, 0, "guest")
 	syncErr := reader.FSync()
 	gone := walk(t, root, "work", "names.txt")
 	require.NoError(t, os.Remove(filepath.Join(dir, "names.txt")))
-	_, _, goneAttr, goneAttrErr := gone.GetAttr(p9.AttrMask{Size: true})
 	_, _, goneOpenErr := gone.Open(p9.ReadOnly)
 
 	require.ErrorIs(t, missingErr, linux.ENOENT)
 	require.ErrorIs(t, documentErr, linux.EROFS)
 	require.ErrorIs(t, documentTruncateErr, linux.EROFS)
-	require.Nil(t, rootFile)
-	require.ErrorIs(t, rootCreateErr, linux.ENOENT)
-	require.ErrorIs(t, rootMkdirErr, linux.ENOTSUP)
+	require.ErrorIs(t, rootMkdirErr, linux.EACCES)
 	require.ErrorIs(t, renameErr, linux.ENOENT)
 	require.ErrorIs(t, unlinkErr, linux.ENOENT)
 	require.ErrorIs(t, symlinkErr, linux.ENOSYS)
-	require.NoError(t, lockErr)
-	require.Equal(t, p9.LockStatusOK, status)
 	require.NoError(t, syncErr)
-	require.Zero(t, goneAttr)
-	require.ErrorIs(t, goneAttrErr, linux.ENOENT)
 	require.ErrorIs(t, goneOpenErr, linux.ENOENT)
 }
 
-func TestErrnoOfAnErrorTheTreeDoesNotNameIsEIO(t *testing.T) {
-	require.Equal(t, linux.EIO, errno(io.ErrUnexpectedEOF))
-	require.Equal(t, linux.ENOTSUP, errno(vfs.ErrNotSupported))
-}
-
 func TestWorkspaceOfATreeWithNoMountsIsAnEmptyDirectory(t *testing.T) {
-	ms, err := vfs.Tree()(t.Context(), t.Name(), vfs.Request{})
-	require.NoError(t, err)
 	server, conn := net.Pipe()
-	go serveWorkspace(t.Context(), vfs.NewFiles(ms), server)
+	go p9.NewServer(newWorkspace(t.Context(), vfs.NewFiles(new(vfs.MountSession)))).Handle(server, server)
 	client, err := p9.NewClient(conn)
 	require.NoError(t, err)
 	defer client.Close()

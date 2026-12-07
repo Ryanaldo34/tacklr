@@ -1,6 +1,6 @@
-// Package rest calls the JSON REST APIs the vfs adapters use (Google
-// Drive, Docs and Sheets; Microsoft Graph) over net/http and encoding/json.
-// It links no vendor SDK.
+// Package rest calls JSON REST APIs (Google Drive, Docs and Sheets,
+// Microsoft Graph, Exa) over net/http and encoding/json. It links no vendor
+// SDK.
 package rest
 
 import (
@@ -9,24 +9,45 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/httpstatus"
+	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // Client calls one API. Base is the API root and ends in "/"; relative
-// paths resolve against it.
+// paths resolve against it. HTTP and MapError are required.
 type Client struct {
-	Base  string
-	HTTP  *http.Client
-	Token func() string
+	Base string
+	HTTP *http.Client
+	// Header is sent with every request, such as an API key.
+	Header http.Header
+	// Token holds the bearer token a request sends; nil sends none. An
+	// error getting it ends the call before anything is sent. A token the
+	// API refuses with 401 is refreshed, and the request goes once more
+	// with the new one; an error refreshing it ends the call.
+	Token *credential.Holder
+	// MapError is the error a call returns for a non-2xx reply.
+	MapError func(*Error) error
 }
 
-// Error is a non-2xx reply: the HTTP status and the API's error message.
-// Google and Graph both send {"error": {"message": "..."}}.
+// Error is a non-2xx reply: the HTTP status, the API's error message
+// (Google and Graph both send {"error": {"message": "..."}}), and the
+// reply's body as far as it was read, up to httpstatus.MaxErrorBody.
 type Error struct {
 	Code    int
 	Message string
+	Body    []byte
 }
 
 func (e *Error) Error() string {
@@ -40,16 +61,16 @@ func (e *Error) Error() string {
 // the reply is dropped). path is relative to Base, or an absolute URL under
 // Base (a page link the API returned).
 func (c Client) Call(ctx context.Context, method, path string, q url.Values, in, out any) error {
-	var body io.Reader
+	var body []byte
 	if in != nil {
-		body = bytes.NewReader(Encode(in))
+		body = Encode(in)
 	}
-	return c.Stream(ctx, method, path, q, "application/json", body, out)
+	return c.Send(ctx, method, path, q, "application/json", body, out)
 }
 
-// Stream sends body as is with contentType and decodes the reply into out
-// (nil: the reply is dropped). A *bytes.Reader body sets Content-Length.
-func (c Client) Stream(ctx context.Context, method, path string, q url.Values, contentType string, body io.Reader, out any) error {
+// Send sends body as is with contentType (nil: no body) and decodes the
+// reply into out (nil: the reply is dropped).
+func (c Client) Send(ctx context.Context, method, path string, q url.Values, contentType string, body []byte, out any) error {
 	res, err := c.send(ctx, method, path, q, body, contentType, nil)
 	if err != nil {
 		return err
@@ -63,9 +84,34 @@ func (c Client) Media(ctx context.Context, path string, q url.Values, header htt
 	return c.send(ctx, http.MethodGet, path, q, nil, "", header)
 }
 
-// send makes the request and returns the reply when it is 2xx, else an
-// *Error.
-func (c Client) send(ctx context.Context, method, path string, q url.Values, body io.Reader, contentType string, header http.Header) (*http.Response, error) {
+// The span of a call, its attributes, and the event of a call that
+// failed, with its path and error.
+const (
+	attrMethod    = "http.request.method"
+	attrHost      = "server.address"
+	eventFailed   = "http.failed"
+	eventAttrPath = "url.path"
+)
+
+// send makes the request and returns the reply when it is 2xx, else the
+// MapError of its *Error. A 401 refreshes the token and sends the request
+// once more. The call is one CLIENT span named by its method, in the trace
+// of ctx, with the API's host.
+func (c Client) send(ctx context.Context, method, path string, q url.Values, body []byte, contentType string, header http.Header) (res *http.Response, err error) {
+	ctx, span := telemetry.Tracer().Start(ctx, method, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String(attrMethod, method)))
+	status := 0
+	defer func() {
+		if err != nil {
+			errorType := telemetry.ErrorClassOther
+			if status != 0 {
+				errorType = strconv.Itoa(status)
+			}
+			span.SetAttributes(attribute.String(telemetry.AttrErrorType, errorType))
+			span.SetStatus(codes.Error, errorType)
+			telemetry.EmitEventSeverity(ctx, eventFailed, log.SeverityWarn, attribute.String(eventAttrPath, path), attribute.String(telemetry.EventAttrError, err.Error()))
+		}
+		span.End()
+	}()
 	u, err := c.resolve(path)
 	if err != nil {
 		return nil, err
@@ -73,20 +119,43 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u, body)
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, r)
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range header {
-		req.Header[k] = v
-	}
+	span.SetAttributes(attribute.String(attrHost, req.URL.Host))
+	maps.Copy(req.Header, c.Header)
+	maps.Copy(req.Header, header)
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token())
-	res, err := c.HTTP.Do(req)
-	if err != nil {
-		return nil, err
+	for sent := false; ; sent = true {
+		token := ""
+		if c.Token != nil {
+			if token, err = c.Token.Token(ctx); err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if res, err = c.HTTP.Do(req); err != nil {
+			return nil, err
+		}
+		status = res.StatusCode
+		span.SetAttributes(attribute.Int(telemetry.AttrHTTPStatus, status))
+		if sent || c.Token == nil || res.StatusCode != http.StatusUnauthorized {
+			break
+		}
+		_ = res.Body.Close()
+		if err := c.Token.Refresh(ctx, token); err != nil {
+			return nil, err
+		}
+		if req.GetBody != nil {
+			req.Body, _ = req.GetBody()
+		}
 	}
 	if res.StatusCode/100 == 2 {
 		return res, nil
@@ -97,9 +166,9 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	b, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	b, _ := io.ReadAll(io.LimitReader(res.Body, httpstatus.MaxErrorBody))
 	_ = json.Unmarshal(b, &reply)
-	return nil, &Error{Code: res.StatusCode, Message: reply.Error.Message}
+	return nil, c.MapError(&Error{Code: res.StatusCode, Message: reply.Error.Message, Body: b})
 }
 
 // resolve is path's URL. An absolute URL must be under Base, so the bearer

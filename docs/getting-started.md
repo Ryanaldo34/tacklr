@@ -7,7 +7,6 @@ This guide starts from the [quick start program](../README.md#quick-start) in th
 You need:
 
 - Linux and Go 1.27 or later.
-- A Temporal server. For development, install the [Temporal CLI](https://docs.temporal.io/cli) and run `temporal server start-dev`.
 - An API key for Claude (`ANTHROPIC_API_KEY`) or for an OpenAI-compatible endpoint. See [Models](models.md).
 
 ## The parts of the first program
@@ -15,10 +14,8 @@ You need:
 The quick start program has three parts:
 
 1. **An agent.** `tacklr.AgentOptions` holds the model, the system prompt, and the tools. Every session runs this agent.
-2. **A worker.** `worker.New` runs sessions. Each model request and each tool call is a Temporal activity, so a step that finished never runs again after a crash.
-3. **A client.** `temporal.Open` returns a `session.Client`. It creates sessions, sends prompts, and streams their events. The client does not run the agent, so a server that uses it stays stateless.
-
-The worker and the client share the in-memory stores, so they must run in one process. [Go to production](#go-to-production) splits them.
+2. **An engine.** `engine.New` runs sessions, and its `*engine.Engine` creates them, sends prompts, and streams their events. Each model request and each tool call is an entry in the session's log, so a step that ended never runs again after a crash.
+3. **A ledger.** The engine keeps each session's log in it. The quick start's memory ledger lasts as long as the process; [Go to production](#go-to-production) keeps the logs in Postgres.
 
 ## Describe tool arguments
 
@@ -39,65 +36,39 @@ A handler that returns an error gives the model the error text, and the model ca
 
 ## Ask the user a question
 
-A tool can pause the session and ask the user to choose. `CallContext.Park` returns an error the first time; return that error and the session waits. When the user answers, the tool runs again and `Park` returns the answer:
+The model asks the user itself, with the built-in `ask_user` tool: a question and, optionally, choices. The call parks and the session waits. The client gets an `EventAsk` event whose `Ask` holds the call's id and the question. Answer it with `Resume`, by the call's id, with a choice's index or the user's own text:
 
 ```go
-type reportArgs struct {
-	Name string `json:"name" desc:"Report name"`
-}
-
-func deleteTool() *tacklr.Tool {
-	return tacklr.NewTool(tacklr.ToolConfig{
-		Name:        "delete_report",
-		Description: "Delete a report after the user confirms.",
-		Handler: func(ctx context.Context, args reportArgs, cc *tacklr.CallContext) (string, error) {
-			answer, err := cc.Park(&tacklr.UserSelectionInterrupt{
-				Question: "Delete " + args.Name + "?",
-				Options:  []tacklr.UserChoice{{Title: "Delete"}, {Title: "Keep"}},
-			})
-			if err != nil {
-				return "", err // the session waits here
-			}
-			if answer.(*tacklr.UserSelectionInterrupt).ConfirmedChoice.Title != "Delete" {
-				return "kept " + args.Name, nil
-			}
-			return "deleted " + args.Name, nil
-		},
-	})
+func answer(ctx context.Context, sessions *engine.Engine, id session.ID, ev session.Event) error {
+	if ev.Ask.Question != nil && len(ev.Ask.Question.Choices) > 0 {
+		choice := 0
+		return sessions.Resume(ctx, id, engine.Resume{CallID: ev.Ask.CallID, Answer: session.Answer{Choice: &choice}})
+	}
+	return sessions.Resume(ctx, id, engine.Resume{CallID: ev.Ask.CallID, Answer: session.Answer{Text: "next Tuesday"}})
 }
 ```
 
-The client gets an `EventInterrupt` event. Answer it with `Resume`, keyed by the event's `MessageID`:
-
-```go
-func confirm(ctx context.Context, sessions session.Client, id session.ID, ev session.Event) error {
-	return sessions.Resume(ctx, id, session.Resume{
-		Responses: map[string][]byte{ev.MessageID: []byte(`{"selectionIdx":0}`)},
-	})
-}
-```
-
-The other tool calls of the same reply do not run again. A session can wait for an answer for as long as you need: on Temporal, the waiting session is a workflow that uses no worker.
+The answer is the call's result. A `Resume` with an unknown call id, an answer of the wrong kind or a choice out of range returns `tacklr.ErrInvalid` and changes nothing. When several calls of one reply ask, every ask is raised at once and can be answered in any order; the reply's other calls run meanwhile. A session can wait for an answer for as long as you need: a waiting session is only its log, and runs no goroutine until the answer comes.
 
 ## Ask for permission
 
-Tools that change things can ask the user before they run. Give the tool write access and the built-in permission check:
+Tools that change things can ask the user before they run. Give the tool write access, and the `AskPermission` middleware:
 
 ```go
 tacklr.NewTool(tacklr.ToolConfig{
 	Name:        "send_invoice",
 	Description: "Email an invoice to a customer.",
 	Access:      tacklr.ToolWriteAccess,
-	OnCall:      []tacklr.OnCallFunc{tacklr.ToolPermissionOnCall},
+	Middleware:  []tacklr.Middleware{tacklr.AskPermission},
 	Handler:     sendInvoice,
 })
 ```
 
-The user can allow or reject the call, once or always. A tool with write access also runs only after the agent has made a plan with `create_plan`, so the agent decides what to do before it changes anything. To skip the question for a trusted tool, list it in `AgentOptions.AllowTools`. See [Tools](tools.md#permissions).
+The user can allow or reject the call, once or always. A tool with write access also runs only after the agent has made a plan with `create_plan`, so the agent decides what to do before it changes anything. Middleware can also deny a call or rewrite its result, and `tacklr.UnlessAutoApprove` skips the question while the session's auto-approve is on. See [Tools](tools.md#middleware).
 
 ## Add a workspace
 
-A workspace gives the agent files under `/workspace`, which it works on with `run_command`: bash scripts in a Firecracker microVM on a sandbox host. Run a sandbox supervisor with your tree, and give the worker a client of it:
+A workspace gives the agent files under `/workspace`, which it works on with `run_command`: bash scripts in a Firecracker microVM on a sandbox host. Run a sandbox supervisor with your tree, and give the agent `run_command` with a client of it:
 
 ```go
 // On the sandbox host:
@@ -105,16 +76,17 @@ sup, err := supervisor.New(supervisor.Config{
 	Firecracker: firecracker, Kernel: kernel, Rootfs: rootfs, // make sandbox-image
 	TLS: serverTLS,
 	Workspace: vfs.Tree(
-		vfs.At("work", vfs.SessionLocal("/srv/tacklr/work")),     // /workspace/work, one directory per session
+		vfs.At("work", vfs.Local("/srv/tacklr/work")),            // /workspace/work
 		vfs.At("docs", vfs.Local("/srv/tacklr/docs")).ReadOnly(), // /workspace/docs, shared and read-only
 	),
 })
 
-// On the session worker:
-cfg.Sandbox = sandbox.NewClient("sandbox-host:7443", clientTLS)
+// In the runtime:
+client := sandbox.NewClient("sandbox-host:7443", clientTLS)
+agent.Tools = append(agent.Tools, sandbox.RunCommand(client))
 ```
 
-See [Workspace](workspace.md) for S3, Azure Blob, Google Drive, and Microsoft 365, and `examples/temporal/cmd/supervisor` for a whole supervisor.
+See [Workspace](workspace.md) for S3, Azure Blob, Google Drive, and Microsoft 365.
 
 ## Add a knowledge store
 
@@ -154,29 +126,28 @@ Each specialist runs as its own child session. See [Sessions in production](sess
 
 ## Go to production
 
-In production the client and the worker run in different processes, and they share Postgres:
+In production the engine keeps its logs in Postgres, and your backend serves your users from the same process:
 
-- **Your backend** calls `temporal.Open` and drives sessions through the `session.Client` it returns, behind your own API and users. It keeps no session state, so you can run any number behind a load balancer. `examples/backend` is a small one: HTTP and server-sent events.
-- **Workers** call `worker.New` and run the sessions. A session's steps go to the worker that already has the session loaded. If that worker stops, any other worker continues the session from Postgres.
-
-Both use the stores from `session/postgres`:
+- **Your backend** drives sessions through the `*engine.Engine` behind your own API and users.
+- **The engine** runs each session that has work in a goroutine, and logs its steps in the ledger. A runtime that restarts calls `Recover` and goes on with the sessions it owned from their logs.
 
 ```go
-// sessionpg is github.com/ryanaldo34/tacklr/session/postgres.
-func stores(ctx context.Context, pool *pgxpool.Pool, key []byte) (session.Store, session.SecretStorage, error) {
-	db, err := sessionpg.New(pool, sessionpg.Options{})
+// ledgerpg is github.com/ryanaldo34/tacklr/ledger/postgres. tokens is your
+// store of your users' tokens, as a credential.Credentials (see Sessions in production).
+func runtime(ctx context.Context, pool *pgxpool.Pool, tokens credential.Credentials, agent tacklr.AgentOptions) (*engine.Engine, error) {
+	ledger, err := ledgerpg.New(pool, ledgerpg.Options{})
+	if err == nil {
+		err = ledger.Setup(ctx) // creates the tables that do not exist
+	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if err := db.Setup(ctx); err != nil { // creates the tables that do not exist
-		return nil, nil, err
-	}
-	sealer, err := session.NewAESGCM(key) // a 32-byte key, or your own session.Sealer over a KMS
+	e, err := engine.New(ctx, engine.Config{Agent: agent, Ledger: ledger, Credentials: tokens, Addr: "runtime-1"})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return db.Store(), db.Secrets(sealer), nil
+	return e, e.Recover(ctx)
 }
 ```
 
-[examples/temporal](../examples/temporal) is a complete production layout with an end-to-end test. [Sessions in production](session.md) covers the configuration, and [examples/cloudflare](../examples/cloudflare) runs the same agent on Cloudflare Workers without Temporal.
+[Sessions in production](session.md) covers the configuration.

@@ -1,170 +1,120 @@
 # Sessions in production
 
-This guide covers running sessions for real users: the Temporal client and worker, the Postgres stores, credentials, live streaming, specialists and jobs, and Durable Objects. Read [Concepts](concepts.md) first.
+This guide covers running sessions for real users: the engine and its ledger, credentials, live streaming, specialists and jobs. Read [Concepts](concepts.md) first.
 
-## Two kinds of process
+## The engine
 
-A deployment on Temporal has two programs, which scale on their own:
+Package `engine` runs sessions. Your backend drives sessions through its `*engine.Engine` directly, in the same process:
 
 ```go
-// Your backend: serves your users. It does not link the agent.
-sessions := temporal.Open(c, temporal.Config{Store: store, Secrets: secrets, Live: temporal.Live{Key: liveKey}})
+cfg, err := pgxpool.ParseConfig(databaseURL)
+ledgerpg.Configure(cfg) // a span for each statement
+pool, err := pgxpool.NewWithConfig(ctx, cfg)
 
-// Worker: runs the sessions.
-w := worker.New(c, worker.Config{
-	Agent: agent, Store: store, Secrets: secrets,
-	Live: worker.Live{URL: "https://worker-1.internal:8081", Key: liveKey},
+ledger, err := ledgerpg.New(pool, ledgerpg.Options{}) // schema "tacklr"
+err = ledger.Setup(ctx)                                // creates what is missing; run on each deploy
+
+sessions, err := engine.New(ctx, engine.Config{ // checks and builds the agent once
+	Agent:       agent,
+	Ledger:      ledger,
+	Credentials: tokens,      // your credential.Credentials: your users' tokens, which Tacklr never stores
+	Addr:        "runtime-1", // this process, as its sessions' owner
+	Backoff:     time.Second, // the first wait before a stopped run or job runs again; the default
 })
-err := w.Start() // Stop it on shutdown; Run(interruptCh) blocks instead
+err = sessions.Recover(ctx) // take back the sessions this address owns that have not ended
+defer sessions.Shutdown(ctx)
 ```
 
-- **Your backend** imports `session/temporal` and drives sessions through the `session.Client` it returns. It keeps no session state.
-- A **worker** imports `session/temporal/worker` and your agent, workspace sources, and tools. Each session is one Temporal workflow (`SessionWorkflow`), and each model request and tool call is an activity. The worker registers them; do not register them yourself.
-- Both use the same `Store`, `Secrets` and `TaskQueue`. In-memory stores work only when both run in one process.
-
-A session's steps go to the worker that already holds its harness (its tools, MCP connections, and workspace). If that worker is gone, another worker builds the harness again and continues.
-
-[examples/temporal](../examples/temporal) is a complete deployment of both programs.
+- **A session** runs in a goroutine of its own while it has work, and stops when it waits: for a prompt, an answer, or a job. Once no subscriber or job keeps it, it leaves memory. The next wake reads it again from its log and starts it.
+- **Its lifecycle is in its log.** Besides its turns' events, a session logs an event for each cancel it takes (`EventCancelled`), each interrupt that parks its turn (`EventInterrupted`), each renewal of what it waited for (`EventRenewed`), each job or specialist whose end it gets (`EventDelivered`, with the job's id in `Event.Job` and its output in `Content`), its close (`EventClosed`), and its end (`EventEnded`). Wait on these events instead of polling `Status`.
+- **Every step is a log entry.** Each model request, commit, tool call and wake is an entry in the session's log in the ledger, appended when it ends, with the events subscribers read and the session's state after it. A step that ended never runs again: a session that stops (a crash, a deploy, a failed append) loads the state at its log's tail and goes on from there.
+- **One write per step, across sessions.** A step's entry, the jobs it starts, and the wakes it sends other sessions (a cancel to a job, a job's end to its parent, a close to each child) are one atomic ledger write: all of it is logged, or none of it. Once it is logged, the engine starts the sessions it created or woke in memory. A crash after the write loses nothing: `Recover` finds the new sessions and their wakes in their logs.
+- **Brain writes are data.** Saving to the agent's brain, and forgetting a closed session's messages, are recorded in the step's entry, then carried out. A crash before they are done carries them out again from the log.
+- **A tool call** appends its own entry when it ends, so a reply whose calls were cut short runs only the calls that did not end.
+- **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life, which the ledger records; a session's children are its owner's too, and only the owner appends to their logs. An engine asked to prompt, resume, interrupt, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine: the session's state row and its tail, never its window. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns that have not ended. A session ends once it is closed, or once a specialist's task ends, and the ledger records it (`ledger.Session.Ended`): `Owned` no longer lists it.
+- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session runs, keeps it while the session is in memory, and builds it again when a prompt changes its MCP servers. It closes when the session leaves memory.
 
 ## Stores
 
-Package `session/postgres` keeps every store in Postgres, over a pool you own:
-
-```go
-db, err := sessionpg.New(pool, sessionpg.Options{}) // schema "tacklr"
-err = db.Setup(ctx)                                  // creates what is missing; run on each deploy
-sealer, err := session.NewAESGCM(key)                // 32 bytes, or your own session.Sealer over a KMS
-store, secrets, events := db.Store(), db.Secrets(sealer), db.EventLog()
-```
-
 | Store | Holds |
 |---|---|
-| `session.Store` | Each session's checkpoint (its context window, plan, state, and permission answers) and its tool results. A save writes only the rows that changed. |
-| `session.SecretStorage` | The credentials users send, sealed with the session id, so one session's row cannot be opened as another's. |
-| `session.EventLog` | The session's durable events, for clients that subscribe. Use it with `DisableStreams` when you do not use Temporal's Workflow Streams. |
+| `ledger.Store` | Each session's log, and its State (its context window, plan, state, permission answers and search cursors) as rows the log's steps change. A step writes only the rows it changed, and `State` reads the State as of any entry. One `Append` writes a step's entry with the sessions it creates and the wakes it sends others, all of it or none. `ledger/postgres` keeps it in Postgres, and `ledger/memory` in the process, for tests. |
 
-To use your own database, implement the interfaces, and run the shared contract tests in `session/storetest`.
+To use your own database, implement `ledger.Store`, and run the shared contract tests in `ledger/ledgertest`.
 
 ## Credentials
 
-Credentials belong to the work, not to the connection. A client sends them with each prompt:
+Tacklr never stores a credential. Your users' tokens stay in your store, and you give the engine one source of them, a `credential.Credentials`:
+
+```go
+type Credentials interface {
+	Get(ctx context.Context, session, name string) (credential.Credential, error)
+	Refresh(ctx context.Context, session string, stale credential.Credential) (credential.Credential, error)
+}
+```
+
+- **`session`** is the id of the root of the session's tree: a specialist's session and a job use their root's credentials.
+- **`name`** names one credential: a folder's is its name (`mount.ParamName`), so two folders of one provider can be two of the user's accounts; an MCP server's is `mcp:<server>` (`session.MCPCredential`), and a tool's is whatever it asks for.
+- **`Get`** is the current credential, `credential.ErrExpired` when the user has none. Tacklr names it: the session waits for that credential.
+- **`Refresh`** is a new credential for `stale`, which a source refused or which expires soon; `credential.ErrExpired` when the user must reconnect. Any other error is transient.
+
+Clients send no tokens:
 
 | Field | Carries |
 |---|---|
-| `CreateSession.Mounts` | Recipes for the user's folders: provider, name, and folder ids. No secrets. |
-| `Prompt.Auth`, `Resume.Auth` | Access tokens, and folders to add or drop. |
+| `CreateSession.Mounts` | The user's folders, one per name: provider, name, and folder ids. |
+| `Prompt.Auth`, `Resume.Auth` (`engine.AuthContext`) | Folders to add, replace by name, or drop by name or provider. |
+| `CreateSession.MCPServers`, `Prompt.MCPServers` | MCP servers; a server's `Credential` names the header or variable that gets its token. |
 
-The client puts tokens in `SecretStorage` before it signals the session, so tokens are never in Temporal history, the checkpoint, or the protocol's wire store. A worker reads them when it builds the session's harness, and a child session falls back to its parent's. `Close` deletes them.
+A tool reads a credential in a side effect (`Attempt.Credential`, see [Tools](tools.md#side-effects)), the sandbox supervisor reads the folders' from its own `Credentials` (see [Workspace](workspace.md#users-own-folders)), and the harness reads an MCP server's when it connects. Your own service credentials stay in the sources and tools you build.
 
-`SecretStorage` holds only these session credentials, such as a user's Google Drive token. Your own service credentials stay in the sources and tools you build.
+When a side effect fails with the user's credentials expired, Tacklr refreshes them once and runs it again at once. When a credential cannot refresh, the call that hit it gets no result and the session waits for it, a wait its log records, so it survives a restart: its clients get an `EventExpired` event naming the lapsed credentials, and `Status.Expired` shows them. A job whose credentials lapse waits the same way while the turn goes on. Every wait names its credentials: a folder's name (`mount.ParamName`), an MCP server's `mcp:<server>` (`session.MCPCredential`), or the name a tool's side effect reads. Once your store holds new tokens, call `Renewed(ctx, id, names...)` with the names (`Status.Expired` has them; none is `tacklr.ErrInvalid`) on any session of the tree: every session of the tree, the root and its specialists, whose calls or jobs wait for them runs them again, each from where it stopped. A `Prompt` or a `Resume` that ends a wait renews the whole tree the same way; a cancel and `Close` end the wait. Only user tokens wait: a service credential a source or tool refuses (S3, Azure Blob, an API key) is an ordinary tool error. A request with an MCP server that is not valid, or that names a `Credential` when the engine has no `Credentials`, or that names a specialist the agent does not have, fails with `tacklr.ErrInvalid`; `engine.New` refuses an agent whose own MCP server names a `Credential` with no `Credentials`.
 
-When a token expires during a turn, the step fails on its first attempt, and the client sends a new token with the next prompt. For MCP servers, inline `Env` and `Headers` are never stored; a `CredentialRef` is resolved by `AgentOptions.MCPCredentialResolver` when the server connects.
-
-For data that is not a credential (prompt text, tool arguments), use a Temporal payload codec if you need it encrypted at rest.
+Prompts, tool arguments and results are in the log as they are. Encrypt them at rest in your database if you need to.
 
 ## Live streaming
 
-The model runs on a worker, so clients get the text as it streams only when they can reach that worker. Set the same HMAC key on both sides:
+`Subscribe` reads a session's events after a sequence, then follows the session as it emits: one stream, in the order the session emitted, with the model's text deltas between the logged events. Deltas go only to the subscribers that listen now and are never stored; a subscriber that joins later, or falls far behind, misses them and reads whole messages from the log. It never misses a logged event.
 
-- `worker.Config.Live`: the URL where you serve `Worker.LiveHandler()` (with your own TLS), and the key.
-- `temporal.Config.Live`: the key.
+## Prompts, interrupts, and close
 
-`Subscribe` asks the session for its worker's URL and streams the deltas from there. When the session moves to another worker, it asks again. Without `Live`, clients get whole messages only.
-
-## Prompts, cancel, and close
-
-- **A prompt during a turn** waits in a queue. It enters the window between rounds, never between a tool call and its result, and the running turn answers it.
-- **`Prompt.Auth` and `Prompt.State`** apply at once. New MCP servers apply when the harness is built next.
-- **`Cancel`** stops the turn and the session's children, and drops queued prompts. A commit that is running finishes first. The session stays open for the next prompt.
-- **A subscriber that leaves** cancels nothing. The turn goes on, and a new `Subscribe` follows it again, from a sequence or from now.
-- **`Close`** stops and deletes the children, deletes the session's checkpoint, credentials, and saved messages, and ends the session.
+- **A prompt during a turn** is queued by default: it waits in the session's mailbox, the tool calls that run go on, and it enters the window between rounds, never between a tool call and its result, at the turn's next model request. A queued prompt steers a parked turn, or one that waits for credentials, which waits on.
+- **`Prompt.Interrupt`** handles the prompt at once: it interrupts the turn (below), then the turn goes on steered by it. The calls a parked turn, or one that waits for credentials, waits on end interrupted too.
+- **`Prompt.Auth`** applies from the session's next step, and **`Prompt.State`** with its next commit: a new turn's first one, or the one that commits a prompt that steers a running turn. New MCP servers apply when the harness is built next.
+- **`Prompt.AutoApprove`**, when set, turns the session's auto-approve on or off at once, for the calls the session runs after it; `CreateSession.AutoApprove` sets it for a new session. Middleware made with `tacklr.UnlessAutoApprove` runs calls without asking while it is on (see [Tools](tools.md#middleware)). The session's log keeps it, so it outlives a restart; `Status.AutoApprove` reports it. A child session does not inherit it.
+- **`Interrupt`** stops the running turn at once. Its step stops: a model request in flight ends and its reply is dropped, and every tool call in flight or not run yet ends with the result `<tool>: interrupted by the user`, which the model sees. Side effects that ended keep their records; a call cut short is a failed call, so its state writes are dropped. A commit that is running finishes first. The turn parks as interrupted (`EventInterrupted`, `Status.Interrupted`, span outcome `interrupted`), and the next `Prompt` resumes it, steered by the prompt. With `Interrupt.Cancel` the turn ends as cancelled instead, in any phase, and the prompts queued for it are dropped. `StopJobs`, on an `Interrupt` or a `Prompt`, also stops the session's jobs and specialists. The session stays open.
+- **A subscriber that leaves** cancels nothing. The turn goes on, and a new `Subscribe` follows it again, from a sequence or from now. A subscription ends when the engine shuts down, and with an error (`Subscription.Err`) when its session is deleted or can no longer be read from the ledger.
+- **`Close`** ends the session at once: it interrupts the running turn, which ends as cancelled, and the step that ends the session stops its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
 
 ## Specialists and jobs
 
-A specialist or a job runs as a **child session**. `Client.Jobs` lists a session's children, `Status` reports one, and `Cancel` and `Close` reach them too.
+A specialist is a **child session** that runs one of the agent's `Specialists`, with its own model, instructions and tools, and a log of its own at `{parent}/j/{specialist}/{unique}`, an id made once when it starts and logged with it. The model starts one with `spawn_specialist`.
 
-| | Specialist | Job |
-|---|---|---|
-| Is | An agent from `AgentOptions.Specialists` | A `session.JobHandler` from the worker's `Config.Jobs` |
-| Started by | The model, with `spawn_specialist` | A tool, with `CallContext.Schedule` |
-| Session id | `{parent}/w/{specialist}/{call}` | `{parent}/j/{name}/{call}` |
-
-- **Blocking** (`spawn_specialist` with `block`, the default, or `Schedule` with `Wait`): the call waits for the child, and the child's output is the call's result.
-- **Not blocking**: the call returns at once. When the child ends, its result enters the parent's window as a new message. The turn does not complete while children run.
+- **Blocking** (`block`, the default): the call waits for the child, and the child's output is the call's result. The result is delivered to the parent, and logged for durability.
+- **Not blocking**: the call returns at once. When the child ends, its result enters the parent's window as a new message.
+- **Fork** (`fork`): the child starts from a copy of the parent's context window and user state as of the spawning step, created in the same write as the step, so the parent's log alone gives the child's start. It does not get the parent's plan or the user's permission answers. Without `fork` it starts from its task alone.
 - **A child that fails** does not fail the parent. The parent gets the failure as the child's result.
-- **A question in a child** pauses the child, not the parent. Resume it on the child's id.
-- A specialist gets its own workspace on its own session id. It does not share the parent's tools: list them on `Specialist.Tools`.
+- **An ask in a child** parks the child, not the parent. Resume it on the child's id.
+- A specialist uses its root session's credentials, and its own workspace on its own session id. It does not share the parent's tools: list them on `Specialist.Tools`.
+
+A job is a long-running side effect a tool queues (see [Jobs](tools.md#jobs)). It runs in a goroutine of the session's, not as a child session: its side effects and its end are records of its call, in the session's log, which keeps the call's records until its last job ended. A restart runs the call's tool again to get each unfinished job back, and the job goes on from its first unfinished side effect.
+
+Jobs and specialists end the same way: the end of one no call waits on enters the window as a new message, and the turn does not complete while any runs. `Engine.Jobs` lists a session's running jobs and specialists, the same list the model's `list_children` gets; `cancel_child` stops one, and `Close` stops them all, and so does an `Interrupt` or a `Prompt` with `StopJobs`. A session a host creates with a `Parent` belongs to the parent's tree (it closes and is deleted with it) but is not on that list.
 
 ## Retries and idempotency
 
-The runtime retries a step that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx), a model refusal, or a stale checkpoint. Any other error stops the step on its first attempt.
+A model request, or a count of its tokens, that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx) or a model refusal runs again after a backoff, up to 3 times: `AgentOptions.ModelRetry` changes this (see [Models](models.md#errors)). A tool's error is its call's result; a tool runs its own retries in its side effects (see [Side effects](tools.md#side-effects)).
 
-A step can run more than once before the runtime records it, for example when a worker dies. Model requests and tool calls change nothing that a later step reads, so this is safe for them. A tool with a side effect outside Tacklr should use `CallContext.CurrentToolCallID` as its idempotency key.
+A step that fails on the ledger or a brain write is not the step's failure: the session's run stops, waits, reads its log again and goes on, until the store is back. A job whose side effect or end the ledger refuses runs again the same way, from its records.
 
-## Temporal settings
+A step can run more than once before its entry is appended, for example when the process dies. Model requests and commits change nothing outside the session. A tool call runs again from the top, but each of its side effects that ended returns its logged outcome instead of running again, and one that was retrying goes on with the attempts it has left. Wrap every external effect of a tool in `tacklr.SideEffect`, and pass the key it gets to an API that takes an idempotency key.
 
-| `temporal.Config` | Default | Effect |
-|---|---|---|
-| `ActivityTimeout` | 10 minutes | The longest one step may run. A tool's `Timeout` plus a minute replaces it when longer. |
-| `HeartbeatTimeout` | 30 seconds | How long a step may go without a heartbeat. |
-| `ActivityAttempts` | 3 | How many times a step runs. 1 turns retries off. |
-| `MaxConcurrentToolCalls` | 32 | The tool calls of one reply that run at once. |
-| `MaxChildren` | 1,000 | The children one session runs at once. |
-| `WorkerQueueTimeout` | 10 seconds | How long a step waits for the worker that holds its harness before it goes to another worker. |
-| `ContinueAsNewEvents` | Temporal's suggestion | The history size at which a waiting session continues as new. |
+## Limits
 
-| `worker.Config` | Default | Effect |
-|---|---|---|
-| `Workspace`, `Sandbox` | none | The agent's workspace and shell. See [Workspace](workspace.md). |
-| `Jobs` | none | The jobs tools can start, by name. |
-| `MaxHarnesses` | 256 | The harnesses one worker keeps. The one unused longest closes first. |
-| `HarnessIdle` | 10 minutes | How long an unused harness stays open. |
-| `MaxConcurrentActivityExecutionSize` | Temporal's | The steps one worker runs at once. |
-| `HeartbeatThrottle` | 2 seconds | The longest a cancel takes to reach a running step. |
+| Limit | Value |
+|---|---|
+| Tool calls of one reply that run at once | 32 |
+| Attempts of a model request that fails on the network, by default | 3 |
+| Wait between attempts, by default, and before a stopped run or job loads its log again (`Config.Backoff`) | 1 second, doubling up to 30 seconds |
 
-Temporal limits one payload to 2 MB by default, and model replies are payloads. For large replies, configure Temporal's external storage (`client.Options.ExternalStorage`) on the client you pass to both `temporal.Open` and `worker.New`.
-
-## Durable Objects
-
-Package `session/durableobject` runs each session as a durable object: an object with its own ordered storage, an alarm, and an address. It needs no Temporal. The session's steps run inside its object, and a journal in the object's storage makes each step run once: an object that stops replays its journal and continues.
-
-The package is plain Go and builds for WebAssembly. A platform implements `Host` (an object's storage, alarm, and neighbors) and `Platform` (reaching objects by id). `durableobject.NewClient` is the `session.Client`, and `dotest.Platform` runs objects in memory for tests.
-
-```go
-obj := durableobject.NewObject(host, durableobject.Config{Agent: agent, Sealer: sealer, Jobs: jobs})
-sessions := durableobject.NewClient(platform)
-```
-
-| `durableobject.Config` | Default | Effect |
-|---|---|---|
-| `MaxToolCalls` | 32 | The tool calls of one reply that run at once. |
-| `StepAttempts` | 3 | How many times a step runs. |
-| `RetryBackoff` | 1 second | The first wait between attempts. It doubles, up to 30 seconds. |
-| `Watchdog` | 1 minute | The alarm that restarts an object that stopped during a step. |
-
-A durable object has no shell, so its agent has no workspace.
-
-### Cloudflare Workers
-
-Package `session/durableobject/cloudflare` runs each session as a SQLite-backed Durable Object, and serves your backend's routes from the Worker. It is the only package with a build tag (`js && wasm`).
-
-Your Worker's `main` calls `cloudflare.Serve` with the session objects' Durable Object binding, the `durableobject.Config`, and your `Handler`: an `http.Handler` over the `durableobject.Client` of the session objects. A response body streams, so a route can follow a session's events. Your Worker entry imports `shim.js` from the package directory, with Go's `wasm_exec.js` and the compiled program.
-
-- One Go program serves every object in an isolate. At most `App.MaxIdleObjects` (64) idle objects stay in memory; another one starts again from its storage.
-- A value is stored in 1 MiB parts, because a row holds at most 2 MB.
-- Objects reach each other through their stubs, inside Cloudflare's network.
-- The example's program is about 17 MB (4 MB compressed). Workers allow 64 MiB.
-
-[examples/cloudflare](../examples/cloudflare) is a complete Worker with an end-to-end test.
-
-## Runtimes compared
-
-| | Temporal | Durable Objects |
-|---|---|---|
-| A session | A workflow | An object |
-| A step | An activity on a worker | A journaled call in the object |
-| A child session | A child workflow | A child object |
-| A question | A `Resume` signal | A mailbox wake |
-| Durable events | Workflow Streams, or an `EventLog` | The object's event log |
-| Credentials | `SecretStorage` | Sealed in the object's storage |
-| Workspace and shell | Yes, on Linux workers | No |
+A tool's `Timeout` bounds each of its calls. Give the agent its workspace and shell with `sandbox.RunCommand` among its tools; see [Workspace](workspace.md).

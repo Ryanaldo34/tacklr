@@ -3,17 +3,16 @@ package tacklr
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
 )
-
-// Tool definitions, JSON schema, and tool outcomes.
 
 type ToolPermission uint8
 
@@ -38,10 +37,7 @@ const (
 // Allows reports whether a includes p.
 func (a ToolAccess) Allows(p ToolPermission) bool { return a&ToolAccess(p) != 0 }
 
-type ToolHandlerFunc func(ctx context.Context, args map[string]any, cc *CallContext) (string, error)
-
-// Tool is a registered harness tool. Construct with NewTool(ToolConfig{...}).
-// Fields are unexported; hosts read metadata through the getters below.
+// Tool is a registered harness tool. Construct with NewTool.
 type Tool struct {
 	displayName string
 	name        string
@@ -49,122 +45,120 @@ type Tool struct {
 	namespace   string
 	category    message.ToolCategory
 	access      ToolAccess
-	// timeout is an optional per-invocation deadline. Zero means none.
-	timeout time.Duration
-	// onCall is the pre-invoke middleware stack. Each constructor may park.
-	onCall []OnCallFunc
-
-	handlerFunc func(ctx context.Context, args map[string]any, cc *CallContext) (ToolOutcome, error)
-	parameters  map[string]any
-	strict      bool
+	timeout     time.Duration
+	// alone is true for a tool whose calls run alone in their reply's
+	// round (ToolConfig.AllowParallel false).
+	alone      bool
+	middleware []Middleware
+	handler    func(ctx context.Context, args json.RawMessage, cc *CallContext) (string, error)
+	parameters map[string]any
+	// strict is whether parameters is a strict schema (schemaOf), which a
+	// provider may enforce.
+	strict bool
 }
 
-// Name is the programmatic tool name presented to the model.
+// Name is the tool's name, without its namespace.
 func (t *Tool) Name() string { return t.name }
 
-// Namespace is the optional tool namespace (MCP server name, host grouping).
-func (t *Tool) Namespace() string { return t.namespace }
+// With is a copy of t whose calls also run m, after its own middleware:
+// a host attaches middleware to a tool another package built. t is not
+// changed.
+func (t *Tool) With(m ...Middleware) *Tool {
+	c := *t
+	c.middleware = slices.Concat(t.middleware, m)
+	return &c
+}
 
-// QualifiedName is the name the model calls the tool by: namespace__name
+// qualifiedName is the name the model calls the tool by: namespace__name
 // for a namespaced tool, else its name.
-func (t *Tool) QualifiedName() string {
-	if t.namespace == "" {
-		return t.name
-	}
-	return t.namespace + "__" + t.name
+func (t *Tool) qualifiedName() string {
+	return message.QualifiedName(t.namespace, t.name)
+}
+
+// def is the tool as a model request offers it: strict when NewTool made
+// it a strict schema (schemaOf); an MCP server's schema is its own, and
+// never strict.
+func (t *Tool) def() model.ToolDef {
+	return model.ToolDef{Name: t.qualifiedName(), Description: t.description, Parameters: t.parameters, Strict: t.strict}
 }
 
 type ToolConfig struct {
 	Name        string
 	Description string
+	// DisplayName is the call's title for clients: {param} takes the
+	// call's top-level string argument param. Empty is Name.
 	DisplayName string
 	Namespace   string
 	Category    message.ToolCategory
 	Access      ToolAccess
-	Timeout     time.Duration
-	// OnCall is the pre-invoke middleware stack. Each constructor may park.
-	// Return nil from a constructor to skip that layer. Types must be registered.
-	OnCall []OnCallFunc
+	// Timeout bounds each call (zero: none): the handler's context ends at
+	// it, and once the handler returned, the call fails for the model to
+	// retry with a smaller request.
+	Timeout time.Duration
+	// AllowParallel is whether the tool's calls may run with other calls
+	// of the same reply. Nil means true. A call to a tool that does not
+	// allow it, in a reply with more than one call, fails without running,
+	// for the model to make it alone.
+	AllowParallel *bool
+	// Middleware decides what the harness does with each call: run it,
+	// ask its user first, or deny it, and what its result is (see
+	// Middleware). None: each call runs its handler.
+	Middleware []Middleware
 
-	// Handler is a Go function. Close over clients in the constructor that calls NewTool.
-	// Optional parameters: context.Context, an args struct, CallContext.
+	// Handler is a Go function. Close over clients in the constructor that
+	// calls NewTool. It takes, in order and each optional, a
+	// context.Context, an args struct (or a pointer to one) and a
+	// *CallContext, and returns (T, error): a string result as it is, any
+	// other as JSON.
 	Handler any
 }
 
-// OnCallFunc builds a check that runs before the handler and may park the
-// call. Return nil to skip it.
-type OnCallFunc func(ToolInvocation) Interrupt
+var (
+	timeType        = reflect.TypeFor[time.Time]()
+	callContextType = reflect.TypeFor[*CallContext]()
+	ctxType         = reflect.TypeFor[context.Context]()
+)
 
-type mcpToolConfig struct {
-	Name        string
-	Description string
-	DisplayName string
-	Namespace   string
-	Schema      map[string]any
-	Timeout     time.Duration
-	Handler     ToolHandlerFunc
-}
-
-var timeType = reflect.TypeOf(time.Time{})
-var harnessRuntimeType = reflect.TypeFor[*CallContext]()
-var ctxType = reflect.TypeFor[context.Context]()
-
+// NewTool builds the tool cfg configures. A config without a name, or
+// whose Handler is not a function of the shape ToolConfig.Handler names,
+// panics: it is a programming error.
 func NewTool(cfg ToolConfig) *Tool {
 	if cfg.Name == "" {
 		panic("tool name is required")
 	}
-
 	fnType := reflect.TypeOf(cfg.Handler)
 	if fnType == nil || fnType.Kind() != reflect.Func {
 		panic(fmt.Sprintf("tool %q: handler must be a function", cfg.Name))
 	}
-	if fnType.NumOut() != 2 {
+	if fnType.NumOut() != 2 || !fnType.Out(1).Implements(reflect.TypeFor[error]()) {
 		panic(fmt.Sprintf("tool %q: handler must return (T, error)", cfg.Name))
 	}
-	if !fnType.Out(1).Implements(reflect.TypeFor[error]()) {
-		panic(fmt.Sprintf("tool %q: handler must return (T, error)", cfg.Name))
+	in := make([]reflect.Type, fnType.NumIn())
+	for i := range in {
+		in[i] = fnType.In(i)
 	}
-
-	numIn := fnType.NumIn()
-	// Handlers take at most (ctx, args, runtime); anything else panics below.
-	if numIn > 3 {
-		panic(fmt.Sprintf("tool %q: handler has too many parameters (%d)", cfg.Name, numIn))
-	}
-
-	hasCtx := numIn > 0 && fnType.In(0).Implements(ctxType)
-	idx := 0
+	hasCtx := len(in) > 0 && in[0].Implements(ctxType)
 	if hasCtx {
-		idx = 1
+		in = in[1:]
 	}
-
 	var argsType reflect.Type
-	var argsIsPtr bool
-	var hasRuntime bool
-
-	if idx < numIn {
-		pType := fnType.In(idx)
-		if pType == harnessRuntimeType {
-			hasRuntime = true
-		} else {
-			baseType := pType
-			if baseType.Kind() == reflect.Ptr {
-				baseType = baseType.Elem()
-			}
-			if baseType.Kind() == reflect.Struct {
-				argsType = baseType
-				argsIsPtr = pType.Kind() == reflect.Ptr
-				idx++
-				if idx < numIn {
-					rType := fnType.In(idx)
-					if rType != harnessRuntimeType {
-						panic(fmt.Sprintf("tool %q: unexpected parameter type %v (want *CallContext)", cfg.Name, rType))
-					}
-					hasRuntime = true
-				}
-			} else {
-				panic(fmt.Sprintf("tool %q: handler parameter must be a struct or *CallContext, got %v", cfg.Name, pType))
-			}
+	argsIsPtr := false
+	if len(in) > 0 && in[0] != callContextType {
+		argsType, argsIsPtr = in[0], in[0].Kind() == reflect.Pointer
+		if argsIsPtr {
+			argsType = argsType.Elem()
 		}
+		if argsType.Kind() != reflect.Struct {
+			panic(fmt.Sprintf("tool %q: handler parameter must be a struct or *CallContext, got %v", cfg.Name, in[0]))
+		}
+		in = in[1:]
+	}
+	hasCC := len(in) > 0
+	switch {
+	case len(in) > 1:
+		panic(fmt.Sprintf("tool %q: handler has too many parameters (%d)", cfg.Name, fnType.NumIn()))
+	case hasCC && in[0] != callContextType:
+		panic(fmt.Sprintf("tool %q: unexpected parameter type %v (want *CallContext)", cfg.Name, in[0]))
 	}
 
 	t := &Tool{
@@ -175,402 +169,155 @@ func NewTool(cfg ToolConfig) *Tool {
 		category:    cfg.Category,
 		access:      cfg.Access,
 		timeout:     cfg.Timeout,
-		onCall:      cfg.OnCall,
+		alone:       cfg.AllowParallel != nil && !*cfg.AllowParallel,
+		middleware:  slices.Clone(cfg.Middleware),
+		parameters:  map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false, "required": []string{}},
 		strict:      true,
 	}
-	for _, ctor := range cfg.OnCall {
-		if ctor == nil {
-			panic(fmt.Sprintf("tool %q: OnCall entries must not be nil", cfg.Name))
-		}
-		if sample := ctor(ToolInvocation{Tool: t}); sample != nil {
-			if _, ok := NewInterrupt(sample.TypeName()); !ok {
-				panic(fmt.Sprintf("tool %q: OnCall type %q is not registered", cfg.Name, sample.TypeName()))
-			}
-		}
-	}
 	if argsType != nil {
-		// A strict schema lists every property as required.
-		t.parameters = typeToJSONSchema(argsType, 0, true)
-	} else {
-		t.parameters = map[string]any{
-			"type":                 "object",
-			"properties":           map[string]any{},
-			"additionalProperties": false,
-			"required":             []string{},
-		}
+		t.parameters, t.strict = schemaOf(argsType, 0)
 	}
-
-	handlerValue := reflect.ValueOf(cfg.Handler)
-	t.handlerFunc = func(ctx context.Context, args map[string]any, cc *CallContext) (ToolOutcome, error) {
+	handler := reflect.ValueOf(cfg.Handler)
+	t.handler = func(ctx context.Context, args json.RawMessage, cc *CallContext) (string, error) {
 		var callArgs []reflect.Value
 		if hasCtx {
 			callArgs = append(callArgs, reflect.ValueOf(ctx))
 		}
-
 		if argsType != nil {
-			argPtr := reflect.New(argsType)
+			arg := reflect.New(argsType)
 			if len(args) > 0 {
-				// args were decoded from JSON, so they encode.
-				b, _ := json.Marshal(args)
-				if err := json.Unmarshal(b, argPtr.Interface()); err != nil {
-					return ToolOutcome{}, fmt.Errorf("unmarshal args: %w", err)
+				if err := json.Unmarshal(args, arg.Interface()); err != nil {
+					return "", badArguments(err)
 				}
 			}
-			if argsIsPtr {
-				callArgs = append(callArgs, argPtr)
-			} else {
-				callArgs = append(callArgs, argPtr.Elem())
+			if !argsIsPtr {
+				arg = arg.Elem()
 			}
+			callArgs = append(callArgs, arg)
 		}
-
-		if hasRuntime {
-			if cc == nil {
-				return ToolOutcome{}, fmt.Errorf("%w: tool %q requires a CallContext", ErrFailed, t.name)
-			}
+		if hasCC {
 			callArgs = append(callArgs, reflect.ValueOf(cc))
 		}
-
-		results := handlerValue.Call(callArgs)
-		if err, ok := results[1].Interface().(error); ok && err != nil {
-			return ToolOutcome{}, err
+		results := handler.Call(callArgs)
+		if err, _ := results[1].Interface().(error); err != nil {
+			return "", err
 		}
 		if results[0].Kind() == reflect.String {
-			return ToolOutcome{Output: results[0].String()}, nil
-		}
-		if outcome, ok := results[0].Interface().(ToolOutcome); ok {
-			return outcome, nil
+			return results[0].String(), nil
 		}
 		b, err := json.Marshal(results[0].Interface())
 		if err != nil {
-			return ToolOutcome{}, fmt.Errorf("marshal result: %w", err)
+			return "", fmt.Errorf("the result cannot be encoded as JSON: %w", err)
 		}
-		return ToolOutcome{Output: string(b)}, nil
+		return string(b), nil
 	}
-
 	return t
 }
 
-func newMCPTool(cfg mcpToolConfig) *Tool {
-	params := cfg.Schema
-	if params == nil {
-		params = map[string]any{
-			"type":                 "object",
-			"properties":           map[string]any{},
-			"additionalProperties": false,
-		}
-	}
-	return &Tool{
-		name:        cfg.Name,
-		displayName: cfg.DisplayName,
-		description: cfg.Description,
-		namespace:   cfg.Namespace,
-		timeout:     cfg.Timeout,
-		strict:      false,
-		parameters:  params,
-		handlerFunc: func(ctx context.Context, args map[string]any, cc *CallContext) (ToolOutcome, error) {
-			out, err := cfg.Handler(ctx, args, cc)
-			return ToolOutcome{Output: out}, err
-		},
-	}
+// badArguments is the correction of arguments that do not decode as the
+// tool's.
+func badArguments(err error) error {
+	return Correctionf(ErrInvalid, "the arguments do not fit the tool's schema (%v). Check the schema and retry with a JSON object", err)
 }
 
-// titleParamRE matches {param} placeholders (top-level JSON arg keys).
-var titleParamRE = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+// titleParam matches a {param} placeholder of a DisplayName.
+var titleParam = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
-// ResolveToolTitle fills {param} in DisplayName from top-level string args.
-// Empty displayName → toolName. Missing/non-string args → empty slot.
-func ResolveToolTitle(displayName, toolName, argsJSON string) string {
-	if displayName == "" {
-		return toolName
+// title is the title of a call of t with args, for clients: its
+// DisplayName with each {param} filled from args' top-level string
+// arguments (empty when there is none), else its qualified name.
+func (t *Tool) title(args string) string {
+	if t.displayName == "" {
+		return t.qualifiedName()
 	}
-	if !strings.Contains(displayName, "{") {
-		return displayName
-	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return displayName
-	}
-	return titleParamRE.ReplaceAllStringFunc(displayName, func(m string) string {
-		key := m[1 : len(m)-1]
-		s, _ := args[key].(string)
+	var values map[string]any
+	_ = json.Unmarshal([]byte(args), &values)
+	return titleParam.ReplaceAllStringFunc(t.displayName, func(m string) string {
+		s, _ := values[m[1:len(m)-1]].(string)
 		return s
 	})
 }
 
-// invoke runs the tool handler. Only the harness tool runner should call this
-// so interceptors, permissions, and effects apply.
-func (t *Tool) invoke(ctx context.Context, argsJson string, cc *CallContext) (ToolOutcome, error) {
-	res, err := t.invokeRaw(ctx, argsJson, cc)
-	if err != nil {
-		return res, presentToolError(t.name, err)
-	}
-	return res, nil
-}
-
-func (t *Tool) invokeRaw(ctx context.Context, argsJson string, cc *CallContext) (ToolOutcome, error) {
-	var args map[string]any
-	if argsJson != "" {
-		if err := json.Unmarshal([]byte(argsJson), &args); err != nil {
-			return ToolOutcome{}, Correctionf(ErrInvalid, "%s: arguments were not valid JSON. Check the tool schema and retry with a JSON object", t.name)
-		}
-	}
-
-	if t.timeout <= 0 {
-		return t.handlerFunc(ctx, args, cc)
-	}
-
-	callCtx, cancel := context.WithTimeout(ctx, t.timeout)
-	defer cancel()
-
-	type result struct {
-		outcome ToolOutcome
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		outcome, err := t.handlerFunc(callCtx, args, cc)
-		done <- result{outcome: outcome, err: err}
-	}()
-
-	select {
-	case res := <-done:
-		if res.err != nil && ctx.Err() == nil && errors.Is(res.err, context.DeadlineExceeded) {
-			return ToolOutcome{}, Correctionf(ErrToolTimeout, "%s timed out. Retry with a smaller request, fewer URLs, or a narrower search", t.name)
-		}
-		return res.outcome, res.err
-	case <-callCtx.Done():
-		if err := ctx.Err(); err != nil {
-			return ToolOutcome{}, err
-		}
-		return ToolOutcome{}, Correctionf(ErrToolTimeout, "%s timed out. Retry with a smaller request, fewer URLs, or a narrower search", t.name)
-	}
-}
-
-// Description tells the model what the tool does.
-func (t *Tool) Description() string { return t.description }
-
-// Parameters is the JSON Schema of the tool's arguments. It is never nil.
-func (t *Tool) Parameters() map[string]any { return t.parameters }
-
-// Strict reports whether Parameters lists every property as required, with
-// an optional field typed as nullable, so a provider can enforce it.
-func (t *Tool) Strict() bool { return t.strict }
-
-// typeToJSONSchema builds a JSON Schema for rt.
-// When strict is true, every property name is
-// listed in required, and omitempty/pointer fields are typed as T|null so the
-// model may pass null for unused optionals.
-func typeToJSONSchema(rt reflect.Type, depth int, strict bool) map[string]any {
-	if depth > 10 {
-		return map[string]any{"type": "string"}
-	}
-	for rt.Kind() == reflect.Ptr {
+// schemaOf is the JSON Schema of rt, as encoding/json gives it, and
+// whether it is strict: every object's properties all required and no
+// other property allowed, which a provider's strict mode enforces. A
+// struct's fields are all required, a pointer or omitempty one nullable
+// (T|null); an embedded struct is flattened, a time is a string and a
+// []byte a base64 string. A field's desc and enum tags give its
+// description and its choices (enum); json:"-" leaves it out. A map, an
+// object of its values, and an interface, any value, have no strict
+// schema. A type nested past depth 10 is a string.
+func schemaOf(rt reflect.Type, depth int) (map[string]any, bool) {
+	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
 	}
-
-	if rt.Kind() == reflect.Struct {
-		if rt == timeType {
-			return map[string]any{"type": "string"}
-		}
-
-		properties := map[string]any{}
-		required := []string{}
-
-		for i := range rt.NumField() {
-			f := rt.Field(i)
-			if !f.IsExported() {
-				continue
-			}
-
-			if f.Tag.Get("schema") == "-" {
-				continue
-			}
-
-			tag := f.Tag.Get("json")
-			if tag == "-" {
-				continue
-			}
-
-			name := f.Name
-			opts := ""
-			if tag != "" {
-				parts := strings.SplitN(tag, ",", 2)
-				if parts[0] != "" {
-					name = parts[0]
-				}
-				if len(parts) > 1 {
-					opts = parts[1]
-				}
-			}
-
-			if f.Anonymous && name == f.Name && f.Type.Kind() == reflect.Struct {
-				emb := typeToJSONSchema(f.Type, depth+1, strict)
-				if p, ok := emb["properties"].(map[string]any); ok {
-					for k, v := range p {
-						properties[k] = v
-					}
-				}
-				if r, ok := emb["required"].([]string); ok {
-					required = append(required, r...)
-				}
-				continue
-			}
-
-			isOptional := f.Type.Kind() == reflect.Ptr || strings.Contains(opts, "omitempty")
-			schema := typeToJSONSchema(f.Type, depth+1, strict)
-
-			if desc := f.Tag.Get("desc"); desc != "" {
-				schema["description"] = desc
-			}
-			if enum := f.Tag.Get("enum"); enum != "" {
-				schema["enum"] = strings.Split(enum, ",")
-			}
-
-			if strict && isOptional {
-				schema = makeSchemaNullable(schema)
-			}
-
-			properties[name] = schema
-			if strict || !isOptional {
-				required = append(required, name)
-			}
-		}
-
-		result := map[string]any{
-			"type":                 "object",
-			"properties":           properties,
-			"additionalProperties": false,
-		}
-		// Strict tool schemas always include required (may be empty).
-		if strict || len(required) > 0 {
-			result["required"] = required
-		}
-		return result
+	switch {
+	case depth > 10 || rt == timeType:
+		return map[string]any{"type": "string"}, true
+	case rt.Kind() == reflect.Slice && rt.Elem().Kind() == reflect.Uint8:
+		return map[string]any{"type": "string", "contentEncoding": "base64"}, true
+	case rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array:
+		items, strict := schemaOf(rt.Elem(), depth+1)
+		return map[string]any{"type": "array", "items": items}, strict
+	case rt.Kind() == reflect.Map:
+		values, _ := schemaOf(rt.Elem(), depth+1)
+		return map[string]any{"type": "object", "additionalProperties": values}, false
+	case rt.Kind() == reflect.Interface:
+		return map[string]any{}, false
+	case rt.Kind() != reflect.Struct:
+		return map[string]any{"type": jsonType(rt.Kind())}, true
 	}
-
-	if rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array {
-		return map[string]any{
-			"type":  "array",
-			"items": typeToJSONSchema(rt.Elem(), depth+1, strict),
+	properties, required, strict := map[string]any{}, []string{}, true
+	for _, f := range reflect.VisibleFields(rt) {
+		tag := f.Tag.Get("json")
+		name, opts, _ := strings.Cut(tag, ",")
+		if !f.IsExported() || tag == "-" || f.Anonymous && name == "" && f.Type.Kind() == reflect.Struct {
+			continue
 		}
-	}
-
-	if rt.Kind() == reflect.Map {
-		return map[string]any{
-			"type":                 "object",
-			"additionalProperties": typeToJSONSchema(rt.Elem(), depth+1, strict),
+		if name == "" {
+			name = f.Name
 		}
+		schema, ok := schemaOf(f.Type, depth+1)
+		strict = strict && ok
+		if desc := f.Tag.Get("desc"); desc != "" {
+			schema["description"] = desc
+		}
+		if typ, ok := schema["type"]; ok && (f.Type.Kind() == reflect.Pointer || slices.Contains(strings.Split(opts, ","), "omitempty")) {
+			schema["type"] = []any{typ, "null"}
+		}
+		if values := f.Tag.Get("enum"); values != "" {
+			enum(schema, strings.Split(values, ","))
+		}
+		properties[name] = schema
+		required = append(required, name)
 	}
+	return map[string]any{"type": "object", "properties": properties, "additionalProperties": false, "required": required}, strict
+}
 
-	jsonType := "string"
-	switch rt.Kind() {
-	case reflect.String:
-		jsonType = "string"
+// enum makes schema one of values, and of null too when schema is
+// nullable, so the choices fit its type.
+func enum(schema map[string]any, values []string) {
+	choices := make([]any, 0, len(values)+1)
+	for _, v := range values {
+		choices = append(choices, v)
+	}
+	if types, ok := schema["type"].([]any); ok && slices.Contains(types, any("null")) {
+		choices = append(choices, nil)
+	}
+	schema["enum"] = choices
+}
+
+// jsonType is the JSON type of a Go kind; any kind JSON has no number or
+// boolean for is a string.
+func jsonType(k reflect.Kind) string {
+	switch k {
 	case reflect.Bool:
-		jsonType = "boolean"
+		return "boolean"
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		jsonType = "integer"
+		return "integer"
 	case reflect.Float32, reflect.Float64:
-		jsonType = "number"
+		return "number"
 	}
-	return map[string]any{"type": jsonType}
-}
-
-// makeSchemaNullable lets a strict optional field be null. A generated
-// schema's type is one JSON type name.
-func makeSchemaNullable(schema map[string]any) map[string]any {
-	schema["type"] = []any{schema["type"], "null"}
-	return schema
-}
-
-// TypeToJSONSchema builds a JSON Schema for v.
-// Prefer NewTool typed handlers for tools; this is mainly for structured model output.
-func TypeToJSONSchema(v any) (map[string]any, error) {
-	rt := reflect.TypeOf(v)
-	if rt == nil {
-		return nil, fmt.Errorf("cannot generate JSON schema from nil value")
-	}
-	// Non-strict: omitempty fields stay optional (structured outputs / hosts).
-	return typeToJSONSchema(rt, 0, false), nil
-}
-
-// toolsSize is the size in bytes of the tools' names, descriptions and
-// argument schemas as JSON, which a provider's definitions of them hold.
-func toolsSize(tools []*Tool) int {
-	n := 0
-	for _, t := range tools {
-		params, _ := json.Marshal(t.parameters)
-		n += len(t.QualifiedName()) + len(t.description) + len(params)
-	}
-	return n
-}
-
-// ToolResultEffect changes the window when the round of the call that asked
-// for it commits. Higher values win when a round asks for two.
-type ToolResultEffect int
-
-const (
-	EffectNone ToolResultEffect = iota
-	// EffectHandoff rebuilds the window for the next open todos.
-	EffectHandoff
-	// EffectInstallPlanDocument sets the window to [user, plan document].
-	EffectInstallPlanDocument
-)
-
-// ToolOutcome is a call's result: the model-visible output and the window
-// effect it asks for. A handler may return it (the plan tools do); an
-// interceptor may change it after next returns.
-type ToolOutcome struct {
-	Output string
-	// Effect applies once, when the call's round commits.
-	Effect ToolResultEffect
-}
-
-// correctionError is a model-facing tool failure. Error() is what the model sees
-// (what failed and how to correct it). Unwrap is the harness cause.
-type correctionError struct {
-	msg   string
-	cause error
-}
-
-func (e *correctionError) Error() string { return e.msg }
-
-func (e *correctionError) Unwrap() error { return e.cause }
-
-func (e *correctionError) Is(target error) bool { return target == ErrCorrection }
-
-// Correction wraps cause with model-facing correction text. msg is Error();
-// errors.Is matches ErrCorrection and cause. A nil/empty msg uses cause.Error().
-func Correction(cause error, msg string) error {
-	msg = strings.TrimSpace(msg)
-	if msg == "" && cause != nil {
-		msg = strings.TrimPrefix(cause.Error(), "vfs: ")
-	}
-	if msg == "" {
-		return ErrCorrection
-	}
-	if _, ok := errors.AsType[*correctionError](cause); ok {
-		return cause
-	}
-	return &correctionError{msg: msg, cause: cause}
-}
-
-// Correctionf is Correction with fmt.Sprintf.
-func Correctionf(cause error, format string, args ...any) error {
-	return Correction(cause, fmt.Sprintf(format, args...))
-}
-
-// presentToolError makes a handler's error the model's to correct, named by
-// the tool. A park, a cancel, a correction, and a service failure
-// (ErrFailed) pass through as they are.
-func presentToolError(name string, err error) error {
-	if _, ok := errors.AsType[Interrupt](err); ok || errors.Is(err, context.Canceled) || errors.Is(err, ErrCorrection) || errors.Is(err, ErrFailed) {
-		return err
-	}
-	msg := strings.TrimPrefix(err.Error(), "vfs: ")
-	if name != "" && !strings.HasPrefix(msg, name) {
-		msg = name + ": " + msg
-	}
-	return Correction(err, msg)
+	return "string"
 }

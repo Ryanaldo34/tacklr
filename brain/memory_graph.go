@@ -1,14 +1,10 @@
 package brain
 
 import (
-	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -58,9 +54,6 @@ func NewMemoryGraph(opts MemoryGraphOptions) *MemoryGraph {
 
 // Put implements Graph. It fails when obj.Text does not embed.
 func (g *MemoryGraph) Put(ctx context.Context, in Indexed) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	vec, err := g.opts.Embedding.EmbedOne(ctx, in.Text)
 	if err != nil {
 		return fmt.Errorf("brain: embed node: %w", err)
@@ -73,9 +66,6 @@ func (g *MemoryGraph) Put(ctx context.Context, in Indexed) error {
 
 // Remove implements Graph.
 func (g *MemoryGraph) Remove(ctx context.Context, id uuid.UUID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.removeLocked(id)
@@ -105,9 +95,6 @@ func (g *MemoryGraph) Erase(_ context.Context, scope Scope) error {
 
 // Link implements Graph. It embeds the note of an EdgeRelations edge.
 func (g *MemoryGraph) Link(ctx context.Context, e GraphEdge) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	var vec []float32
 	if slices.Contains(g.opts.EdgeRelations, e.RelationType) {
 		var err error
@@ -129,9 +116,6 @@ func (g *MemoryGraph) Link(ctx context.Context, e GraphEdge) error {
 
 // Unlink implements Graph.
 func (g *MemoryGraph) Unlink(ctx context.Context, from, to uuid.UUID, rel string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.edges, memoryEdgeKey{from, to, rel})
@@ -142,31 +126,23 @@ func (g *MemoryGraph) Unlink(ctx context.Context, from, to uuid.UUID, rel string
 // a query matches. A query that does not embed ranks the text alone.
 func (g *MemoryGraph) rank(ctx context.Context, docs []Object, query string) [][]ScoredID {
 	lists := [][]ScoredID{lexicalScores(docs, query)}
-	if vec, err := g.opts.Embedding.EmbedOne(ctx, query); err == nil && vec != nil {
+	if vec := g.opts.Embedding.EmbedQuery(ctx, query); vec != nil {
 		lists = append(lists, vectorScores(docs, g.opts.Embedding.Model(), vec))
 	}
 	return lists
 }
 
 // FindObjects implements Graph.
-func (g *MemoryGraph) FindObjects(ctx context.Context, q ObjectSearch) ([]ScoredID, error) {
-	plan, err := q.Filters.Compile()
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	scope := Scope{Namespace: q.Namespace, Principals: q.Principals}
+func (g *MemoryGraph) FindObjects(ctx context.Context, scope Scope, q ObjectSearch) ([]ScoredID, error) {
 	g.mu.RLock()
 	var docs []Object
 	for _, n := range g.nodes {
-		if scope.CanRead(n.obj) && plan.Match(n.obj) && amongIDs(q.IDs, n.obj.ID) {
+		if scope.CanRead(n.obj) && q.Filters.Match(n.obj) && amongIDs(q.IDs, n.obj.ID) {
 			docs = append(docs, Object{ID: n.obj.ID, UpdatedAt: n.obj.UpdatedAt, Content: n.text, Embedding: n.vec, EmbeddingModel: g.opts.Embedding.Model()})
 		}
 	}
 	g.mu.RUnlock()
-	hits := Ranking{}.Fuse(g.rank(ctx, docs, q.Query)...)
+	hits := Ranking{}.Fuse(q.Now, g.rank(ctx, docs, q.Query)...)
 	for i := range hits {
 		hits[i].Content = ""
 	}
@@ -174,20 +150,16 @@ func (g *MemoryGraph) FindObjects(ctx context.Context, q ObjectSearch) ([]Scored
 }
 
 // FindLinks implements Graph.
-func (g *MemoryGraph) FindLinks(ctx context.Context, q LinkSearch) ([]EdgeSearchHit, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func (g *MemoryGraph) FindLinks(ctx context.Context, scope Scope, q LinkSearch) ([]EdgeSearchHit, error) {
 	rels := g.opts.EdgeRelations
 	if q.RelationType != "" {
 		rels = []string{q.RelationType}
 	}
-	scope := Scope{Namespace: q.Namespace, Principals: q.Principals}
 	g.mu.RLock()
 	byID := map[uuid.UUID]memoryEdge{}
 	var docs []Object
 	for _, e := range g.edges {
-		if slices.Contains(g.opts.EdgeRelations, e.RelationType) && slices.Contains(rels, e.RelationType) && q.Namespace.Covers(e.ns) &&
+		if slices.Contains(g.opts.EdgeRelations, e.RelationType) && slices.Contains(rels, e.RelationType) && scope.Namespace.Covers(e.ns) &&
 			scope.CanRead(g.nodes[e.key.from].obj) && scope.CanRead(g.nodes[e.key.to].obj) {
 			byID[e.id] = e
 			docs = append(docs, Object{ID: e.id, Content: e.Meta.Note, Embedding: e.vec, EmbeddingModel: g.opts.Embedding.Model()})
@@ -203,7 +175,7 @@ func (g *MemoryGraph) FindLinks(ctx context.Context, q LinkSearch) ([]EdgeSearch
 		}
 		lists = append(lists, hits)
 	}
-	hits := Ranking{}.FuseEdges(lists...)
+	hits := Ranking{}.FuseEdges(q.Now, lists...)
 	return hits[:min(len(hits), max(q.Limit, 0))], nil
 }
 
@@ -219,8 +191,7 @@ type memoryHop struct {
 // walk runs w hop by hop under the read lock. Each hop keeps the readable
 // nodes no earlier hop reached; its frontier is the first FrontierK of
 // them by object id.
-func (g *MemoryGraph) walk(w Walk) []memoryHop {
-	scope := Scope{Namespace: w.Namespace, Principals: w.Principals}
+func (g *MemoryGraph) walk(scope Scope, w Walk) []memoryHop {
 	seen := map[uuid.UUID]bool{w.ObjectID: true}
 	frontier := []uuid.UUID{w.ObjectID}
 	var hops []memoryHop
@@ -264,61 +235,25 @@ func edgePasses(m EdgeMeta, f EdgeFilter) bool {
 		m.Confidence >= f.MinConfidence && (f.UpdatedAfter.IsZero() || !m.UpdatedAt.Before(f.UpdatedAfter))
 }
 
-// firstEdge is the edge a node is reported with: the first relation in
-// rels (by name past them), outbound first, then the smallest source id.
-func firstEdge(edges []GraphNeighbor, rels []string) GraphNeighbor {
-	rank := func(n GraphNeighbor) int {
-		if i := slices.Index(rels, n.RelationType); i >= 0 {
-			return i
-		}
-		return len(rels)
-	}
-	return slices.MinFunc(edges, func(a, b GraphNeighbor) int {
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), strings.Compare(a.RelationType, b.RelationType),
-			-strings.Compare(a.Direction, b.Direction), cmpUUID(a.SourceID, b.SourceID))
-	})
-}
-
-// memoryCursor is the key of the last row of a page.
-type memoryCursor struct {
-	Depth   int       `json:"d"`
-	Created time.Time `json:"c"`
-	ID      uuid.UUID `json:"id"`
-}
-
 // Neighborhood implements Graph.
-func (g *MemoryGraph) Neighborhood(ctx context.Context, q NeighborhoodQuery) (NeighborPage, error) {
-	after := memoryCursor{Depth: 1}
-	if q.After != "" {
-		if err := json.Unmarshal([]byte(q.After), &after); err != nil || after.Depth < 1 {
-			return NeighborPage{}, fmt.Errorf("%w: walk cursor %q", ErrInvalid, q.After)
-		}
-	}
-	plan, err := q.Filters.Compile()
+func (g *MemoryGraph) Neighborhood(ctx context.Context, scope Scope, q NeighborhoodQuery) (NeighborPage, error) {
+	after, err := ParseWalkCursor(q.After)
 	if err != nil {
-		return NeighborPage{}, err
-	}
-	if err := ctx.Err(); err != nil {
 		return NeighborPage{}, err
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	hops := g.walk(q.Walk)
+	hops := g.walk(scope, q.Walk)
 	var page NeighborPage
 	if q.Count {
 		page.Counts = &Counts{ByRelation: map[string]int{}}
 	}
-	type row struct {
-		key memoryCursor
-		n   GraphNeighbor
-	}
-	var rows []row
+	var rows []WalkRow
 	for i, hop := range hops {
 		page.Truncated = page.Truncated || (hop.over && i < len(hops)-1)
-		var depth []row
 		for id, edges := range hop.reached {
 			obj := g.nodes[id].obj
-			if !plan.Match(obj) {
+			if !q.Filters.Match(obj) {
 				continue
 			}
 			if q.Count {
@@ -331,39 +266,24 @@ func (g *MemoryGraph) Neighborhood(ctx context.Context, q NeighborhoodQuery) (Ne
 					page.Counts.ByRelation[rel]++
 				}
 			}
-			key := memoryCursor{Depth: i + 1, Created: obj.CreatedAt, ID: id}
-			if key.Depth < after.Depth || (key.Depth == after.Depth && q.After != "" && compareCursor(key, after) <= 0) {
+			key := WalkCursor{Depth: i + 1, Created: obj.CreatedAt.UnixMilli(), ID: id}
+			if q.After != "" && key.Compare(after) <= 0 {
 				continue
 			}
-			depth = append(depth, row{key, firstEdge(edges, q.Relations)})
+			rows = append(rows, WalkRow{key, FirstEdge(edges, q.Relations)})
 		}
-		slices.SortFunc(depth, func(a, b row) int { return compareCursor(a.key, b.key) })
-		rows = append(rows, depth...)
 	}
-	for _, r := range rows[:min(len(rows), q.Limit)] {
-		page.Neighbors = append(page.Neighbors, r.n)
-	}
-	if len(rows) > q.Limit {
-		next, _ := json.Marshal(rows[q.Limit-1].key)
-		page.Next = string(next)
-	}
+	slices.SortFunc(rows, func(a, b WalkRow) int { return a.Key.Compare(b.Key) })
+	page.Neighbors, page.Next = CutWalk(rows, q.Limit)
 	return page, nil
 }
 
-// compareCursor orders keys by depth, then the newest first, then id.
-func compareCursor(a, b memoryCursor) int {
-	return cmp.Or(cmp.Compare(a.Depth, b.Depth), b.Created.Compare(a.Created), cmpUUID(a.ID, b.ID))
-}
-
 // Reach implements Graph.
-func (g *MemoryGraph) Reach(ctx context.Context, w Walk) (Reached, error) {
-	if err := ctx.Err(); err != nil {
-		return Reached{}, err
-	}
+func (g *MemoryGraph) Reach(ctx context.Context, scope Scope, w Walk) (Reached, error) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	var out Reached
-	for _, hop := range g.walk(w) {
+	for _, hop := range g.walk(scope, w) {
 		out.IDs = append(out.IDs, hop.frontier...)
 		out.Truncated = out.Truncated || hop.over
 	}

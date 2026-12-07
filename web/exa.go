@@ -1,62 +1,28 @@
 package web
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/httpstatus"
+	"github.com/ryanaldo34/tacklr/internal/rest"
+	"github.com/ryanaldo34/tacklr/model"
 )
 
 const (
 	defaultBaseURL = "https://api.exa.ai"
 	defaultTimeout = 45 * time.Second
-	maxErrorBody   = 512
 )
 
-// ErrService is a host/network/auth/rate-limit failure (not a model-fixable query).
-var ErrService = errors.New("service failed")
-
-// StatusError is an Exa HTTP status. QueryFixable is a 4xx the model can correct
-// (not 401/403/429). Those plus 5xx unwrap as ErrService.
-type StatusError struct {
-	Op     string
-	Status int
-	Body   string
-}
-
-func (e *StatusError) Error() string {
-	if e == nil {
-		return "exa: status error"
-	}
-	return fmt.Sprintf("exa %s: status %d: %s", e.Op, e.Status, e.Body)
-}
-
-func (e *StatusError) Unwrap() error {
-	if e != nil && (e.Status == 401 || e.Status == 403 || e.Status == 429 || e.Status >= 500) {
-		return ErrService
-	}
-	return nil
-}
-
-func (e *StatusError) QueryFixable() bool {
-	return e != nil && e.Status >= 400 && e.Status < 500 && e.Status != 401 && e.Status != 403 && e.Status != 429
-}
-
-func (e *StatusError) PublicationDomain() bool {
-	if e == nil {
-		return false
-	}
-	low := strings.ToLower(e.Body)
-	return strings.Contains(e.Body, "UNSUPPORTED_PUBLICATION") ||
-		strings.Contains(low, "not supported for category=publication")
-}
-
-// Exa calls Exa’s Search and Contents APIs.
+// Exa calls Exa’s Search and Contents APIs. NewExa sets its fields.
 type Exa struct {
 	APIKey     string
 	BaseURL    string
@@ -66,149 +32,85 @@ type Exa struct {
 // NewExa builds a client for the given API key.
 func NewExa(apiKey string) *Exa {
 	return &Exa{
-		APIKey:  strings.TrimSpace(apiKey),
-		BaseURL: defaultBaseURL,
-		HTTPClient: &http.Client{
-			Timeout: defaultTimeout,
+		APIKey:     apiKey,
+		BaseURL:    defaultBaseURL,
+		HTTPClient: &http.Client{Timeout: defaultTimeout},
+	}
+}
+
+// Search performs POST /search.
+func (c *Exa) Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
+	var out SearchResponse
+	return &out, c.post(ctx, "search", req, &out)
+}
+
+// Contents performs POST /contents for known URLs.
+func (c *Exa) Contents(ctx context.Context, req ContentsRequest) (*ContentsResponse, error) {
+	var out ContentsResponse
+	return &out, c.post(ctx, "contents", req, &out)
+}
+
+// post sends req to op and decodes the answer into out. A 4xx answer
+// other than a refused key is a tacklr.Correction the model can fix; a
+// network failure and a retryable status (httpstatus.Retryable) are
+// tacklr.ErrNetwork; any other failure, such as a refused API key or an
+// answer that does not decode, is tacklr.ErrFailed.
+func (c *Exa) post(ctx context.Context, op string, req, out any) error {
+	api := rest.Client{
+		Base:   strings.TrimRight(c.BaseURL, "/") + "/",
+		HTTP:   c.HTTPClient,
+		Header: http.Header{"X-Api-Key": {c.APIKey}, "Accept": {"application/json"}},
+		MapError: func(e *rest.Error) error {
+			failed := fmt.Errorf("exa %s: %w: %s", op, e, cmp.Or(strings.TrimSpace(string(e.Body)), http.StatusText(e.Code)))
+			switch {
+			case httpstatus.Retryable(e.Code):
+				return model.Network(fmt.Errorf("the search provider failed: %w", failed))
+			case e.Code/100 == 4 && e.Code != http.StatusUnauthorized && e.Code != http.StatusForbidden:
+				return tacklr.Correction(failed, "the search provider rejected that request. Simplify the query or drop include_domains and retry")
+			}
+			return fmt.Errorf("the search provider failed: %w", errors.Join(tacklr.ErrFailed, failed))
 		},
 	}
+	err := api.Call(ctx, http.MethodPost, op, nil, req, out)
+	if _, sent := errors.AsType[*url.Error](err); sent {
+		return model.Network(fmt.Errorf("exa %s: the search provider failed: %w", op, err))
+	}
+	if _, replied := errors.AsType[*rest.Error](err); err == nil || replied {
+		return err
+	}
+	return fmt.Errorf("exa %s: the search provider failed: %w", op, errors.Join(tacklr.ErrFailed, err))
 }
 
-// Search performs POST /search. req.Query must be non-empty.
-func (c *Exa) Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
-	if err := c.requireKey(); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(req.Query) == "" {
-		return nil, fmt.Errorf("exa: query is required")
-	}
-	var out SearchResponse
-	if err := c.postJSON(ctx, "/search", req, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// Contents performs POST /contents for known URLs (or prior result ids).
-// Provide at least one of URLs or IDs.
-func (c *Exa) Contents(ctx context.Context, req ContentsRequest) (*ContentsResponse, error) {
-	if err := c.requireKey(); err != nil {
-		return nil, err
-	}
-	if len(req.URLs) == 0 && len(req.IDs) == 0 {
-		return nil, fmt.Errorf("exa: urls or ids is required")
-	}
-	if len(req.URLs) > 0 && len(req.IDs) > 0 {
-		return nil, fmt.Errorf("exa: provide urls or ids, not both")
-	}
-	var out ContentsResponse
-	if err := c.postJSON(ctx, "/contents", req, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Exa) requireKey() error {
-	if c == nil {
-		return fmt.Errorf("exa: client is nil")
-	}
-	if strings.TrimSpace(c.APIKey) == "" {
-		return fmt.Errorf("exa: API key is required")
-	}
-	return nil
-}
-
-func (c *Exa) postJSON(ctx context.Context, path string, req any, out any) error {
-	body, _ := json.Marshal(req) // SearchRequest or ContentsRequest: plain fields only
-
-	base := c.BaseURL
-	if base == "" {
-		base = defaultBaseURL
-	}
-	base = strings.TrimRight(base, "/")
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("exa: build request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-api-key", c.APIKey)
-	httpReq.Header.Set("Accept", "application/json")
-
-	hc := c.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: defaultTimeout}
-	}
-
-	op := strings.TrimPrefix(path, "/")
-
-	resp, err := hc.Do(httpReq)
-	if err != nil {
-		return fmt.Errorf("exa %s: %w", op, errors.Join(ErrService, err))
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
-		if err != nil {
-			return fmt.Errorf("exa %s: read body: %w", op, errors.Join(ErrService, err))
-		}
-		msg := strings.TrimSpace(string(raw))
-		if len(msg) > maxErrorBody {
-			msg = msg[:maxErrorBody] + "…"
-		}
-		if msg == "" {
-			msg = resp.Status
-		}
-		return &StatusError{Op: op, Status: resp.StatusCode, Body: msg}
-	}
-
-	limited := io.LimitReader(resp.Body, 8<<20) // 8 MiB safety cap
-	if err := json.NewDecoder(limited).Decode(out); err != nil {
-		return fmt.Errorf("exa %s: decode response: %w", op, err)
-	}
-	return nil
-}
-
-// SearchRequest is the subset of POST /search we use for agent tools.
-// JSON names match Exa’s camelCase wire format.
+// SearchRequest is the part of POST /search the tools send, in Exa's
+// camelCase wire names.
 type SearchRequest struct {
-	Query              string           `json:"query"`
-	Type               string           `json:"type,omitempty"`
-	NumResults         int              `json:"numResults,omitempty"`
-	Category           string           `json:"category,omitempty"`
-	IncludeDomains     []string         `json:"includeDomains,omitempty"`
-	ExcludeDomains     []string         `json:"excludeDomains,omitempty"`
-	StartPublishedDate string           `json:"startPublishedDate,omitempty"`
-	EndPublishedDate   string           `json:"endPublishedDate,omitempty"`
-	UserLocation       string           `json:"userLocation,omitempty"`
-	SystemPrompt       string           `json:"systemPrompt,omitempty"`
-	Contents           *ContentsOptions `json:"contents,omitempty"`
+	Query          string           `json:"query"`
+	Type           string           `json:"type,omitempty"`
+	NumResults     int              `json:"numResults,omitempty"`
+	IncludeDomains []string         `json:"includeDomains,omitempty"`
+	Contents       *ContentsOptions `json:"contents,omitempty"`
 }
 
-// ContentsOptions controls extraction and freshness on each result.
+// ContentsOptions is what a search extracts from each result.
 type ContentsOptions struct {
-	Highlights  any  `json:"highlights,omitempty"` // bool or HighlightsOptions
-	Text        any  `json:"text,omitempty"`       // bool or TextOptions
-	MaxAgeHours *int `json:"maxAgeHours,omitempty"`
+	Highlights bool `json:"highlights,omitempty"`
 }
 
 // HighlightsOptions steers highlight extraction.
 type HighlightsOptions struct {
-	Query         string `json:"query,omitempty"`
-	MaxCharacters int    `json:"maxCharacters,omitempty"`
+	Query string `json:"query,omitempty"`
 }
 
 // TextOptions steers full-page text extraction.
 type TextOptions struct {
 	MaxCharacters int    `json:"maxCharacters,omitempty"`
-	Verbosity     string `json:"verbosity,omitempty"` // compact | standard | full
+	Verbosity     string `json:"verbosity,omitempty"`
 }
 
-// SearchResponse is the JSON body for a successful non-streaming /search call.
+// SearchResponse is the answer to POST /search.
 type SearchResponse struct {
-	Results []SearchResult   `json:"results"`
-	Output  *SynthesisOutput `json:"output,omitempty"`
+	Results []SearchResult  `json:"results"`
+	Output  SynthesisOutput `json:"output"`
 }
 
 // SearchResult is one hit from Exa.
@@ -219,36 +121,31 @@ type SearchResult struct {
 	Author        string   `json:"author,omitempty"`
 	Text          string   `json:"text,omitempty"`
 	Highlights    []string `json:"highlights,omitempty"`
-	Summary       string   `json:"summary,omitempty"`
 }
 
-// SynthesisOutput holds optional deep-search / schema synthesis.
-// Content may be a string or a JSON object depending on outputSchema.
+// SynthesisOutput is Exa's synthesized answer: a string or a JSON object.
 type SynthesisOutput struct {
 	Content json.RawMessage `json:"content,omitempty"`
 }
 
-// ContentsRequest is POST /contents (known URLs or prior result ids).
-// Provide urls or ids, not both. Content options are top-level (not nested).
+// ContentsRequest is POST /contents for known URLs.
 type ContentsRequest struct {
-	URLs        []string `json:"urls,omitempty"`
-	IDs         []string `json:"ids,omitempty"`
-	Text        any      `json:"text,omitempty"`       // bool or TextOptions
-	Highlights  any      `json:"highlights,omitempty"` // bool or HighlightsOptions
-	MaxAgeHours *int     `json:"maxAgeHours,omitempty"`
+	URLs       []string           `json:"urls"`
+	Text       TextOptions        `json:"text"`
+	Highlights *HighlightsOptions `json:"highlights,omitempty"`
 }
 
-// ContentsResponse is the body for a successful POST /contents call.
+// ContentsResponse is the answer to POST /contents.
 type ContentsResponse struct {
 	Results  []SearchResult      `json:"results"`
 	Statuses []ContentsURLStatus `json:"statuses,omitempty"`
 }
 
-// ContentsURLStatus reports per-URL fetch outcome from /contents.
+// ContentsURLStatus is one URL's outcome: Status is success or error.
 type ContentsURLStatus struct {
 	ID     string `json:"id"`
-	Status string `json:"status"` // success | error
-	Error  *struct {
+	Status string `json:"status"`
+	Error  struct {
 		Tag string `json:"tag,omitempty"`
-	} `json:"error,omitempty"`
+	} `json:"error"`
 }

@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +21,7 @@ func docWithParts(t *testing.T, eng *brain.Engine, scope brain.Scope, title stri
 	for i, b := range bodies {
 		parts[i] = brain.Object{Kind: "Chunk", Title: title + " part", Content: b}
 	}
-	doc, err := eng.PutTree(context.Background(), scope, brain.Object{Kind: "Document", Title: title, Properties: props}, brain.Parts(parts...))
+	doc, err := eng.PutTree(t.Context(), scope, brain.Object{Kind: "Document", Title: title, Properties: props}, brain.Parts(parts...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,11 +30,11 @@ func docWithParts(t *testing.T, eng *brain.Engine, scope brain.Scope, title stri
 
 // TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant: a search returns the
 // caller's records found by their own words, their parts' words, a filter on
-// the record, a kind, an id or an exact phrase; an empty query, a bad filter
-// or no scope is invalid.
+// the record, a kind, an id or an exact phrase; an empty query or a bad
+// filter is invalid.
 func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +46,7 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	open := docWithParts(t, eng, scope, "Deal A", map[string]any{"stage": "negotiation"}, "pipeline revenue forecast")
 	docWithParts(t, eng, scope, "Deal B", map[string]any{"stage": "closed"}, "pipeline revenue forecast")
 	search := func(req brain.SearchRequest) []brain.RichObject {
-		page, err := eng.Search(ctx, scope, req)
+		page, _, err := eng.Search(ctx, scope, req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,9 +59,8 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	byKind := search(brain.SearchRequest{Query: "pipeline revenue", Kind: "Fact"})
 	byID := search(brain.SearchRequest{Query: policy.ID.String()})
 	exact := search(brain.SearchRequest{Query: `"Refund policy"`})
-	_, emptyErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "  "})
-	_, filterErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "q", Filters: brain.Filter{Props: map[string]brain.PropFilter{"": {Eq: "x"}}}})
-	_, noScope := eng.Search(ctx, brain.Scope{}, brain.SearchRequest{Query: "q"})
+	_, _, emptyErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "  "})
+	_, _, filterErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "q", Filters: storetest.Filter(t, map[string]any{"due-date": "x"})})
 
 	if len(byPart) != 1 || byPart[0].ID != guide.ID || len(byPart[0].Evidence) == 0 || byPart[0].Content != "" {
 		t.Errorf("search by a part's words = %+v, want the guide alone, with evidence and without content", byPart)
@@ -79,8 +77,8 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	if !slices.Equal(idsOf(byID), []uuid.UUID{policy.ID}) || len(exact) == 0 || exact[0].ID != policy.ID {
 		t.Errorf("search by id = %v, exact = %v, want the policy", titlesOf(byID), titlesOf(exact))
 	}
-	if !errors.Is(emptyErr, brain.ErrInvalid) || !errors.Is(filterErr, brain.ErrInvalid) || !errors.Is(noScope, brain.ErrInvalid) {
-		t.Errorf("empty query %v, bad filter %v, no scope %v, want ErrInvalid", emptyErr, filterErr, noScope)
+	if !errors.Is(emptyErr, brain.ErrInvalid) || !errors.Is(filterErr, brain.ErrInvalid) {
+		t.Errorf("empty query %v, bad filter %v, want ErrInvalid", emptyErr, filterErr)
 	}
 }
 
@@ -91,7 +89,7 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 // with no text has an empty quote.
 func TestSearch_quotesARecordsBestPartsAroundTheQuery(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithConfig(brain.EngineConfig{EvidenceN: 2, SnippetCap: 60}))
 	if err != nil {
 		t.Fatal(err)
@@ -108,8 +106,8 @@ func TestSearch_quotesARecordsBestPartsAroundTheQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	page, searchErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "oauth"})
-	within, withinErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "oauth", Within: manual.ID})
+	page, _, searchErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "oauth"})
+	within, _, withinErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "oauth", Within: manual.ID})
 
 	got := slices.Collect(page.Results.Objects())
 	if searchErr != nil || len(got) != 1 || got[0].ID != manual.ID || len(got[0].Evidence) != 2 {
@@ -132,7 +130,7 @@ func TestSearch_quotesARecordsBestPartsAroundTheQuery(t *testing.T) {
 // kind's fields.
 func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	open, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -151,13 +149,12 @@ func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 	for i := range 7 {
 		save(t, open, scope, brain.Object{Kind: "Note", Title: fmt.Sprint("renewal note ", i), Properties: map[string]any{"ref": uuid.NewString(), "tags": []any{"a"}}})
 	}
-	// A row written before the kind dropped a field keeps it.
-	if err := storetest.Put(catalogStore, brain.Object{ID: uuid.New(), Kind: "Deal", Title: "renewal deal", Namespace: scope.Namespace, Properties: map[string]any{"stage": "lost", "color": "red"}}); err != nil {
+	if err := storetest.Put(ctx, catalogStore, brain.Object{ID: uuid.New(), Kind: "Deal", Title: "renewal deal", Namespace: scope.Namespace, Properties: map[string]any{"stage": "lost", "color": "red"}}); err != nil {
 		t.Fatal(err)
 	}
 
-	openPage, openErr := open.Search(ctx, scope, brain.SearchRequest{Query: "renewal", Limit: 20})
-	catalogPage, catalogErr := catalog.Search(ctx, scope, brain.SearchRequest{Query: "renewal", Kind: "Deal"})
+	openPage, _, openErr := open.Search(ctx, scope, brain.SearchRequest{Query: "renewal", Limit: 20})
+	catalogPage, _, catalogErr := catalog.Search(ctx, scope, brain.SearchRequest{Query: "renewal", Kind: "Deal"})
 
 	if openErr != nil || openPage.Facets.Kinds["Deal"] != 3 || openPage.Facets.Kinds["Note"] != 7 {
 		t.Errorf("open-mode kinds = %v %v, want 3 deals and 7 notes", openPage.Facets.Kinds, openErr)
@@ -171,12 +168,11 @@ func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 }
 
 // TestSearch_morePagesThroughTheRestEvenAfterACheckpoint: Next pages through
-// every result once, also from a rest restored from a checkpoint; a
-// restored rest whose filter is no longer valid is invalid, and a rest that
-// does not parse does not load.
+// every result once, also from a rest restored from a checkpoint, and a rest
+// that does not parse does not load.
 func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -185,30 +181,20 @@ func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	for i := range 5 {
 		save(t, eng, scope, brain.Object{Kind: "Note", Title: fmt.Sprintf("shared retrieval note %d", i)})
 	}
-	sc := brain.NewSearchContext()
-
-	first, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared retrieval", Limit: 2})
+	first, firstRest, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared retrieval", Limit: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc.SetRest("search", first.Rest)
-	checkpoint, err := json.Marshal(sc.Rests())
+	checkpoint, err := json.Marshal(firstRest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rests map[string]brain.Rest
-	if err := json.Unmarshal(checkpoint, &rests); err != nil {
+	var restored brain.Rest
+	if err := json.Unmarshal(checkpoint, &restored); err != nil {
 		t.Fatal(err)
 	}
-	restored := brain.NewSearchContext()
-	restored.SetRests(rests)
-	second, secondErr := eng.Next(ctx, scope, restored.Rest("search"), 2)
-	last, lastErr := eng.Next(ctx, scope, second.Rest, 10)
-	var stale map[string]brain.Rest
-	if err := json.Unmarshal([]byte(`{"search":{"refs":[{"id":"`+uuid.NewString()+`"}],"filter":{"CreatedAfter":"yesterday"}}}`), &stale); err != nil {
-		t.Fatal(err)
-	}
-	_, staleErr := eng.Next(ctx, scope, stale["search"], 1)
+	second, secondRest, secondErr := eng.Next(ctx, scope, restored, 2)
+	last, lastRest, lastErr := eng.Next(ctx, scope, secondRest, 10)
 	var corrupt map[string]brain.Rest
 	corruptErr := json.Unmarshal([]byte(`{"search":{"refs":"not a list"}}`), &corrupt)
 
@@ -219,63 +205,11 @@ func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	if !first.More || secondErr != nil || !second.More || lastErr != nil || last.More || len(slices.Collect(last.Results.Objects())) != 1 || len(seen) != 5 {
 		t.Errorf("pages of 2, 2 and the rest = %v %v %v (more %v %v %v), want all 5 once", titlesOf(slices.Collect(first.Results.Objects())), titlesOf(slices.Collect(second.Results.Objects())), titlesOf(slices.Collect(last.Results.Objects())), first.More, second.More, last.More)
 	}
-	if !last.Rest.Empty() {
-		t.Errorf("the last page's rest = %+v, want none", last.Rest)
-	}
-	if !errors.Is(staleErr, brain.ErrInvalid) {
-		t.Errorf("more from a checkpoint whose filter no longer validates = %v, want ErrInvalid", staleErr)
+	if !lastRest.Empty() {
+		t.Errorf("the last page's rest = %+v, want none", lastRest)
 	}
 	if corruptErr == nil {
 		t.Error("a checkpoint whose rest does not parse loaded, want an error")
-	}
-}
-
-// TestSearch_aRerankerReordersAndDropsTheTopResults: a reranker gets the query
-// and sets the order and the number of results; a failing reranker fails the
-// search.
-func TestSearch_aRerankerReordersAndDropsTheTopResults(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := brain.NewMemoryStore()
-	plain, err := brain.NewEngine(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var asked string
-	// The reranker reverses the objects and drops the last.
-	reranked, err := brain.NewEngine(store, brain.WithReranker(func(_ context.Context, query string, objs []brain.RichObject) ([]brain.RichObject, error) {
-		asked = query
-		out := slices.Clone(objs)
-		slices.Reverse(out)
-		return out[:len(out)-1], nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	errRerank := errors.New("rerank down")
-	failing, err := brain.NewEngine(store, brain.WithReranker(func(context.Context, string, []brain.RichObject) ([]brain.RichObject, error) {
-		return nil, errRerank
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := brain.Scope{Namespace: tenant(t)}
-	save(t, plain, scope, brain.Object{Kind: "Note", Title: "alpha alpha alpha"})
-	save(t, plain, scope, brain.Object{Kind: "Note", Title: "alpha beta"})
-	save(t, plain, scope, brain.Object{Kind: "Note", Title: "alpha beta gamma delta"})
-	query := brain.SearchRequest{Query: "alpha"}
-
-	base, _ := plain.Search(ctx, scope, query)
-	got, gotErr := reranked.Search(ctx, scope, query)
-	_, failErr := failing.Search(ctx, scope, query)
-
-	want := titlesOf(slices.Collect(base.Results.Objects()))
-	slices.Reverse(want)
-	if gotErr != nil || !slices.Equal(titlesOf(slices.Collect(got.Results.Objects())), want[:2]) || asked != "alpha" {
-		t.Errorf("reranked for %q = %v %v, want %v reversed without the last, for alpha", asked, titlesOf(slices.Collect(got.Results.Objects())), gotErr, titlesOf(slices.Collect(base.Results.Objects())))
-	}
-	if !errors.Is(failErr, errRerank) {
-		t.Errorf("failing reranker = %v, want its error", failErr)
 	}
 }
 
@@ -284,11 +218,11 @@ func TestSearch_aRerankerReordersAndDropsTheTopResults(t *testing.T) {
 // its parts returns that record's matching parts, and a search near a record
 // ranks only the records linked to it (none for a record without links). A
 // search with nothing to match, or a near search without a query, with
-// within, from no record or over containment is invalid, and one without a
-// graph is unsupported.
+// within or over containment is invalid, and one without a graph is
+// unsupported.
 func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
 	if err != nil {
@@ -304,13 +238,13 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	partsTree, err := store.GetTree(ctx, scope, contract.ID, 0)
+	partsTree, err := store.GetTree(ctx, scope, contract.ID, brain.PartQuery{})
 	parts := partsTree.Parts
 	if err != nil {
 		t.Fatal(err)
 	}
 	within := func(ref uuid.UUID) ([]string, error) {
-		page, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "penalty", Within: ref})
+		page, _, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "penalty", Within: ref})
 		var got []string
 		for _, o := range slices.Collect(page.Results.Objects()) {
 			got = append(got, o.Evidence[0].Snippet)
@@ -319,23 +253,23 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 		return got, err
 	}
 
-	listed, listErr := eng.Search(ctx, scope, brain.SearchRequest{Kind: "Note", Limit: 1})
-	rest, restErr := eng.Next(ctx, scope, listed.Rest, 1)
+	listed, listedRest, listErr := eng.Search(ctx, scope, brain.SearchRequest{Kind: "Note", Limit: 1})
+	rest, _, restErr := eng.Next(ctx, scope, listedRest, 1)
 	byRecord, recordErr := within(contract.ID)
 	byPart, partErr := within(parts[1].ID)
-	_, nothing := eng.Search(ctx, scope, brain.SearchRequest{})
-	_, withinNothing := eng.Search(ctx, scope, brain.SearchRequest{Kind: "Note", Within: contract.ID})
+	_, _, nothing := eng.Search(ctx, scope, brain.SearchRequest{})
+	_, _, withinNothing := eng.Search(ctx, scope, brain.SearchRequest{Kind: "Note", Within: contract.ID})
 	near := func(e *brain.Engine, req brain.SearchRequest) (brain.Page, error) {
 		if req.Query == "" && req.Kind == "" {
 			req.Query = "penalty"
 		}
-		return e.Search(ctx, scope, req)
+		page, _, err := e.Search(ctx, scope, req)
+		return page, err
 	}
 	nearContract, nearErr := near(eng, brain.SearchRequest{Near: &brain.Near{ID: contract.ID}})
 	nearFirst, nearFirstErr := near(eng, brain.SearchRequest{Near: &brain.Near{ID: first.ID}})
 	_, nearNothing := near(eng, brain.SearchRequest{Kind: "Note", Near: &brain.Near{ID: contract.ID}})
 	_, nearWithin := near(eng, brain.SearchRequest{Within: contract.ID, Near: &brain.Near{ID: contract.ID}})
-	_, nearNoID := near(eng, brain.SearchRequest{Near: &brain.Near{}})
 	_, nearParts := near(eng, brain.SearchRequest{Near: &brain.Near{ID: contract.ID, Relations: []string{"contains"}}})
 	_, nearNoGraph := near(noGraph, brain.SearchRequest{Near: &brain.Near{ID: contract.ID}})
 
@@ -369,11 +303,58 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 		"within with no query":      {withinNothing, "related"},
 		"near with no query":        {nearNothing, "related"},
 		"near and within":           {nearWithin, "not both"},
-		"near no record":            {nearNoID, "object id"},
 		"near over containment":     {nearParts, "graph relations"},
 	} {
 		if !errors.Is(tc.err, brain.ErrInvalid) || !strings.Contains(tc.err.Error(), tc.want) {
 			t.Errorf("%s = %v, want ErrInvalid naming %q", name, tc.err, tc.want)
 		}
+	}
+}
+
+// TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs:
+// a graph hit whose stored row no longer passes the filter is dropped, a
+// page of links alone keeps its links, and a graph that indexes no relation
+// still serves objects.
+func TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := brain.NewMemoryStore()
+	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := brain.Scope{Namespace: tenant(t)}
+	deal := save(t, eng, scope, brain.Object{Kind: "Deal", Title: "acme renewal", Properties: map[string]any{"stage": "open"}})
+	person := save(t, eng, scope, brain.Object{Kind: "Person", Title: "Sam"})
+	link(t, eng, scope, deal.ID, person.ID, "about", "countersigned quarterly")
+	moved := deal
+	moved.Properties = map[string]any{"stage": "closed"}
+	if err := storetest.Put(ctx, store, moved); err != nil {
+		t.Fatal(err)
+	}
+	save(t, bare, scope, brain.Object{Kind: "Deal", Title: "acme renewal"})
+
+	stale, _, staleErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "open"})})
+	closed, _, closedErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "closed"})})
+	links, _, linksErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "countersigned quarterly"})
+	plain, _, plainErr := bare.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal"})
+
+	if staleErr != nil || closedErr != nil || len(stale.Results) != 0 || !slices.Equal(idsOf(slices.Collect(closed.Results.Objects())), []uuid.UUID{deal.ID}) {
+		t.Errorf("stage open = %v %v, closed = %v %v, want only the stored stage to match", titlesOf(slices.Collect(stale.Results.Objects())), staleErr, titlesOf(slices.Collect(closed.Results.Objects())), closedErr)
+	}
+	var firstLink brain.LinkResult
+	for l := range links.Results.Links() {
+		firstLink = l
+		break
+	}
+	if linksErr != nil || len(links.Results) != 1 || firstLink.To.ID != person.ID {
+		t.Errorf("search a note = %+v %v, want the link", links.Results, linksErr)
+	}
+	if plainErr != nil || len(slices.Collect(plain.Results.Objects())) != 1 {
+		t.Errorf("search with a relationless graph = %v %v, want the deal", titlesOf(slices.Collect(plain.Results.Objects())), plainErr)
 	}
 }

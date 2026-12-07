@@ -4,14 +4,13 @@
 package awss3
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
-	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/internal/httprange"
@@ -43,14 +42,11 @@ func (a API) Head(ctx context.Context, bucket, key string) (vfs.S3Object, error)
 
 // Get implements vfs.S3API.
 func (a API) Get(ctx context.Context, bucket, key string, off, n int64) (io.ReadCloser, error) {
-	in := &s3.GetObjectInput{
+	out, err := a.Client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
-	}
-	if r := httprange.Header(off, n); r != "" {
-		in.Range = aws.String(r)
-	}
-	out, err := a.Client.GetObject(ctx, in)
+		Range:  aws.String(httprange.Header(off, n)),
+	})
 	if err != nil {
 		return nil, mapS3Error(err)
 	}
@@ -58,16 +54,13 @@ func (a API) Get(ctx context.Context, bucket, key string, off, n int64) (io.Read
 }
 
 // Put implements vfs.S3API.
-func (a API) Put(ctx context.Context, bucket, key string, body io.Reader, size int64) error {
-	in := &s3.PutObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-		Body:   body,
-	}
-	if size >= 0 {
-		in.ContentLength = aws.Int64(size)
-	}
-	_, err := a.Client.PutObject(ctx, in)
+func (a API) Put(ctx context.Context, bucket, key string, body []byte) error {
+	_, err := a.Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(bucket),
+		Key:           aws.String(key),
+		Body:          bytes.NewReader(body),
+		ContentLength: aws.Int64(int64(len(body))),
+	})
 	return mapS3Error(err)
 }
 
@@ -81,13 +74,17 @@ func (a API) Delete(ctx context.Context, bucket, key string) error {
 }
 
 // List implements vfs.S3API with delimiter "/" for virtual directories.
-func (a API) List(ctx context.Context, bucket, prefix string) (keys []string, dirs []string, err error) {
-	pager := s3.NewListObjectsV2Paginator(a.Client, &s3.ListObjectsV2Input{
+func (a API) List(ctx context.Context, bucket, prefix string, limit int32) (keys []string, dirs []string, err error) {
+	in := &s3.ListObjectsV2Input{
 		Bucket:    aws.String(bucket),
 		Prefix:    aws.String(prefix),
 		Delimiter: aws.String("/"),
-	})
-	for pager.HasMorePages() {
+	}
+	if limit > 0 {
+		in.MaxKeys = &limit
+	}
+	pager := s3.NewListObjectsV2Paginator(a.Client, in)
+	for pager.HasMorePages() && (limit == 0 || len(keys)+len(dirs) < int(limit)) {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
 			return nil, nil, mapS3Error(err)
@@ -106,20 +103,13 @@ func (a API) List(ctx context.Context, bucket, prefix string) (keys []string, di
 	return keys, dirs, nil
 }
 
+// mapS3Error is the vfs.StatusErr of the HTTP reply err carries, or err.
 func mapS3Error(err error) error {
-	if err == nil {
-		return nil
-	}
-	if _, ok := errors.AsType[*types.NoSuchKey](err); ok {
-		return vfs.ErrNotExist
-	}
-	if _, ok := errors.AsType[*types.NotFound](err); ok {
-		return vfs.ErrNotExist
-	}
-	// HeadObject 404 / NoSuchKey often wrap as generic API errors.
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "notfound") || strings.Contains(msg, "no such key") || strings.Contains(msg, "status code: 404") {
-		return vfs.ErrNotExist
+	if re, ok := errors.AsType[interface {
+		error
+		HTTPStatusCode() int
+	}](err); ok {
+		return vfs.StatusErr(re.HTTPStatusCode(), err)
 	}
 	return err
 }

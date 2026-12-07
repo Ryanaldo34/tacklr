@@ -1,447 +1,87 @@
 package vfs
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
-	"time"
+	"sync"
 
-	"github.com/ryanaldo34/tacklr/internal/google"
 	"github.com/ryanaldo34/tacklr/internal/google/drive"
 	"github.com/ryanaldo34/tacklr/internal/rest"
 	"github.com/ryanaldo34/tacklr/vfs/internal/httprange"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// driveMyDriveRoot is the Google Drive alias for the caller's My Drive.
-const driveMyDriveRoot = "root"
+const (
+	driveMetaFields       = "id,name,mimeType,modifiedTime,size,shortcutDetails,version,md5Checksum"
+	driveListFields       = "nextPageToken,files(" + driveMetaFields + ")"
+	mimeGoogleDocument    = "application/vnd.google-apps.document"
+	mimeGoogleSpreadsheet = "application/vnd.google-apps.spreadsheet"
+	mimeGoogleFolder      = "application/vnd.google-apps.folder"
+	mimeGoogleShortcut    = "application/vnd.google-apps.shortcut"
+)
 
-// DriveMeta is one Drive file or folder (IDs stay inside the provider).
-type DriveMeta struct {
-	ID         string
-	Name       string
-	MimeType   string
-	Size       int64
-	ModTime    time.Time
-	Version    string
-	MD5        string // content checksum; empty for folders and Google-native files
-	IsDir      bool
-	TargetID   string
-	TargetMime string
-}
-
-// DriveFinder is a DriveAPI that can list only the children of folderID with
-// one name (a Drive query), so a path resolves without listing whole
-// folders. The provider uses it when the DriveAPI has it.
-type DriveFinder interface {
-	Find(ctx context.Context, folderID, name string) ([]DriveMeta, error)
-}
-
-// DriveAPI is the Drive subset used by the provider. Hosts pass
-// NewGoogleDrive.
-type DriveAPI interface {
-	GetMeta(ctx context.Context, fileID string) (DriveMeta, error)
-	// GetMedia opens n bytes of the file's content from off. n < 0 reads to
-	// the end; n is never 0.
-	GetMedia(ctx context.Context, fileID string, off, n int64) (io.ReadCloser, error)
-	List(ctx context.Context, folderID string) ([]DriveMeta, error)
-	Export(ctx context.Context, fileID, mimeType string) (io.ReadCloser, int64, error)
-	PutMedia(ctx context.Context, fileID, mediaMIME string, r io.Reader, size int64) (DriveMeta, error)
-	Create(ctx context.Context, parentID, name, metadataMIME, mediaMIME string, r io.Reader, size int64) (DriveMeta, error)
-	Trash(ctx context.Context, fileID string) error
-	Mkdir(ctx context.Context, parentID, name string) (DriveMeta, error)
-}
-
-// Drive opens a Google Drive folder. api is required (NewGoogleDrive).
-// holder is the token holder api authenticates with, so a near-expiry or
-// rejected token refreshes there; nil uses the binding's token without
-// refresh. folderId and writable come from this turn's Binding.
-func Drive(api DriveAPI, holder *TokenHolder) Open {
-	return DriveWith(api, nil, nil, holder)
-}
-
-// DriveWith is Drive plus Docs/Sheets clients for native Google files.
-func DriveWith(api DriveAPI, docs DocsAPI, sheets SheetsAPI, holder *TokenHolder) Open {
-	if api == nil {
-		panic("vfs: Drive requires a DriveAPI client")
-	}
-	return func(_ context.Context, _ string, b mount.Binding) (Provider, error) {
-		h := holder
-		if h == nil && strings.TrimSpace(b.Auth.Token) != "" {
-			h = NewTokenHolder(b.Auth)
+// Drive opens a user's Google Drive folder through the Drive v3, Docs and
+// Sheets REST APIs, which authenticate with the slot's Token: an unbound
+// member is skipped, and a binding of another provider fails. base is the
+// root of all three APIs ("" for Google's own); httpClient nil is
+// http.DefaultClient. The binding's folderId names the folder, My Drive
+// when it is empty; it must be a folder the user can reach. A native
+// Google Doc or Sheet reads as the JSON of the Docs or Sheets API.
+func Drive(base string, httpClient *http.Client) Open {
+	return func(ctx context.Context, slot Slot) (Provider, error) {
+		if slot.Token == nil {
+			return nil, nil
 		}
-		folderID := strings.TrimSpace(b.Params[mount.ParamFolderID])
-		if folderID == "" {
-			folderID = driveMyDriveRoot
+		if slot.Binding.Provider != mount.ProviderGoogleDrive {
+			return nil, fmt.Errorf("vfs: a %q binding cannot mount a Drive folder", slot.Binding.Provider)
 		}
-		return &driveProvider{
-			api: api, docs: docs, sheets: sheets, rootID: folderID, holder: h, writable: b.Writable,
-			zipCache: newFIFO[[]byte](32), getCache: newFIFO[DocsSnapshot](32),
-			sheetCache: newFIFO[SheetsSnapshot](32),
-		}, nil
+		p := &driveProvider{
+			folders: map[string]drive.File{},
+			drive:   apiClient(slot.Token, base, "https://www.googleapis.com/", httpClient),
+			docs:    apiClient(slot.Token, base, "https://docs.googleapis.com/", httpClient),
+			sheets:  apiClient(slot.Token, base, "https://sheets.googleapis.com/", httpClient),
+		}
+		root, err := p.getMeta(ctx, cmp.Or(slot.Binding.Params[mount.ParamFolderID], "root"))
+		if err == nil {
+			root, err = p.follow(ctx, root)
+		}
+		if err == nil && root.MimeType != mimeGoogleFolder {
+			err = fmt.Errorf("%w: gdrive folderId is not a folder", ErrNotDir)
+		}
+		if err != nil {
+			return nil, err
+		}
+		root.Name = "."
+		p.root = root
+		return p, nil
 	}
 }
 
+// driveProvider is a Drive folder, root, resolved when it opens. It
+// keeps the folders it walked by path, so a path in a folder it knows
+// takes one lookup; its Remove drops what it removed.
 type driveProvider struct {
-	api        DriveAPI
-	docs       DocsAPI
-	sheets     SheetsAPI
-	rootID     string
-	holder     *TokenHolder
-	writable   bool
-	zipCache   *fifo[[]byte]
-	getCache   *fifo[DocsSnapshot]
-	sheetCache *fifo[SheetsSnapshot]
+	drive, docs, sheets rest.Client
+	root                drive.File
+
+	mu      sync.Mutex
+	folders map[string]drive.File
 }
 
 // codecs are the codecs of Drive's native Google Docs and Sheets.
 func (p *driveProvider) codecs() []Codec {
-	return []Codec{DocsCodec{}, SheetsCodec{}}
-}
-
-func (*driveProvider) userOwned() {}
-
-func (p *driveProvider) call(ctx context.Context, fn func() error) error {
-	staleToken := ""
-	if p.holder != nil {
-		if err := p.holder.EnsureValid(ctx); err != nil {
-			return err
-		}
-		staleToken = p.holder.Current().Token
-	}
-	if err := fn(); err == nil || !errors.Is(err, ErrAuthExpired) {
-		return err
-	}
-	if p.holder == nil {
-		return ErrAuthExpired
-	}
-	if err := p.holder.RefreshIfCurrent(ctx, staleToken); err != nil {
-		return err
-	}
-	return fn()
-}
-
-func (p *driveProvider) getMeta(ctx context.Context, id string) (DriveMeta, error) {
-	var meta DriveMeta
-	err := p.call(ctx, func() error {
-		var err error
-		meta, err = p.api.GetMeta(ctx, id)
-		return err
-	})
-	return meta, err
-}
-
-func (p *driveProvider) getMedia(ctx context.Context, id string, off, n int64) (io.ReadCloser, error) {
-	var body io.ReadCloser
-	err := p.call(ctx, func() error {
-		var err error
-		body, err = p.api.GetMedia(ctx, id, off, n)
-		return err
-	})
-	return body, err
-}
-
-func (p *driveProvider) list(ctx context.Context, folderID string) ([]DriveMeta, error) {
-	var kids []DriveMeta
-	err := p.call(ctx, func() error {
-		var err error
-		kids, err = p.api.List(ctx, folderID)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return kids, nil
-}
-
-func (p *driveProvider) childrenNamed(ctx context.Context, parentID, name string) ([]DriveMeta, error) {
-	finder, ok := p.api.(DriveFinder)
-	if !ok {
-		return p.list(ctx, parentID)
-	}
-	var kids []DriveMeta
-	err := p.call(ctx, func() error {
-		var e error
-		kids, e = finder.Find(ctx, parentID, name)
-		return e
-	})
-	return kids, err
-}
-
-func (m DriveMeta) dir() bool {
-	return m.IsDir || m.MimeType == mimeGoogleFolder
-}
-
-func (p *driveProvider) lookupChild(ctx context.Context, parentID, name string, follow bool) (DriveMeta, error) {
-	kids, err := p.childrenNamed(ctx, parentID, name)
-	if err != nil {
-		return DriveMeta{}, err
-	}
-	var found DriveMeta
-	n := 0
-	for _, k := range kids {
-		if k.Name != name {
-			continue
-		}
-		found = k
-		n++
-	}
-	switch n {
-	case 0:
-		return DriveMeta{}, ErrNotExist
-	case 1:
-		if follow {
-			return p.follow(ctx, found, 4)
-		}
-		return found, nil
-	default:
-		return DriveMeta{}, fmt.Errorf("%w: %q", ErrAmbiguous, name)
-	}
-}
-
-func isGoogleNativeFile(mime string) bool {
-	return strings.HasPrefix(mime, "application/vnd.google-apps.") &&
-		mime != mimeGoogleFolder && mime != mimeGoogleShortcut
-}
-
-func (p *driveProvider) follow(ctx context.Context, meta DriveMeta, depth int) (DriveMeta, error) {
-	name := meta.Name
-	for meta.MimeType == mimeGoogleShortcut {
-		if depth <= 0 || meta.TargetID == "" {
-			return DriveMeta{}, ErrNotExist
-		}
-		depth--
-		next, err := p.getMeta(ctx, meta.TargetID)
-		if err != nil {
-			return DriveMeta{}, err
-		}
-		next.Name = name
-		meta = next
-	}
-	return meta, nil
-}
-
-// root is the mount's folder, through a shortcut when the folder ID names
-// one.
-func (p *driveProvider) root(ctx context.Context) (DriveMeta, error) {
-	meta, err := p.getMeta(ctx, p.rootID)
-	if err != nil {
-		return DriveMeta{}, err
-	}
-	return p.follow(ctx, meta, 4)
-}
-
-// resolve is the item at rel, through any shortcut.
-func (p *driveProvider) resolve(ctx context.Context, rel string) (DriveMeta, error) {
-	return p.walk(ctx, rel, true)
-}
-
-// resolveLeaf is the item at rel, a shortcut itself rather than its
-// target.
-func (p *driveProvider) resolveLeaf(ctx context.Context, rel string) (DriveMeta, error) {
-	return p.walk(ctx, rel, false)
-}
-
-// walk is the item at rel. It follows the shortcuts of the folders on the
-// way, and of the item itself when followLast is set.
-func (p *driveProvider) walk(ctx context.Context, rel string, followLast bool) (DriveMeta, error) {
-	root, err := p.root(ctx)
-	if err != nil {
-		return DriveMeta{}, err
-	}
-	if rel == "" {
-		root.Name = "."
-		root.IsDir = true
-		return root, nil
-	}
-	parentID := root.ID
-	parts := strings.Split(rel, "/")
-	var cur DriveMeta
-	for i, part := range parts {
-		child, err := p.lookupChild(ctx, parentID, part, followLast || i < len(parts)-1)
-		if err != nil {
-			return DriveMeta{}, err
-		}
-		if i < len(parts)-1 && !child.dir() {
-			return DriveMeta{}, ErrNotExist
-		}
-		cur = child
-		parentID = child.ID
-	}
-	return cur, nil
-}
-
-func driveFileInfo(meta DriveMeta) FileInfo {
-	mt := ""
-	if !meta.dir() {
-		mt = mediaTypeOf(meta.MimeType, meta.Name, nil)
-	}
-	mode := fs.FileMode(0o644)
-	if meta.dir() {
-		mode = fs.ModeDir | 0o755
-	}
-	return FileInfo{
-		Name:      meta.Name,
-		Size:      meta.Size,
-		Mode:      mode,
-		ModTime:   meta.ModTime,
-		IsDir:     meta.dir(),
-		MediaType: mt,
-		Version:   driveVersion(meta),
-	}
-}
-
-// driveVersion is the content checksum, or the revision for Google-native
-// files, which have no checksum. Folders have no version.
-func driveVersion(m DriveMeta) string {
-	if m.dir() {
-		return ""
-	}
-	return cmp.Or(m.MD5, driveRevision(m))
-}
-
-// Validate implements Provider.
-func (p *driveProvider) Validate(ctx context.Context) error {
-	meta, err := p.root(ctx)
-	if err != nil {
-		return err
-	}
-	if !meta.dir() {
-		return fmt.Errorf("vfs: gdrive folderId is not a folder")
-	}
-	return nil
-}
-
-// Stat implements Provider.
-func (p *driveProvider) Stat(ctx context.Context, name string) (FileInfo, error) {
-	meta, err := p.resolve(ctx, name)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	return driveFileInfo(meta), nil
-}
-
-// OpenFile implements Provider. It opens files for reading only, whatever
-// the flags; MountSession writes with PutFile.
-func (p *driveProvider) OpenFile(ctx context.Context, name string, _ int, _ fs.FileMode) (File, error) {
-	meta, err := p.resolve(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if meta.dir() {
-		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
-	}
-	if isGoogleNativeFile(meta.MimeType) {
-		return nil, ErrNotSupported
-	}
-	return newRemoteFile(ctx, driveFileInfo(meta), func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
-		return p.getMedia(ctx, meta.ID, off, n)
-	}), nil
-}
-
-// ReadDir implements Provider.
-func (p *driveProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
-	meta, err := p.resolve(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if !meta.dir() {
-		return nil, ErrNotDir
-	}
-	kids, err := p.list(ctx, meta.ID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]DirEntry, 0, len(kids))
-	for _, k := range kids {
-		dir := k.dir() || k.TargetMime == mimeGoogleFolder
-		typ := fs.FileMode(0)
-		if dir {
-			typ = fs.ModeDir
-		}
-		out = append(out, DirEntry{Name: k.Name, IsDir: dir, Type: typ})
-	}
-	return out, nil
-}
-
-// Remove implements Provider. Drive trash; does not follow shortcuts.
-func (p *driveProvider) Remove(ctx context.Context, name string) error {
-	meta, err := p.resolveLeaf(ctx, name)
-	if err != nil {
-		return err
-	}
-	err = p.call(ctx, func() error { return p.api.Trash(ctx, meta.ID) })
-	if err != nil {
-		return err
-	}
-	p.invalidate(meta.ID)
-	return nil
-}
-
-// MkdirAll implements Provider.
-func (p *driveProvider) MkdirAll(ctx context.Context, name string, _ fs.FileMode) error {
-	_, err := p.ensureDir(ctx, name)
-	return err
-}
-
-// OpenDocument implements documentBackend.
-func (p *driveProvider) OpenDocument(ctx context.Context, name string, reg *ContentRegistry) (Document, error) {
-	meta, err := p.resolve(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if meta.dir() {
-		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
-	}
-	if isGoogleNativeFile(meta.MimeType) {
-		if meta.MimeType == mimeGoogleDocument {
-			return p.openGoogleDoc(ctx, name, meta)
-		}
-		if meta.MimeType == mimeGoogleSpreadsheet {
-			return p.openGoogleSheet(ctx, name, meta)
-		}
-		return nil, ErrNoCodec
-	}
-	if meta.Size > int64(MaxReadFileBytes) {
-		return nil, errFileExceeds(MaxReadFileBytes)
-	}
-	body, err := p.getMedia(ctx, meta.ID, 0, -1)
-	if err != nil {
-		return nil, err
-	}
-	data, err := readCapped(body, MaxReadFileBytes, meta.Size)
-	_ = body.Close()
-	if err != nil {
-		return nil, err
-	}
-	fi := driveFileInfo(meta)
-	fi.Size = int64(len(data))
-	return decodeProviderDocument(ctx, name, fi, data, reg)
-}
-
-const (
-	driveMetaFields = "id,name,mimeType,modifiedTime,size,shortcutDetails,version,md5Checksum"
-	driveListFields = "nextPageToken,files(" + driveMetaFields + ")"
-)
-
-// googleDrive implements DriveAPI with the Drive v3 REST API.
-type googleDrive struct {
-	c rest.Client
-}
-
-// NewGoogleDrive returns a DriveAPI that authenticates with holder
-// (required). base is the API root ("" for Google's); httpClient nil is
-// http.DefaultClient. Call it from OpenVFS when a drive bind arrives, then
-// pass the result to Drive.
-func NewGoogleDrive(holder *TokenHolder, base string, httpClient *http.Client) DriveAPI {
-	return googleDrive{c: apiClient(holder, base, "https://www.googleapis.com/", httpClient)}
+	return []Codec{docsCodec{}, sheetsCodec{}}
 }
 
 // driveQuery is q plus supportsAllDrives, which every Drive call sends.
@@ -450,149 +90,298 @@ func driveQuery(q url.Values) url.Values {
 	return q
 }
 
-// GetMeta implements DriveAPI.
-func (g googleDrive) GetMeta(ctx context.Context, fileID string) (DriveMeta, error) {
+func driveFilePath(id string) string {
+	return "drive/v3/files/" + url.PathEscape(id)
+}
+
+func (p *driveProvider) getMeta(ctx context.Context, id string) (drive.File, error) {
 	var f drive.File
-	err := g.c.Call(ctx, http.MethodGet, "drive/v3/files/"+url.PathEscape(fileID), driveQuery(url.Values{"fields": {driveMetaFields}}), nil, &f)
-	return fileToMeta(&f), mapDriveError(err)
+	err := p.drive.Call(ctx, http.MethodGet, driveFilePath(id), driveQuery(url.Values{"fields": {driveMetaFields}}), nil, &f)
+	return f, err
 }
 
-// GetMedia implements DriveAPI.
-func (g googleDrive) GetMedia(ctx context.Context, fileID string, off, n int64) (io.ReadCloser, error) {
-	h := http.Header{}
-	if r := httprange.Header(off, n); r != "" {
-		h.Set("Range", r)
-	}
-	res, err := g.c.Media(ctx, "drive/v3/files/"+url.PathEscape(fileID), driveQuery(url.Values{"alt": {"media"}}), h) //nolint:bodyclose // httprange.Body returns the body or closes it
-	if err != nil {
-		return nil, mapDriveError(err)
-	}
-	return httprange.Body(res, off, n)
-}
-
-// Export implements DriveAPI (official HTML export is application/zip).
-func (g googleDrive) Export(ctx context.Context, fileID, mimeType string) (io.ReadCloser, int64, error) {
-	res, err := g.c.Media(ctx, "drive/v3/files/"+url.PathEscape(fileID)+"/export", url.Values{"mimeType": {mimeType}}, nil) //nolint:bodyclose // the caller closes the body
-	if err != nil {
-		return nil, 0, mapDriveError(err)
-	}
-	return res.Body, res.ContentLength, nil
-}
-
-// PutMedia implements DriveAPI.
-func (g googleDrive) PutMedia(ctx context.Context, fileID, mediaMIME string, r io.Reader, _ int64) (DriveMeta, error) {
-	var f drive.File
-	err := google.Upload(ctx, g.c, http.MethodPatch, "upload/drive/v3/files/"+url.PathEscape(fileID), driveQuery(url.Values{"fields": {driveMetaFields}}), drive.File{}, mediaMIME, r, &f)
-	return fileToMeta(&f), mapDriveError(err)
-}
-
-// Create implements DriveAPI. r == nil or mediaMIME == "" is metadata-only.
-func (g googleDrive) Create(ctx context.Context, parentID, name, metadataMIME, mediaMIME string, r io.Reader, _ int64) (DriveMeta, error) {
-	meta := drive.File{Name: name, MimeType: metadataMIME, Parents: []string{parentID}}
-	q := driveQuery(url.Values{"fields": {driveMetaFields}})
-	var f drive.File
-	var err error
-	if r != nil && mediaMIME != "" {
-		err = google.Upload(ctx, g.c, http.MethodPost, "upload/drive/v3/files", q, meta, mediaMIME, r, &f)
-	} else {
-		err = g.c.Call(ctx, http.MethodPost, "drive/v3/files", q, meta, &f)
-	}
-	return fileToMeta(&f), mapDriveError(err)
-}
-
-// Trash implements DriveAPI (files.update trashed:true, not files.delete).
-func (g googleDrive) Trash(ctx context.Context, fileID string) error {
-	err := g.c.Call(ctx, http.MethodPatch, "drive/v3/files/"+url.PathEscape(fileID), driveQuery(url.Values{}), drive.File{Trashed: true}, nil)
-	return mapDriveError(err)
-}
-
-// Mkdir implements DriveAPI.
-func (g googleDrive) Mkdir(ctx context.Context, parentID, name string) (DriveMeta, error) {
-	return g.Create(ctx, parentID, name, mimeGoogleFolder, "", nil, 0)
-}
-
-// List implements DriveAPI.
-func (g googleDrive) List(ctx context.Context, folderID string) ([]DriveMeta, error) {
-	q := fmt.Sprintf("'%s' in parents and trashed = false", escapeDriveQ(folderID))
-	return g.listQuery(ctx, q, 1000)
-}
-
-// Find lists children of folderID whose Drive name matches. Path resolve uses
-// this instead of List so a large folder does not transfer every sibling.
-func (g googleDrive) Find(ctx context.Context, folderID, name string) ([]DriveMeta, error) {
-	q := fmt.Sprintf("'%s' in parents and name = '%s' and trashed = false",
-		escapeDriveQ(folderID), escapeDriveQ(name))
-	return g.listQuery(ctx, q, 100)
-}
-
-func (g googleDrive) listQuery(ctx context.Context, q string, pageSize int) ([]DriveMeta, error) {
+// list is the files of the Drive query q, page by page: all of them when
+// limit is 0, else at least the first limit, or all when there are fewer.
+func (p *driveProvider) list(ctx context.Context, q string, limit int) ([]drive.File, error) {
 	query := driveQuery(url.Values{
 		"q":                         {q},
 		"fields":                    {driveListFields},
 		"includeItemsFromAllDrives": {"true"},
-		"pageSize":                  {strconv.Itoa(pageSize)},
+		"pageSize":                  {strconv.Itoa(cmp.Or(limit, 1000))},
 	})
-	var out []DriveMeta
+	var out []drive.File
 	for {
 		var page drive.FileList
-		if err := g.c.Call(ctx, http.MethodGet, "drive/v3/files", query, nil, &page); err != nil {
-			return nil, mapDriveError(err)
+		if err := p.drive.Call(ctx, http.MethodGet, "drive/v3/files", query, nil, &page); err != nil {
+			return nil, err
 		}
 		for _, f := range page.Files {
-			out = append(out, fileToMeta(f))
+			out = append(out, *f)
 		}
-		if page.NextPageToken == "" {
+		if page.NextPageToken == "" || (limit > 0 && len(out) >= limit) {
 			return out, nil
 		}
 		query.Set("pageToken", page.NextPageToken)
 	}
 }
 
-func fileToMeta(f *drive.File) DriveMeta {
-	m := DriveMeta{
-		ID:       f.ID,
-		Name:     f.Name,
-		MimeType: f.MimeType,
-		Size:     f.Size,
-		ModTime:  f.ModifiedTime,
-		MD5:      f.MD5Checksum,
-		IsDir:    f.MimeType == mimeGoogleFolder,
+// driveQEscaper escapes a string in a Drive query.
+var driveQEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+// lookupChild is the one child of parentID called name, through its
+// shortcut when follow is set. It lists only the children with that name.
+func (p *driveProvider) lookupChild(ctx context.Context, parentID, name string, follow bool) (drive.File, error) {
+	kids, err := p.list(ctx, fmt.Sprintf("'%s' in parents and name = '%s' and trashed = false", driveQEscaper.Replace(parentID), driveQEscaper.Replace(name)), 2)
+	switch {
+	case err != nil:
+		return drive.File{}, err
+	case len(kids) == 0:
+		return drive.File{}, ErrNotExist
+	case len(kids) > 1:
+		return drive.File{}, fmt.Errorf("%w: %q", ErrAmbiguous, name)
+	case follow:
+		return p.follow(ctx, kids[0])
 	}
+	return kids[0], nil
+}
+
+func isGoogleNativeFile(mime string) bool {
+	return strings.HasPrefix(mime, "application/vnd.google-apps.") &&
+		mime != mimeGoogleFolder && mime != mimeGoogleShortcut
+}
+
+// follow is f, or the file its shortcut names under f's name, up to four
+// shortcuts deep.
+func (p *driveProvider) follow(ctx context.Context, f drive.File) (drive.File, error) {
+	name := f.Name
+	for depth := 0; f.MimeType == mimeGoogleShortcut; depth++ {
+		if depth == 4 || f.ShortcutDetails == nil || f.ShortcutDetails.TargetID == "" {
+			return drive.File{}, ErrNotExist
+		}
+		next, err := p.getMeta(ctx, f.ShortcutDetails.TargetID)
+		if err != nil {
+			return drive.File{}, err
+		}
+		next.Name = name
+		f = next
+	}
+	return f, nil
+}
+
+// walk is the file at rel. It follows the shortcuts of the folders on the
+// way, and of the file itself when followLast is set. It starts from the
+// deepest folder on the way that it knows, and keeps the folders it finds.
+func (p *driveProvider) walk(ctx context.Context, rel string, followLast bool) (drive.File, error) {
+	if rel == "" {
+		return p.root, nil
+	}
+	parts := strings.Split(rel, "/")
+	cur, i := p.root, len(parts)-1
+	p.mu.Lock()
+	for ; i > 0; i-- {
+		if f, ok := p.folders[strings.Join(parts[:i], "/")]; ok {
+			cur = f
+			break
+		}
+	}
+	p.mu.Unlock()
+	for ; i < len(parts); i++ {
+		if cur.MimeType != mimeGoogleFolder {
+			return drive.File{}, ErrNotExist
+		}
+		child, err := p.lookupChild(ctx, cur.ID, parts[i], followLast || i < len(parts)-1)
+		if err != nil {
+			return drive.File{}, err
+		}
+		cur = child
+		if cur.MimeType == mimeGoogleFolder {
+			p.mu.Lock()
+			p.folders[strings.Join(parts[:i+1], "/")] = cur
+			p.mu.Unlock()
+		}
+	}
+	return cur, nil
+}
+
+func driveFileInfo(f drive.File) FileInfo {
+	if f.MimeType == mimeGoogleFolder {
+		return FileInfo{Name: f.Name, ModTime: f.ModifiedTime, IsDir: true}
+	}
+	version := ""
 	if f.Version != 0 {
-		m.Version = strconv.FormatInt(f.Version, 10)
+		version = strconv.FormatInt(f.Version, 10)
 	}
-	if f.ShortcutDetails != nil {
-		m.TargetID = f.ShortcutDetails.TargetID
-		m.TargetMime = f.ShortcutDetails.TargetMimeType
+	return FileInfo{
+		Name:      f.Name,
+		Size:      f.Size,
+		ModTime:   f.ModifiedTime,
+		MediaType: mediaTypeOf(f.MimeType, f.Name, nil),
+		Version:   cmp.Or(f.MD5Checksum, version),
 	}
-	return m
 }
 
-func escapeDriveQ(id string) string {
-	id = strings.ReplaceAll(id, `\`, `\\`)
-	return strings.ReplaceAll(id, `'`, `\'`)
+// Stat implements Provider.
+func (p *driveProvider) Stat(ctx context.Context, name string) (FileInfo, error) {
+	f, err := p.walk(ctx, name, true)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	return driveFileInfo(f), nil
 }
 
-// mapDriveError maps a Drive reply error to the vfs errors.
-func mapDriveError(err error) error {
-	gerr, ok := errors.AsType[*rest.Error](err)
-	if !ok {
+// Open implements Provider. A native Google Doc or Sheet opens as the
+// JSON of the Docs or Sheets API, which its codec reads. Other native
+// files have no codec.
+func (p *driveProvider) Open(ctx context.Context, name string) (File, error) {
+	f, err := p.walk(ctx, name, true)
+	if err != nil {
+		return nil, err
+	}
+	info := driveFileInfo(f)
+	switch {
+	case info.IsDir:
+		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
+	case !isGoogleNativeFile(f.MimeType):
+		return &remoteFile{info: info, fetch: func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
+			res, err := p.drive.Media(ctx, driveFilePath(f.ID), driveQuery(url.Values{"alt": {"media"}}), http.Header{"Range": {httprange.Header(off, n)}}) //nolint:bodyclose // httprange.Body returns the body or closes it
+			if err != nil {
+				return nil, err
+			}
+			return httprange.Body(res, off, n)
+		}}, nil
+	}
+	data, err := p.native(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	info.Size = int64(len(data))
+	return memFile{data: data, info: info}, nil
+}
+
+// native is the Docs or Sheets API JSON of a Google Doc or Sheet. Other
+// native files have no codec.
+func (p *driveProvider) native(ctx context.Context, f drive.File) ([]byte, error) {
+	var c rest.Client
+	var get string
+	var q url.Values
+	switch f.MimeType {
+	case mimeGoogleDocument:
+		c, get, q = p.docs, "v1/documents/", url.Values{"includeTabsContent": {"true"}}
+	case mimeGoogleSpreadsheet:
+		c, get, q = p.sheets, "v4/spreadsheets/", url.Values{"includeGridData": {"true"}, "fields": {"sheets(properties.title,data(startRow,startColumn,rowData.values(userEnteredValue.formulaValue,formattedValue)))"}}
+	default:
+		return nil, ErrNoCodec
+	}
+	res, err := c.Media(ctx, get+url.PathEscape(f.ID), q, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	return readAll(res.Body)
+}
+
+// ReadDir implements Provider. A shortcut to a folder lists as a
+// directory.
+func (p *driveProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
+	f, err := p.walk(ctx, name, true)
+	if err != nil {
+		return nil, err
+	}
+	if f.MimeType != mimeGoogleFolder {
+		return nil, ErrNotDir
+	}
+	kids, err := p.list(ctx, fmt.Sprintf("'%s' in parents and trashed = false", driveQEscaper.Replace(f.ID)), 0)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DirEntry, 0, len(kids))
+	for _, k := range kids {
+		dir := k.MimeType == mimeGoogleFolder || k.ShortcutDetails != nil && k.ShortcutDetails.TargetMimeType == mimeGoogleFolder
+		out = append(out, DirEntry{Name: k.Name, IsDir: dir})
+	}
+	return out, nil
+}
+
+// Remove implements Provider: the file, or the folder with nothing in
+// it, goes to the Drive trash. It does not follow shortcuts.
+func (p *driveProvider) Remove(ctx context.Context, name string) error {
+	f, err := p.walk(ctx, name, false)
+	if err != nil {
 		return err
 	}
-	msg := strings.ToLower(gerr.Message)
-	exportTooLarge := strings.Contains(msg, "exportsizelimitexceeded") || strings.Contains(msg, "export size")
-	switch {
-	case gerr.Code == http.StatusNotFound:
-		return ErrNotExist
-	case gerr.Code == http.StatusUnauthorized:
-		return ErrAuthExpired
-	case (gerr.Code == http.StatusBadRequest || gerr.Code == http.StatusForbidden) && exportTooLarge:
-		return ErrTooLarge
-	case gerr.Code == http.StatusForbidden && gerr.Message == "":
-		return ErrPermission
-	case gerr.Code == http.StatusForbidden:
-		return fmt.Errorf("%w: %s", ErrPermission, gerr.Message)
-	default:
-		return fmt.Errorf("vfs: drive %w", gerr)
+	if f.MimeType == mimeGoogleFolder {
+		kids, err := p.list(ctx, fmt.Sprintf("'%s' in parents and trashed = false", driveQEscaper.Replace(f.ID)), 1)
+		if err != nil {
+			return err
+		}
+		if len(kids) > 0 {
+			return ErrNotEmpty
+		}
 	}
+	if err := p.drive.Call(ctx, http.MethodPatch, driveFilePath(f.ID), driveQuery(url.Values{}), drive.File{Trashed: true}, nil); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k := range p.folders {
+		if k == name || strings.HasPrefix(k, name+"/") {
+			delete(p.folders, k)
+		}
+	}
+	return nil
+}
+
+// MkdirAll implements Provider.
+func (p *driveProvider) MkdirAll(ctx context.Context, name string) error {
+	_, err := p.mkdirs(ctx, name)
+	return err
+}
+
+// mkdirs makes every missing folder of rel, a path under the root, and
+// returns the last.
+func (p *driveProvider) mkdirs(ctx context.Context, rel string) (drive.File, error) {
+	return mkdirs(ctx, p.root, rel,
+		func(ctx context.Context, parent drive.File, name string) (drive.File, bool, error) {
+			child, err := p.lookupChild(ctx, parent.ID, name, true)
+			return child, child.MimeType == mimeGoogleFolder, err
+		},
+		func(ctx context.Context, parent drive.File, name string) (drive.File, error) {
+			var f drive.File
+			err := p.drive.Call(ctx, http.MethodPost, "drive/v3/files", driveQuery(url.Values{"fields": {driveMetaFields}}),
+				drive.File{Name: name, MimeType: mimeGoogleFolder, Parents: []string{parent.ID}}, &f)
+			return f, err
+		})
+}
+
+// Put implements Provider. A native Google file takes no bytes. A new
+// file's missing folders are made first.
+func (p *driveProvider) Put(ctx context.Context, rel string, body []byte) error {
+	f, err := p.walk(ctx, rel, true)
+	switch {
+	case err == nil && isGoogleNativeFile(f.MimeType):
+		return ErrNotSupported
+	case err == nil:
+		return p.upload(ctx, http.MethodPatch, "upload/"+driveFilePath(f.ID), drive.File{}, mediaTypeOf(f.MimeType, f.Name, nil), body)
+	case !errors.Is(err, ErrNotExist):
+		return err
+	}
+	dir, leaf := path.Split(rel)
+	parent, err := p.mkdirs(ctx, strings.TrimSuffix(dir, "/"))
+	if err != nil {
+		return err
+	}
+	media := mediaTypeOf("", leaf, nil)
+	return p.upload(ctx, http.MethodPost, "upload/drive/v3/files", drive.File{Name: leaf, MimeType: media, Parents: []string{parent.ID}}, media, body)
+}
+
+// upload sends meta and media as one multipart/related upload.
+func (p *driveProvider) upload(ctx context.Context, method, path string, meta drive.File, mediaMIME string, media []byte) error {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, _ := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/json; charset=UTF-8"}})
+	_, _ = part.Write(rest.Encode(meta))
+	part, _ = mw.CreatePart(textproto.MIMEHeader{"Content-Type": {mediaMIME}})
+	_, _ = part.Write(media)
+	_ = mw.Close()
+	return p.drive.Send(ctx, method, path, driveQuery(url.Values{"uploadType": {"multipart"}}), "multipart/related; boundary="+mw.Boundary(), body.Bytes(), nil)
 }

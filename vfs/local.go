@@ -1,21 +1,16 @@
 package vfs
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
-
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // localProvider is a host directory as a mount source (unexported host root).
@@ -25,27 +20,6 @@ import (
 // with its shell, and their targets are the host's.
 type localProvider struct {
 	root string
-}
-
-// NewLocalProvider returns a Provider rooted at a canonical absolute directory.
-func NewLocalProvider(dir string) (Provider, error) {
-	root, err := canonicalizeDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	return localProvider{root: root}, nil
-}
-
-// Validate implements Provider.
-func (p localProvider) Validate(context.Context) error {
-	info, err := os.Stat(p.root)
-	if err != nil {
-		return fmt.Errorf("vfs: local root %q: %w", p.root, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("vfs: local root is not a directory")
-	}
-	return nil
 }
 
 // in runs fn on an os.Root of the provider's directory with name relative
@@ -67,66 +41,45 @@ func (p localProvider) Stat(_ context.Context, name string) (fi FileInfo, err er
 		if err != nil {
 			return err
 		}
-		fi = localFileInfo(info, func() (io.ReaderAt, func() error, error) {
-			f, err := r.Open(rel)
-			if err != nil {
-				return nil, nil, err
-			}
-			return f, f.Close, nil
+		var opened *os.File
+		fi = localFileInfo(info, func() (io.ReaderAt, error) {
+			opened, err = r.Open(rel)
+			return opened, err
 		})
+		if opened != nil {
+			_ = opened.Close()
+		}
 		return nil
 	})
 	return fi, err
 }
 
-// OpenFile implements Provider. A directory is no file to open, as on
-// every other backend.
-func (p localProvider) OpenFile(_ context.Context, name string, flag int, perm fs.FileMode) (f File, err error) {
+// Open implements Provider. A directory is no file to open, as on every
+// other backend.
+func (p localProvider) Open(_ context.Context, name string) (f File, err error) {
 	err = p.in(name, func(r *os.Root, rel string) error {
-		osf, err := r.OpenFile(rel, flag, perm)
+		osf, err := r.Open(rel)
 		if err != nil {
 			return err
 		}
-		if fi, err := osf.Stat(); err == nil && fi.IsDir() {
-			_ = osf.Close()
-			return fmt.Errorf("%w: %s", ErrIsDir, name)
+		info, err := osf.Stat()
+		if err == nil && info.IsDir() {
+			err = fmt.Errorf("%w: %s", ErrIsDir, name)
 		}
-		f = &localFile{File: osf}
+		if err != nil {
+			return errors.Join(err, osf.Close())
+		}
+		f = localFile{file: osf, info: localFileInfo(info, func() (io.ReaderAt, error) { return osf, nil })}
 		return nil
 	})
 	return f, err
 }
 
-// PutFile writes a whole file in one call.
-func (p localProvider) PutFile(_ context.Context, name string, data []byte) error {
+// Put implements Provider.
+func (p localProvider) Put(_ context.Context, name string, data []byte) error {
 	return p.in(name, func(r *os.Root, rel string) error {
 		return r.WriteFile(rel, data, 0o644) //nolint:gosec // G306: agent workspace files are group/world-readable by design
 	})
-}
-
-// OpenDocument translates local file bytes into Document IR.
-func (p localProvider) OpenDocument(ctx context.Context, name string, reg *ContentRegistry) (doc Document, err error) {
-	err = p.in(name, func(r *os.Root, rel string) error {
-		info, err := r.Stat(rel)
-		switch {
-		case err != nil:
-			return err
-		case info.IsDir():
-			return fmt.Errorf("%w: %s", ErrIsDir, name)
-		case info.Size() > int64(MaxReadFileBytes):
-			return errFileExceeds(MaxReadFileBytes)
-		}
-		data, err := r.ReadFile(rel)
-		if err != nil {
-			return err
-		}
-		fi := localFileInfo(info, func() (io.ReaderAt, func() error, error) {
-			return bytes.NewReader(data), func() error { return nil }, nil
-		})
-		doc, err = decodeProviderDocument(ctx, name, fi, data, reg)
-		return err
-	})
-	return doc, err
 }
 
 // ReadDir implements Provider.
@@ -143,7 +96,7 @@ func (p localProvider) ReadDir(_ context.Context, name string) (out []DirEntry, 
 		}
 		out = make([]DirEntry, len(entries))
 		for i, e := range entries {
-			out[i] = DirEntry{Name: e.Name(), IsDir: e.IsDir(), Type: e.Type()}
+			out[i] = DirEntry{Name: e.Name(), IsDir: e.IsDir()}
 		}
 		return nil
 	})
@@ -156,49 +109,8 @@ func (p localProvider) Remove(_ context.Context, name string) error {
 }
 
 // MkdirAll implements Provider.
-func (p localProvider) MkdirAll(_ context.Context, name string, perm fs.FileMode) error {
-	return p.in(name, func(r *os.Root, rel string) error { return r.MkdirAll(rel, perm) })
-}
-
-// safeSegment rejects a session id or member name that would leave its
-// parent directory when used as one host path segment.
-func safeSegment(seg string) error {
-	if seg == "" || strings.ContainsAny(seg, `/\`) || seg == ".." || seg == "." {
-		return fmt.Errorf("vfs: unsafe path segment %q", seg)
-	}
-	return nil
-}
-
-func canonicalizeDir(dir string) (string, error) {
-	if !filepath.IsAbs(dir) {
-		return "", fmt.Errorf("vfs: local root must be absolute")
-	}
-	dir = filepath.Clean(dir)
-	info, err := os.Stat(dir)
-	if err != nil {
-		return "", fmt.Errorf("vfs: local root %q: %w", dir, err)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("vfs: local root is not a directory")
-	}
-	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = resolved
-	}
-	return dir, nil
-}
-
-func fileInfoFromOS(info os.FileInfo) FileInfo {
-	fi := FileInfo{
-		Name:    info.Name(),
-		Size:    info.Size(),
-		Mode:    info.Mode(),
-		ModTime: info.ModTime(),
-		IsDir:   info.IsDir(),
-	}
-	if !fi.IsDir {
-		fi.Version = localVersion(info)
-	}
-	return fi
+func (p localProvider) MkdirAll(_ context.Context, name string) error {
+	return p.in(name, func(r *os.Root, rel string) error { return r.MkdirAll(rel, 0o755) })
 }
 
 // localVersion is size, mtime in nanoseconds and inode (where the OS has
@@ -213,26 +125,23 @@ func localVersion(info os.FileInfo) string {
 }
 
 // localFileInfo is info as a FileInfo. A file with no known extension is
-// peeked through open, so README (no suffix) can still be text.
-func localFileInfo(info os.FileInfo, open func() (io.ReaderAt, func() error, error)) FileInfo {
-	fi := fileInfoFromOS(info)
+// sniffed from its first bytes, which open gives, so README (no suffix) can
+// still be text.
+func localFileInfo(info os.FileInfo, open func() (io.ReaderAt, error)) FileInfo {
+	fi := FileInfo{Name: info.Name(), Size: info.Size(), ModTime: info.ModTime(), IsDir: info.IsDir()}
 	if fi.IsDir {
 		return fi
 	}
-	fi.MediaType = DetectMediaType(info.Name(), nil)
-	if fi.MediaType != "application/octet-stream" {
-		return fi
-	}
-	f, done, err := open()
-	if err != nil {
-		return fi
-	}
-	defer func() { _ = done() }()
-	var buf [512]byte
-	n, _ := f.ReadAt(buf[:], 0)
-	if n > 0 {
-		fi.MediaType = DetectMediaType(info.Name(), buf[:n])
-	}
+	fi.Version = localVersion(info)
+	fi.MediaType = mediaTypeOf("", info.Name(), func() []byte {
+		at, err := open()
+		if err != nil {
+			return nil
+		}
+		var buf [512]byte
+		n, _ := at.ReadAt(buf[:], 0)
+		return buf[:n]
+	})
 	return fi
 }
 
@@ -245,6 +154,8 @@ func mapOSError(err error) error {
 		return nil
 	case errors.Is(err, fs.ErrNotExist):
 		return ErrNotExist
+	case errors.Is(err, syscall.ENOTEMPTY):
+		return ErrNotEmpty
 	case errors.Is(err, fs.ErrExist):
 		return ErrExist
 	case errors.Is(err, fs.ErrPermission):
@@ -254,8 +165,6 @@ func mapOSError(err error) error {
 	case errors.Is(err, syscall.EISDIR):
 		return ErrIsDir
 	case strings.Contains(err.Error(), "path escapes from parent"):
-		// os.Root's refusal of a path or symlink that leaves the root; the
-		// os package does not export its sentinel.
 		return ErrInvalidPath
 	}
 	if pe, ok := errors.AsType[*fs.PathError](err); ok {
@@ -264,68 +173,26 @@ func mapOSError(err error) error {
 	return err
 }
 
-type localFile struct{ *os.File }
-
-func (f *localFile) Stat() (FileInfo, error) {
-	info, err := f.File.Stat()
-	if err != nil {
-		return FileInfo{}, mapOSError(err)
-	}
-	return localFileInfo(info, func() (io.ReaderAt, func() error, error) {
-		return f.File, func() error { return nil }, nil
-	}), nil
+// localFile is an open host file and its info at open.
+type localFile struct {
+	file *os.File
+	info FileInfo
 }
 
-// Local opens providers under a fixed jail. Params: "subpath" (optional),
-// "session_scoped=true" (optional: the session's own directory, as
-// SessionLocal gives). The jail stays in the closure; providers never
-// expose host roots.
-func Local(base string) Open { return local(base, false) }
+func (f localFile) ReadAt(_ context.Context, p []byte, off int64) (int, error) {
+	return f.file.ReadAt(p, off)
+}
+func (f localFile) Stat() FileInfo { return f.info }
+func (f localFile) Close() error   { return f.file.Close() }
 
-// SessionLocal is Local where each session gets its own directory under
-// base, so no session sees another's files. A child session (a specialist
-// or a job) gets a directory of its own too.
-func SessionLocal(base string) Open { return local(base, true) }
-
-func local(base string, perSession bool) Open {
-	return func(_ context.Context, sessionID string, b mount.Binding) (Provider, error) {
-		root, err := canonicalizeDir(base)
+// Local opens providers of the directory base, which must be a directory
+// it can reach. Paths and symlinks cannot leave it.
+func Local(base string) Open {
+	return func(context.Context, Slot) (Provider, error) {
+		r, err := os.OpenRoot(base)
 		if err != nil {
 			return nil, err
 		}
-		var rel string
-		if sub := b.Params["subpath"]; sub != "" {
-			if filepath.IsAbs(sub) {
-				return nil, fmt.Errorf("vfs: subpath must be relative")
-			}
-			cleaned := filepath.Clean(sub)
-			if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-				return nil, fmt.Errorf("vfs: subpath escapes base")
-			}
-			rel = cleaned
-		}
-		if (perSession || b.Params["session_scoped"] == "true") && sessionID != "" {
-			// One directory name: a child's id has slashes, which escape.
-			dir := url.PathEscape(sessionID)
-			if err := safeSegment(dir); err != nil {
-				return nil, err
-			}
-			rel = filepath.Join(rel, dir)
-		}
-		if rel != "" {
-			// Made through the base's os.Root, so a symlink under the base
-			// cannot move the mount's root outside it.
-			br, err := os.OpenRoot(root)
-			if err != nil {
-				return nil, fmt.Errorf("vfs: open %q: %w", root, err)
-			}
-			err = br.MkdirAll(rel, 0o750)
-			_ = br.Close()
-			if err != nil {
-				return nil, fmt.Errorf("vfs: mkdir under %q: %w", root, mapOSError(err))
-			}
-			root = filepath.Join(root, rel)
-		}
-		return NewLocalProvider(root)
+		return localProvider{root: base}, r.Close()
 	}
 }

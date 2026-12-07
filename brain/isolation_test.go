@@ -19,7 +19,7 @@ import (
 // empty scope is ErrInvalid.
 func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -27,22 +27,20 @@ func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
 	var none brain.Scope
 	id := uuid.New()
 	errs := map[string]error{
-		"soft delete":    eng.SoftDelete(ctx, none, id),
-		"link":           eng.Link(ctx, none, brain.LinkRequest{From: id, To: id, Relation: "rel"}),
-		"erase":          eng.Erase(ctx, none),
-		"delete session": eng.DeleteSessionMessages(ctx, nil, "s"),
+		"soft delete":  eng.SoftDelete(ctx, none, id),
+		"link":         eng.Link(ctx, none, brain.LinkRequest{From: id, To: id, Relation: "rel"}),
+		"erase":        eng.Erase(ctx, none),
+		"save session": eng.SaveSessionMessages(ctx, nil, "s", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
 	}
 	_, errs["save"] = eng.Save(ctx, none, brain.Object{Kind: "Note"})
 	_, errs["put tree"] = eng.PutTree(ctx, none, brain.Object{Kind: "Note"}, nil)
 	_, errs["purge deleted"] = eng.PurgeDeleted(ctx, none, time.Now())
 	_, errs["get"] = eng.Get(ctx, none, id)
 	_, errs["open"] = eng.Open(ctx, none, id)
-	_, errs["resolve"] = eng.Resolve(ctx, none, brain.Ref{Path: "/x"})
-	_, errs["search"] = eng.Search(ctx, none, brain.SearchRequest{Query: "q"})
-	_, errs["next"] = eng.Next(ctx, none, brain.Rest{}, 1)
-	_, errs["related"] = eng.Related(ctx, none, brain.RelatedRequest{ID: id})
-	_, errs["save session"] = eng.SaveSessionMessages(ctx, nil, "s", "k", []brain.SessionMessage{{Role: "user"}})
-	_, errs["purge session"] = eng.PurgeSessionMessages(ctx, nil, time.Now())
+	_, errs["resolve"] = eng.Resolve(ctx, none, "/x")
+	_, _, errs["search"] = eng.Search(ctx, none, brain.SearchRequest{Query: "q"})
+	_, _, errs["next"] = eng.Next(ctx, none, brain.Rest{}, 1)
+	_, _, errs["related"] = eng.Related(ctx, none, brain.RelatedRequest{ID: id})
 
 	for name, err := range errs {
 		if !errors.Is(err, brain.ErrInvalid) {
@@ -56,7 +54,7 @@ func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
 // under another tenant's record fails; a narrower namespace is saved.
 func TestEngine_putKeepsObjectsInsideTheCallersScope(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +96,7 @@ func TestEngine_putKeepsObjectsInsideTheCallersScope(t *testing.T) {
 // object ids and the count.
 func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	var events []brain.AuditEvent
 	record := func(_ context.Context, ev brain.AuditEvent) error {
 		events = append(events, ev)
@@ -116,7 +114,6 @@ func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 	other := save(t, eng, scope, brain.Object{Kind: "Person", Title: "Ann"})
 	var page brain.Page
 
-	// Each call, and the operation its event must record.
 	for _, step := range []struct {
 		op   brain.AuditOp
 		call func()
@@ -125,15 +122,13 @@ func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 		{brain.AuditUnlink, func() {
 			_ = eng.Link(ctx, scope, brain.LinkRequest{From: doc.ID, To: other.ID, Relation: "about", Remove: true})
 		}},
-		{brain.AuditRead, func() { page, _ = eng.Search(ctx, scope, brain.SearchRequest{Query: "launch"}) }},
+		{brain.AuditRead, func() { page, _, _ = eng.Search(ctx, scope, brain.SearchRequest{Query: "launch"}) }},
 		{brain.AuditRead, func() { _, _ = eng.Open(ctx, scope, doc.ID) }},
 		{brain.AuditRead, func() { _, _ = eng.Get(ctx, scope, doc.ID) }},
-		{brain.AuditRead, func() { _, _ = eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID}) }},
+		{brain.AuditRead, func() { _, _, _ = eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID}) }},
 		{brain.AuditSessionSave, func() {
-			_, _ = eng.SaveSessionMessages(ctx, scope.Namespace, "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "hi"}})
+			_ = eng.SaveSessionMessages(ctx, scope.Namespace, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user", SearchText: "hi"}})
 		}},
-		{brain.AuditSessionDelete, func() { _ = eng.DeleteSessionMessages(ctx, scope.Namespace, "s1") }},
-		{brain.AuditSessionPurge, func() { _, _ = eng.PurgeSessionMessages(ctx, scope.Namespace, time.Now()) }},
 		{brain.AuditDelete, func() { _ = eng.SoftDelete(ctx, scope, other.ID) }},
 		{brain.AuditPurge, func() { _, _ = eng.PurgeDeleted(ctx, scope, time.Now().Add(time.Minute)) }},
 		{brain.AuditErase, func() { _ = eng.Erase(ctx, scope) }},
@@ -155,8 +150,8 @@ func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 	}) {
 		t.Errorf("no read event lists the search result %v", slices.Collect(page.Results.Objects()))
 	}
-	if !slices.ContainsFunc(events, func(ev brain.AuditEvent) bool { return ev.Op == brain.AuditPurge && ev.Count == 1 }) {
-		t.Error("purge event does not count the purged object")
+	if !slices.ContainsFunc(events, func(ev brain.AuditEvent) bool { return ev.Op == brain.AuditPurge && ev.Count == 3 }) {
+		t.Error("purge event does not count the deleted object and the saved window with its message")
 	}
 }
 
@@ -164,7 +159,7 @@ func TestEngine_auditRecordsEveryServedReadAndWrite(t *testing.T) {
 // log fails, every served read and write returns its error.
 func TestEngine_aFailedAuditRecordFailsEveryServedReadAndWrite(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	var down atomic.Bool
 	record := func(context.Context, brain.AuditEvent) error {
 		if down.Load() {
@@ -187,7 +182,7 @@ func TestEngine_aFailedAuditRecordFailsEveryServedReadAndWrite(t *testing.T) {
 	}
 	owner := save(t, eng, scope, brain.Object{Kind: "Person", Title: "Ann"})
 	link(t, eng, scope, docs[0].ID, owner.ID, "about", "launch owner")
-	first, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "launch", Limit: 1})
+	_, firstRest, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "launch", Limit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,9 +191,9 @@ func TestEngine_aFailedAuditRecordFailsEveryServedReadAndWrite(t *testing.T) {
 	errs := map[string]error{"link": eng.Link(ctx, scope, brain.LinkRequest{From: docs[1].ID, To: owner.ID, Relation: "about"})}
 	_, errs["get"] = eng.Get(ctx, scope, docs[0].ID)
 	_, errs["open"] = eng.Open(ctx, scope, docs[0].ID)
-	_, errs["search"] = eng.Search(ctx, scope, brain.SearchRequest{Query: "launch"})
-	_, errs["next"] = eng.Next(ctx, scope, first.Rest, 1)
-	_, errs["related"] = eng.Related(ctx, scope, brain.RelatedRequest{ID: docs[0].ID})
+	_, _, errs["search"] = eng.Search(ctx, scope, brain.SearchRequest{Query: "launch"})
+	_, _, errs["next"] = eng.Next(ctx, scope, firstRest, 1)
+	_, _, errs["related"] = eng.Related(ctx, scope, brain.RelatedRequest{ID: docs[0].ID})
 	_, errs["save"] = eng.Save(ctx, scope, brain.Object{Kind: "Note"})
 
 	for name, err := range errs {

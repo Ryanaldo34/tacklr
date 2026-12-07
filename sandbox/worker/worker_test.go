@@ -8,7 +8,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -27,9 +26,9 @@ func serve(t *testing.T, r worker.Runner) (net.Conn, <-chan error) {
 	t.Helper()
 	conn, supervisor := net.Pipe()
 	served := make(chan error, 1)
-	go func() { served <- worker.Serve(conn, r) }()
+	go func() { served <- worker.Serve(t.Context(), conn, r) }()
 	t.Cleanup(func() { _ = supervisor.Close() })
-	ready, err := wire.Read(supervisor)
+	ready, err := wire.Read[wire.GuestMessage](supervisor)
 	require.NoError(t, err)
 	require.Equal(t, wire.TypeReady, ready.Message.Type)
 	return supervisor, served
@@ -37,11 +36,11 @@ func serve(t *testing.T, r worker.Runner) (net.Conn, <-chan error) {
 
 // readRun reads frames until a control frame, and returns the stdout and
 // stderr it got and that message.
-func readRun(t *testing.T, conn net.Conn) (string, string, wire.Message) {
+func readRun(t *testing.T, conn net.Conn) (string, string, wire.GuestMessage) {
 	t.Helper()
 	var stdout, stderr strings.Builder
 	for {
-		f, err := wire.Read(conn)
+		f, err := wire.Read[wire.GuestMessage](conn)
 		require.NoError(t, err)
 		switch f.Kind {
 		case wire.KindStdout:
@@ -54,55 +53,53 @@ func readRun(t *testing.T, conn net.Conn) (string, string, wire.Message) {
 	}
 }
 
-func run(t *testing.T, conn net.Conn, id uint64, script string) {
+func run(t *testing.T, conn net.Conn, script string) {
 	t.Helper()
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeRun, ID: id, Script: script}))
-}
-
-func TestServeIsReadyAnswersPingsAndStops(t *testing.T) {
-	conn, served := serve(t, runner(t))
-
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypePing, ID: 7}))
-	pong, pongErr := wire.Read(conn)
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
-
-	require.NoError(t, pongErr)
-	require.Equal(t, wire.Message{Type: wire.TypePong, ID: 7}, pong.Message)
-	require.NoError(t, <-served)
+	require.NoError(t, wire.Write(conn, wire.GuestMessage{Type: wire.TypeRun, Script: script}))
 }
 
 func TestRunStreamsTheOutputAndReturnsTheExitCode(t *testing.T) {
 	conn, served := serve(t, runner(t))
 
-	run(t, conn, 1, "printf 'b\\na\\n' | sort; echo warn >&2; head -c 200000 /dev/zero | tr '\\0' x; exit 3")
+	run(t, conn, "printf 'b\\na\\n' | sort; echo warn >&2; head -c 200000 /dev/zero | tr '\\0' x; exit 3")
 	stdout, stderr, done := readRun(t, conn)
-	run(t, conn, 2, "kill -9 $$")
+	run(t, conn, "kill -9 $$")
 	_, _, killed := readRun(t, conn)
 	require.NoError(t, conn.Close())
 
 	require.Equal(t, "a\nb\n"+strings.Repeat("x", 200000), stdout)
 	require.Equal(t, "warn\n", stderr)
-	require.Equal(t, 3, *done.Code)
-	require.Equal(t, uint64(1), done.ID)
-	require.Equal(t, 128+int(syscall.SIGKILL), *killed.Code)
+	require.Equal(t, 3, done.Code)
+	require.Equal(t, 128+int(syscall.SIGKILL), killed.Code)
 	require.NoError(t, <-served)
 }
 
-func TestRunEndsWhenBashExitsAndPingsAreAnsweredWhileItGoesOn(t *testing.T) {
+func TestRunEndsWhenBashExits(t *testing.T) {
 	conn, served := serve(t, runner(t))
-	started := time.Now()
 
-	run(t, conn, 1, "(sleep 30; echo late) & sleep 0.5; echo on")
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypePing, ID: 9}))
-	pong, err := wire.Read(conn)
-	require.NoError(t, err)
+	run(t, conn, "sleep 30 & echo $!")
 	stdout, _, done := readRun(t, conn)
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
+	require.NoError(t, conn.Close())
 
-	require.Equal(t, wire.TypePong, pong.Message.Type)
-	require.Equal(t, "on\n", stdout)
-	require.Equal(t, 0, *done.Code)
-	require.Less(t, time.Since(started), 10*time.Second)
+	pid, err := strconv.Atoi(strings.TrimSpace(stdout))
+	require.NoError(t, err)
+	require.NoError(t, syscall.Kill(pid, syscall.SIGKILL))
+	require.Equal(t, 0, done.Code)
+	require.NoError(t, <-served)
+}
+
+func TestStopKillsTheRun(t *testing.T) {
+	conn, served := serve(t, runner(t))
+
+	run(t, conn, "echo on; sleep 30")
+	f, err := wire.Read[wire.GuestMessage](conn)
+	require.NoError(t, err)
+	require.NoError(t, wire.Write(conn, wire.GuestMessage{Type: wire.TypeStop}))
+	_, _, done := readRun(t, conn)
+	require.NoError(t, conn.Close())
+
+	require.Equal(t, "on\n", string(f.Data))
+	require.Equal(t, 128+int(syscall.SIGKILL), done.Code)
 	require.NoError(t, <-served)
 }
 
@@ -111,12 +108,12 @@ func TestRunGoesAsTheRunnersUser(t *testing.T) {
 	r.Credential = &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid()), NoSetGroups: true} //nolint:gosec // IDs fit in 32 bits
 	conn, served := serve(t, r)
 
-	run(t, conn, 1, "id -u")
+	run(t, conn, "id -u")
 	stdout, _, done := readRun(t, conn)
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
+	require.NoError(t, conn.Close())
 
 	require.Equal(t, strconv.Itoa(os.Getuid())+"\n", stdout)
-	require.Equal(t, 0, *done.Code)
+	require.Equal(t, 0, done.Code)
 	require.NoError(t, <-served)
 }
 
@@ -125,52 +122,40 @@ func TestRunReportsABashThatCannotStart(t *testing.T) {
 	r.Bash = "/missing/bash"
 	conn, served := serve(t, r)
 
-	run(t, conn, 1, "true")
+	run(t, conn, "true")
 	_, _, done := readRun(t, conn)
-	require.NoError(t, wire.Write(conn, wire.Message{Type: wire.TypeStop}))
+	require.NoError(t, conn.Close())
 
-	require.Equal(t, -1, *done.Code)
+	require.Equal(t, -1, done.Code)
 	require.Contains(t, done.Error, "no such file")
 	require.NoError(t, <-served)
 }
 
-func TestRunFailsWhenTheSupervisorGoesAway(t *testing.T) {
+func TestServeStopsTheRunWhenTheSupervisorGoesAway(t *testing.T) {
 	conn, served := serve(t, runner(t))
 
-	run(t, conn, 1, "yes")
-	_, err := wire.Read(conn)
+	run(t, conn, "yes")
+	_, err := wire.Read[wire.GuestMessage](conn)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 
-	require.Error(t, <-served)
+	require.NoError(t, <-served)
 }
 
-func TestServeRefusesFramesThatAreNotRequests(t *testing.T) {
-	frame := func(kind byte, body string) []byte {
-		return append(append(binary.BigEndian.AppendUint32(nil, uint32(len(body))), kind), body...) //nolint:gosec // test bodies are short
-	}
-	cases := map[string][]byte{
-		"output":                 frame(wire.KindStdout, "x"),
-		"another type":           frame(wire.KindControl, `{"type":"ready"}`),
-		"a frame it cannot read": frame(wire.KindControl, "{]"),
-	}
-	for name, input := range cases {
-		t.Run(name, func(t *testing.T) {
-			conn, served := serve(t, runner(t))
+func TestServeFailsOnAFrameItCannotRead(t *testing.T) {
+	conn, served := serve(t, runner(t))
 
-			_, err := conn.Write(input)
+	_, err := conn.Write(append(binary.BigEndian.AppendUint32(nil, 2), wire.KindControl, '{', ']'))
 
-			require.NoError(t, err)
-			require.Error(t, <-served)
-		})
-	}
+	require.NoError(t, err)
+	require.Error(t, <-served)
 }
 
 func TestServeFailsWhenItCannotSendReady(t *testing.T) {
 	conn, supervisor := net.Pipe()
 	require.NoError(t, supervisor.Close())
 
-	err := worker.Serve(conn, runner(t))
+	err := worker.Serve(t.Context(), conn, runner(t))
 
 	require.Error(t, err)
 }

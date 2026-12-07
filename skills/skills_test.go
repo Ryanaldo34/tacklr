@@ -1,7 +1,6 @@
 package skills_test
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -48,7 +47,7 @@ func TestDir_listsEachSkillDirectoryAndReadsOne(t *testing.T) {
 	listed, listErr := dir.List(t.Context())
 	alpha, readErr := dir.Read(t.Context(), "alpha")
 	_, unknownErr := dir.Read(t.Context(), "gamma")
-	empty, emptyErr := skills.Dir{Root: " "}.List(t.Context())
+	empty, emptyErr := skills.Dir{}.List(t.Context())
 	missing, missingErr := skills.Dir{Root: filepath.Join(root, "missing")}.List(t.Context())
 
 	if listErr != nil || len(listed) != 2 || listed[0] != (skills.Summary{Name: "alpha", Description: "Alpha skill"}) {
@@ -77,7 +76,7 @@ func TestDir_failsOnADirectoryItCannotLoad(t *testing.T) {
 		want string
 	}{
 		"a directory without SKILL.md": {map[string]string{"empty": ""}, "read SKILL.md"},
-		"two skills of one name":       {map[string]string{"a": skillMD("dup", "D1", "One."), "b": skillMD("dup", "D2", "Two.")}, `duplicate skill name "dup"`},
+		"a name not its directory's":   {map[string]string{"a": skillMD("other", "D1", "One.")}, `name "other" is not its directory's`},
 		"no front matter":              {map[string]string{"bad": "name: x\n---\nbody"}, "must start with front matter"},
 		"unterminated front matter":    {map[string]string{"bad": "---\nname: x\ndescription: y\n"}, "unterminated front matter"},
 		"no description":               {map[string]string{"bad": "---\nname: only\n---\n\nbody"}, "are required"},
@@ -97,7 +96,7 @@ func TestDir_failsOnADirectoryItCannotLoad(t *testing.T) {
 				writeSkillMD(t, root, dir, doc)
 			}
 
-			_, err := skills.Dir{Root: root}.Read(t.Context(), "x")
+			_, err := skills.Dir{Root: root}.List(t.Context())
 
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("read = %v, want %q", err, tc.want)
@@ -106,10 +105,9 @@ func TestDir_failsOnADirectoryItCannotLoad(t *testing.T) {
 	}
 }
 
-// TestDir_failsOnADirectoryItCannotReadOrAnEndedContext: an unreadable
-// skills directory fails the list, and an ended context stops it with the
-// context's error.
-func TestDir_failsOnADirectoryItCannotReadOrAnEndedContext(t *testing.T) {
+// TestDir_failsOnADirectoryItCannotRead: an unreadable skills directory
+// fails the list and a read.
+func TestDir_failsOnADirectoryItCannotRead(t *testing.T) {
 	t.Parallel()
 	unreadable := t.TempDir()
 	writeSkillMD(t, unreadable, "alpha", skillMD("alpha", "A", "Body."))
@@ -117,16 +115,14 @@ func TestDir_failsOnADirectoryItCannotReadOrAnEndedContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o755) })
-	ended, cancel := context.WithCancel(t.Context())
-	cancel()
 
-	_, readErr := skills.Dir{Root: unreadable}.List(t.Context())
-	_, endedErr := skills.Dir{Root: t.TempDir()}.List(ended)
+	_, listErr := skills.Dir{Root: unreadable}.List(t.Context())
+	_, readErr := skills.Dir{Root: unreadable}.Read(t.Context(), "alpha")
 
-	if readErr == nil || !strings.Contains(readErr.Error(), "read skills directory") {
-		t.Fatalf("list of an unreadable directory = %v, want a read error (tests must not run as root)", readErr)
+	if listErr == nil || !strings.Contains(listErr.Error(), "read skills directory") {
+		t.Fatalf("list of an unreadable directory = %v, want a read error (tests must not run as root)", listErr)
 	}
-	if !errors.Is(endedErr, context.Canceled) {
-		t.Fatalf("list = %v, want context.Canceled", endedErr)
+	if readErr == nil || errors.Is(readErr, skills.ErrUnknown) {
+		t.Fatalf("read of an unreadable directory = %v, want its error", readErr)
 	}
 }

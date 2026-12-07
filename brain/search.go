@@ -1,13 +1,16 @@
 package brain
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -38,16 +41,16 @@ type Near struct {
 }
 
 // Search ranks records for a query in one list: the store's records and
-// parts (with the session's messages when Scope.SessionID is set) and, with
-// a graph, its objects and the links whose notes match. Each backend ranks
+// parts, the messages of the session Scope.SessionID names, and, with a
+// graph, its objects and the links whose notes match. Each backend ranks
 // its own data; Search fuses the lists by reciprocal rank, so a record found
 // by several sources ranks higher, and reads every result from the store.
 //
 // A query that is a UUID returns that object. A query in double quotes is
-// matched literally: only the store's exact search runs. Links rank only in
-// a search without a kind or filters, since filters describe records. When
-// the graph fails, Search returns the store's results unless
-// FailOnGraphError is set.
+// matched literally: only the store's exact searches run. Links rank only in
+// a search without a kind or filters, since filters describe records, and
+// session messages only in a search without filters other than their kind.
+// When the graph fails, Search returns the store's results.
 //
 // With no query, a kind or filters list the matching records newest first,
 // from the store. Within searches only the store, for that record's parts:
@@ -55,29 +58,37 @@ type Near struct {
 // Near asks the graph for the records the walk reaches, at most FrontierK
 // of each hop (Page.Truncated when a hop had more), and ranks the store's
 // records and the graph's objects among them only; links do not rank.
-func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (Page, error) {
+func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (Page, Rest, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
+	}
+	f := req.Filters
+	if req.Kind != "" {
+		f.Kind = StringMatch{Eq: req.Kind}
 	}
 	query := strings.TrimSpace(req.Query)
-	narrowed := strings.TrimSpace(req.Kind) != "" || !req.Filters.empty()
 	switch {
 	case query == "" && req.Within != uuid.Nil:
-		return Page{}, fmt.Errorf("%w: within needs a query; related lists a record's parts", ErrInvalid)
-	case query == "" && !narrowed:
-		return Page{}, fmt.Errorf("%w: give a query, or a kind or filters to list records", ErrInvalid)
+		return Page{}, Rest{}, fmt.Errorf("%w: within needs a query; related lists a record's parts", ErrInvalid)
+	case query == "" && f.empty():
+		return Page{}, Rest{}, fmt.Errorf("%w: give a query, or a kind or filters to list records", ErrInvalid)
 	case req.Near != nil && query == "":
-		return Page{}, fmt.Errorf("%w: near needs a query; related lists a record's neighborhood", ErrInvalid)
+		return Page{}, Rest{}, fmt.Errorf("%w: near needs a query; related lists a record's neighborhood", ErrInvalid)
 	case req.Near != nil && req.Within != uuid.Nil:
-		return Page{}, fmt.Errorf("%w: give within or near, not both", ErrInvalid)
+		return Page{}, Rest{}, fmt.Errorf("%w: give within or near, not both", ErrInvalid)
 	}
-	filters, err := e.searchFilters(req.Kind, req.Filters)
+	filters, err := f.Plan(e.kinds)
 	if err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
+	}
+	if len(e.kinds) > 0 && !f.Kind.set() {
+		filters = append(filters, inCondition(FieldKind, slices.Sorted(maps.Keys(e.kinds))))
 	}
 	limit := e.normalizeLimit(req.Limit)
+	host := scope
+	host.SessionID = ""
 	if query == "" {
-		return e.list(ctx, scope, filters, limit)
+		return e.list(ctx, scope, host, filters, limit)
 	}
 	if id, err := uuid.Parse(query); err == nil && id != uuid.Nil {
 		return e.page(ctx, scope, Rest{refs: []ref{{ID: id}}}, limit)
@@ -88,25 +99,20 @@ func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (Pa
 	}
 	text = strings.TrimSpace(text)
 	if req.Within != uuid.Nil {
-		return e.searchWithin(ctx, scope, req.Within, text, exact, filters, limit)
+		return e.searchWithin(ctx, scope, host, req.Within, text, exact, filters, limit)
 	}
 	var near Reached
 	if req.Near != nil {
 		if near, err = e.reach(ctx, scope, *req.Near); err != nil || len(near.IDs) == 0 {
-			return Page{Results: Results{}, Truncated: near.Truncated}, err
+			return Page{Results: Results{}, Truncated: near.Truncated}, Rest{}, err
 		}
 	}
-	// Links rank only when the caller narrowed nothing: filters describe
-	// records, and near describes where they are.
-	withLinks := strings.TrimSpace(req.Kind) == "" && req.Filters.empty() && req.Near == nil
-	sources, err := e.searchSources(ctx, scope, text, exact, withLinks, filters, near.IDs)
+	sources, err := e.searchSources(ctx, scope, host, text, exact, f, req.Near == nil, filters, near.IDs)
 	if err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
-	refs, err := e.rerank(ctx, scope, text, fuse(defaultRRFk, sources...))
-	if err != nil {
-		return Page{}, err
-	}
+	refs := rrf(defaultRRFk, sources, ref.key, func(r *ref) *float64 { return &r.Score },
+		func(a, b ref) int { return strings.Compare(a.key(), b.key()) })
 	rest := Rest{refs: refs[:min(len(refs), e.cfg.MaxResultSetSize)], filter: filters, truncated: near.Truncated}
 	return e.page(ctx, scope, rest, limit)
 }
@@ -124,18 +130,18 @@ func (e *Engine) reach(ctx context.Context, scope Scope, near Near) (Reached, er
 	case children && len(near.Relations) > 0:
 		return Reached{}, fmt.Errorf("%w: near follows graph relations; within searches a record's parts", ErrInvalid)
 	}
-	reached, err := e.graph.Reach(ctx, e.walk(scope, w))
+	reached, err := e.graph.Reach(ctx, scope, e.walk(w))
 	if err != nil {
 		return Reached{}, fmt.Errorf("brain: graph walk: %w", err)
 	}
 	return reached, nil
 }
 
-// list pages the records filters match, newest first.
-func (e *Engine) list(ctx context.Context, scope Scope, filters Filter, limit int) (Page, error) {
-	hits, err := e.store.Search(ctx, scope, RecordSearch{Filters: filters, Limit: e.cfg.MaxResultSetSize})
+// list pages the records filters match under host, newest first.
+func (e *Engine) list(ctx context.Context, scope, host Scope, filters FilterPlan, limit int) (Page, Rest, error) {
+	hits, err := e.store.Search(ctx, host, RecordSearch{Filters: filters, Limit: e.cfg.MaxResultSetSize, Now: time.Now().UTC()})
 	if err != nil {
-		return Page{}, fmt.Errorf("brain: list records: %w", err)
+		return Page{}, Rest{}, fmt.Errorf("brain: list records: %w", err)
 	}
 	refs := make([]ref, len(hits))
 	for i, h := range hits {
@@ -144,156 +150,101 @@ func (e *Engine) list(ctx context.Context, scope Scope, filters Filter, limit in
 	return e.page(ctx, scope, Rest{refs: refs}, limit)
 }
 
-// searchWithin ranks the parts of within's record for text; each result is
-// a part with the snippet that matched.
-func (e *Engine) searchWithin(ctx context.Context, scope Scope, within uuid.UUID, text string, exact bool, filters Filter, limit int) (Page, error) {
-	hits, err := e.store.Search(ctx, scope, RecordSearch{Query: text, Filters: filters, Exact: exact, Within: within, Limit: e.cfg.MaxResultSetSize})
+// searchWithin ranks the parts of within's record (a part names its record)
+// for text; each result is a part with the snippet that matched.
+func (e *Engine) searchWithin(ctx context.Context, scope, host Scope, within uuid.UUID, text string, exact bool, filters FilterPlan, limit int) (Page, Rest, error) {
+	obj, err := e.store.Get(ctx, host, within)
+	var hits []ScoredID
+	if err == nil {
+		hits, err = e.store.Search(ctx, host, RecordSearch{Query: text, Filters: filters, Exact: exact, Within: *cmp.Or(obj.ParentID, &obj.ID), Limit: e.cfg.MaxResultSetSize, Now: time.Now().UTC()})
+	}
 	if err != nil {
-		return Page{}, fmt.Errorf("brain: store search: %w", err)
+		return Page{}, Rest{}, fmt.Errorf("brain: within %s: %w", within, err)
 	}
-	refs := make([]ref, len(hits))
-	for i, h := range hits {
-		refs[i] = ref{ID: h.ID, Score: h.Score, Evidence: []Evidence{{
-			PartID: h.ID, Title: h.Title, Snippet: snippetAround(h.Content, text, e.cfg.SnippetCap), Score: h.Score, Position: h.Position,
-		}}}
-	}
-	return e.page(ctx, scope, Rest{refs: refs}, limit)
+	return e.page(ctx, scope, Rest{refs: e.partRefs(hits, text)}, limit)
 }
 
-// searchSources runs the store and, with a graph, its object and link
-// searches at once, and returns their ranked lists; ids, when set, are the
-// only records they rank. A graph error is logged and its list left empty,
-// unless FailOnGraphError is set.
-func (e *Engine) searchSources(ctx context.Context, scope Scope, text string, exact, withLinks bool, filters Filter, ids []uuid.UUID) ([][]ref, error) {
-	sources := make([][]ref, 3)
-	errs := make([]error, 3)
+// partRefs are the part hits among hits, each its own result with the
+// snippet that matched.
+func (e *Engine) partRefs(hits []ScoredID, text string) []ref {
+	var refs []ref
+	for _, h := range hits {
+		if h.ParentID != nil {
+			refs = append(refs, ref{ID: h.ID, Score: h.Score, Evidence: []Evidence{{
+				PartID: h.ID, Title: h.Title, Snippet: snippetAround(h.Content, text, e.cfg.SnippetCap), Score: h.Score, Position: h.Position,
+			}}})
+		}
+	}
+	return refs
+}
+
+// searchSources runs at once the store's search under host, the session's
+// when scope names one and f allows its messages, and, with a graph, its
+// object and, withLinks, link searches, and returns their ranked lists;
+// ids, when set, are the only records they rank. Links rank only when the
+// caller narrowed nothing: filters describe records, and near describes
+// where they are. A graph error is logged and its lists left empty.
+func (e *Engine) searchSources(ctx context.Context, scope, host Scope, text string, exact bool, f Filter, withLinks bool, filters FilterPlan, ids []uuid.UUID) ([][]ref, error) {
+	now := time.Now().UTC()
+	sources := make([][]ref, 4)
+	errs := make([]error, 4)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		storeScope := scope
-		storeScope.SessionID = sessionSearchID(scope, filters)
-		hits, err := e.store.Search(ctx, storeScope, RecordSearch{Query: text, Filters: filters, Exact: exact, IDs: ids, Limit: e.cfg.CandidateK})
+		hits, err := e.store.Search(ctx, host, RecordSearch{Query: text, Filters: filters, Exact: exact, IDs: ids, Limit: e.cfg.CandidateK, Now: now})
 		if err != nil {
 			errs[0] = fmt.Errorf("brain: store search: %w", err)
 			return
 		}
-		promoted := promoteParents(hits, e.cfg.EvidenceN, text, e.cfg.SnippetCap)
-		refs := make([]ref, len(promoted))
-		for i, p := range promoted {
-			refs[i] = ref{ID: p.ParentID, Evidence: p.Evidence}
+		for _, p := range promoteParents(hits, e.cfg.EvidenceN, text, e.cfg.SnippetCap) {
+			sources[0] = append(sources[0], ref{ID: p.ParentID, Evidence: p.Evidence})
 		}
-		sources[0] = refs
 	})
-	if e.graph != nil && !exact {
+	if sid := scope.SessionID; sid != "" && ids == nil && f.allowsSessionMessages() {
 		wg.Go(func() {
-			hits, err := e.graph.FindObjects(ctx, ObjectSearch{Namespace: scope.Namespace, Principals: scope.Principals, Query: text, Filters: filters, IDs: ids, Limit: e.cfg.CandidateK})
+			session := Scope{Namespace: scope.Namespace.ForSession(sid), Principals: scope.Principals, SessionID: sid}
+			hits, err := e.store.Search(ctx, session, RecordSearch{Query: text, Exact: exact, Limit: e.cfg.CandidateK, Now: now})
 			if err != nil {
-				errs[1] = fmt.Errorf("brain: graph object search: %w", err)
+				errs[1] = fmt.Errorf("brain: session search: %w", err)
 				return
 			}
-			refs := make([]ref, len(hits))
-			for i, h := range hits {
-				refs[i] = ref{ID: h.ID, Check: true}
+			sources[1] = e.partRefs(hits, text)
+		})
+	}
+	if e.graph != nil && !exact {
+		wg.Go(func() {
+			hits, err := e.graph.FindObjects(ctx, scope, ObjectSearch{Query: text, Filters: filters, IDs: ids, Limit: e.cfg.CandidateK, Now: now})
+			if err != nil {
+				errs[2] = fmt.Errorf("brain: graph object search: %w", err)
+				return
 			}
-			sources[1] = refs
+			for _, h := range hits {
+				sources[2] = append(sources[2], ref{ID: h.ID, Check: true})
+			}
 		})
 		if withLinks {
 			wg.Go(func() {
-				hits, err := e.graph.FindLinks(ctx, LinkSearch{Namespace: scope.Namespace, Principals: scope.Principals, Query: text, Limit: e.cfg.CandidateK})
+				hits, err := e.graph.FindLinks(ctx, scope, LinkSearch{Query: text, Limit: e.cfg.CandidateK, Now: now})
 				if err != nil {
-					errs[2] = fmt.Errorf("brain: graph link search: %w", err)
+					errs[3] = fmt.Errorf("brain: graph link search: %w", err)
 					return
 				}
-				refs := make([]ref, len(hits))
-				for i, h := range hits {
-					refs[i] = ref{Link: &linkRef{From: h.FromID, To: h.ToID, Relation: h.RelationType, Meta: h.Meta}}
+				for _, h := range hits {
+					sources[3] = append(sources[3], ref{Link: &linkRef{From: h.FromID, To: h.ToID, Relation: h.RelationType, Meta: h.Meta}})
 				}
-				sources[2] = refs
 			})
 		}
 	}
 	wg.Wait()
-	if graphErr := errors.Join(errs[1:]...); graphErr != nil && errs[0] == nil && !e.cfg.FailOnGraphError {
-		slog.WarnContext(ctx, "graph search failed; returning the store's results", "error", graphErr)
-		return sources, nil
-	}
-	return sources, errors.Join(errs...)
-}
-
-// searchFilters checks kind and filters against the catalog and returns the
-// filters the backends apply: kind joins them, and with registered kinds an
-// empty kind filter becomes every registered kind.
-func (e *Engine) searchFilters(kind string, f Filter) (Filter, error) {
-	f = f.clone()
-	if kind = strings.TrimSpace(kind); kind != "" {
-		f.Kind = StringMatch{Eq: kind}
-	}
-	if err := f.ValidateAgainst(e.catalog); err != nil {
-		return Filter{}, err
-	}
-	if e.catalog.Empty() {
-		return f, nil
-	}
-	e.catalog.Freeze()
-	return f.withKindAllowList(e.catalog), nil
-}
-
-// keepOrder is the rerank step without a reranker: the fused order.
-func keepOrder(_ context.Context, _ Scope, _ string, refs []ref) ([]ref, error) {
-	return refs, nil
-}
-
-// rerankHead asks fn to reorder the objects among the first CandidateK
-// refs for query; links and refs past CandidateK keep their places, and
-// objects fn leaves out are dropped.
-func (e *Engine) rerankHead(ctx context.Context, scope Scope, query string, refs []ref, fn RerankFunc) ([]ref, error) {
-	head := refs[:min(e.cfg.CandidateK, len(refs))]
-	page, err := e.read(ctx, scope, head, FilterPlan{})
-	if err != nil {
+	if err := errors.Join(errs[:2]...); err != nil {
 		return nil, err
 	}
-	objs := slices.Collect(page.Objects())
-	if len(objs) == 0 {
-		return refs, nil
+	if graphErr := errors.Join(errs[2:]...); graphErr != nil {
+		slog.WarnContext(ctx, "graph search failed; returning the store's results", "error", graphErr)
 	}
-	ordered, err := fn(ctx, query, objs)
-	if err != nil {
-		return nil, fmt.Errorf("brain: rerank: %w", err)
-	}
-	byID := make(map[uuid.UUID]ref, len(head))
-	var slots []int
-	for i, r := range head {
-		if r.Link == nil {
-			byID[r.ID] = r
-			slots = append(slots, i)
-		}
-	}
-	out := append([]ref(nil), refs...)
-	n := 0
-	for _, o := range ordered {
-		if r, ok := byID[o.ID]; ok && n < len(slots) {
-			delete(byID, o.ID)
-			out[slots[n]] = r
-			n++
-		}
-	}
-	// Objects the reranker dropped are dropped from the head.
-	for _, i := range slots[n:] {
-		out[i] = ref{}
-	}
-	return deleteZeroRefs(out), nil
+	return sources, nil
 }
 
-func deleteZeroRefs(refs []ref) []ref {
-	out := refs[:0]
-	for _, r := range refs {
-		if r.ID != uuid.Nil || r.Link != nil {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-// uniqueUUIDs drops nil and repeated ids, keeping the first order.
+// uniqueUUIDs drops repeated ids, keeping the first order.
 func uniqueUUIDs(ids []uuid.UUID) []uuid.UUID {
 	seen := make(map[uuid.UUID]struct{}, len(ids))
 	out := make([]uuid.UUID, 0, len(ids))

@@ -1,66 +1,40 @@
-// Package vfs is Tacklr's virtual filesystem: session mounts, path I/O, and content IR.
+// Package vfs is Tacklr's virtual filesystem: one /workspace tree per
+// session, path I/O, and the documents its codecs read.
 //
 // # Public surface (hosts)
 //
-//   - Tree / At / Union / OpenVFS — host builds one /workspace tree per turn
-//     (agent-visible). Union merges Opens at one alias. Package workspace
-//     gives the agent its tools, skills and overflow on that tree.
-//   - MountSession — path I/O and ReadText
-//   - Files / OpenFile — the POSIX view a shell sees (the sandbox's 9P server)
-//   - TokenHolder + Binding — session-scoped user-owned credentials (never on MountSpec)
-//   - GitRepo + GitToken / GitSSHKey — git clone onto worker disk; the agent runs git itself
-//   - MountSpec — durable mount description (checkpoint-safe; one record per /workspace/<name>)
-//   - WorkspacePoint — /workspace (the only top-level mount)
-//   - Provider / Open / S3API / DriveAPI / GraphAPI — custom backends (Blob uses S3API).
-//     Hosts construct default backends from this package (Local, S3, Blob,
-//     Drive, Graph, Git). NewGoogleDrive, NewGoogleDocs, NewGoogleSheets and
-//     NewMicrosoftGraph call the Google and Graph REST APIs over net/http.
-//     The S3 and Azure Blob SDK adapters are in packages vfs/awss3 and
-//     vfs/azureblob, so this package does not link those SDKs.
-//   - File, FileInfo, DirEntry — I/O types (File is Close+Stat; io.Reader / io.ReaderAt / io.Writer via comma-ok).
-//     FileInfo.Version changes when the content changes (ETag, md5Checksum, cTag, or local size+mtime+inode).
-//     Read handles stream on every backend; remote ReadAt uses range requests with read-ahead.
-//   - Document / Textual / Structured / TextDocument — content IR
-//   - Block / StyleMeta / Span — structured view
-//   - ContentRegistry + Codec + TextCodec + IdentityCodec — each MountSession's
-//     codecs (MountSession.Codecs): TextCodec, the mounted backends' own types
-//     (Drive's Google Docs and Sheets), and what the host adds with
-//     OpenVFS.WithCodecs (vfs/adapters has Word and Excel). Nothing registers
-//     a codec on import; a second codec for a type returns ErrAlreadyRegistered
-//   - DetectMediaType, size-cap constants, sentinel errors (including ErrAuthExpired, ErrAmbiguous, ErrPermission, ErrAlreadyRegistered)
+//   - Tree / At / OpenVFS — the host builds one /workspace tree per session;
+//     each member is one source at /workspace/<name>.
+//   - Request / Slot — the session's bindings and credentials, and what Tree
+//     hands each member's Open: its binding and, when bound, a credential.Holder
+//     of the host's credential.Credentials named by the member's name.
+//   - MountSession / Route — path I/O and ReadText.
+//   - Files / OpenFile — the POSIX view a shell sees (the sandbox's 9P server).
+//   - GitRepo + GitToken / GitSSHKey — a clone on the sandbox host's disk,
+//     a cache of its remote.
+//   - Provider / Open / S3API — custom backends. Hosts construct the built-in
+//     backends from this package (Local, S3, Blob, Drive, Graph, Git). Drive
+//     and Graph call the Google and Graph REST APIs over net/http; a Google
+//     Doc or Sheet reads as the JSON of the Docs or Sheets API, which its
+//     codec decodes. The S3 and Azure Blob SDK adapters are in packages
+//     vfs/awss3 and vfs/azureblob, so this package does not link those SDKs.
+//   - File, FileInfo, DirEntry — I/O types. FileInfo.Version changes when
+//     the content changes (ETag, md5Checksum, cTag, or local
+//     size+mtime+inode). Remote ReadAt uses range requests with read-ahead.
+//   - Codec — decodes a document to the text the shell reads. Each
+//     MountSession has the codecs of the mounted backends' own types
+//     (Drive's Google Docs and Sheets) and what the host adds with
+//     OpenVFS.WithCodecs (vfs/adapters has Word and Excel). A second codec
+//     for a type is ErrAlreadyRegistered. RichText and WorkbookText are
+//     the text forms of rich documents and workbooks.
+//   - StatusErr (an API's HTTP status as a sentinel), MaxReadFileBytes, and
+//     the sentinel errors.
 //
-// Providers own IR translation. MountSession routes; it does not decode or
-// cache documents. Documents are read-only: scripts write files as bytes
-// through Files, which refuses writes to a document with a codec.
+// A file whose media type has a codec is a document: the shell reads it
+// as its text and cannot write it. Every other file is bytes. Each
+// provider call is a tacklr.vfs.<op> span in the trace of its context.
 //
-// This package never imports brain; knowledge is not a mount. Optional
-// artifact indexing lives in package vfsindex (imports both). The sandbox
-// supervisor serves a MountSession to its microVMs over 9P through Files,
-// so a script's tools read a document as its text (ReadText).
-//
-// Hosts should not need anything else. Host paths and bucket details stay
-// inside providers. MountSession only keeps the mount map and routes paths.
-//
-// # Path I/O
-//
-// Absolute virtual paths only, via MountSession:
-//
-//	Stat, Open, ReadFile, WriteFile, ReadDir, Remove, MkdirAll
-//	File is Close + Stat. Read / ReadAt / Write are optional (comma-ok).
-//	The only mount point is /workspace.
-//
-// Read-only mounts reject mutating ops with ErrReadOnly. Local paths are jailed
-// under the provider root (including symlink evaluation). S3 and Azure Blob use
-// key prefixes and delimiter listing for virtual directories (MinIO/AWS/Azurite).
-//
-// # Content IR
-//
-// Raw ops stay byte-oriented. Content access:
-//
-//	file := ms.Route(ctx, "/workspace/work/Spec.docx")
-//	text, err := file.ReadText(ctx) // Textual: the projected text
-//	line, err := text.Line(1)
-//	blocks := text.(vfs.Structured).Blocks()
-//
+// This package never imports brain. Host paths and bucket details stay
+// inside providers; MountSession only keeps the members and routes paths.
 // Longer guide: docs/workspace.md in the repo root.
 package vfs

@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -9,7 +8,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/brain/storetest"
 )
 
 // TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch: an engine search
@@ -24,11 +22,11 @@ func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 	ns := tenant(t)
 	scope := brain.Scope{Namespace: ns, SessionID: "s1"}
 	fact := save(t, eng, brain.Scope{Namespace: ns}, brain.Object{Kind: "Fact", Title: "fact", Content: "marker"})
-	if _, err := eng.SaveSessionMessages(t.Context(), ns, "s1", "k", []brain.SessionMessage{{Role: "tool", SearchText: "marker"}}); err != nil {
+	if err := eng.SaveSessionMessages(t.Context(), ns, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "tool", SearchText: "marker"}}); err != nil {
 		t.Fatal(err)
 	}
 	kinds := func(req brain.SearchRequest) []string {
-		page, err := eng.Search(t.Context(), scope, req)
+		page, _, err := eng.Search(t.Context(), scope, req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -52,39 +50,28 @@ func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 	}
 }
 
-// TestEngine_sessionWritesNeedASessionAndALiveContext: deleting a blank
-// session is invalid, and a cancelled save or delete is Canceled.
-func TestEngine_sessionWritesNeedASessionAndALiveContext(t *testing.T) {
+// TestEngine_sessionWritesNeedASessionAndAKey: a session save without a
+// session or a key is invalid.
+func TestEngine_sessionWritesNeedASessionAndAKey(t *testing.T) {
 	t.Parallel()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
 	}
-	ns := storetest.Namespace(t, "org", uuid.NewString())
-	stopped, stop := context.WithCancel(t.Context())
-	stop()
-
-	blankErr := eng.DeleteSessionMessages(t.Context(), ns, " ")
-	deleteErr := eng.DeleteSessionMessages(stopped, ns, "s1")
-	_, saveErr := eng.SaveSessionMessages(stopped, ns, "s1", "k", []brain.SessionMessage{{Role: "user"}})
-
-	if !errors.Is(blankErr, brain.ErrInvalid) {
-		t.Errorf("delete a blank session = %v, want ErrInvalid", blankErr)
+	ns := tenant(t)
+	msg := []brain.SessionMessage{{ID: uuid.New(), Role: "user", Body: []byte(`{"role":"user"}`)}}
+	save := func(sessionID string, key uuid.UUID, messages []brain.SessionMessage) error {
+		return eng.SaveSessionMessages(t.Context(), ns, sessionID, key, messages)
 	}
-	if !errors.Is(deleteErr, context.Canceled) || !errors.Is(saveErr, context.Canceled) {
-		t.Errorf("cancelled delete = %v, save = %v, want Canceled", deleteErr, saveErr)
+
+	errs := map[string]error{
+		"no session": save("", uuid.New(), msg),
+		"no key":     save("s1", uuid.Nil, msg),
 	}
-}
 
-// TestMemoryStore_aZeroStoreSavesSessionMessages: the zero MemoryStore saves
-// a session's window.
-func TestMemoryStore_aZeroStoreSavesSessionMessages(t *testing.T) {
-	t.Parallel()
-	var store brain.MemoryStore
-
-	gen, err := store.SaveSessionMessages(t.Context(), tenant(t), "s1", "k", []brain.SessionMessage{{Role: "user", SearchText: "hi"}})
-
-	if err != nil || gen != 1 {
-		t.Errorf("save to a zero MemoryStore = %d %v, want generation 1", gen, err)
+	for name, err := range errs {
+		if !errors.Is(err, brain.ErrInvalid) {
+			t.Errorf("%s = %v, want ErrInvalid", name, err)
+		}
 	}
 }

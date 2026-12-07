@@ -1,10 +1,8 @@
 package vfs
 
 import (
-	"cmp"
 	"context"
-	"fmt"
-	"io/fs"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -14,106 +12,50 @@ import (
 )
 
 // MaxReadFileBytes caps full-file reads and writes.
-const MaxReadFileBytes = 32 << 20 // 32 MiB
-
-// filePutter is a provider that writes a whole file in one call, so
-// WriteFile needs no write handle.
-type filePutter interface {
-	PutFile(ctx context.Context, name string, data []byte) error
-}
+const MaxReadFileBytes = 32 << 20
 
 // MountSession groups providers for one session. Route returns the provider
 // for a path. The provider reads, writes, and returns the error.
-// Tree creates the session and mounts /workspace. The agent harness only
-// borrows the pointer.
+// Tree creates the session and mounts /workspace. Its mounts and codecs are
+// set before Tree (or OpenVFS.WithCodecs) returns it and not changed after.
+// It caches the size of each document's text by path and Version, so a
+// stat decodes a document once for each version.
 type MountSession struct {
-	mu     sync.Mutex
-	id     string
 	mounts map[string]mountEntry
-	// codecs read the session's documents; set before the session is
-	// shared (Tree, OpenVFS.WithCodecs) and not changed after.
-	codecs *ContentRegistry
+	codecs codecRegistry
+
+	mu    sync.Mutex
+	sizes map[string]textSize
 }
 
-// Codecs is the registry the session reads documents with.
-func (m *MountSession) Codecs() *ContentRegistry {
-	return m.codecs
+// textSize is the size of a document's text at a version of its file.
+type textSize struct {
+	version string
+	size    int64
 }
 
+// mountEntry is the backend of one member, by its name under /workspace.
 type mountEntry struct {
 	provider Provider
-	spec     MountSpec
+	readOnly bool
 }
 
-// NewMountSession binds a session id. Hosts use Tree.
-func NewMountSession(sessionID string) (*MountSession, error) {
-	if strings.TrimSpace(sessionID) == "" {
-		return nil, fmt.Errorf("%w: session id is required", ErrInvalidPath)
-	}
-	return &MountSession{id: sessionID, mounts: map[string]mountEntry{}, codecs: builtinCodecs}, nil
-}
-
-// mount puts p at spec.Point, which Tree builds clean from a checked member
-// name.
-func (m *MountSession) mount(ctx context.Context, spec MountSpec, p Provider) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := p.Validate(ctx); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.mounts[spec.Point] = mountEntry{provider: p, spec: cloneSpec(spec)}
-	return nil
-}
-
-// Specs returns the durable mount records (checkpoint-safe; no host paths or secrets).
-func (m *MountSession) Specs() []MountSpec {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]MountSpec, 0, len(m.mounts))
-	for _, e := range m.mounts {
-		out = append(out, cloneSpec(e.spec))
-	}
-	slices.SortFunc(out, func(a, b MountSpec) int { return cmp.Compare(a.Point, b.Point) })
-	return out
-}
-
-// SpecAt returns the MountSpec for the backend that owns virtualPath.
-// Clone is safe to retain; no secrets.
-func (m *MountSession) SpecAt(virtualPath string) (MountSpec, error) {
-	rt, err := m.lookup(virtualPath)
-	if err != nil {
-		return MountSpec{}, err
-	}
-	if rt.Provider == nil {
-		return MountSpec{}, ErrNotMounted
-	}
-	return cloneSpec(rt.Spec), nil
-}
-
-// memberEntries lists the /workspace/<name> backends. Tree mounts every
-// backend at exactly that depth.
+// memberEntries lists the /workspace/<name> backends.
 func (m *MountSession) memberEntries() []DirEntry {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	prefix := mount.WorkspacePoint + "/"
 	out := make([]DirEntry, 0, len(m.mounts))
-	for mp := range m.mounts {
-		out = append(out, DirEntry{Name: strings.TrimPrefix(mp, prefix), IsDir: true, Type: fs.ModeDir})
+	for _, name := range slices.Sorted(maps.Keys(m.mounts)) {
+		out = append(out, DirEntry{Name: name, IsDir: true})
 	}
-	slices.SortFunc(out, func(a, b DirEntry) int { return cmp.Compare(a.Name, b.Name) })
 	return out
 }
 
 // Route is the provider for one virtual path. MountSession only chooses it.
 // The provider does the file work and returns its own errors.
 type Route struct {
-	Provider Provider
-	Spec     MountSpec
-	Point    string
-	Rel      string
+	provider Provider
+	readOnly bool
+	point    string
+	rel      string
 	sess     *MountSession
 	err      error
 }
@@ -133,59 +75,32 @@ func (m *MountSession) Route(ctx context.Context, virtualPath string) Route {
 }
 
 func (r Route) virtual() string {
-	return path.Join(r.Point, r.Rel)
+	return path.Join(r.point, r.rel)
 }
 
+// lookup routes virtualPath, an absolute path with no backslash or NUL:
+// the root and /workspace hold the members, and /workspace/<name>/… is
+// the member's. A name that is no member is a missing entry of
+// /workspace.
 func (m *MountSession) lookup(virtualPath string) (Route, error) {
-	cleaned, err := CleanPath(virtualPath)
-	if err != nil {
-		return Route{}, err
+	if !path.IsAbs(virtualPath) || strings.ContainsAny(virtualPath, "\\\x00") {
+		return Route{}, ErrInvalidPath
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var bestPoint string
-	var best mountEntry
-	found := false
-	for mp, ent := range m.mounts {
-		if mp != "/" && cleaned != mp && !strings.HasPrefix(cleaned, mp+"/") {
-			continue
-		}
-		if !found || len(mp) > len(bestPoint) {
-			bestPoint, best, found = mp, ent, true
-		}
-	}
-	if found {
-		return Route{
-			Provider: best.provider,
-			Spec:     best.spec,
-			Point:    bestPoint,
-			Rel:      strings.TrimPrefix(strings.TrimPrefix(cleaned, bestPoint), "/"),
-		}, nil
-	}
+	cleaned := path.Clean(virtualPath)
 	if cleaned == "/" {
-		return Route{Point: "/"}, nil
+		return Route{point: cleaned}, nil
 	}
-	if !m.hasWorkspaceLocked() {
+	rest, ok := strings.CutPrefix(cleaned, mount.WorkspacePoint)
+	if !ok || (rest != "" && rest[0] != '/') {
 		return Route{}, ErrNotMounted
 	}
-	if cleaned == mount.WorkspacePoint {
-		return Route{Point: mount.WorkspacePoint}, nil
+	if rest == "" {
+		return Route{point: cleaned}, nil
 	}
-	if strings.HasPrefix(cleaned, mount.WorkspacePoint+"/") {
-		return Route{
-			Point: mount.WorkspacePoint,
-			Rel:   strings.TrimPrefix(cleaned, mount.WorkspacePoint+"/"),
-		}, nil
+	name, rel, _ := strings.Cut(rest[1:], "/")
+	ent, ok := m.mounts[name]
+	if !ok {
+		return Route{point: mount.WorkspacePoint, rel: rest[1:]}, nil
 	}
-	return Route{}, ErrNotMounted
-}
-
-func (m *MountSession) hasWorkspaceLocked() bool {
-	prefix := mount.WorkspacePoint + "/"
-	for mp := range m.mounts {
-		if mp == mount.WorkspacePoint || strings.HasPrefix(mp, prefix) {
-			return true
-		}
-	}
-	return false
+	return Route{provider: ent.provider, readOnly: ent.readOnly, point: mount.WorkspacePoint + "/" + name, rel: rel}, nil
 }

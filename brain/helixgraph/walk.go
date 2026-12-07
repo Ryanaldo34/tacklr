@@ -1,12 +1,10 @@
 package helixgraph
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/google/uuid"
 	helix "github.com/helixdb/helix-db/sdks/go"
@@ -35,8 +33,8 @@ type walkBuilder struct {
 	overs []string
 }
 
-func newWalk(q *helix.ReadQueryBuilder, w brain.Walk) *walkBuilder {
-	b := &walkBuilder{w: w, scope: newScopeFilter(q.ParamString, w.Namespace, w.Principals)}
+func newWalk(q *helix.ReadQueryBuilder, scope brain.Scope, w brain.Walk) *walkBuilder {
+	b := &walkBuilder{w: w, scope: newScopeFilter(q.ParamString, scope)}
 	b.k = q.ParamI64("frontier_k", int64(w.FrontierK))
 	b.edges = edgePredicates(q, w.Relations, w.Edges)
 	b.q = q.VarAs(reachedName(0), helix.G().NWhere(helix.SourceEq(propObjectID, q.ParamString("object_id", w.ObjectID.String()))))
@@ -119,36 +117,12 @@ func (b *walkBuilder) truncated(out map[string]json.RawMessage) bool {
 // count reads a Count variable.
 func count(raw json.RawMessage) int {
 	var n int
-	_ = json.Unmarshal(raw, &n) // a Count is always a number
+	_ = json.Unmarshal(raw, &n)
 	return n
 }
 
-// cursor is the key of the last row of a page: its depth, the node's
-// creation time and its object id.
-type cursor struct {
-	Depth   int       `json:"d"`
-	Created int64     `json:"c"`
-	ID      uuid.UUID `json:"id"`
-}
-
-func decodeCursor(after string) (cursor, error) {
-	if after == "" {
-		return cursor{Depth: 1}, nil
-	}
-	var c cursor
-	if err := json.Unmarshal([]byte(after), &c); err != nil || c.Depth < 1 {
-		return cursor{}, fmt.Errorf("%w: walk cursor %q", brain.ErrInvalid, after)
-	}
-	return c, nil
-}
-
-func (c cursor) String() string {
-	b, _ := json.Marshal(c) // a cursor always encodes
-	return string(b)
-}
-
 // rowsAfter keeps the rows whose key comes after c in newestFirst order.
-func (c cursor) rowsAfter(q *helix.ReadQueryBuilder) helix.Predicate {
+func rowsAfter(q *helix.ReadQueryBuilder, c brain.WalkCursor) helix.Predicate {
 	created := q.ParamI64("after_created", c.Created)
 	return helix.PredOr(
 		helix.PredLt(propCreatedAt, created),
@@ -160,22 +134,19 @@ func (c cursor) rowsAfter(q *helix.ReadQueryBuilder) helix.Predicate {
 // counts every relation: the first finds the relations the walk follows.
 // For each depth from the cursor's, the request returns up to Limit+1 rows
 // in order, and the edges from the depth's frontier into those rows.
-func (g *Graph) Neighborhood(ctx context.Context, nq brain.NeighborhoodQuery) (brain.NeighborPage, error) {
-	after, err := decodeCursor(nq.After)
+func (g *Graph) Neighborhood(ctx context.Context, scope brain.Scope, nq brain.NeighborhoodQuery) (brain.NeighborPage, error) {
+	after, err := brain.ParseWalkCursor(nq.After)
 	if err != nil {
 		return brain.NeighborPage{}, err
 	}
-	filters, err := filterPredicates(nq.Filters)
-	if err != nil {
-		return brain.NeighborPage{}, err
-	}
+	filters := filterPredicates(nq.Filters)
 	counted := nq.Relations
 	if nq.Count && len(counted) == 0 {
-		if counted, err = g.walkLabels(ctx, nq.Walk); err != nil {
+		if counted, err = g.walkLabels(ctx, scope, nq.Walk); err != nil {
 			return brain.NeighborPage{}, err
 		}
 	}
-	b := newWalk(helix.ReadQuery("brain_neighborhood"), nq.Walk)
+	b := newWalk(helix.ReadQuery("brain_neighborhood"), scope, nq.Walk)
 	limit := b.q.ParamI64("limit", int64(nq.Limit+1))
 	labels := make([]helix.Predicate, len(counted))
 	for i, rel := range counted {
@@ -184,17 +155,16 @@ func (g *Graph) Neighborhood(ctx context.Context, nq brain.NeighborhoodQuery) (b
 	var names []string
 	for d := 1; d <= nq.MaxHops; d++ {
 		b.hop(d, d < nq.MaxHops)
-		reached := func() *helix.Traversal { return helix.G().N(helix.NodeVar(reachedName(d))) }
 		if nq.Count {
 			names = append(names, b.countHop(d, labels, filters)...)
 		}
 		if d < after.Depth {
 			continue
 		}
-		rows := reached()
+		rows := helix.G().N(helix.NodeVar(reachedName(d)))
 		preds := slices.Clone(filters)
 		if d == after.Depth && nq.After != "" {
-			preds = append(preds, after.rowsAfter(b.q))
+			preds = append(preds, rowsAfter(b.q, after))
 		}
 		if len(preds) > 0 {
 			rows = rows.Where(helix.PredAnd(preds...))
@@ -207,35 +177,32 @@ func (g *Graph) Neighborhood(ctx context.Context, nq brain.NeighborhoodQuery) (b
 		names = append(names, page+"_rows", page+"_edges")
 	}
 	var out map[string]json.RawMessage
-	if err := g.exec(ctx, b.q.Returning(append(names, b.overs...)...), &out); err != nil {
+	if err := g.exec(ctx, "brain_neighborhood", b.q.Returning(append(names, b.overs...)...), &out); err != nil {
 		return brain.NeighborPage{}, err
 	}
 	page := brain.NeighborPage{Truncated: b.truncated(out)}
 	if nq.Count {
 		page.Counts = hopCounts(out, nq.MaxHops, counted)
 	}
-	var keys []cursor
+	var rows []brain.WalkRow
 	dec := decoder{out: out}
 	for d := after.Depth; d <= nq.MaxHops; d++ {
 		name := fmt.Sprintf("page%d", d)
-		rows := decode[[]struct {
+		edges := map[uuid.UUID][]brain.GraphNeighbor{}
+		for _, e := range decode[[]neighborRow](&dec, name+"_edges") {
+			edges[e.ID] = append(edges[e.ID], brain.GraphNeighbor{ObjectID: e.ID, SourceID: e.Source, RelationType: e.Label, Direction: e.direction(), Depth: d, Meta: e.meta()})
+		}
+		for _, row := range decode[[]struct {
 			ID      uuid.UUID `json:"id"`
 			Created int64     `json:"created"`
-		}](&dec, name+"_rows")
-		first := firstEdges(decode[[]neighborRow](&dec, name+"_edges"), nq.Relations)
-		for _, row := range rows {
-			e := first[row.ID]
-			page.Neighbors = append(page.Neighbors, brain.GraphNeighbor{ObjectID: row.ID, SourceID: e.Source, RelationType: e.Label, Direction: e.direction(), Depth: d, Meta: e.meta()})
-			keys = append(keys, cursor{Depth: d, Created: row.Created, ID: row.ID})
+		}](&dec, name+"_rows") {
+			rows = append(rows, brain.WalkRow{Key: brain.WalkCursor{Depth: d, Created: row.Created, ID: row.ID}, Neighbor: brain.FirstEdge(edges[row.ID], nq.Relations)})
 		}
 	}
 	if dec.err != nil {
 		return brain.NeighborPage{}, fmt.Errorf("helixgraph: walk: %w", dec.err)
 	}
-	if len(page.Neighbors) > nq.Limit {
-		page.Neighbors = page.Neighbors[:nq.Limit]
-		page.Next = keys[nq.Limit-1].String()
-	}
+	page.Neighbors, page.Next = brain.CutWalk(rows, nq.Limit)
 	return page, nil
 }
 
@@ -292,8 +259,8 @@ func hopCounts(out map[string]json.RawMessage, hops int, rels []string) *brain.C
 
 // walkLabels lists the relations of the edges the walk follows, so a count
 // of every relation can name them.
-func (g *Graph) walkLabels(ctx context.Context, w brain.Walk) ([]string, error) {
-	b := newWalk(helix.ReadQuery("brain_walk_labels"), w)
+func (g *Graph) walkLabels(ctx context.Context, scope brain.Scope, w brain.Walk) ([]string, error) {
+	b := newWalk(helix.ReadQuery("brain_walk_labels"), scope, w)
 	var names []string
 	for d := 1; d <= w.MaxHops; d++ {
 		b.hop(d, d < w.MaxHops)
@@ -304,7 +271,7 @@ func (g *Graph) walkLabels(ctx context.Context, w brain.Walk) ([]string, error) 
 	var out map[string][]struct {
 		Label string `json:"$label"`
 	}
-	if err := g.exec(ctx, b.q.Returning(names...), &out); err != nil {
+	if err := g.exec(ctx, "brain_walk_labels", b.q.Returning(names...), &out); err != nil {
 		return nil, err
 	}
 	var labels []string
@@ -319,8 +286,8 @@ func (g *Graph) walkLabels(ctx context.Context, w brain.Walk) ([]string, error) 
 
 // Reach implements brain.Graph in one request: every hop keeps its
 // frontier, and the frontiers are the result.
-func (g *Graph) Reach(ctx context.Context, w brain.Walk) (brain.Reached, error) {
-	b := newWalk(helix.ReadQuery("brain_reach"), w)
+func (g *Graph) Reach(ctx context.Context, scope brain.Scope, w brain.Walk) (brain.Reached, error) {
+	b := newWalk(helix.ReadQuery("brain_reach"), scope, w)
 	var names []string
 	for d := 1; d <= w.MaxHops; d++ {
 		b.hop(d, true)
@@ -329,7 +296,7 @@ func (g *Graph) Reach(ctx context.Context, w brain.Walk) (brain.Reached, error) 
 		names = append(names, name)
 	}
 	var out map[string]json.RawMessage
-	if err := g.exec(ctx, b.q.Returning(append(names, b.overs...)...), &out); err != nil {
+	if err := g.exec(ctx, "brain_reach", b.q.Returning(append(names, b.overs...)...), &out); err != nil {
 		return brain.Reached{}, err
 	}
 	reached := brain.Reached{Truncated: b.truncated(out)}
@@ -377,31 +344,4 @@ func neighborProjections() []helix.BindingProjection {
 		projections = append(projections, helix.ProjectNamedBinding("e", p, p))
 	}
 	return projections
-}
-
-// firstEdges is the edge each row is reported with: the first relation in
-// request order (by name when the walk follows every relation), outbound
-// first, then the source with the smallest id.
-func firstEdges(rows []neighborRow, rels []string) map[uuid.UUID]neighborRow {
-	rank := func(r neighborRow) int {
-		if i := slices.Index(rels, r.Label); i >= 0 {
-			return i
-		}
-		return len(rels)
-	}
-	compare := func(a, b neighborRow) int {
-		return cmp.Or(
-			cmp.Compare(rank(a), rank(b)),
-			strings.Compare(a.Label, b.Label),
-			strings.Compare(a.direction(), b.direction())*-1, // "out" before "in"
-			strings.Compare(a.Source.String(), b.Source.String()),
-		)
-	}
-	first := map[uuid.UUID]neighborRow{}
-	for _, r := range rows {
-		if have, ok := first[r.ID]; !ok || compare(r, have) < 0 {
-			first[r.ID] = r
-		}
-	}
-	return first
 }

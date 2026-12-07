@@ -3,6 +3,8 @@
 package message
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -25,10 +27,8 @@ const (
 	ToolCategoryEdit    ToolCategory = "edit"
 	ToolCategorySearch  ToolCategory = "search"
 	ToolCategoryFetch   ToolCategory = "fetch"
-	ToolCategoryMove    ToolCategory = "move"
 	ToolCategoryThink   ToolCategory = "think"
 	ToolCategoryExecute ToolCategory = "execute"
-	ToolCategoryDelete  ToolCategory = "delete"
 )
 
 const (
@@ -38,83 +38,63 @@ const (
 	ContentTypeInputFile  = "input_file"
 )
 
-// ItemStatus is the lifecycle state of an output item, such as a tool call.
-type ItemStatus string
-
-const (
-	StatusInProgress ItemStatus = "in_progress"
-	StatusCompleted  ItemStatus = "completed"
-	StatusIncomplete ItemStatus = "incomplete"
-)
-
-// ContentPart is a single content block within a message.
-// Discriminated by Type — oneOf{output_text, input_text, input_image, input_file}.
+// ContentPart is a single content block within a message, discriminated
+// by Type: text (output_text, input_text) has Text, an image (input_image)
+// has ImageURL, an https URL or a base64 data URL, and a file
+// (input_file) has FileData, its base64 Data with its MIMEType or a
+// provider's FileID.
 type ContentPart struct {
-	Type        string       `json:"type"`
-	Text        string       `json:"text,omitempty"`
-	Refusal     string       `json:"refusal,omitempty"`
-	ImageURL    *ImageURL    `json:"image_url,omitempty"`
-	FileData    *FileData    `json:"file_data,omitempty"`
-	Annotations []Annotation `json:"annotations,omitempty"`
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *ImageURL `json:"image_url,omitempty"`
+	FileData *FileData `json:"file_data,omitempty"`
 }
 
-// ImageURL represents an image input by URL or data URI.
+// ImageURL is an image input by its https URL or a base64 data URL.
 type ImageURL struct {
 	URL    string `json:"url"`
 	Detail string `json:"detail,omitempty"`
 }
 
-// FileData represents an image or file input by ID, URL, or base64 data.
+// FileData is a file input: its base64 Data and MIMEType, or the id of
+// a file the provider holds.
 type FileData struct {
 	FileID   string `json:"file_id,omitempty"`
-	URL      string `json:"url,omitempty"`
 	Data     string `json:"data,omitempty"`
 	MIMEType string `json:"mime_type,omitempty"`
 	// Filename is preferred by providers for input_file (e.g. PDF data URLs).
 	Filename string `json:"filename,omitempty"`
 }
 
-// Annotation attaches file/URL citations to output_text content.
-type Annotation struct {
-	Type   string         `json:"type"`
-	Text   string         `json:"text,omitempty"`
-	FileID string         `json:"file_id,omitempty"`
-	URL    *URLAnnotation `json:"url,omitempty"`
-}
-
-// URLAnnotation references a specific URL as a citation source.
-type URLAnnotation struct {
-	URL   string `json:"url"`
-	Title string `json:"title"`
-}
-
-// ToolCall represents an assistant request to invoke a tool.
+// ToolCall is a model's call of a tool: its id, the tool by its name and
+// namespace, and its JSON arguments. The harness presents a call to
+// clients with its tool's Title and Category, and a call's result event
+// with Failed set when the call failed.
 type ToolCall struct {
 	ID        string       `json:"id,omitempty"`
-	Type      string       `json:"type,omitempty"`
-	CallID    string       `json:"call_id"`
-	Name      string       `json:"name,omitempty"`  // programmatic tool id (model-facing)
-	Title     string       `json:"title,omitempty"` // human-readable invocation label for UIs/protocols
-	Category  ToolCategory `json:"category,omitempty"`
+	Name      string       `json:"name,omitempty"`
 	Namespace string       `json:"namespace,omitempty"`
 	Arguments string       `json:"arguments,omitempty"`
-	Status    string       `json:"status,omitempty"`
+	Title     string       `json:"title,omitempty"`
+	Category  ToolCategory `json:"category,omitempty"`
+	Failed    bool         `json:"failed,omitempty"`
 }
 
-// Key is the client/lifecycle id: provider item id, else call_id.
-func (tc ToolCall) Key() string {
-	if tc.ID != "" {
-		return tc.ID
+// QualifiedName is the name a model calls a tool by: namespace__name for a
+// namespaced tool, else name. Model APIs reject '.' in a tool name.
+func QualifiedName(namespace, name string) string {
+	if namespace == "" {
+		return name
 	}
-	return tc.CallID
+	return namespace + "__" + name
 }
 
-// WireID is the Responses API call_id field: CallID, else ID.
-func (tc ToolCall) WireID() string {
-	if tc.CallID != "" {
-		return tc.CallID
+// SplitQualified is the namespace and name of a QualifiedName.
+func SplitQualified(qualified string) (namespace, name string) {
+	if ns, n, ok := strings.Cut(qualified, "__"); ok {
+		return ns, n
 	}
-	return tc.ID
+	return "", qualified
 }
 
 // Message is the primary conversation unit in the context window.
@@ -140,49 +120,40 @@ type Message struct {
 	// requests; nothing else reads it.
 	EncryptedContent string `json:"encrypted_content,omitempty"`
 
-	ContentParts     []ContentPart `json:"content_parts,omitempty"`
-	ToolCalls        []ToolCall    `json:"tool_calls,omitempty"`
-	ToolCallID       string        `json:"tool_call_id,omitempty"`
-	StructuredOutput any           `json:"-"`
+	ContentParts []ContentPart `json:"content_parts,omitempty"`
+	ToolCalls    []ToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID   string        `json:"tool_call_id,omitempty"`
 }
 
-// MIMETypes returns unique binary MIME types from ContentParts (images/files).
-// Producers set FileData.MIMEType (and image parts via FileData or data URL).
-// Text and refusal parts are ignored. Order is first-seen.
-func (m *Message) MIMETypes() []string {
-	if m == nil || len(m.ContentParts) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{})
+// MIMETypes are the binary MIME types of m's image and file parts, each
+// once, in first-seen order: a file's own, an image's from its data URL.
+// Text files and https images have none. It fails on a part a model
+// cannot read: an image without a URL or with a data URL that is not
+// base64, and a file with neither its data and MIME type nor an id.
+func (m *Message) MIMETypes() ([]string, error) {
 	var out []string
-	add := func(mime string) {
-		mime = NormalizeMIME(mime)
-		if mime == "" || IsTextMIME(mime) {
-			return
-		}
-		if _, ok := seen[mime]; ok {
-			return
-		}
-		seen[mime] = struct{}{}
-		out = append(out, mime)
-	}
-	for _, p := range m.ContentParts {
+	for i, p := range m.ContentParts {
+		var mime string
 		switch p.Type {
 		case ContentTypeInputImage:
-			if p.FileData != nil && p.FileData.MIMEType != "" {
-				add(p.FileData.MIMEType)
-				continue
+			if p.ImageURL == nil || p.ImageURL.URL == "" {
+				return nil, fmt.Errorf("content part %d: an image needs a URL", i)
 			}
-			if p.ImageURL != nil {
-				add(MIMEFromDataURL(p.ImageURL.URL))
+			var isBase64 bool
+			if mime, _, isBase64 = ParseDataURL(p.ImageURL.URL); mime != "" && !isBase64 {
+				return nil, fmt.Errorf("content part %d: an image's data URL must be base64", i)
 			}
 		case ContentTypeInputFile:
-			if p.FileData != nil {
-				add(p.FileData.MIMEType)
+			if fd := p.FileData; fd == nil || fd.FileID == "" && (fd.Data == "" || fd.MIMEType == "") {
+				return nil, fmt.Errorf("content part %d: a file needs its data and MIME type, or a file id", i)
 			}
+			mime = NormalizeMIME(p.FileData.MIMEType)
+		}
+		if !IsTextMIME(mime) && !slices.Contains(out, mime) {
+			out = append(out, mime)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // NormalizeMIME lowercases a MIME type and strips parameters (after ';').
@@ -194,33 +165,20 @@ func NormalizeMIME(mime string) string {
 	return mime
 }
 
-// IsTextMIME is true for empty and text/* types (always model-safe as text).
+// IsTextMIME is true for an empty type and a text/* one, as NormalizeMIME
+// gives it.
 func IsTextMIME(mime string) bool {
-	mime = NormalizeMIME(mime)
 	return mime == "" || strings.HasPrefix(mime, "text/")
 }
 
-// MIMEFromDataURL extracts the MIME type from a data: URL, or empty.
-func MIMEFromDataURL(u string) string {
-	u = strings.TrimSpace(u)
-	if !strings.HasPrefix(u, "data:") {
-		return ""
+// ParseDataURL is the MIME type (NormalizeMIME) and the data of a data:
+// URL, and whether the data is base64. Any other URL has none.
+func ParseDataURL(u string) (mime, data string, isBase64 bool) {
+	rest, ok := strings.CutPrefix(u, "data:")
+	if !ok {
+		return "", "", false
 	}
-	rest := strings.TrimPrefix(u, "data:")
-	rest, _, _ = strings.Cut(rest, ",")
-	rest = strings.TrimSuffix(rest, ";base64")
-	return NormalizeMIME(rest)
-}
-
-// DataURL builds a data:<mime>;base64,<data> URL. data may already be a data URL.
-func DataURL(mime, data string) string {
-	data = strings.TrimSpace(data)
-	if strings.HasPrefix(data, "data:") {
-		return data
-	}
-	mime = NormalizeMIME(mime)
-	if mime == "" {
-		mime = "application/octet-stream"
-	}
-	return "data:" + mime + ";base64," + strings.TrimSpace(data)
+	meta, data, _ := strings.Cut(rest, ",")
+	meta, isBase64 = strings.CutSuffix(meta, ";base64")
+	return NormalizeMIME(meta), data, isBase64
 }

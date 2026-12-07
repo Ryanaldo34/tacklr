@@ -7,282 +7,155 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
-
-// pressure is the tokens a request on a window of size tokens may fill
-// before the window collapses.
-func pressure(size int) int {
-	return int(float64(size) * pressureRatio)
-}
-
-// nearPressure reports whether a request whose bound is bound tokens may
-// reach the pressure of a window of size tokens: only then is it counted
-// before it commits.
-func nearPressure(bound, size int) bool {
-	return bound >= pressure(size)
-}
 
 // pressureRatio is the fraction of the window's size a commit may fill
 // before the window collapses into one summary. A collapse leaves the
 // window small, so the exact value matters little.
 const pressureRatio = 0.85
 
-// window is the context window: the committed messages the model sees, the
-// provider's count of the last request on them, and the rules that keep
-// every request under the model's context window. It is the only owner of
-// the messages: others read a copy, or ask it to change them. It converts
-// them to checkpoint rows and back, and sizes a request from its count.
-type window struct {
-	model Model
-	host  windowHost
-	// size is MaxWindowSize, in tokens.
-	size int
-
-	mu   sync.RWMutex
-	msgs []*message.Message
-	// count is the provider's count of the last request on msgs. It
-	// survives an append, because that request is a prefix of the next
-	// one; a window that is replaced forgets it.
-	count requestCount
-	// cannotCount is set once the model's CountTokens said it cannot
-	// count: requests are then sized from count alone.
-	cannotCount bool
-}
-
-// windowHost is what the window uses that the harness owns: the parts of
-// a request other than its messages, the model tasks that write text from
-// a window, and where messages and results that leave the window go.
-type windowHost interface {
-	// request is a model request on msgs, with the harness's system
-	// prompt, tools and cache key.
-	request(msgs []*message.Message) ModelRequest
-	// summarize is the model's summary of msgs.
-	summarize(ctx context.Context, msgs []*message.Message) (string, error)
-	// archive saves msgs for search. It reports whether they are kept.
-	archive(ctx context.Context, msgs []*message.Message) (bool, error)
-}
-
-// requestCount is a provider's input token count for one model request,
+// TokenCount is a provider's input token count for one model request,
 // and how many window messages that request carried. Zero is no count.
-type requestCount struct {
+type TokenCount struct {
 	Tokens   int `json:"tokens"`
 	Messages int `json:"messages"`
 }
 
-func newWindow(model Model, host windowHost, size int) *window {
-	return &window{model: model, host: host, size: size}
-}
-
-// Messages is a copy of the window.
-func (w *window) Messages() []*message.Message {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return slices.Clone(w.msgs)
-}
-
-// afterTools reports whether the window ends with a tool round: the next
-// request answers tool results.
-func (w *window) afterTools() bool {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return len(w.msgs) > 0 && w.msgs[len(w.msgs)-1].Role == message.RoleTool
-}
-
-// set replaces the window with msgs and their count.
-func (w *window) set(msgs []*message.Message, count requestCount) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.msgs, w.count = msgs, count
-}
-
-// Add appends round as it is, for a round whose window effect replaces
-// the window next.
-func (w *window) Add(round ...*message.Message) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.msgs = append(w.msgs, round...)
-}
-
-// Fit appends round. counted is the provider's count of the request the
-// round's reply answered, which carried the window as it is; zero is no
-// count. Over the pressure the window first collapses: everything after
-// the protected prefix (an earlier summary too) is archived and replaced
-// by one summary. The window is then small, so the next rounds append
-// without collapsing. A round still over the window's size has its
-// largest results cut.
-func (w *window) Fit(ctx context.Context, round []*message.Message, counted int) error {
-	msgs, count := w.Messages(), w.counted()
+// fit is st with round appended. counted is the provider's count of the
+// request the round's reply answered, which carried the window as it is;
+// zero is no count. Only a round whose bound reaches the pressure is
+// counted. Over the pressure the window first collapses:
+// everything after the protected prefix (an earlier summary too) is
+// archived and replaced by one summary. The window is then small, so the
+// next rounds append without collapsing. A round still over the window's
+// size has its largest results cut.
+func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, counted int) (State, []Keep, error) {
+	msgs, count, size, prefix := st.Window, st.Count, int(a.opts.MaxWindowSize), st.prefix()
 	if counted > 0 {
-		count = requestCount{Tokens: counted, Messages: len(msgs)}
+		count = TokenCount{Tokens: counted, Messages: len(msgs)}
 	}
-	if !nearPressure(w.bound(count, msgs, round), w.size) {
-		w.set(slices.Concat(msgs, round), count)
-		return nil
+	threshold := int(float64(size) * pressureRatio)
+	if a.bound(count, msgs, round) < threshold {
+		return st.withWindow(slices.Concat(msgs, round), count), nil, nil
 	}
-	threshold := pressure(w.size)
 	collapsed := false
+	var keeps []Keep
 	round = slices.Clone(round)
 	full, kept := map[int]string{}, map[int]int{}
 	for {
-		n, err := w.measure(ctx, count, msgs, round)
+		n, err := a.measure(ctx, count, msgs, round, prefix)
 		if err != nil {
-			return err
+			return st, nil, err
 		}
-		if !collapsed && n > threshold && len(msgs) > protectedPrefixLen(msgs) {
-			if msgs, err = w.collapse(ctx, msgs, len(msgs)); err != nil {
-				return err
+		if !collapsed && n > threshold && len(msgs) > prefix {
+			if msgs, keeps, err = a.collapse(ctx, msgs, prefix, len(msgs)); err != nil {
+				return st, nil, err
 			}
-			collapsed, count, round = true, requestCount{}, withoutReasoning(round)
+			collapsed, count, round = true, TokenCount{}, withoutReasoning(round)
 			continue
 		}
-		if n <= w.size {
+		if n <= size {
 			break
 		}
 		i := largestResult(round, kept)
 		if i < 0 {
-			return fmt.Errorf("%w: the round needs %d tokens and the context window holds %d", ErrFailed, n, w.size)
+			return st, nil, fmt.Errorf("%w: the round needs %d tokens and the context window holds %d", ErrFailed, n, size)
 		}
 		if _, ok := full[i]; !ok {
 			full[i], kept[i] = round[i].Content, len(round[i].Content)
 		}
 		cut := *round[i]
-		cut.Content, kept[i] = cutText(full[i], int(int64(kept[i])*int64(w.size)/int64(n)))
+		cut.Content, kept[i] = cutText(full[i], int(int64(kept[i])*int64(size)/int64(n)))
 		round[i] = &cut
 	}
-	w.set(slices.Concat(msgs, round), count)
-	return nil
+	return st.withWindow(slices.Concat(msgs, round), count), keeps, nil
 }
 
-// Refit collapses the window after the provider refused a request on it
+// refit collapses st's window after the provider refused a request on it
 // as over the context window, although its count or bound was under. The
 // messages after the protected prefix that the last counted request
 // carried become one summary: the provider took that request, so the
 // summary request fits. The messages after it stay. With no count,
 // everything after the prefix becomes the summary. A window with nothing
-// to collapse fails with session.ErrContextLength.
-func (w *window) Refit(ctx context.Context) error {
-	msgs, count := w.Messages(), w.counted()
-	keep := protectedPrefixLen(msgs)
-	end := count.Messages
+// to collapse fails with ErrContextLength.
+func (a *Harness) refit(ctx context.Context, st State) (State, []Keep, error) {
+	keep := st.prefix()
+	end := st.Count.Messages
 	if end <= keep {
-		end = len(msgs)
+		end = len(st.Window)
 	}
 	if end <= keep {
-		return fmt.Errorf("%w: the window has nothing to collapse", session.ErrContextLength)
+		return st, nil, fmt.Errorf("%w: the window has nothing to collapse", model.ErrContextLength)
 	}
-	msgs, err := w.collapse(ctx, msgs, end)
+	msgs, keeps, err := a.collapse(ctx, st.Window, keep, end)
 	if err != nil {
-		return err
+		return st, nil, err
 	}
-	w.set(msgs, requestCount{})
-	return nil
+	return st.withWindow(msgs, TokenCount{}), keeps, nil
 }
 
-// InstallPlan sets the window to the first user message and the plan
-// document.
-func (w *window) InstallPlan(plan string) error {
-	if plan == "" {
-		return fmt.Errorf("install plan document: no plan document")
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.msgs, w.count = []*message.Message{w.msgs[0], planDocument(plan)}, requestCount{}
-	return nil
-}
-
-// HandOff archives the window after the first user message, then replaces
-// it with that message, the plan document (when there is one), the handoff
-// that write makes of the window, and, while todos are open, a nudge to
-// continue.
-func (w *window) HandOff(ctx context.Context, plan string, open bool, write func(context.Context, []*message.Message) (string, error)) error {
-	msgs := w.Messages()
-	if _, err := w.host.archive(ctx, msgs[min(len(msgs), 1):]); err != nil {
-		return err
-	}
-	handoff, err := write(ctx, msgs)
-	if err != nil {
-		return err
-	}
-	next := []*message.Message{msgs[0]}
-	if plan != "" {
-		next = append(next, planDocument(plan))
-	}
-	next = append(next, &message.Message{Role: message.RoleDeveloper, Content: handoff})
-	if open {
-		next = append(next, &message.Message{Role: message.RoleDeveloper, Content: continuePlanNudge})
-	}
-	w.set(next, requestCount{})
-	return nil
-}
-
-func (w *window) counted() requestCount {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.count
-}
-
-// collapse archives msgs[keep:end] and replaces it with one summary of
-// msgs[:end], where keep is the protected prefix.
-func (w *window) collapse(ctx context.Context, msgs []*message.Message, end int) ([]*message.Message, error) {
+// collapse replaces msgs[keep:end], after the protected prefix of keep
+// messages, with one summary of msgs[:end], and gives the brain write that
+// archives what it replaced.
+func (a *Harness) collapse(ctx context.Context, msgs []*message.Message, keep, end int) ([]*message.Message, []Keep, error) {
 	slog.InfoContext(ctx, "context window over pressure, collapsing it into a summary",
-		"area", telemetry.AreaModelTasks, "max_size", w.size, "messages", end)
-	keep := protectedPrefixLen(msgs)
-	kept, err := w.host.archive(ctx, msgs[keep:end])
+		"area", telemetry.AreaModelTasks, "max_size", a.opts.MaxWindowSize, "messages", end)
+	text, err := a.summarize(ctx, msgs[:end], keep)
 	if err != nil {
-		return nil, err
-	}
-	text, err := w.host.summarize(ctx, msgs[:end])
-	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	content := contextSummaryPrefix + text
-	if kept {
+	if a.keepsHistory() {
 		content += "\n\n" + searchableHistoryNote
 	}
-	return slices.Concat(msgs[:keep], []*message.Message{{Role: message.RoleDeveloper, Content: content}}, withoutReasoning(msgs[end:])), nil
+	return slices.Concat(msgs[:keep], []*message.Message{{Role: message.RoleDeveloper, Content: content}}, withoutReasoning(msgs[end:])), a.archive(msgs[keep:end]), nil
 }
 
 // withoutReasoning is msgs without their reasoning. A collapse drops the
 // reasoning of the messages it keeps: that reasoning is about messages
 // the summary replaced, which the model no longer sees.
 func withoutReasoning(msgs []*message.Message) []*message.Message {
-	return slices.DeleteFunc(slices.Clone(msgs), func(m *message.Message) bool { return m != nil && m.Role == message.RoleReasoning })
+	return slices.DeleteFunc(slices.Clone(msgs), func(m *message.Message) bool { return m.Role == message.RoleReasoning })
 }
 
 // bound is an upper bound on the input tokens of a request with msgs and
 // round: count's tokens, plus the encoded size of the messages after the
 // ones it counted. With no count, it is the encoded size of the whole
-// request (ModelRequest.encodedSize).
-func (w *window) bound(count requestCount, msgs, round []*message.Message) int {
+// request (encodedSize).
+func (a *Harness) bound(count TokenCount, msgs, round []*message.Message) int {
 	if count.Tokens == 0 {
-		return w.host.request(slices.Concat(msgs, round)).encodedSize()
+		return a.encodedSize(slices.Concat(msgs, round))
 	}
 	return count.Tokens + messagesSize(msgs[count.Messages:]) + messagesSize(round)
 }
 
-// measure is the input tokens of a request with msgs and round: the
-// provider's count, or the bound when the provider cannot count.
-func (w *window) measure(ctx context.Context, count requestCount, msgs, round []*message.Message) (int, error) {
-	if !w.cannotCount {
-		n, err := w.model.CountTokens(ctx, w.host.request(slices.Concat(msgs, round)))
+// measure is the input tokens of a request with msgs, whose first prefix
+// messages are the protected prefix, and round: the provider's count, or
+// the bound when the provider cannot count.
+func (a *Harness) measure(ctx context.Context, count TokenCount, msgs, round []*message.Message, prefix int) (int, error) {
+	if !a.cannotCount.Load() {
+		var n int
+		err := a.opts.modelRetry().Run(ctx, func(ctx context.Context) error {
+			var err error
+			n, err = a.opts.Model.CountTokens(ctx, a.request(slices.Concat(msgs, round), prefix))
+			return err
+		})
 		if err == nil {
 			return n, nil
 		}
-		if !errors.Is(err, ErrCannotCount) {
+		if !errors.Is(err, model.ErrCannotCount) {
 			return 0, fmt.Errorf("count tokens: %w", err)
 		}
 		slog.InfoContext(ctx, "the model cannot count tokens; requests are sized from the usage the provider reports",
 			"area", telemetry.AreaModelTasks, "error", err)
-		w.cannotCount = true
+		a.cannotCount.Store(true)
 	}
-	return w.bound(count, msgs, round), nil
+	return a.bound(count, msgs, round), nil
 }
 
 // largestResult is the index of the round's largest tool result that
@@ -313,64 +186,24 @@ func cutText(full string, keep int) (string, int) {
 	return full[:keep] + truncationNote(keep, len(full)), keep
 }
 
-// rows are the window as checkpoint rows: one per message, keyed by its
-// position so an append writes only the new positions, and the count.
-func (w *window) rows() []session.CheckpointEntry {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	rows := make([]session.CheckpointEntry, 0, len(w.msgs)+1)
-	for i, m := range w.msgs {
-		raw, _ := json.Marshal(m) // a Message is plain data
-		rows = append(rows, session.CheckpointEntry{Kind: rowMessage, Key: position(i), Value: raw})
-	}
-	if w.count.Tokens > 0 {
-		raw, _ := json.Marshal(w.count) // two ints
-		rows = append(rows, session.CheckpointEntry{Kind: rowCount, Value: raw})
-	}
-	return rows
-}
-
-// restore replaces the window with the one rows hold, in key order.
-func (w *window) restore(rows []session.CheckpointEntry) error {
-	var msgs []*message.Message
-	var count requestCount
-	for _, r := range rows {
-		var err error
-		if r.Kind == rowCount {
-			err = json.Unmarshal(r.Value, &count)
-		} else {
-			m := new(message.Message)
-			err = json.Unmarshal(r.Value, m)
-			msgs = append(msgs, m)
-		}
-		if err != nil {
-			return fmt.Errorf("checkpoint %s %s: %w", r.Kind, r.Key, err)
-		}
-	}
-	if err := ValidateMessages(msgs); err != nil {
-		return fmt.Errorf("checkpoint: invalid context window: %w", err)
-	}
-	w.set(msgs, count)
-	return nil
-}
-
 // messagesSize is the encoded size in bytes of msgs.
 func messagesSize(msgs []*message.Message) int {
 	n := 0
 	for _, m := range msgs {
-		raw, _ := json.Marshal(m) // a Message is plain data
+		raw, _ := json.Marshal(m)
 		n += len(raw)
 	}
 	return n
 }
 
-// protectedPrefixLen is what a collapse keeps: the first user message, and
-// the plan document after it.
-func protectedPrefixLen(msgs []*message.Message) int {
-	if len(msgs) > 1 && IsPlanDocument(msgs[1]) {
+// prefix is how many messages of s's window a collapse keeps and a
+// provider may cache: the first user message, and the plan document after
+// it once there is a plan.
+func (s State) prefix() int {
+	if s.Document != "" && len(s.Window) > 1 {
 		return 2
 	}
-	return min(len(msgs), 1)
+	return min(len(s.Window), 1)
 }
 
 // truncationNote ends a cut result: how much of it is left, and what the
@@ -379,14 +212,8 @@ func truncationNote(kept, total int) string {
 	return fmt.Sprintf("\n\n[Output truncated to fit the context window: kept the first %d of %d bytes. Run a narrower command or query to see the rest.]", kept, total)
 }
 
-// planDocumentPrefix identifies durable plan messages so a collapse keeps
-// them.
+// planDocumentPrefix heads the plan document's message.
 const planDocumentPrefix = "PROJECT PLAN\n────────────\n"
-
-// IsPlanDocument reports the durable PROJECT PLAN developer message.
-func IsPlanDocument(m *message.Message) bool {
-	return m != nil && strings.HasPrefix(m.Content, planDocumentPrefix)
-}
 
 func planDocument(raw string) *message.Message {
 	return &message.Message{Role: message.RoleDeveloper, Content: planDocumentPrefix + raw}

@@ -2,16 +2,17 @@ package tacklr_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/internal/testkit"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
+	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -26,15 +27,15 @@ type request struct {
 // a request after the last gets "done", and each request is kept.
 type provider struct {
 	mu       sync.Mutex
-	replies  [][]tacklr.LLMResponseChunk
+	replies  [][]openaitest.Chunk
 	requests []request
 }
 
-func (p *provider) respond(_ context.Context, msgs []*message.Message, tools []string, ch chan<- tacklr.LLMResponseChunk) {
+func (p *provider) respond(_ context.Context, msgs []*message.Message, tools []string, ch chan<- openaitest.Chunk) {
 	p.mu.Lock()
 	n := len(p.requests)
 	p.requests = append(p.requests, request{msgs: msgs, tools: tools})
-	reply := []tacklr.LLMResponseChunk{text("done")}
+	reply := []openaitest.Chunk{openaitest.Text("done")}
 	if n < len(p.replies) {
 		reply = p.replies[n]
 	}
@@ -53,19 +54,19 @@ func (p *provider) sent() []request {
 
 // scripted is the real model client on a provider that answers with
 // replies, in order.
-func scripted(t *testing.T, replies ...[]tacklr.LLMResponseChunk) (tacklr.Model, *provider) {
+func scripted(t *testing.T, replies ...[]openaitest.Chunk) (model.Model, *provider) {
 	t.Helper()
 	p := &provider{replies: replies}
-	return testkit.HTTPModel(t, p.respond), p
+	return openaitest.HTTPModel(t, p.respond), p
 }
 
 // counted is scripted on a provider that counts a request's tokens with
 // count (nil: it cannot count). The provider also prices each response
 // with count, so a script that fails its n-th count counts those too.
-func counted(t *testing.T, count func([]*message.Message) (int, error), replies ...[]tacklr.LLMResponseChunk) (tacklr.Model, *provider) {
+func counted(t *testing.T, count func([]*message.Message) (int, error), replies ...[]openaitest.Chunk) (model.Model, *provider) {
 	t.Helper()
 	p := &provider{replies: replies}
-	return testkit.CountedHTTPModel(t, p.respond, count), p
+	return openaitest.CountedHTTPModel(t, p.respond, count), p
 }
 
 // failAfter is windowTokens for n counts, then a count that fails.
@@ -86,34 +87,26 @@ func failAfter(n int) func([]*message.Message) (int, error) {
 // the system prompt as its tokens, so a test sets the window in
 // characters of the conversation alone.
 func windowTokens(msgs []*message.Message) (int, error) {
-	return testkit.ContentTokenEstimate(msgs[min(len(msgs), 1):]), nil
-}
-
-func text(s string) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventMessage, Content: s, IsComplete: true}
-}
-
-func calls(tcs ...message.ToolCall) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventFunctionCall, ToolCalls: tcs, IsComplete: true}
-}
-
-// failure is a provider that fails the request with err.
-func failure(err error) tacklr.LLMResponseChunk {
-	return tacklr.LLMResponseChunk{Type: session.EventError, Error: err}
+	return openaitest.ContentTokenEstimate(msgs[min(len(msgs), 1):]), nil
 }
 
 func call(id, name, args string) message.ToolCall {
-	return message.ToolCall{ID: id, CallID: id, Name: name, Arguments: args}
+	return message.ToolCall{ID: id, Name: name, Arguments: args}
 }
 
 func userMsg(content string) *message.Message {
 	return &message.Message{Role: message.RoleUser, Content: content}
 }
 
-// newHarness builds the harness of session id from opts.
-func newHarness(t *testing.T, id string, opts tacklr.AgentOptions) *tacklr.Harness {
+// harness is the harness of turn's session of an agent of opts, which
+// closes with the test.
+func harness(t *testing.T, opts tacklr.AgentOptions, turn tacklr.Turn) *tacklr.Harness {
 	t.Helper()
-	h, err := tacklr.NewHarness(t.Context(), tacklr.BindTurn(opts, id, nil, nil))
+	a, err := tacklr.NewAgent(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := a.Harness(t.Context(), turn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,112 +114,112 @@ func newHarness(t *testing.T, id string, opts tacklr.AgentOptions) *tacklr.Harne
 	return h
 }
 
-// stream is a step's event channel; events are what went through it.
+// commit commits in to st, and is the next State and the brain writes it
+// asks for.
+func commit(t *testing.T, h *tacklr.Harness, st tacklr.State, in tacklr.CommitIn) (tacklr.State, []tacklr.Keep) {
+	t.Helper()
+	st, keeps, err := h.Commit(t.Context(), st, in, newStream(t).out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st, keeps
+}
+
+// prompt commits a user message of content to st.
+func prompt(t *testing.T, h *tacklr.Harness, st tacklr.State, content string) tacklr.State {
+	t.Helper()
+	st, _ = commit(t, h, st, tacklr.CommitIn{Users: []*message.Message{userMsg(content)}})
+	return st
+}
+
+// round is the round of a model reply that asked for tcs, each call run
+// by r on st.
+func round(t *testing.T, r *tacklr.ToolRunner, st tacklr.State, tcs ...message.ToolCall) *tacklr.Round {
+	t.Helper()
+	out := &tacklr.Round{Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: tcs}}}
+	for _, tc := range tcs {
+		out.Calls = append(out.Calls, tacklr.Call{In: tacklr.CallIn{Tool: tc}, Out: run(t, r, st, tacklr.CallIn{Tool: tc})})
+	}
+	return out
+}
+
+// runner is the ToolRunner of session "s" with tools, outside the
+// planning lock: a specialist's session.
+func runner(t *testing.T, tools ...*tacklr.Tool) *tacklr.ToolRunner {
+	t.Helper()
+	r := tacklr.NewToolRunner(tacklr.Turn{ID: "s", Specialist: "test"}, "test", tools)
+	t.Cleanup(r.Close)
+	return r
+}
+
+// effectLog is the side effects a session's log keeps, by key: Record
+// keeps each one, and a rerun reads them back. fail makes Record fail.
+type effectLog struct {
+	mu       sync.Mutex
+	recorded map[string]tacklr.Effect
+	fail     error
+}
+
+// effects are the log's records and its Record.
+func (l *effectLog) effects() tacklr.Effects {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return tacklr.Effects{Recorded: maps.Clone(l.recorded), Record: func(_ context.Context, e tacklr.Effect) error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.fail != nil {
+			return l.fail
+		}
+		l.recorded = tacklr.KeepEffect(l.recorded, e)
+		return nil
+	}}
+}
+
+// run runs the call in on r with st, no bindings and a log of its own,
+// and is its outcome.
+func run(t *testing.T, r *tacklr.ToolRunner, st tacklr.State, in tacklr.CallIn) tacklr.CallOut {
+	t.Helper()
+	out, _, err := r.RunCall(t.Context(), st, nil, in, (&effectLog{}).effects(), func(session.Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// result is the result text of one run of tc by r on st.
+func result(t *testing.T, r *tacklr.ToolRunner, st tacklr.State, tc message.ToolCall) string {
+	t.Helper()
+	return text(run(t, r, st, tacklr.CallIn{Tool: tc}))
+}
+
+// text is the result text of a done call, else empty.
+func text(out tacklr.CallOut) string {
+	if out.Result == nil {
+		return ""
+	}
+	return out.Result.Content
+}
+
+// stream records a step's events.
 type stream struct {
-	out  chan session.Event
-	mu   sync.Mutex
-	evs  []session.Event
-	stop func()
+	mu  sync.Mutex
+	evs []session.Event
 }
 
-func newStream(t *testing.T) *stream {
-	s := &stream{}
-	out, stop := tacklr.PipeEvents(func(ev session.Event) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.evs = append(s.evs, ev)
-	})
-	s.out, s.stop = out, sync.OnceFunc(stop)
-	t.Cleanup(s.stop)
-	return s
+func newStream(*testing.T) *stream { return &stream{} }
+
+// out is the stream's emit func.
+func (s *stream) out(ev session.Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.evs = append(s.evs, ev)
 }
 
-// events closes the stream and returns every event it carried.
+// events are the events the stream got.
 func (s *stream) events() []session.Event {
-	s.stop()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.evs)
-}
-
-// prompt commits a user message.
-func prompt(t *testing.T, h *tacklr.Harness, content string) {
-	t.Helper()
-	if err := h.Commit(t.Context(), tacklr.CommitIn{Users: []*message.Message{userMsg(content)}}, newStream(t).out); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// reply is the reply of a model that asked for tcs.
-func reply(tcs ...message.ToolCall) tacklr.Reply {
-	return tacklr.Reply{Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: tcs}}, Calls: tcs}
-}
-
-// runRound runs tcs as the round of one reply on h, as a runtime does:
-// each call's Tool step, then the round's Commit. It returns the round and
-// the Commit's error.
-func runRound(t *testing.T, h *tacklr.Harness, tcs ...message.ToolCall) (*tacklr.Round, error) {
-	t.Helper()
-	out := newStream(t).out
-	r := tacklr.NewRound(reply(tcs...))
-	for i, tc := range tcs {
-		c, err := h.RunCall(t.Context(), tacklr.NewCall(tc, 0), out)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.Calls[i] = c
-	}
-	return r, h.Commit(t.Context(), tacklr.CommitIn{Round: r}, out)
-}
-
-// result is the result text of one run of tc on h. Nothing commits.
-func result(t *testing.T, h *tacklr.Harness, tc message.ToolCall) string {
-	t.Helper()
-	c, err := h.RunCall(t.Context(), tacklr.NewCall(tc, 0), newStream(t).out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return c.Body.Text()
-}
-
-// committed is the session's committed state, as its checkpoint holds it.
-type committed struct {
-	window []*message.Message
-	todos  []tacklr.Todo
-	plan   string
-	state  map[string]any
-}
-
-func checkpoint(t *testing.T, h *tacklr.Harness) committed {
-	t.Helper()
-	rows, err := h.Checkpoint()
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := committed{state: map[string]any{}}
-	for _, r := range rows {
-		var err error
-		switch r.Kind {
-		case "message":
-			m := new(message.Message)
-			err = json.Unmarshal(r.Value, m)
-			c.window = append(c.window, m)
-		case "todo":
-			var td tacklr.Todo
-			err = json.Unmarshal(r.Value, &td)
-			c.todos = append(c.todos, td)
-		case "plan":
-			c.plan = string(r.Value)
-		case "state":
-			var v any
-			err = json.Unmarshal(r.Value, &v)
-			c.state[r.Key] = v
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	return c
 }
 
 // contents are the messages' contents, in order.
@@ -241,4 +234,9 @@ func contents(msgs []*message.Message) []string {
 // containsAll reports whether s contains each of subs.
 func containsAll(s string, subs ...string) bool {
 	return !slices.ContainsFunc(subs, func(sub string) bool { return !strings.Contains(s, sub) })
+}
+
+// isPlan reports whether m is the plan document's message.
+func isPlan(m *message.Message) bool {
+	return m.Role == message.RoleDeveloper && strings.HasPrefix(m.Content, "PROJECT PLAN\n")
 }

@@ -1,0 +1,120 @@
+{
+ "sheets": [
+  {
+   "properties": {
+    "sheetId": 1,
+    "title": "Budget"
+   },
+   "data": [
+    {
+     "startRow": 0,
+     "startColumn": 0,
+     "rowData": [
+      {
+       "values": [
+        {
+         "userEnteredValue": {
+          "stringValue": "Date"
+         },
+         "formattedValue": "Date"
+        },
+        {
+         "userEnteredValue": {
+          "stringValue": "Amount"
+         },
+         "formattedValue": "Amount"
+        },
+        {
+         "userEnteredValue": {
+          "boolValue": true
+         },
+         "formattedValue": "TRUE"
+        },
+        {
+         "userEnteredValue": {
+          "numberValue": 3.5
+         },
+         "formattedValue": "3.5"
+        },
+        {
+         "userEnteredValue": {
+          "numberValue": 42
+         },
+         "formattedValue": "42"
+        },
+        {
+         "formattedValue": "shown"
+        }
+       ]
+      },
+      {
+       "values": [
+        {
+         "userEnteredValue": {
+          "stringValue": "2026-01-01"
+         },
+         "formattedValue": "2026-01-01"
+        },
+        {
+         "formattedValue": "$42.00",
+         "userEnteredValue": {
+          "stringValue": "42"
+         }
+        },
+        {
+         "formattedValue": "clip",
+         "userEnteredValue": {
+          "stringValue": "clip"
+         }
+        },
+        {
+         "formattedValue": "overflow",
+         "userEnteredValue": {
+          "stringValue": "overflow"
+         }
+        }
+       ]
+      },
+      {
+       "values": [
+        {
+         "formattedValue": "43",
+         "userEnteredValue": {
+          "formulaValue": "A1+1"
+         }
+        },
+        {
+         "userEnteredValue": {
+          "boolValue": false
+         },
+         "formattedValue": "FALSE"
+        },
+        {
+         "userEnteredValue": {},
+         "formattedValue": "#N/A"
+        },
+        {
+         "formattedValue": "plain"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "properties": {
+    "sheetId": 2,
+    "title": "Empty",
+    "index": 1
+   },
+   "data": [
+    {
+     "startRow": 0,
+     "startColumn": 0,
+     "rowData": []
+    }
+   ]
+  }
+ ]
+}

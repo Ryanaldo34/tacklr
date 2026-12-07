@@ -2,8 +2,8 @@ package telemetry
 
 import (
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
-	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
 // InstrumentationName is the OpenTelemetry instrumentation scope for Tacklr.
@@ -14,10 +14,18 @@ func Tracer() trace.Tracer {
 	return otel.Tracer(InstrumentationName)
 }
 
-// SetTracerProvider installs tp as the process-wide TracerProvider.
-func SetTracerProvider(tp trace.TracerProvider) {
-	if tp == nil {
-		tp = tracenoop.NewTracerProvider()
+// Meter is otel.Meter(InstrumentationName) on the process-wide provider. A
+// metric is recorded on the instrument it gives at the time of recording,
+// so a provider set later takes effect.
+func Meter() metric.Meter {
+	return otel.Meter(InstrumentationName)
+}
+
+// SpanName is a GenAI span's name: its operation and its target, when it
+// has one.
+func SpanName(operation, target string) string {
+	if target == "" {
+		return operation
 	}
-	otel.SetTracerProvider(tp)
+	return operation + " " + target
 }

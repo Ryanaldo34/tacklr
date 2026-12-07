@@ -4,15 +4,14 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/pgschema"
 	"github.com/ryanaldo34/tacklr/internal/pgtrace"
 )
 
@@ -20,12 +19,10 @@ import (
 const DefaultEmbeddingDim = 1536
 
 // DefaultSchema is the Postgres schema for tacklr tables when Options.Schema is empty.
-const DefaultSchema = "tacklr"
+const DefaultSchema = pgschema.Default
 
 // DefaultStatementTimeout caps one statement when Options.StatementTimeout is 0.
 const DefaultStatementTimeout = 30 * time.Second
-
-var schemaIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Options configures Open. Zero fields take the defaults.
 type Options struct {
@@ -39,7 +36,7 @@ type Options struct {
 	// torn-down worker). Zero means DefaultStatementTimeout; negative turns
 	// it off.
 	StatementTimeout time.Duration
-	// Embedding embeds objects, parts, session messages and queries; its
+	// Embedding embeds objects, parts and queries; its
 	// vectors must have EmbeddingDim values. No Embedder means search ranks
 	// by the words alone.
 	Embedding brain.Embedding
@@ -53,7 +50,7 @@ type Options struct {
 // tracer that emits a span per statement under the caller's
 // context. Call it on the host's pool config before pgxpool.NewWithConfig,
 // with the Options passed to Open. One pool configured this way also serves
-// session/postgres, which qualifies its own tables.
+// ledger/postgres, which qualifies its own tables.
 //
 // A direct connection or a session-mode pooler works as is. A
 // transaction-mode pooler (such as port 6543 on hosted Postgres) must
@@ -61,7 +58,7 @@ type Options struct {
 // Supavisor) and must forward the search_path and statement_timeout startup
 // parameters (or set them on the database role).
 func Configure(cfg *pgxpool.Config, opts Options) error {
-	schema, err := schemaName(opts.Schema)
+	schema, err := pgschema.Name(opts.Schema)
 	if err != nil {
 		return err
 	}
@@ -77,7 +74,7 @@ func Configure(cfg *pgxpool.Config, opts Options) error {
 // Configure set up with the same opts. It does no I/O. The host owns the
 // pool and closes it.
 func Open(pool *pgxpool.Pool, opts Options) (*Store, error) {
-	schema, err := schemaName(opts.Schema)
+	schema, err := pgschema.Name(opts.Schema)
 	if err != nil {
 		return nil, err
 	}
@@ -87,28 +84,12 @@ func Open(pool *pgxpool.Pool, opts Options) (*Store, error) {
 	}, nil
 }
 
-func schemaName(schema string) (string, error) {
-	name := strings.TrimSpace(schema)
-	if name == "" {
-		name = DefaultSchema
-	}
-	if !schemaIdent.MatchString(name) {
-		return "", fmt.Errorf("postgres: schema %q is not a valid identifier", schema)
-	}
-	return name, nil
-}
-
 // Setup creates the schema, tables, indexes and functions the Store uses,
 // then upserts kinds into object_kinds. Every statement is idempotent, so run
 // it on each deploy; concurrent runs wait for each other on an advisory lock.
 // Setup fails when the vector column has another size than
 // Options.EmbeddingDim (changing it needs a re-embed, which Setup does not do).
 func (s *Store) Setup(ctx context.Context, kinds ...brain.KindSpec) error {
-	// One script, run in one transaction with the simple protocol (DDL is
-	// never worth preparing). The schema name is a checked identifier, so it
-	// is safe to write into the script. Waiting for another Setup's lock and
-	// building indexes on large tables can both outlast the pool's statement
-	// timeout; ctx bounds them.
 	script := fmt.Sprintf(schemaScript, s.schema, pgx.Identifier{s.schema}.Sanitize(), s.dim)
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, script, pgx.QueryExecModeSimpleProtocol)
@@ -132,12 +113,12 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 CREATE TABLE IF NOT EXISTS object_kinds (
-	kind              text PRIMARY KEY,
-	description       text,
-	is_part           boolean NOT NULL DEFAULT false,
-	is_parent         boolean NOT NULL DEFAULT false,
-	filterable_fields jsonb NOT NULL DEFAULT '[]',
-	created_at        timestamptz NOT NULL DEFAULT now()
+	kind        text PRIMARY KEY,
+	description text NOT NULL DEFAULT '',
+	is_parent   boolean NOT NULL DEFAULT false,
+	is_part     boolean NOT NULL DEFAULT false,
+	fields      jsonb NOT NULL DEFAULT '[]',
+	created_at  timestamptz NOT NULL DEFAULT now()
 );
 
 -- Pages keep free space, and position is not indexed, so moving a reused
@@ -180,7 +161,8 @@ CREATE INDEX IF NOT EXISTS idx_objects_deleted ON objects (deleted_at) WHERE del
 CREATE INDEX IF NOT EXISTS idx_objects_embedding_hnsw ON objects
 	USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)
 	WHERE embedding IS NOT NULL AND deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_objects_fts ON objects USING GIN (search_tsv) WHERE deleted_at IS NULL AND parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_fts ON objects USING GIN (search_tsv) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_vfs_path ON objects (tenant, (properties->>'vfs_path')) WHERE deleted_at IS NULL AND properties->>'vfs_path' IS NOT NULL;
 
 -- Parts of tree writes in progress. Unlogged and without vector or text
 -- indexes: rows are written once, read once by the commit, and lost on a
@@ -201,37 +183,12 @@ CREATE UNLOGGED TABLE IF NOT EXISTS objects_staging (
 	embedding_model text,
 	namespace       jsonb NOT NULL,
 	tenant          jsonb GENERATED ALWAYS AS (namespace->0) STORED,
+	readers         text[] NOT NULL DEFAULT '{}',
 	created_at      timestamptz,
 	updated_at      timestamptz,
 	staged_at       timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (run, id)
 );
-
-CREATE TABLE IF NOT EXISTS session_messages (
-	id              uuid PRIMARY KEY,
-	session_id      text NOT NULL,
-	namespace       jsonb NOT NULL,
-	tenant          jsonb GENERATED ALWAYS AS (namespace->0) STORED,
-	generation      integer NOT NULL,
-	generation_key  text NOT NULL,
-	position        integer NOT NULL,
-	role            text NOT NULL,
-	body            jsonb NOT NULL,
-	search_text     text NOT NULL DEFAULT '',
-	search_tsv      tsvector GENERATED ALWAYS AS (
-		setweight(to_tsvector('english', coalesce(search_text, '')), 'C')
-	) STORED,
-	embedding       vector(%[3]d),
-	embedding_model text,
-	created_at      timestamptz NOT NULL DEFAULT now(),
-	updated_at      timestamptz NOT NULL DEFAULT now(),
-	UNIQUE (session_id, generation, position)
-);
--- A generation key is unique per host and session, not per session id alone.
-CREATE UNIQUE INDEX IF NOT EXISTS ux_session_messages_key ON session_messages (session_id, namespace, generation_key, position);
-CREATE INDEX IF NOT EXISTS idx_session_messages_tenant ON session_messages (tenant);
-CREATE INDEX IF NOT EXISTS idx_session_messages_namespace ON session_messages USING GIN (namespace jsonb_path_ops);
-CREATE INDEX IF NOT EXISTS idx_session_messages_created ON session_messages (created_at);
 
 CREATE TABLE IF NOT EXISTS audit_events (
 	id         bigserial PRIMARY KEY,

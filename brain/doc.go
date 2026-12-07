@@ -1,17 +1,18 @@
 // Package brain is Tacklr's knowledge-base retrieval engine.
 //
-// Canonical architecture (Engrams, two jobs, search, graph, tools): docs/knowledge.md.
+// Architecture (search, graph, tools): docs/knowledge.md.
 //
 // # Public surface
 //
 // Hosts build one Engine (NewEngine) over a Store, add a Graph with
-// WithGraph, and register kinds (ApplyKinds / WithKinds). The agent-facing
+// WithGraph, and register kinds with WithKinds. The agent-facing
 // operations are the five tools' methods: Search (and Next for more),
 // Open, Related, Save and Link. Hosts also use PutTree, SoftDelete,
-// PurgeDeleted, Erase, Get, Resolve and the session-message methods.
+// PurgeDeleted, Erase, Get, Resolve and SaveSessionMessages. WithRelations
+// names the relations Link may write and the kinds at their ends.
 // MemoryStore is an in-process store for tests and offline hosts. Durable
 // backends are injected: brain/postgres.Store and brain/helixgraph.Graph (or
-// any backend that passes brain/storetest or brain/graphtest). The harness
+// any backend that passes brain/storetest). The harness
 // registers the tools when AgentOptions.Brain is set: search, open and
 // related always, save for AgentOptions.BrainWriteKinds, and link when the
 // engine has a graph.
@@ -19,19 +20,19 @@
 // The engine brokers between the store and the graph. A missing graph is a
 // missing source, not an error: Search and Related return the store's
 // results, and only Link needs a graph (ErrUnsupported). Every committed
-// write of a record goes to the store, then each Index (a graph is one;
-// WithIndex adds others), then the audit record.
+// write of a record goes to the store, then the graph, then the audit
+// record.
 //
-// A store implements Store and passes brain/storetest; a graph implements
-// Graph and passes brain/graphtest. The backend owns its retrieval: its own
+// A store implements Store and passes storetest.Run; a graph implements
+// Graph and passes storetest.RunGraph. The backend owns its retrieval: its own
 // Embedder, channels, ranking and fusion, filters, and the scope and readers
 // rules. Engine owns orchestration and domain rules: validation, the kind
 // catalog and the text that represents an object (Indexed), content-derived
 // part ids, the write order, fusing the sources by reciprocal rank, reading
 // every result from the store (the source of truth), promoting parts to
-// their records, paging, reranking and audit. Backend authors can reuse
+// their records, paging and audit. Backend authors can reuse
 // Embedding (batched, bounded embedding with EmbedBatches for tree writes),
-// Ranking (RRF fusion with recency decay) and Filter.Compile / FilterPlan
+// Ranking (RRF fusion with recency decay) and the FilterPlan Engine passes
 // (filter evaluation and translation).
 //
 // This package does not import postgres, helixgraph, the harness, session,
@@ -47,20 +48,23 @@
 // object; a query in double quotes is matched literally. Filters test the
 // record (for a part, its parent). Each page carries facets (the kinds and
 // common field values among its objects) and a Rest that Next pages
-// through; a SearchContext keeps the last Rest of each tool, so a tool call
-// with more continues it, across checkpoints too.
+// through; the agent tools keep the last Rest of each tool in the session's
+// checkpoint, so a tool call with more continues it.
 //
 // Related returns a record's children (or a part's parent and nearby parts)
 // and, with a graph, the records its relations reach, each tagged with how
-// it is related. The graph filters the walk before it fills a page, and Next
-// continues the walk from a cursor, so every neighbor is reachable; Count
-// reports the totals. Search with Near ranks only the records a walk
+// it is related. The store reads a page of children at a time and the graph
+// filters the walk before it fills a page; Next continues each from a
+// cursor, so every child and neighbor is reachable; Count reports the
+// totals. Search with Near ranks only the records a walk
 // reaches. Open reads one object in full with its kind's fields.
 //
 // # Kind schemas (host migrations)
 //
-// Object kinds are host/user-defined for determinism. Register with ApplyKinds
-// (or WithKinds). Agent-defined kinds are out of scope. The tools take the
+// Object kinds are host/user-defined for determinism. Register them with
+// WithKinds; the catalog is fixed for the engine's life. PersistKinds (and
+// postgres.Store.Setup) keeps them in the store, and Store.ListKinds reads
+// them back for the next engine. Agent-defined kinds are out of scope. The tools take the
 // registered record kinds as a JSON-schema enum; errors on an unknown kind or
 // filter name the valid choices.
 //
@@ -68,10 +72,11 @@
 //
 // Durable product objects are written via Engine.Save / PutTree / SoftDelete
 // (host SDK) or the save tool. A plan handoff saves the exact live window
-// with Engine.SaveSessionMessages into session_messages (host namespace plus
-// the session id at the tail). Those rows are not the harness checkpoint.
-// Search returns them together with host-namespace knowledge for the active
-// session. PutTree is how a host attaches corpus chunks under a parent. It
+// with Engine.SaveSessionMessages: a KindSessionWindow record whose parts
+// are the messages, under the host namespace plus the session id at the tail
+// (Namespace.ForSession). They are not the harness checkpoint. Only a scope
+// whose SessionID names the session reads them, and its searches rank them
+// next to host-namespace knowledge. PutTree is how a host attaches corpus chunks under a parent. It
 // streams the parts, embeds only those whose content changed (part ids come
 // from content), stages them in batches, and swaps them in with one atomic
 // commit.
@@ -87,14 +92,14 @@
 // Readers (source ACLs) are visible only to scopes holding one of those
 // Principals, in the store and in the graph: an object the caller cannot read
 // takes no ranking slot, nor does an edge that touches it, and no walk goes
-// through it. PurgeDeleted, Erase, and PurgeSessionMessages hard-delete for
-// retention and erasure; Erase erases the indexes by scope first, so a
+// through it. PurgeDeleted and Erase hard-delete for retention and erasure;
+// PurgeDeleted also removes session windows last saved before its cutoff.
+// Erase erases the graph by scope first, so a
 // retry finishes an erase that failed part way. WithAudit records every
 // served read and write.
 //
 // Index text: parents are represented by EntityIndexText, parts by IndexText
-// with the parent title prefix. WithIndexText rewrites that text at Save
-// without changing the stored object. Each backend embeds it with its own
+// with the parent title prefix. Each backend embeds it with its own
 // Embedder (none: text only); a backend's vector dimension is its own option
 // (postgres.Options.EmbeddingDim, helixgraph.Options.Dimension). A write
 // whose text does not embed fails; a search whose query does not embed is
@@ -111,8 +116,8 @@
 //	if err := store.Setup(ctx, specs...); err != nil { return err }
 //	client, err := helix.NewClient(helixURL)
 //	g, err := helixgraph.Open(ctx, client, helixgraph.Options{Dimension: 1536, EdgeRelations: []string{"about"}, Embedding: emb})
-//	eng, err := brain.NewEngine(store, brain.WithGraph(g))
-//	if err := eng.LoadKindsFromStore(ctx); err != nil { return err }
+//	kinds, err := store.ListKinds(ctx)
+//	eng, err := brain.NewEngine(store, brain.WithGraph(g), brain.WithKinds(kinds...))
 //
 // Integration tests need Docker (Testcontainers):
 //   - postgres.Store: pgvector/pgvector (internal/pgtest.Image)

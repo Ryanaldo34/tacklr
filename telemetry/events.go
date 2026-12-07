@@ -9,30 +9,25 @@ import (
 	"go.opentelemetry.io/otel/log"
 )
 
-// Logger returns the package Logger from the global LoggerProvider (noop-safe).
+// Logger is Tacklr's logger on the process-wide LoggerProvider.
 func Logger() log.Logger {
 	return otel.GetLoggerProvider().Logger(InstrumentationName)
 }
 
-// EmitEvent emits an OTel log record with EventName set (span-correlated).
-// Severity defaults to Info; use EmitEventSeverity for errors.
+// EmitEvent emits an OTel log record named name, in the span of ctx, at
+// Info; EmitEventSeverity takes another severity.
 func EmitEvent(ctx context.Context, name string, attrs ...attribute.KeyValue) {
 	EmitEventSeverity(ctx, name, log.SeverityInfo, attrs...)
 }
 
 // EmitEventSeverity is EmitEvent with an explicit severity.
 func EmitEventSeverity(ctx context.Context, name string, severity log.Severity, attrs ...attribute.KeyValue) {
-	if name == "" {
-		return
-	}
 	var rec log.Record
 	rec.SetTimestamp(time.Now())
 	rec.SetObservedTimestamp(time.Now())
 	rec.SetEventName(name)
 	rec.SetSeverity(severity)
 	rec.SetBody(attribute.StringValue(name))
-	if len(attrs) > 0 {
-		rec.AddAttributes(attrs...)
-	}
+	rec.AddAttributes(attrs...)
 	Logger().Emit(ctx, rec)
 }

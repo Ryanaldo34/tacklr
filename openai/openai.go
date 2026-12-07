@@ -1,21 +1,19 @@
 package openai
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
-
-	"github.com/ryanaldo34/tacklr/session"
 
 	"github.com/ryanaldo34/tacklr/message"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
+	"github.com/ryanaldo34/tacklr/model"
+	"github.com/ryanaldo34/tacklr/openai/internal/wire"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -31,48 +29,37 @@ type Model struct {
 	reasoningSummary string
 	httpClient       *http.Client
 	baseURL          string
-	// promptCacheFor overrides cache-profile resolution when non-nil.
-	// NewOpenRouter pins OpenRouter's key-only profile here.
-	promptCacheFor func(model, baseURL, key string) promptCache
+	// keyOnlyCache sends prompt_cache_key alone: OpenRouter rejects the
+	// GPT-5.6 cache options.
+	keyOnlyCache bool
 	// providerOnly pins routing to these provider slugs with fallbacks off.
 	// Empty leaves provider choice to the endpoint.
 	providerOnly []string
 }
 
-var (
-	// ErrIncompleteStream is a stream that closed before its terminal event.
-	ErrIncompleteStream = provider.ErrIncompleteStream
-	// ErrMalformedStream is a stream event that is not valid JSON.
-	ErrMalformedStream = provider.ErrMalformedStream
-)
+// promptCache is a request's cache profile for the model and endpoint.
+// Every profile sends key as prompt_cache_key. xAI also reads it as
+// x-grok-conv-id and rejects the GPT-5.6 fields; GPT-5.6+ gets its cache
+// options and content-block breakpoints.
+type promptCache struct {
+	key         string
+	grokHeader  bool
+	breakpoints bool
+}
 
-// promptCache resolves the cache profile for this strategy's model and
-// endpoint and the request's cache key (prompt_cache_key, and
-// x-grok-conv-id on xAI). A strategy may pin its own profile.
 func (s *Model) promptCache(key string) promptCache {
-	key = strings.TrimSpace(key)
-	if s.promptCacheFor != nil {
-		return s.promptCacheFor(s.model, s.baseURL, key)
-	}
-	return newPromptCache(s.model, s.baseURL, key)
+	grok := strings.Contains(strings.ToLower(s.baseURL), "x.ai") || strings.HasPrefix(strings.ToLower(s.model), "grok")
+	return promptCache{key: key, grokHeader: grok && !s.keyOnlyCache, breakpoints: !grok && !s.keyOnlyCache}
 }
 
 // New is a model client over client, whose requests carry their trace
 // context (W3C traceparent), so a gateway before the provider continues
 // the turn's trace. A nil client is http.DefaultClient's settings.
 func New(client *http.Client) *Model {
-	c := http.Client{}
-	if client != nil {
-		c = *client
-	}
-	c.Transport = telemetry.Transport(c.Transport)
-	return &Model{
-		httpClient: &c,
-		baseURL:    "https://api.openai.com/v1",
-	}
+	return &Model{httpClient: provider.NewClient(client), baseURL: "https://api.openai.com/v1"}
 }
 
-func (s *Model) WithApiKey(key string) *Model {
+func (s *Model) WithAPIKey(key string) *Model {
 	s.apiKey = key
 	return s
 }
@@ -82,9 +69,9 @@ func (s *Model) WithModel(model string) *Model {
 	return s
 }
 
-// ModelTelemetryIdentity names the provider and model for model spans.
-func (s *Model) ModelTelemetryIdentity() telemetry.ModelIdentity {
-	return telemetry.NewModelIdentity(s.model, s.baseURL)
+// Identity names the provider and the model id.
+func (s *Model) Identity() model.Identity {
+	return model.Identity{Provider: telemetry.GenAIProviderOpenAI, Model: s.model}
 }
 
 func (s *Model) WithURL(url string) *Model {
@@ -99,10 +86,11 @@ func (s *Model) WithProviderOnly(slugs ...string) *Model {
 	return s
 }
 
+// WithReasoningLevel sets the reasoning effort ("low", "medium", "high").
+// A level with no summary set asks for the "auto" summary, so the
+// reasoning streams as reasoning deltas.
 func (s *Model) WithReasoningLevel(level string) *Model {
 	s.reasoning = level
-	// Default summary so Azure OpenAI / OpenAI stream thought deltas as
-	// response.reasoning_summary_text.delta (mapped to session.EventReasoning).
 	if level != "" && s.reasoningSummary == "" {
 		s.reasoningSummary = "auto"
 	}
@@ -116,833 +104,284 @@ func (s *Model) WithReasoningSummary(summary string) *Model {
 	return s
 }
 
-// SupportsMIME implements tacklr.Model for the selected model id.
+// SupportsMIME implements model.Model for the selected model id.
 func (s *Model) SupportsMIME(mimeType string) bool {
 	return modelSupportsMIME(s.model, mimeType)
 }
 
+// MaxContextWindow is the window of the first of contextWindows whose
+// prefix the model id has.
 func (s *Model) MaxContextWindow() (int, error) {
-	if limit, ok := modelContextLimits[s.model]; ok {
-		return limit, nil
-	}
-	prefixes := []string{
-		"o1-",
-		"o3-",
-		"o4-",
-		"gpt-5",
-	}
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(s.model, prefix) {
-			if strings.HasPrefix(s.model, "o1") || strings.HasPrefix(s.model, "o3") || strings.HasPrefix(s.model, "o4") {
-				return 200000, nil
-			}
-			if strings.HasPrefix(s.model, "gpt-5") {
-				return 1000000, nil
-			}
+	for _, w := range contextWindows {
+		if strings.HasPrefix(s.model, w.prefix) {
+			return w.tokens, nil
 		}
 	}
-	return 0, fmt.Errorf("max context window: unknown model %q: %w", s.model, tacklr.ErrUnknownModel)
+	return 0, provider.UnknownModel(s.model)
 }
 
-func (s *Model) CountTokens(ctx context.Context, req tacklr.ModelRequest) (int, error) {
-	if s.apiKey == "" {
-		return 0, tacklr.ErrApiKeyNotSet
-	}
-	if s.model == "" {
-		return 0, tacklr.ErrModelNotSet
-	}
-
-	cache := s.promptCache(req.CacheKey)
-	_, inputJSON, toolsJSON := requestInput(req, cache)
-	// It encodes: its fields are JSON that json.Marshal built.
-	body, _ := json.Marshal(countTokensRequest{
-		Model: s.model,
-		Input: inputJSON,
-		Tools: toolsJSON,
-	})
-
-	httpResp, err := provider.Post(ctx, s.httpClient, strings.TrimRight(s.baseURL, "/")+"/responses/input_tokens", s.header(), body)
-	if err != nil {
-		return 0, fmt.Errorf("count tokens: %w", err)
-	}
-	defer httpResp.Body.Close()
-
-	respBody, err := io.ReadAll(httpResp.Body)
-	if err != nil {
-		return 0, tacklr.Network(fmt.Errorf("read response: %w", err))
-	}
-
-	if httpResp.StatusCode != http.StatusOK {
-		err := classifyAPIStatus(&APIStatusError{Status: httpResp.StatusCode, Body: extractErrorMessage(respBody)}, "")
-		switch httpResp.StatusCode {
-		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-			// A provider without the endpoint (Azure OpenAI, local servers):
-			// the harness sizes requests from the usage it reports.
-			return 0, fmt.Errorf("openai: the provider at %s has no /responses/input_tokens endpoint: %w: %w", s.baseURL, tacklr.ErrCannotCount, err)
-		}
+// CountTokens counts req's input tokens with /responses/input_tokens. A
+// provider without the endpoint (Azure OpenAI, local servers) fails with
+// model.ErrCannotCount.
+func (s *Model) CountTokens(ctx context.Context, req model.Request) (int, error) {
+	if err := provider.Ready(s.apiKey, s.model); err != nil {
 		return 0, err
 	}
-
-	var countResp struct {
-		InputTokens int    `json:"input_tokens"`
-		Object      string `json:"object"`
-	}
-	if err := json.Unmarshal(respBody, &countResp); err != nil {
-		return 0, fmt.Errorf("unmarshal response: %w", err)
-	}
-
-	return countResp.InputTokens, nil
+	cache := s.promptCache(req.CacheKey)
+	return provider.Count(ctx, s.post("/responses/input_tokens", wire.CountRequest{Model: s.model, Input: inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints), Tools: functionTools(req.Tools)}))
 }
 
-func (s *Model) Invoke(ctx context.Context, req tacklr.ModelRequest) (chan tacklr.LLMResponseChunk, error) {
-	if s.apiKey == "" {
-		return nil, tacklr.ErrApiKeyNotSet
+// Invoke streams one response to req.
+func (s *Model) Invoke(ctx context.Context, req model.Request, emit func(model.Delta)) (model.Reply, error) {
+	if err := provider.Ready(s.apiKey, s.model); err != nil {
+		return model.Reply{}, err
 	}
-	if s.model == "" {
-		return nil, tacklr.ErrModelNotSet
-	}
-
 	cache := s.promptCache(req.CacheKey)
-	items, inputJSON, toolsJSON := requestInput(req, cache)
-
-	reqBody := responsesRequest{
-		Model:   s.model,
-		Input:   inputJSON,
-		Tools:   toolsJSON,
-		Stream:  true,
-		Include: []string{"reasoning.encrypted_content"},
+	body := wire.Request{
+		Model:          s.model,
+		Input:          inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints),
+		Tools:          functionTools(req.Tools),
+		Stream:         true,
+		Include:        []string{"reasoning.encrypted_content"},
+		PromptCacheKey: cache.key,
+	}
+	if cache.breakpoints {
+		body.PromptCache = &wire.PromptCache{Mode: "implicit", TTL: "30m"}
 	}
 	if len(s.providerOnly) > 0 {
-		reqBody.Provider = &providerPreferences{Only: s.providerOnly}
+		body.Provider = &wire.ProviderOnly{Only: s.providerOnly}
 	}
-	if tacklr.ToolChoiceNone(ctx) {
-		reqBody.ToolChoice = "none"
+	if req.ToolChoiceNone {
+		body.ToolChoice = "none"
 	}
-	cache.apply(&reqBody)
-
 	if s.reasoning != "" || s.reasoningSummary != "" {
-		reqBody.Reasoning = &reasoningDetail{
-			Effort:  s.reasoning,
-			Summary: s.reasoningSummary,
-		}
+		body.Reasoning = &wire.Reasoning{Effort: s.reasoning, Summary: s.reasoningSummary}
 	}
-
-	// It encodes: its raw fields are JSON that json.Marshal built.
-	body, _ := json.Marshal(reqBody)
-	inputSummary := summarizeInputItems(items)
-
-	chunks := provider.NewChunks(ctx)
-	go func() {
-		defer close(chunks.C)
-		header := s.header()
-		cache.headers(header)
-		httpResp, err := provider.Post(ctx, s.httpClient, strings.TrimRight(s.baseURL, "/")+"/responses", header, body)
-		if err != nil {
-			slog.ErrorContext(ctx, "model provider request failed", "error", err)
-			chunks.Fail(err)
-			return
-		}
-		defer httpResp.Body.Close()
-
-		if httpResp.StatusCode != http.StatusOK {
-			respBody, readErr := io.ReadAll(httpResp.Body)
-			if readErr != nil {
-				slog.WarnContext(ctx, "could not read provider error body", "error", readErr, "http_status", httpResp.StatusCode)
-			}
-			classified := classifyProviderFailure(httpResp.StatusCode, respBody)
-			provider.EmitFailed(ctx, classified, httpResp.StatusCode, inputSummary)
-			chunks.Fail(classified)
-			return
-		}
-
-		s.parseSSEResponse(ctx, httpResp.Body, chunks, inputSummary)
-	}()
-
-	return chunks.C, nil
+	r := &reader{emit: emit}
+	post := s.post("/responses", body)
+	if cache.grokHeader && cache.key != "" {
+		post.Header.Set("x-grok-conv-id", cache.key)
+	}
+	err := provider.Stream(ctx, post, r.handle)
+	return r.reply, err
 }
 
-// header authorizes a request with the API key.
-func (s *Model) header() http.Header {
-	return http.Header{"Authorization": {"Bearer " + s.apiKey}}
-}
-
-// requestInput is req's Responses input items, the items as one JSON array,
-// and its tools as JSON (nil when it has none). Each item is JSON that
-// json.Marshal built, so the array always encodes.
-func requestInput(req tacklr.ModelRequest, cache promptCache) (items []json.RawMessage, input, tools json.RawMessage) {
-	items = marshalMessagesToInput(req.Messages, req.SystemPrompt, cache.breakpoints())
-	input, _ = json.Marshal(items)
-	if len(req.Tools) > 0 {
-		tools, _ = json.Marshal(functionTools(req.Tools))
-	}
-	return items, input, tools
-}
-
-func (s *Model) parseSSEResponse(ctx context.Context, body io.Reader, chunks provider.Chunks, inputSummary string) {
-	// Match main-branch classification: output_text is always a message chunk.
-	// DeepSeek on Foundry streams thinking inside output_text (e.g. <think> tags);
-	// reclassifying those deltas as session.EventReasoning broke clients that
-	// already handled thinking correctly from message events.
-	sse := provider.NewSSE(body)
-	var currentItemID string
-	terminal := false
-	emitFailure := func(err error) {
-		provider.EmitFailed(ctx, err, http.StatusOK, inputSummary)
-		chunks.Fail(err)
-	}
-	for {
-		data, ok := sse.Next()
-		if !ok || ctx.Err() != nil {
-			break
-		}
-		if data == "[DONE]" {
-			if !terminal {
-				emitFailure(ErrIncompleteStream)
-			}
-			return
-		}
-
-		var evt struct {
-			Type   string          `json:"type"`
-			Delta  string          `json:"delta"`
-			Item   json.RawMessage `json:"item"`
-			ItemID string          `json:"item_id"`
-			Error  *apiErrorDetail `json:"error"`
-		}
-		if err := json.Unmarshal([]byte(data), &evt); err != nil {
-			emitFailure(fmt.Errorf("%w: %w", ErrMalformedStream, err))
-			return
-		}
-
-		msgID := currentItemID
-		if evt.ItemID != "" {
-			msgID = evt.ItemID
-		}
-
-		switch evt.Type {
-		case "response.output_item.added":
-			var item struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(evt.Item, &item) == nil {
-				currentItemID = item.ID
-			}
-		case "response.output_text.delta":
-			if evt.Delta != "" {
-				chunks.Send(tacklr.LLMResponseChunk{Type: session.EventMessage, MessageId: msgID, Content: evt.Delta})
-			}
-		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-			// Explicit reasoning channels (OpenAI/Azure o-series style) → thought.
-			// Keep summary as additive; do not invent reclassification of output_text.
-			if evt.Delta != "" {
-				chunks.Send(tacklr.LLMResponseChunk{Type: session.EventReasoning, MessageId: msgID, Content: evt.Delta})
-			}
-		case "response.output_item.done":
-			if evt.Item != nil {
-				s.emitOutputItemComplete(evt.Item, chunks)
-			}
-		case "error":
-			// Azure mid-stream errors often use type=error with HTTP 200.
-			// An error event is always terminal and always classified.
-			_, classified := classifyTerminalSSE("error", data)
-			emitFailure(classified)
-			return
-		case "response.incomplete", "response.failed", "response.completed":
-			// Terminal incomplete/failed, or completed-with-bad-status (some Azure builds).
-			if terminal, classified := classifyTerminalSSE(evt.Type, data); terminal {
-				emitFailure(classified)
-				return
-			}
-			// Successful response.completed: surface token usage for model spans/metrics.
-			if evt.Type == "response.completed" {
-				terminal = true
-				if u, ok := parseResponseUsage(data); ok {
-					chunks.Send(tacklr.LLMResponseChunk{
-						Type:             session.EventComplete,
-						IsComplete:       true,
-						InputTokens:      u.Input,
-						OutputTokens:     u.Output,
-						ReasoningTokens:  u.Reasoning,
-						CachedTokens:     u.Cached,
-						CacheWriteTokens: u.CacheWrite,
-					})
-				}
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return
-	}
-	if err := sse.Err(); err != nil {
-		emitFailure(tacklr.Network(fmt.Errorf("%w: %w", ErrIncompleteStream, err)))
-		return
-	}
-	if !terminal {
-		emitFailure(tacklr.Network(ErrIncompleteStream))
+// post is body sent to path of the provider, authorized with the API key.
+func (s *Model) post(path string, body any) provider.Request {
+	raw, _ := json.Marshal(body)
+	return provider.Request{
+		Client:   s.httpClient,
+		URL:      strings.TrimRight(s.baseURL, "/") + path,
+		Header:   http.Header{"Authorization": {"Bearer " + s.apiKey}},
+		Body:     raw,
+		Classify: classifyProviderFailure,
 	}
 }
 
-// responseUsage is the token counts we care about from Responses API usage.
-type responseUsage struct {
-	Input      int
-	Output     int
-	Reasoning  int
-	Cached     int
-	CacheWrite int
+// reader turns a Responses API event stream into a reply, emitting its
+// text deltas. Text in output_text is always message text: DeepSeek on
+// Foundry streams its thinking there, in <think> tags, which clients
+// already handle.
+type reader struct {
+	emit  func(model.Delta)
+	reply model.Reply
+	item  string
 }
 
-// parseResponseUsage extracts usage from a response.completed SSE payload.
-func parseResponseUsage(data string) (responseUsage, bool) {
-	var payload struct {
-		Response struct {
-			Usage *struct {
-				InputTokens        int `json:"input_tokens"`
-				OutputTokens       int `json:"output_tokens"`
-				InputTokensDetails *struct {
-					CachedTokens     int `json:"cached_tokens"`
-					CacheWriteTokens int `json:"cache_write_tokens"`
-				} `json:"input_tokens_details"`
-				// Nested details (OpenAI / Azure Responses).
-				OutputTokensDetails *struct {
-					ReasoningTokens int `json:"reasoning_tokens"`
-				} `json:"output_tokens_details"`
-				// Flat alternate some gateways emit.
-				ReasoningTokens int `json:"reasoning_tokens"`
-			} `json:"usage"`
-		} `json:"response"`
+// handle applies one event. It is true when the stream ended, and its
+// error is the stream's failure.
+func (r *reader) handle(ev wire.Event) (bool, error) {
+	id := cmp.Or(ev.ItemID, r.item)
+	switch ev.Type {
+	case "response.output_item.added":
+		var item wire.OutputMessage
+		if json.Unmarshal(ev.Item, &item) == nil {
+			r.item = item.ID
+		}
+	case "response.output_text.delta":
+		r.delta(model.DeltaText, id, ev.Delta)
+	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
+		r.delta(model.DeltaReasoning, id, ev.Delta)
+	case "response.output_item.done":
+		if err := r.complete(ev.Item); err != nil {
+			return true, err
+		}
+	case "error", "response.incomplete", "response.failed":
+		return true, terminalError(ev)
+	case "response.completed":
+		switch ev.Response.Status {
+		case "incomplete", "failed", "cancelled":
+			return true, terminalError(ev)
+		}
+		u := ev.Response.Usage
+		r.reply.Usage = model.Usage{
+			Input:      u.InputTokens,
+			Output:     u.OutputTokens,
+			Reasoning:  u.OutputTokensDetails.ReasoningTokens,
+			Cached:     u.InputTokensDetails.CachedTokens,
+			CacheWrite: u.InputTokensDetails.CacheWriteTokens,
+		}
+		return true, nil
 	}
-	if err := json.Unmarshal([]byte(data), &payload); err != nil || payload.Response.Usage == nil {
-		return responseUsage{}, false
-	}
-	u := payload.Response.Usage
-	out := responseUsage{
-		Input:  u.InputTokens,
-		Output: u.OutputTokens,
-	}
-	if u.OutputTokensDetails != nil && u.OutputTokensDetails.ReasoningTokens > 0 {
-		out.Reasoning = u.OutputTokensDetails.ReasoningTokens
-	} else {
-		out.Reasoning = u.ReasoningTokens
-	}
-	if u.InputTokensDetails != nil {
-		out.Cached = u.InputTokensDetails.CachedTokens
-		out.CacheWrite = u.InputTokensDetails.CacheWriteTokens
-	}
-	return out, true
+	return false, nil
 }
 
-// classifyTerminalSSE maps Responses SSE terminal events to a harness error.
-// Returns terminal=false for response.completed with a successful status.
-func classifyTerminalSSE(evtType, data string) (terminal bool, err error) {
-	var payload struct {
-		Response struct {
-			Status            string            `json:"status"`
-			IncompleteDetails *incompleteDetail `json:"incomplete_details"`
-			Error             *apiErrorDetail   `json:"error"`
-			// Azure occasionally nests error fields without full apiErrorDetail shape.
-			ErrorCode    string `json:"error_code"`
-			ErrorMessage string `json:"error_message"`
-		} `json:"response"`
-		IncompleteDetails *incompleteDetail `json:"incomplete_details"`
-		Error             *apiErrorDetail   `json:"error"`
-		// Azure sometimes puts reason as a bare string.
-		Reason string `json:"reason"`
+func (r *reader) delta(kind model.DeltaKind, id, text string) {
+	if text != "" {
+		r.emit(model.Delta{Kind: kind, MessageID: id, Content: text})
 	}
-	_ = json.Unmarshal([]byte(data), &payload)
-
-	status := strings.TrimSpace(payload.Response.Status)
-	if evtType == "response.completed" {
-		// Successful completion — not an error path.
-		if status == "" || status == "completed" {
-			return false, nil
-		}
-		if status != "incomplete" && status != "failed" && status != "cancelled" {
-			return false, nil
-		}
-	}
-
-	detail := payload.Response.IncompleteDetails
-	if detail == nil {
-		detail = payload.IncompleteDetails
-	}
-	reason := ""
-	if detail != nil {
-		reason = strings.TrimSpace(detail.Reason)
-	}
-	if reason == "" {
-		reason = strings.TrimSpace(payload.Reason)
-	}
-
-	if reason != "" {
-		return true, classifyIncompleteReason(reason)
-	}
-
-	apiErr := &APIStatusError{Status: 200, Body: ""}
-	if payload.Response.Error != nil {
-		apiErr.Body = payload.Response.Error.Message
-		apiErr.Code = payload.Response.Error.Code
-		if payload.Response.Error.Type != "" && apiErr.Body == "" {
-			apiErr.Body = payload.Response.Error.Type
-		}
-	} else if payload.Error != nil {
-		apiErr.Body = payload.Error.Message
-		apiErr.Code = payload.Error.Code
-	} else if payload.Response.ErrorMessage != "" {
-		apiErr.Body = payload.Response.ErrorMessage
-		apiErr.Code = payload.Response.ErrorCode
-	}
-	// Human-readable body when the provider sent no message.
-	if strings.TrimSpace(apiErr.Body) == "" {
-		var parts []string
-		parts = append(parts, "stream ended without a usable response")
-		// A reason returned above, so the body names only the status.
-		if status != "" {
-			parts = append(parts, "status="+status)
-		}
-		if evtType != "" {
-			parts = append(parts, "event="+evtType)
-		}
-		apiErr.Body = strings.Join(parts, "; ")
-	}
-	classified := classifyAPIStatus(apiErr, "")
-	// Known stop-reason sentinels are already actionable; skip noisy raw dumps.
-	if errors.Is(classified, session.ErrModelRefused) || errors.Is(classified, session.ErrMaxTokens) {
-		return true, classified
-	}
-	slog.Error("model stream ended with a provider error",
-		"event", evtType,
-		"response_status", status,
-		"reason", reason,
-		"error_code", apiErr.Code,
-		"error", classified,
-		"response_excerpt", truncateForLog(data, 400),
-	)
-	return true, classified
 }
 
-func truncateForLog(s string, n int) string {
-	if n <= 0 || len(s) <= n {
-		return s
+// terminalError is the error of an event that ended the response without
+// a usable answer: a stop-reason sentinel when its incomplete reason is
+// known, else the error of its response, or of an error event.
+func terminalError(ev wire.Event) error {
+	if reason := ev.Response.IncompleteDetails.Reason; reason != "" {
+		return classifyIncompleteReason(reason)
 	}
-	return s[:n] + "…"
+	e := ev.Response.Error
+	failed := &provider.APIStatusError{Status: http.StatusOK, Body: cmp.Or(e.Message, ev.Message), Code: cmp.Or(e.Code, ev.Code)}
+	if failed.Body == "" {
+		failed.Body = fmt.Sprintf("stream ended without a usable response; status=%s; event=%s", ev.Response.Status, ev.Type)
+	}
+	return classifyAPIStatus(failed, "")
 }
 
-func (s *Model) emitOutputItemComplete(raw json.RawMessage, chunks provider.Chunks) {
-	var typeHolder struct {
+// complete adds a finished output item to the reply. A message that only
+// refuses is the stream's error.
+func (r *reader) complete(raw json.RawMessage) error {
+	var kind struct {
 		Type string `json:"type"`
 	}
-	if err := json.Unmarshal(raw, &typeHolder); err != nil {
-		return
-	}
-
-	switch typeHolder.Type {
+	_ = json.Unmarshal(raw, &kind)
+	switch kind.Type {
 	case "message":
-		var msg struct {
-			ID      string `json:"id"`
-			Status  string `json:"status"`
-			Content []struct {
-				Type    string `json:"type"`
-				Refusal string `json:"refusal"`
-				Text    string `json:"text"`
-			} `json:"content"`
-		}
+		var msg wire.OutputMessage
 		_ = json.Unmarshal(raw, &msg)
-		// Refusal-only completed message → terminal stop reason, not end_turn.
-		if isRefusalMessage(msg.Content) {
-			text := refusalText(msg.Content)
-			err := fmt.Errorf("%w: %s", session.ErrModelRefused, text)
-			chunks.Send(tacklr.LLMResponseChunk{Type: session.EventError, MessageId: msg.ID, Content: err.Error(), Error: err, IsComplete: true})
-			return
-		}
 		var text strings.Builder
+		refused, reason := false, ""
 		for _, c := range msg.Content {
-			if c.Type == "output_text" {
+			switch c.Type {
+			case "output_text":
 				text.WriteString(c.Text)
+			case "refusal":
+				refused, reason = true, cmp.Or(reason, c.Refusal)
 			}
 		}
-		chunks.Send(tacklr.LLMResponseChunk{Type: session.EventMessage, MessageId: msg.ID, Content: text.String(), IsComplete: true})
+		if refused && strings.TrimSpace(text.String()) == "" {
+			return fmt.Errorf("%w: %s", model.ErrModelRefused, reason)
+		}
+		r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleAssistant, MessageID: msg.ID, Content: text.String()})
 	case "function_call":
-		s.emitFunctionCallChunk(raw, chunks)
+		var fc wire.FunctionCall
+		if _ = json.Unmarshal(raw, &fc); fc.Status == "completed" {
+			namespace, name := message.SplitQualified(fc.Name)
+			r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: fc.CallID, Name: name, Namespace: namespace, Arguments: fc.Arguments}}})
+		}
 	case "reasoning":
-		s.emitReasoningChunk(raw, chunks)
-	}
-}
-
-func isRefusalMessage(parts []struct {
-	Type    string `json:"type"`
-	Refusal string `json:"refusal"`
-	Text    string `json:"text"`
-}) bool {
-	if len(parts) == 0 {
-		return false
-	}
-	sawRefusal := false
-	for _, p := range parts {
-		switch p.Type {
-		case "refusal":
-			sawRefusal = true
-		case "output_text":
-			if strings.TrimSpace(p.Text) != "" {
-				return false
-			}
-		}
-	}
-	return sawRefusal
-}
-
-func refusalText(parts []struct {
-	Type    string `json:"type"`
-	Refusal string `json:"refusal"`
-	Text    string `json:"text"`
-}) string {
-	for _, p := range parts {
-		if p.Type == "refusal" && p.Refusal != "" {
-			return p.Refusal
-		}
-	}
-	return "model refused"
-}
-
-func (s *Model) emitFunctionCallChunk(raw json.RawMessage, chunks provider.Chunks) {
-	var fc struct {
-		ID        string `json:"id"`
-		CallID    string `json:"call_id"`
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-		Status    string `json:"status"`
-	}
-	if err := json.Unmarshal(raw, &fc); err != nil {
-		return
-	}
-	namespace, name := "", fc.Name
-	if ns, n, ok := strings.Cut(fc.Name, "__"); ok {
-		namespace, name = ns, n
-	}
-	// llama.cpp (and some local servers) only set call_id; OpenAI often sets both.
-	// Normalize so the tool call ID / harness CurrentToolCallID are never empty when
-	// either field is present.
-	id := fc.ID
-	callID := fc.CallID
-	if id == "" {
-		id = callID
-	}
-	if callID == "" {
-		callID = id
-	}
-	chunks.Send(tacklr.LLMResponseChunk{
-		Type: session.EventFunctionCall,
-		ToolCalls: []message.ToolCall{{
-			ID:        id,
-			Type:      "function_call",
-			CallID:    callID,
-			Name:      name,
-			Namespace: namespace,
-			Arguments: fc.Arguments,
-			Status:    fc.Status,
-		}},
-		IsComplete: fc.Status == "completed",
-	})
-}
-
-func (s *Model) emitReasoningChunk(raw json.RawMessage, chunks provider.Chunks) {
-	var reasoning struct {
-		ID               string `json:"id"`
-		EncryptedContent string `json:"encrypted_content"`
-		Summary          []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"summary"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(raw, &reasoning); err != nil {
-		return
-	}
-	// Prefer client-visible summary; fall back to plain reasoning_text when present.
-	var text strings.Builder
-	for _, p := range reasoning.Summary {
-		if p.Text == "" {
-			continue
-		}
-		if p.Type == "" || p.Type == "summary_text" {
+		var item wire.ReasoningItem
+		_ = json.Unmarshal(raw, &item)
+		var text strings.Builder
+		for _, p := range item.Summary {
 			text.WriteString(p.Text)
 		}
-	}
-	if text.Len() == 0 {
-		for _, p := range reasoning.Content {
-			if p.Text == "" {
-				continue
-			}
-			if p.Type == "" || p.Type == "reasoning_text" {
+		if text.Len() == 0 {
+			for _, p := range item.Content {
 				text.WriteString(p.Text)
 			}
 		}
+		r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleReasoning, MessageID: item.ID, Content: text.String(), EncryptedContent: item.EncryptedContent})
 	}
-	chunks.Send(tacklr.LLMResponseChunk{
-		Type:             session.EventReasoning,
-		MessageId:        reasoning.ID,
-		Content:          text.String(),
-		EncryptedContent: reasoning.EncryptedContent,
-		IsComplete:       true,
-	})
+	return nil
 }
 
-func marshalMessagesToInput(messages []*message.Message, systemPrompt string, stampBreakpoints bool) []json.RawMessage {
-	// Responses API requires each function_call to be immediately followed by its
-	// function_call_output (same call_id). Parallel tool batches must interleave
-	// call→output, not emit all calls then all outputs.
-	paired := make(map[*message.Message]bool)
-	var items []json.RawMessage
-	lastToolOut := -1
-
-	// v is an input type of this package, which always encodes.
-	appendJSON := func(v any) {
-		b, _ := json.Marshal(v)
-		items = append(items, b)
+// inputItems are the Responses input items of messages after the system
+// prompt. With breakpoints, the system prompt, the developer message that
+// ends the cacheable prefix (messages[prefix-1], the plan document) and the
+// last tool output are cache breakpoints. Each call is followed at once by
+// its output, which the API requires; an output of no call is dropped.
+func inputItems(messages []*message.Message, prefix int, systemPrompt string, breakpoints bool) []any {
+	paired := map[*message.Message]bool{}
+	var items []any
+	var lastOutput *wire.FunctionCallOutput
+	cached := func(text string) []any {
+		return []any{wire.InputText{Type: "input_text", Text: text, Breakpoint: &wire.Breakpoint{Mode: "explicit"}}}
 	}
-
 	if text := strings.TrimSpace(systemPrompt); text != "" {
-		if stampBreakpoints {
-			appendJSON(multiInputRequest{
-				Role: string(message.RoleDeveloper),
-				Content: []any{inputTextPart{
-					Type: "input_text", Text: text,
-					PromptCacheBreakpoint: &promptCacheBreakpoint{Mode: "explicit"},
-				}},
-			})
+		if breakpoints {
+			items = append(items, wire.PartsMessage{Role: string(message.RoleDeveloper), Content: cached(text)})
 		} else {
-			appendJSON(easyInputRequest{Role: string(message.RoleDeveloper), Content: text})
+			items = append(items, wire.TextMessage{Role: string(message.RoleDeveloper), Content: text})
 		}
 	}
-
-	takeToolOutput := func(tc message.ToolCall) *message.Message {
-		wire, key := tc.WireID(), tc.Key()
-		var byKey *message.Message
-		for _, m := range messages {
-			if m == nil || m.Role != message.RoleTool || paired[m] {
-				continue
-			}
-			// Prefer the Responses call_id. A leftover result keyed by the
-			// provider item id (fc_…) must not steal a later call_ result.
-			if wire != "" && m.ToolCallID == wire {
-				paired[m] = true
-				return m
-			}
-			if byKey == nil && key != "" && m.ToolCallID == key {
-				byKey = m
-			}
-		}
-		if byKey != nil {
-			paired[byKey] = true
-			return byKey
-		}
-		return nil
-	}
-
-	appendFunctionCall := func(tc message.ToolCall) {
-		callID := tc.WireID()
-		name := tc.Name
-		if tc.Namespace != "" {
-			name = tc.Namespace + "__" + tc.Name
-		}
-		args := tc.Arguments
-		if args == "" {
-			args = "{}"
-		}
-		status := string(message.StatusCompleted)
-		if tc.Status == string(message.StatusInProgress) || tc.Status == string(message.StatusIncomplete) {
-			status = tc.Status
-		}
-		appendJSON(functionCallInputRequest{
-			Type:      "function_call",
-			CallID:    callID,
-			Name:      name,
-			Arguments: args,
-			Status:    status,
-		})
-		if out := takeToolOutput(tc); out != nil {
-			appendJSON(functionCallOutputRequest{
-				Type:   "function_call_output",
-				CallID: callID,
-				Output: out.Content,
-				Status: string(message.StatusCompleted),
-			})
-			lastToolOut = len(items) - 1
-		}
-	}
-
-	for _, msg := range messages {
-		if msg == nil {
-			continue
-		}
+	for i, msg := range messages {
 		switch msg.Role {
-		case message.RoleTool:
-			if paired[msg] {
-				continue
-			}
-			// Unmatched function_call_output is an invalid_request_error
-			// ("No tool call found for function call output"). Drop it.
-
 		case message.RoleUser, message.RoleSystem:
-			appendJSON(marshalRoleContent(string(msg.Role), msg))
-
+			items = append(items, roleContent(msg))
 		case message.RoleDeveloper:
-			if stampBreakpoints && tacklr.IsPlanDocument(msg) {
-				appendJSON(multiInputRequest{
-					Role: string(message.RoleDeveloper),
-					Content: []any{inputTextPart{
-						Type: "input_text", Text: msg.Content,
-						PromptCacheBreakpoint: &promptCacheBreakpoint{Mode: "explicit"},
-					}},
-				})
+			if breakpoints && i == prefix-1 {
+				items = append(items, wire.PartsMessage{Role: string(message.RoleDeveloper), Content: cached(msg.Content)})
 			} else {
-				appendJSON(marshalRoleContent(string(message.RoleDeveloper), msg))
+				items = append(items, roleContent(msg))
 			}
-
 		case message.RoleReasoning:
-			// Responses multi-turn: pass prior reasoning items back with the tool
-			// turn. `summary` is required (empty array when none). Do not send
-			// status — that is an output field and Azure rejects it on input.
-			// Harness Message.Content holds streamed thought; map to summary_text.
-			//
-			// `id` without encrypted_content is a provider store lookup. OpenAI
-			// ZDR and Azure (store=false) then 400 "Item with id 'rs_…' not found".
-			// Only send id when we have the ciphertext from include=.
-			item := reasoningInputRequest{
-				Type:    "reasoning",
-				Summary: []reasoningSummaryPart{},
+			item := wire.ReasoningItem{Type: "reasoning", Summary: []wire.SummaryPart{}}
+			if msg.EncryptedContent != "" {
+				item.ID, item.EncryptedContent = msg.MessageID, msg.EncryptedContent
 			}
-			if enc := strings.TrimSpace(msg.EncryptedContent); enc != "" {
-				item.ID = msg.MessageID
-				item.EncryptedContent = enc
+			if msg.Content != "" {
+				item.Summary = []wire.SummaryPart{{Type: "summary_text", Text: msg.Content}}
 			}
-			if text := strings.TrimSpace(msg.Content); text != "" {
-				item.Summary = []reasoningSummaryPart{{
-					Type: "summary_text",
-					Text: text,
-				}}
-			}
-			appendJSON(item)
-
+			items = append(items, item)
 		case message.RoleAssistant:
 			if msg.Content != "" || len(msg.ContentParts) > 0 {
-				appendJSON(marshalRoleContent(string(msg.Role), msg))
+				items = append(items, roleContent(msg))
 			}
 			for _, tc := range msg.ToolCalls {
-				appendFunctionCall(tc)
+				items = append(items, wire.FunctionCall{Type: "function_call", CallID: tc.ID, Name: message.QualifiedName(tc.Namespace, tc.Name), Arguments: cmp.Or(tc.Arguments, "{}"), Status: "completed"})
+				j := slices.IndexFunc(messages, func(m *message.Message) bool {
+					return m.Role == message.RoleTool && !paired[m] && m.ToolCallID == tc.ID
+				})
+				if j < 0 {
+					continue
+				}
+				paired[messages[j]] = true
+				lastOutput = &wire.FunctionCallOutput{Type: "function_call_output", CallID: tc.ID, Output: messages[j].Content, Status: "completed"}
+				items = append(items, lastOutput)
 			}
 		}
 	}
-
-	if stampBreakpoints && lastToolOut >= 0 {
-		var out functionCallOutputRequest
-		if err := json.Unmarshal(items[lastToolOut], &out); err == nil {
-			text, _ := out.Output.(string)
-			out.Output = []inputTextPart{{
-				Type: "input_text", Text: text,
-				PromptCacheBreakpoint: &promptCacheBreakpoint{Mode: "explicit"},
-			}}
-			b, err := json.Marshal(out)
-			if err == nil {
-				items[lastToolOut] = b
-			}
-		}
+	if breakpoints && lastOutput != nil {
+		text, _ := lastOutput.Output.(string)
+		lastOutput.Output = cached(text)
 	}
-
 	return items
 }
 
-// marshalRoleContent uses string content when there are no multimodal parts;
-// otherwise Responses array content (input_text / input_image / input_file).
-func marshalRoleContent(role string, msg *message.Message) any {
-	if len(msg.ContentParts) == 0 {
-		return easyInputRequest{Role: role, Content: msg.Content}
-	}
-	parts := make([]any, 0, len(msg.ContentParts)+1)
-	if t := strings.TrimSpace(msg.Content); t != "" {
-		parts = append(parts, inputTextPart{Type: "input_text", Text: t})
+// roleContent is msg as a message item: text content without parts,
+// else the parts (input_text, input_image, input_file).
+func roleContent(msg *message.Message) any {
+	role := string(msg.Role)
+	var parts []any
+	if t := strings.TrimSpace(msg.Content); t != "" && len(msg.ContentParts) > 0 {
+		parts = append(parts, wire.InputText{Type: "input_text", Text: t})
 	}
 	for _, p := range msg.ContentParts {
 		switch p.Type {
 		case message.ContentTypeInputImage:
-			if p.ImageURL == nil || p.ImageURL.URL == "" {
-				continue
-			}
-			parts = append(parts, inputImagePart{
-				Type:     "input_image",
-				ImageURL: p.ImageURL.URL,
-				Detail:   p.ImageURL.Detail,
-			})
+			parts = append(parts, wire.InputImage{Type: "input_image", ImageURL: p.ImageURL.URL, Detail: p.ImageURL.Detail})
 		case message.ContentTypeInputFile:
-			if p.FileData == nil || p.FileData.Data == "" {
-				continue
+			file := wire.InputFile{Type: "input_file", FileID: p.FileData.FileID}
+			if p.FileData.FileID == "" {
+				file.Filename, file.FileData = cmp.Or(p.FileData.Filename, "document.pdf"), "data:"+message.NormalizeMIME(p.FileData.MIMEType)+";base64,"+p.FileData.Data
 			}
-			fd := p.FileData
-			filename := fd.Filename
-			if filename == "" {
-				filename = "document.pdf"
-			}
-			fileData := fd.Data
-			if !strings.HasPrefix(fileData, "data:") {
-				fileData = message.DataURL(fd.MIMEType, fileData)
-			}
-			parts = append(parts, inputFilePart{
-				Type:     "input_file",
-				Filename: filename,
-				FileData: fileData,
-				FileID:   fd.FileID,
-			})
+			parts = append(parts, file)
 		}
 	}
 	if len(parts) == 0 {
-		return easyInputRequest{Role: role, Content: msg.Content}
+		return wire.TextMessage{Role: role, Content: msg.Content}
 	}
-	return multiInputRequest{Role: role, Content: parts}
-}
-
-// summarizeInputItems is a short, safe log line of request input shape (types,
-// call_ids) for diagnosing provider terminal failures.
-func summarizeInputItems(items []json.RawMessage) string {
-	if len(items) == 0 {
-		return "empty"
-	}
-	parts := make([]string, 0, len(items))
-	for i, raw := range items {
-		var head struct {
-			Type   string `json:"type"`
-			Role   string `json:"role"`
-			CallID string `json:"call_id"`
-			Status string `json:"status"`
-			Name   string `json:"name"`
-			ID     string `json:"id"`
-		}
-		_ = json.Unmarshal(raw, &head)
-		kind := head.Type
-		if kind == "" {
-			kind = "message:" + head.Role
-		}
-		extra := ""
-		if head.CallID != "" {
-			extra += " call_id=" + head.CallID
-		}
-		if head.Name != "" {
-			extra += " name=" + head.Name
-		}
-		if head.Status != "" {
-			extra += " status=" + head.Status
-		}
-		if head.ID != "" {
-			extra += " id=" + head.ID
-		}
-		parts = append(parts, fmt.Sprintf("%d:%s%s", i, kind, extra))
-		if i >= 24 {
-			parts = append(parts, fmt.Sprintf("…+%d more", len(items)-i-1))
-			break
-		}
-	}
-	return strings.Join(parts, "; ")
+	return wire.PartsMessage{Role: role, Content: parts}
 }
 
 // openRouterBaseURL is OpenRouter's OpenAI-compatible base URL. The strategy
@@ -957,19 +396,9 @@ const openRouterBaseURL = "https://openrouter.ai/api/v1"
 // GPT-5.6 cache options and content-block breakpoints stay off the wire.
 func NewOpenRouter(client *http.Client) *Model {
 	s := New(client).WithURL(openRouterBaseURL)
-	s.promptCacheFor = func(_, _, key string) promptCache {
-		return openRouterCache{key: key}
-	}
+	s.keyOnlyCache = true
 	return s
 }
-
-// openRouterCache sends prompt_cache_key only. OpenRouter rejects the GPT-5.6
-// prompt_cache_options payload, and breakpoints are part of that same policy.
-type openRouterCache struct{ key string }
-
-func (c openRouterCache) apply(req *responsesRequest) { req.PromptCacheKey = c.key }
-func (openRouterCache) headers(http.Header)           {}
-func (openRouterCache) breakpoints() bool             { return false }
 
 // Model media capability is prefix match against the selected model id.
 // Unknown models accept text only (a safe default).
@@ -999,27 +428,16 @@ var pdfModelPrefixes = []string{
 
 func modelHasPrefix(model string, prefixes []string) bool {
 	model = strings.TrimSpace(strings.ToLower(model))
-	if model == "" {
-		return false
-	}
-	for _, p := range prefixes {
-		if strings.HasPrefix(model, p) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(model, p) })
 }
 
-// modelSupportsMIME is the OpenAI-strategy capability matrix for a model id.
-func modelSupportsMIME(model, mimeType string) bool {
-	mime := message.NormalizeMIME(mimeType)
-	if message.IsTextMIME(mime) {
-		return true
-	}
-	if strings.HasPrefix(mime, "image/") {
+// modelSupportsMIME is the OpenAI-strategy capability matrix for a model
+// id and a binary MIME type.
+func modelSupportsMIME(model, mime string) bool {
+	switch {
+	case strings.HasPrefix(mime, "image/"):
 		return modelHasPrefix(model, visionModelPrefixes)
-	}
-	if mime == "application/pdf" {
+	case mime == "application/pdf":
 		return modelHasPrefix(model, pdfModelPrefixes)
 	}
 	return false

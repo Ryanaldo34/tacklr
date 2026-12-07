@@ -1,27 +1,32 @@
 // Package provider holds what the model clients share and no provider's
-// rules: the HTTP request, the server-sent event reader, the stream of
-// response chunks, the error of an HTTP failure, and its telemetry.
+// rules: the token count request, the streamed request and its server-sent
+// event loop, the error of an HTTP failure, and the telemetry of a failure.
 package provider
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/log"
-
-	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/internal/httpstatus"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 var (
+	// ErrAPIKeyNotSet and ErrModelNotSet are a request of a client that
+	// has no API key or no model id.
+	ErrAPIKeyNotSet = errors.New("api key not set")
+	ErrModelNotSet  = errors.New("model not set")
+	// ErrUnknownModel is the MaxContextWindow error of a model id whose
+	// window the client does not know.
+	ErrUnknownModel = errors.New("unknown model")
 	// ErrIncompleteStream is a stream that closed before its terminal event.
 	ErrIncompleteStream = errors.New("incomplete provider stream")
 	// ErrMalformedStream is a stream event that is not valid JSON.
@@ -53,95 +58,159 @@ func (e *APIStatusError) ProviderHTTPStatus() int { return e.Status }
 // ProviderErrorCode implements telemetry.ProviderStatus.
 func (e *APIStatusError) ProviderErrorCode() string { return e.Code }
 
-// Retryable reports a status the durable runtime retries: a timeout, a
-// rate limit, or a server failure.
-func Retryable(status int) bool {
-	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
+// ErrorClass implements telemetry.ClassedError: provider_4xx or
+// provider_5xx by its status.
+func (e *APIStatusError) ErrorClass() string {
+	switch {
+	case e.Status >= 500:
+		return "provider_5xx"
+	case e.Status >= 400:
+		return "provider_4xx"
+	}
+	return telemetry.ErrorClassOther
 }
 
-// Post sends body as JSON to url with header. A transport failure wraps
-// tacklr.ErrNetwork. The caller closes the response body.
-func Post(ctx context.Context, client *http.Client, url string, header http.Header, body []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+// Is reports a status the engine retries as model.ErrNetwork: a
+// timeout, a rate limit, or a server failure.
+func (e *APIStatusError) Is(target error) bool {
+	return target == model.ErrNetwork && httpstatus.Retryable(e.Status)
+}
+
+// Request is one POST of a model API: Body goes as JSON to URL with
+// Header. Classify is the error of an answer that is not HTTP 200, from its
+// status and its body.
+type Request struct {
+	Client   *http.Client
+	URL      string
+	Header   http.Header
+	Body     []byte
+	Classify func(status int, body []byte) error
+}
+
+// NewClient is client with its requests carrying their trace context (W3C
+// traceparent), so a gateway before the provider continues the turn's
+// trace. A nil client is http.DefaultClient's settings.
+func NewClient(client *http.Client) *http.Client {
+	c := http.Client{}
+	if client != nil {
+		c = *client
+	}
+	c.Transport = telemetry.Transport(c.Transport)
+	return &c
+}
+
+// UnknownModel is the MaxContextWindow error of a model id whose window
+// the client does not know.
+func UnknownModel(model string) error {
+	return fmt.Errorf("max context window: unknown model %q: %w", model, ErrUnknownModel)
+}
+
+// Ready is the error of a model client that has no API key or no model.
+func Ready(apiKey, model string) error {
+	if apiKey == "" {
+		return ErrAPIKeyNotSet
+	}
+	if model == "" {
+		return ErrModelNotSet
+	}
+	return nil
+}
+
+// post sends r and returns the answer when it is HTTP 200, else the
+// Classify error of its status and body. A transport failure wraps
+// model.ErrNetwork. The caller closes the answer's body.
+func (r Request) post(ctx context.Context) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.URL, bytes.NewReader(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("build provider request: %w", err)
 	}
-	for k, v := range header {
+	for k, v := range r.Header {
 		req.Header[k] = v
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
+	resp, err := r.Client.Do(req)
 	if err != nil {
-		return nil, tacklr.Network(fmt.Errorf("provider request failed: %w", err))
+		return nil, model.Network(fmt.Errorf("provider request failed: %w", err))
 	}
-	return resp, nil
+	if resp.StatusCode == http.StatusOK {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, httpstatus.MaxErrorBody))
+	return nil, r.Classify(resp.StatusCode, body)
 }
 
-// SSE reads the data payloads of a server-sent event stream, one line
-// each. Other lines (event names, comments, blank lines) are skipped.
-type SSE struct{ sc *bufio.Scanner }
-
-// NewSSE reads r, with lines up to 2 MiB.
-func NewSSE(r io.Reader) *SSE {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	return &SSE{sc: sc}
-}
-
-// Next is the next data payload, or false at the end of the stream.
-func (s *SSE) Next() (string, bool) {
-	const prefix = "data:"
-	for s.sc.Scan() {
-		if data, ok := strings.CutPrefix(s.sc.Text(), prefix); ok {
-			return strings.TrimPrefix(data, " "), true
+// Count is the input_tokens of the answer to r, a token count request. An
+// API without the endpoint (HTTP 404, 405 or 501) fails with
+// model.ErrCannotCount, so the harness sizes requests from the usage the
+// API reports. A body cut off is model.ErrNetwork.
+func Count(ctx context.Context, r Request) (int, error) {
+	resp, err := r.post(ctx)
+	if api, ok := errors.AsType[*APIStatusError](err); ok {
+		switch api.Status {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return 0, fmt.Errorf("%s has no token count endpoint (%s): %w", r.URL, err.Error(), model.ErrCannotCount)
 		}
 	}
-	return "", false
-}
-
-// Err is the read error that ended the stream, if any.
-func (s *SSE) Err() error { return s.sc.Err() }
-
-// Chunks is a stream of response chunks that stops sending once its
-// context ends, so a client goroutine never blocks on a reader that left.
-type Chunks struct {
-	ctx context.Context
-	C   chan tacklr.LLMResponseChunk
-}
-
-// NewChunks is a stream for one request on ctx.
-func NewChunks(ctx context.Context) Chunks {
-	return Chunks{ctx: ctx, C: make(chan tacklr.LLMResponseChunk, 10)}
-}
-
-// Send delivers chunk, or gives up when the context ends while the
-// reader does not take it. It is false when it gave up.
-func (c Chunks) Send(chunk tacklr.LLMResponseChunk) bool {
-	select {
-	case <-c.ctx.Done():
-		return false
-	case c.C <- chunk:
-		return true
+	if err != nil {
+		return 0, err
 	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, model.Network(fmt.Errorf("read token count: %w", err))
+	}
+	var count struct {
+		InputTokens int `json:"input_tokens"`
+	}
+	if err := json.Unmarshal(raw, &count); err != nil {
+		return 0, fmt.Errorf("decode token count: %w", err)
+	}
+	return count.InputTokens, nil
 }
 
-// Fail ends the stream with err.
-func (c Chunks) Fail(err error) {
-	c.Send(tacklr.LLMResponseChunk{Type: session.EventError, Content: err.Error(), Error: err, IsComplete: true})
+// Stream sends r and gives handle each event of the server-sent event
+// stream that answers it, decoded from JSON as E, until handle ends it:
+// handle is true when its event ended the stream, and its error is the
+// stream's. Stream returns once the stream ended. Its error is the
+// request's, an event that is not JSON (ErrMalformedStream), a stream that
+// ends, cut off or with [DONE], before handle ended it
+// (ErrIncompleteStream, a model.ErrNetwork the runtime retries), or ctx's
+// when it ended first.
+func Stream[E any](ctx context.Context, r Request, handle func(E) (bool, error)) error {
+	err := read(ctx, r, handle)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
-// EmitFailed records a failed model request as a span-correlated log
-// event. inputItems summarizes the request's input for diagnosis.
-func EmitFailed(ctx context.Context, err error, httpStatus int, inputItems string) {
-	attrs := []attribute.KeyValue{
-		attribute.String(telemetry.EventAttrInputItems, inputItems),
-		attribute.String(telemetry.AttrErrorType, telemetry.ClassifyErrorClass(err, httpStatus)),
+func read[E any](ctx context.Context, r Request, handle func(E) (bool, error)) error {
+	resp, err := r.post(ctx)
+	if err != nil {
+		return err
 	}
-	if httpStatus > 0 {
-		attrs = append(attrs, attribute.Int(telemetry.AttrHTTPStatus, httpStatus))
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for sc.Scan() {
+		data, ok := strings.CutPrefix(sc.Text(), "data:")
+		if data = strings.TrimPrefix(data, " "); !ok {
+			continue
+		}
+		if data == "[DONE]" {
+			break
+		}
+		var ev E
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			return fmt.Errorf("%w: %w", ErrMalformedStream, err)
+		}
+		if done, err := handle(ev); done || err != nil {
+			return err
+		}
 	}
-	if api, ok := errors.AsType[*APIStatusError](err); ok && api.Code != "" {
-		attrs = append(attrs, attribute.String(telemetry.AttrErrorCode, api.Code))
+	if err := sc.Err(); err != nil {
+		return model.Network(fmt.Errorf("%w: %w", ErrIncompleteStream, err))
 	}
-	telemetry.EmitEventSeverity(ctx, telemetry.EventProviderFailed, log.SeverityError, attrs...)
+	return model.Network(ErrIncompleteStream)
 }

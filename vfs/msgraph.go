@@ -1,196 +1,148 @@
 package vfs
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
 
+	"github.com/ryanaldo34/tacklr/internal/rest"
+	"github.com/ryanaldo34/tacklr/vfs/internal/httprange"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// GraphAPI is the OneDrive/SharePoint subset the provider uses.
-// NewMicrosoftGraph implements it over the Graph REST API (no Microsoft SDK).
-type GraphAPI interface {
-	// ResolveRoot is the drive and folder a binding opens: driveID, else the
-	// drive of siteID, else the user's own drive (/me/drive). An empty
-	// itemID is the drive root. It fails when the item is not a folder.
-	ResolveRoot(ctx context.Context, driveID, itemID, siteID string) (driveIDOut, itemIDOut string, err error)
-	GetItem(ctx context.Context, driveID, itemID string) (GraphItem, error)
-	GetByPath(ctx context.Context, driveID, itemID, rel string) (GraphItem, error)
-	ListChildren(ctx context.Context, driveID, itemID string) ([]GraphItem, error)
-	// GetContent opens n bytes of the item's content from off. n < 0 reads
-	// to the end; n is never 0.
-	GetContent(ctx context.Context, driveID, itemID string, off, n int64) (io.ReadCloser, error)
-	PutContent(ctx context.Context, driveID, itemID, name, parentID string, r io.Reader, size int64) (GraphItem, error)
-	CreateFolder(ctx context.Context, driveID, parentID, name string) (GraphItem, error)
-	Delete(ctx context.Context, driveID, itemID string) error
-}
+// graphItemFields is the driveItem $select: only what graphItem keeps.
+const graphItemFields = "id,name,size,cTag,lastModifiedDateTime,folder,file,package"
 
-// GraphItem is one Graph file or folder (IDs stay inside the provider).
-type GraphItem struct {
-	ID, Name, Mime, ParentID string
-	Size                     int64
-	IsDir                    bool
-	LastModified             time.Time
-	CTag                     string // changes only when the content changes
-}
-
-// Graph opens OneDrive / SharePoint. api is a NewMicrosoftGraph result or
-// another GraphAPI.
-func Graph(api GraphAPI, holder *TokenHolder, account string) Open {
-	if api == nil {
-		panic("vfs: Graph requires a GraphAPI client")
-	}
-	return func(ctx context.Context, _ string, b mount.Binding) (Provider, error) {
-		h := holder
-		if h == nil && strings.TrimSpace(b.Auth.Token) != "" {
-			h = NewTokenHolder(b.Auth)
+// Graph opens a user's OneDrive or SharePoint folder through the Graph v1.0
+// REST API (no Microsoft SDK), which authenticates with the slot's Token:
+// an unbound member is skipped, and a binding of another provider fails. base
+// is the API root, ending in "/" ("" for the public Graph endpoint; set it
+// for a national cloud or a proxy); httpClient nil is http.DefaultClient.
+// The binding's driveId, else the drive of its siteId, else the user's own
+// drive holds the folder, its itemId (the drive root when empty).
+func Graph(base string, httpClient *http.Client) Open {
+	return func(ctx context.Context, slot Slot) (Provider, error) {
+		if slot.Token == nil {
+			return nil, nil
 		}
-		if h == nil || h.Current().Token == "" {
-			return nil, fmt.Errorf("vfs: msgraph access token required")
+		b := slot.Binding
+		if b.Provider != mount.ProviderMicrosoft {
+			return nil, fmt.Errorf("vfs: a %q binding cannot mount a Graph folder", b.Provider)
 		}
-		acct, err := graphAccount(account, b.Params[mount.ParamAccount])
+		c := apiClient(slot.Token, base, "https://graph.microsoft.com/v1.0/", httpClient)
+		driveID := b.Params[mount.ParamDriveID]
+		if driveID == "" {
+			drivePath := "me/drive"
+			if siteID := b.Params[mount.ParamSiteID]; siteID != "" {
+				drivePath = "sites/" + url.PathEscape(siteID) + "/drive"
+			}
+			var drive struct {
+				ID string `json:"id"`
+			}
+			if err := c.Call(ctx, http.MethodGet, drivePath, url.Values{"$select": {"id"}}, nil, &drive); err != nil {
+				return nil, err
+			}
+			driveID = drive.ID
+		}
+		p := &graphProvider{c: c, driveID: driveID}
+		root, err := p.item(ctx, b.Params[mount.ParamItemID], "")
 		if err != nil {
 			return nil, err
 		}
-		driveID := strings.TrimSpace(b.Params[mount.ParamDriveID])
-		itemID := strings.TrimSpace(b.Params[mount.ParamItemID])
-		siteID := strings.TrimSpace(b.Params[mount.ParamSiteID])
-		if acct == AccountOrganization && driveID == "" && siteID == "" {
-			return nil, fmt.Errorf("vfs: msgraph organization account requires siteId or driveId")
-		}
-		driveID, itemID, err = api.ResolveRoot(ctx, driveID, itemID, siteID)
-		if err != nil {
-			return nil, err
-		}
-		return &graphProvider{api: api, driveID: driveID, rootID: itemID, holder: h}, nil
-	}
-}
-
-type graphProvider struct {
-	api     GraphAPI
-	driveID string
-	rootID  string
-	holder  *TokenHolder
-}
-
-func graphAccount(factory, param string) (string, error) {
-	raw := strings.ToLower(strings.TrimSpace(param))
-	if raw == "" {
-		raw = strings.ToLower(strings.TrimSpace(factory))
-	}
-	switch raw {
-	case "", AccountOrganization, "enterprise", "work", "tenant":
-		return AccountOrganization, nil
-	case AccountPersonal, "consumer", "msa":
-		return AccountPersonal, nil
-	default:
-		return "", fmt.Errorf("vfs: msgraph account %q is not organization or personal", raw)
-	}
-}
-
-func (*graphProvider) userOwned() {}
-
-func (p *graphProvider) call(ctx context.Context, fn func() error) error {
-	if err := p.holder.EnsureValid(ctx); err != nil {
-		return err
-	}
-	staleToken := p.holder.Current().Token
-	if err := fn(); err == nil || !errors.Is(err, ErrAuthExpired) {
-		return err
-	}
-	if err := p.holder.RefreshIfCurrent(ctx, staleToken); err != nil {
-		return err
-	}
-	return fn()
-}
-
-func (p *graphProvider) getItem(ctx context.Context, id string) (GraphItem, error) {
-	var item GraphItem
-	err := p.call(ctx, func() error {
-		var err error
-		item, err = p.api.GetItem(ctx, p.driveID, id)
-		return err
-	})
-	return item, err
-}
-
-func (p *graphProvider) listChildren(ctx context.Context, id string) ([]GraphItem, error) {
-	var kids []GraphItem
-	err := p.call(ctx, func() error {
-		var err error
-		kids, err = p.api.ListChildren(ctx, p.driveID, id)
-		return err
-	})
-	return kids, err
-}
-
-// getByPath is the item at rel, a non-empty path under id.
-func (p *graphProvider) getByPath(ctx context.Context, id, rel string) (GraphItem, error) {
-	var item GraphItem
-	err := p.call(ctx, func() error {
-		var err error
-		item, err = p.api.GetByPath(ctx, p.driveID, id, rel)
-		return err
-	})
-	return item, err
-}
-
-func (p *graphProvider) lookupChild(ctx context.Context, parentID, name string) (GraphItem, error) {
-	return p.getByPath(ctx, parentID, name)
-}
-
-func (p *graphProvider) resolve(ctx context.Context, rel string) (GraphItem, error) {
-	if rel == "" {
-		root, err := p.getItem(ctx, p.rootID)
-		if err != nil {
-			return GraphItem{}, err
+		if root.Folder == nil {
+			return nil, fmt.Errorf("%w: msgraph itemId is not a folder", ErrNotDir)
 		}
 		root.Name = "."
-		root.IsDir = true
-		return root, nil
+		p.root = root
+		return p, nil
 	}
-	return p.getByPath(ctx, p.rootID, rel)
 }
 
-func graphFileInfo(item GraphItem) FileInfo {
-	mt := ""
-	if !item.IsDir {
-		mt = mediaTypeOf(item.Mime, item.Name, nil)
+// graphProvider is a Graph folder, root, resolved when it opens.
+type graphProvider struct {
+	c       rest.Client
+	driveID string
+	root    graphItem
+}
+
+// graphItem is the driveItem JSON. A package (OneNote) has a type and no
+// file facet.
+type graphItem struct {
+	ID                   string    `json:"id"`
+	Name                 string    `json:"name"`
+	Size                 int64     `json:"size"`
+	CTag                 string    `json:"cTag"`
+	LastModifiedDateTime time.Time `json:"lastModifiedDateTime"`
+	Folder               *struct{} `json:"folder"`
+	File                 *struct {
+		MimeType string `json:"mimeType"`
+	} `json:"file"`
+	Package *struct {
+		Type string `json:"type"`
+	} `json:"package"`
+}
+
+// mime is the item's MIME type, or its package type. A folder and an item
+// with neither (a shortcut) have none.
+func (d graphItem) mime() string {
+	mime := ""
+	switch {
+	case d.File != nil:
+		mime = d.File.MimeType
+	case d.Package != nil:
+		mime = d.Package.Type
 	}
-	mode := fs.FileMode(0o644)
-	if item.IsDir {
-		mode = fs.ModeDir | 0o755
+	return mime
+}
+
+// itemPath is the driveItem path for itemID ("" is the drive root),
+// or for rel under it when rel is not empty.
+func (p *graphProvider) itemPath(itemID, rel string) string {
+	out := "drives/" + url.PathEscape(p.driveID) + "/root"
+	if itemID != "" {
+		out = "drives/" + url.PathEscape(p.driveID) + "/items/" + url.PathEscape(itemID)
+	}
+	if rel == "" {
+		return out
+	}
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return out + ":/" + strings.Join(parts, "/")
+}
+
+// item is the item at rel under itemID.
+func (p *graphProvider) item(ctx context.Context, itemID, rel string) (graphItem, error) {
+	var d graphItem
+	err := p.c.Call(ctx, http.MethodGet, p.itemPath(itemID, rel), url.Values{"$select": {graphItemFields}}, nil, &d)
+	return d, err
+}
+
+func (p *graphProvider) resolve(ctx context.Context, rel string) (graphItem, error) {
+	if rel == "" {
+		return p.root, nil
+	}
+	return p.item(ctx, p.root.ID, rel)
+}
+
+func graphFileInfo(item graphItem) FileInfo {
+	if item.Folder != nil {
+		return FileInfo{Name: item.Name, ModTime: item.LastModifiedDateTime.UTC(), IsDir: true}
 	}
 	return FileInfo{
 		Name:      item.Name,
 		Size:      item.Size,
-		Mode:      mode,
-		ModTime:   item.LastModified,
-		IsDir:     item.IsDir,
-		MediaType: mt,
-		Version:   graphVersion(item),
+		ModTime:   item.LastModifiedDateTime.UTC(),
+		MediaType: mediaTypeOf(item.mime(), item.Name, nil),
+		Version:   item.CTag,
 	}
-}
-
-// graphVersion is the item's cTag. Folders have no version.
-func graphVersion(item GraphItem) string {
-	if item.IsDir {
-		return ""
-	}
-	return item.CTag
-}
-
-// Validate implements Provider. Graph opens only a root that ResolveRoot
-// found to be a folder.
-func (p *graphProvider) Validate(context.Context) error {
-	return nil
 }
 
 func (p *graphProvider) Stat(ctx context.Context, name string) (FileInfo, error) {
@@ -201,182 +153,119 @@ func (p *graphProvider) Stat(ctx context.Context, name string) (FileInfo, error)
 	return graphFileInfo(item), nil
 }
 
-// OpenFile implements Provider. It opens files for reading only, whatever
-// the flags; MountSession writes with PutFile.
-func (p *graphProvider) OpenFile(ctx context.Context, name string, _ int, _ fs.FileMode) (File, error) {
+// Open implements Provider. An item with no MIME type (a shortcut) has no
+// content and no codec. Graph answers a read with a redirect to a
+// pre-authenticated download URL; the client follows it and drops the
+// bearer token when the host changes.
+func (p *graphProvider) Open(ctx context.Context, name string) (File, error) {
 	item, err := p.resolve(ctx, name)
-	if err != nil {
+	switch {
+	case err != nil:
 		return nil, err
-	}
-	if item.IsDir {
+	case item.Folder != nil:
 		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
-	}
-	if !item.hasContent() {
+	case item.mime() == "":
 		return nil, ErrNoCodec
 	}
-	return newRemoteFile(ctx, graphFileInfo(item), func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
-		return p.getContent(ctx, item, off, n)
-	}), nil
+	return &remoteFile{info: graphFileInfo(item), fetch: func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
+		res, err := p.c.Media(ctx, p.itemPath(item.ID, "")+"/content", nil, http.Header{"Range": {httprange.Header(off, n)}}) //nolint:bodyclose // httprange.Body returns the body or closes it
+		if err != nil {
+			return nil, err
+		}
+		return httprange.Body(res, off, n)
+	}}, nil
 }
 
-func (p *graphProvider) readBytes(ctx context.Context, item GraphItem) ([]byte, error) {
-	if item.Size > int64(MaxReadFileBytes) {
-		return nil, errFileExceeds(MaxReadFileBytes)
-	}
-	if !item.hasContent() {
-		return nil, ErrNoCodec
-	}
-	body, err := p.getContent(ctx, item, 0, -1)
-	if err != nil {
-		return nil, err
-	}
-	defer body.Close()
-	return readCapped(body, MaxReadFileBytes, item.Size)
-}
-
-// hasContent reports whether the item has file bytes. OneNote, Loop and
-// shortcut items are listed with no MIME type and no content.
-func (item GraphItem) hasContent() bool {
-	return item.Mime != "" || item.IsDir
-}
-
-func (p *graphProvider) getContent(ctx context.Context, item GraphItem, off, n int64) (io.ReadCloser, error) {
-	var body io.ReadCloser
-	err := p.call(ctx, func() error {
-		var err error
-		body, err = p.api.GetContent(ctx, p.driveID, item.ID, off, n)
-		return err
-	})
-	return body, err
-}
-
+// ReadDir implements Provider. It follows @odata.nextLink, which carries
+// the query, to the last page.
 func (p *graphProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
 	item, err := p.resolve(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	if !item.IsDir {
+	if item.Folder == nil {
 		return nil, ErrNotDir
 	}
-	kids, err := p.listChildren(ctx, item.ID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]DirEntry, 0, len(kids))
-	for _, k := range kids {
-		typ := fs.FileMode(0)
-		if k.IsDir {
-			typ = fs.ModeDir
+	var out []DirEntry
+	next, q := p.itemPath(item.ID, "")+"/children", url.Values{"$select": {graphItemFields}}
+	for next != "" {
+		var page struct {
+			Value    []graphItem `json:"value"`
+			NextLink string      `json:"@odata.nextLink"`
 		}
-		out = append(out, DirEntry{Name: k.Name, IsDir: k.IsDir, Type: typ})
+		if err := p.c.Call(ctx, http.MethodGet, next, q, nil, &page); err != nil {
+			return nil, err
+		}
+		for _, k := range page.Value {
+			out = append(out, DirEntry{Name: k.Name, IsDir: k.Folder != nil})
+		}
+		next, q = page.NextLink, nil
 	}
 	return out, nil
 }
 
+// Remove implements Provider: the item, or the folder with nothing in it,
+// goes to the recycle bin.
 func (p *graphProvider) Remove(ctx context.Context, name string) error {
 	item, err := p.resolve(ctx, name)
 	if err != nil {
 		return err
 	}
-	return p.call(ctx, func() error { return p.api.Delete(ctx, p.driveID, item.ID) })
+	if item.Folder != nil {
+		var page struct{ Value []graphItem }
+		if err := p.c.Call(ctx, http.MethodGet, p.itemPath(item.ID, "")+"/children", url.Values{"$select": {"id"}, "$top": {"1"}}, nil, &page); err != nil {
+			return err
+		}
+		if len(page.Value) > 0 {
+			return ErrNotEmpty
+		}
+	}
+	return p.c.Call(ctx, http.MethodDelete, p.itemPath(item.ID, ""), nil, nil, nil)
 }
 
-func (p *graphProvider) MkdirAll(ctx context.Context, name string, _ fs.FileMode) error {
-	_, err := p.ensureDir(ctx, name)
+func (p *graphProvider) MkdirAll(ctx context.Context, name string) error {
+	_, err := p.mkdirs(ctx, name)
 	return err
 }
 
-// ensureDir makes every directory of rel, a non-empty path under the root.
-func (p *graphProvider) ensureDir(ctx context.Context, rel string) (GraphItem, error) {
-	root, err := p.getItem(ctx, p.rootID)
-	if err != nil {
-		return GraphItem{}, err
-	}
-	parentID := root.ID
-	var cur GraphItem
-	for _, part := range strings.Split(rel, "/") {
-		child, err := p.lookupChild(ctx, parentID, part)
-		if err == nil {
-			if !child.IsDir {
-				return GraphItem{}, fmt.Errorf("%w: %q", ErrNotDir, part)
-			}
-			cur = child
-			parentID = child.ID
-			continue
-		}
-		if !errors.Is(err, ErrNotExist) {
-			return GraphItem{}, err
-		}
-		var created GraphItem
-		err = p.call(ctx, func() error {
-			var e error
-			created, e = p.api.CreateFolder(ctx, p.driveID, parentID, part)
-			return e
+// mkdirs makes every missing folder of rel, a path under the root, and
+// returns the last. A name another client took meanwhile is ErrExist.
+func (p *graphProvider) mkdirs(ctx context.Context, rel string) (graphItem, error) {
+	return mkdirs(ctx, p.root, rel,
+		func(ctx context.Context, parent graphItem, name string) (graphItem, bool, error) {
+			child, err := p.item(ctx, parent.ID, name)
+			return child, child.Folder != nil, err
+		},
+		func(ctx context.Context, parent graphItem, name string) (graphItem, error) {
+			folder := struct {
+				Name     string   `json:"name"`
+				Folder   struct{} `json:"folder"`
+				Conflict string   `json:"@microsoft.graph.conflictBehavior"`
+			}{Name: name, Conflict: "fail"}
+			var d graphItem
+			err := p.c.Call(ctx, http.MethodPost, p.itemPath(parent.ID, "")+"/children", nil, folder, &d)
+			return d, err
 		})
-		if err != nil {
-			return GraphItem{}, err
-		}
-		cur = created
-		parentID = created.ID
-	}
-	return cur, nil
 }
 
-// parentAndLeaf is the parent folder of rel, made if missing, and its last
-// element.
-func (p *graphProvider) parentAndLeaf(ctx context.Context, rel string) (parentID, leaf string, err error) {
-	dir, leaf := path.Split(rel)
-	dir = strings.TrimSuffix(dir, "/")
-	if dir == "" {
-		root, err := p.getItem(ctx, p.rootID)
-		if err != nil {
-			return "", "", err
-		}
-		return root.ID, leaf, nil
-	}
-	parent, err := p.ensureDir(ctx, dir)
-	if err != nil {
-		return "", "", err
-	}
-	return parent.ID, leaf, nil
-}
-
-func (p *graphProvider) OpenDocument(ctx context.Context, name string, reg *ContentRegistry) (Document, error) {
+// Put implements Provider with one simple upload of the whole file (Graph
+// takes up to 250 MB; vfs writes at most MaxReadFileBytes). A new file's
+// missing folders are made first.
+func (p *graphProvider) Put(ctx context.Context, name string, body []byte) error {
+	target := ""
 	item, err := p.resolve(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if item.IsDir {
-		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
-	}
-	data, err := p.readBytes(ctx, item)
-	if err != nil {
-		return nil, err
-	}
-	fi := graphFileInfo(item)
-	fi.Size = int64(len(data))
-	return decodeProviderDocument(ctx, name, fi, data, reg)
-}
-
-// PutFile writes the whole file in one upload, which a token refresh can
-// send again.
-func (p *graphProvider) PutFile(ctx context.Context, name string, body []byte) error {
-	item, err := p.resolve(ctx, name)
-	if err == nil {
-		return p.call(ctx, func() error {
-			_, e := p.api.PutContent(ctx, p.driveID, item.ID, item.Name, item.ParentID, bytes.NewReader(body), int64(len(body)))
-			return e
-		})
-	}
-	if !errors.Is(err, ErrNotExist) {
+	switch {
+	case err == nil:
+		target = p.itemPath(item.ID, "") + "/content"
+	case !errors.Is(err, ErrNotExist):
 		return err
+	default:
+		dir, leaf := path.Split(name)
+		parent, err := p.mkdirs(ctx, strings.TrimSuffix(dir, "/"))
+		if err != nil {
+			return err
+		}
+		target = p.itemPath(parent.ID, leaf) + ":/content"
 	}
-	parentID, leaf, err := p.parentAndLeaf(ctx, name)
-	if err != nil {
-		return err
-	}
-	return p.call(ctx, func() error {
-		_, e := p.api.PutContent(ctx, p.driveID, "", leaf, parentID, bytes.NewReader(body), int64(len(body)))
-		return e
-	})
+	return p.c.Send(ctx, http.MethodPut, target, nil, octetStream, body, nil)
 }

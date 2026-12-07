@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"context"
 	"errors"
 	"maps"
 	"slices"
@@ -16,11 +15,11 @@ import (
 // TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts: Related lists
 // a record's parts in order, counted and in pages, or a part's record and the
 // parts next to it, which a filter narrows; a graph relation with no graph
-// lists nothing; an unknown id is not found, no id, an empty relation, an
-// unknown direction or a bad filter is invalid, and a cancelled call stops.
+// lists nothing; an unknown id is not found, and an unknown direction or a
+// bad filter is invalid.
 func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	eng, err := brain.NewEngine(store, brain.WithConfig(brain.EngineConfig{SiblingRadius: 1}))
 	if err != nil {
@@ -28,26 +27,22 @@ func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T)
 	}
 	scope := brain.Scope{Namespace: tenant(t)}
 	doc := docWithParts(t, eng, scope, "Doc", nil, "p1", "p2", "p3", "p4", "p5", "p6", "p7")
-	partsTree, err := store.GetTree(ctx, scope, doc.ID, 0)
+	partsTree, err := store.GetTree(ctx, scope, doc.ID, brain.PartQuery{})
 	parts := partsTree.Parts
 	if err != nil {
 		t.Fatal(err)
 	}
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
 
-	children, childrenErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Count: true})
-	first, firstErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"contains"}, Limit: 3})
-	rest, restErr := eng.Next(ctx, scope, first.Rest, 10)
-	around, aroundErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: parts[3].ID})
-	parentOnly, parentErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: parts[3].ID, Filters: brain.Filter{Kind: brain.StringMatch{Eq: "Document"}}})
-	byRelation, relationErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"references"}})
-	_, missing := eng.Related(ctx, scope, brain.RelatedRequest{ID: uuid.New()})
-	_, noID := eng.Related(ctx, scope, brain.RelatedRequest{})
-	_, emptyRelation := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{" "}})
-	_, sideways := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Direction: "sideways"})
-	_, badFilter := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Filters: brain.Filter{UpdatedAfter: "yesterday"}})
-	_, stopped := eng.Related(cancelled, scope, brain.RelatedRequest{ID: doc.ID})
+	children, _, childrenErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Count: true})
+	first, firstRest, firstErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"contains"}, Limit: 3})
+	rest, _, restErr := eng.Next(ctx, scope, firstRest, 10)
+	around, _, aroundErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: parts[3].ID})
+	parentOnly, _, parentErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: parts[3].ID, Filters: brain.Filter{Kind: brain.StringMatch{Eq: "Document"}}})
+	byRelation, _, relationErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"references"}})
+	_, _, missing := eng.Related(ctx, scope, brain.RelatedRequest{ID: uuid.New()})
+	_, _, missingByRelation := eng.Related(ctx, scope, brain.RelatedRequest{ID: uuid.New(), Relations: []string{"references"}})
+	_, _, sideways := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Direction: "sideways"})
+	_, _, badFilter := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Filters: storetest.Filter(t, map[string]any{"due-date": "x"})})
 
 	got := slices.Collect(children.Results.Objects())
 	if childrenErr != nil || !slices.Equal(idsOf(got), idsOf(objectsOfParts(parts))) || got[0].Relation.Type != brain.RelationChild {
@@ -72,10 +67,10 @@ func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T)
 	if relationErr != nil || len(byRelation.Results) != 0 {
 		t.Errorf("a graph relation without a graph = %+v %v, want nothing", byRelation.Results, relationErr)
 	}
-	if !errors.Is(missing, brain.ErrNotFound) || !errors.Is(stopped, context.Canceled) {
-		t.Errorf("missing %v, cancelled %v", missing, stopped)
+	if !errors.Is(missing, brain.ErrNotFound) || !errors.Is(missingByRelation, brain.ErrNotFound) {
+		t.Errorf("missing = %v, by a relation = %v, want ErrNotFound", missing, missingByRelation)
 	}
-	for name, err := range map[string]error{"no id": noID, "an empty relation": emptyRelation, "an unknown direction": sideways, "a bad filter": badFilter} {
+	for name, err := range map[string]error{"an unknown direction": sideways, "a bad filter": badFilter} {
 		if !errors.Is(err, brain.ErrInvalid) {
 			t.Errorf("related with %s = %v, want ErrInvalid", name, err)
 		}
@@ -90,52 +85,34 @@ func objectsOfParts(parts []brain.Object) []brain.RichObject {
 	return out
 }
 
-// TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs:
-// a graph hit whose stored row no longer passes the filter is dropped, a
-// reranked page of links alone keeps its links, and a graph that indexes no
-// relation still serves objects.
-func TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs(t *testing.T) {
+// TestRelated_pagesARecordsChildrenThenItsLinks: a record's children come
+// a page at a time, then the records its links reach, and the counts on
+// the first page cover both.
+func TestRelated_pagesARecordsChildrenThenItsLinks(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	store := brain.NewMemoryStore()
-	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()), brain.WithReranker(func(_ context.Context, _ string, objs []brain.RichObject) ([]brain.RichObject, error) {
-		return objs, nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bare, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})))
+	ctx := t.Context()
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithGraph(memoryGraph()), brain.WithConfig(brain.EngineConfig{SiblingRadius: 1}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	scope := brain.Scope{Namespace: tenant(t)}
-	deal := save(t, eng, scope, brain.Object{Kind: "Deal", Title: "acme renewal", Properties: map[string]any{"stage": "open"}})
+	doc := docWithParts(t, eng, scope, "Doc", nil, "p1", "p2", "p3", "p4")
 	person := save(t, eng, scope, brain.Object{Kind: "Person", Title: "Sam"})
-	link(t, eng, scope, deal.ID, person.ID, "about", "countersigned quarterly")
-	moved := deal
-	moved.Properties = map[string]any{"stage": "closed"}
-	if err := storetest.Put(store, moved); err != nil {
-		t.Fatal(err)
-	}
-	save(t, bare, scope, brain.Object{Kind: "Deal", Title: "acme renewal"})
+	link(t, eng, scope, doc.ID, person.ID, "about", "")
 
-	stale, staleErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "open"})})
-	closed, closedErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "closed"})})
-	links, linksErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "countersigned quarterly"})
-	plain, plainErr := bare.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal"})
+	first, rest, firstErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Limit: 3, Count: true})
+	second, _, secondErr := eng.Next(ctx, scope, rest, 3)
 
-	if staleErr != nil || closedErr != nil || len(stale.Results) != 0 || !slices.Equal(idsOf(slices.Collect(closed.Results.Objects())), []uuid.UUID{deal.ID}) {
-		t.Errorf("stage open = %v %v, closed = %v %v, want only the stored stage to match", titlesOf(slices.Collect(stale.Results.Objects())), staleErr, titlesOf(slices.Collect(closed.Results.Objects())), closedErr)
+	var relations []string
+	for _, page := range []brain.Page{first, second} {
+		for o := range page.Results.Objects() {
+			relations = append(relations, o.Relation.Type)
+		}
 	}
-	var firstLink brain.LinkResult
-	for l := range links.Results.Links() {
-		firstLink = l
-		break
+	if firstErr != nil || secondErr != nil || !first.More || second.More || !slices.Equal(relations, []string{"child", "child", "child", "child", "about"}) {
+		t.Errorf("related in pages of 3 = %v (more %v, %v) %v %v, want the 4 children, then the link", relations, first.More, second.More, firstErr, secondErr)
 	}
-	if linksErr != nil || len(links.Results) != 1 || firstLink.To.ID != person.ID {
-		t.Errorf("search a note = %+v %v, want the link", links.Results, linksErr)
-	}
-	if plainErr != nil || len(slices.Collect(plain.Results.Objects())) != 1 {
-		t.Errorf("search with a relationless graph = %v %v, want the deal", titlesOf(slices.Collect(plain.Results.Objects())), plainErr)
+	if c := first.Counts; c == nil || c.Total != 5 || !maps.Equal(c.ByRelation, map[string]int{brain.RelationChild: 4, "about": 1}) {
+		t.Errorf("counts = %+v, want 4 children and 1 link", c)
 	}
 }

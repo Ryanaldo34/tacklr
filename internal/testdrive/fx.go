@@ -10,6 +10,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,20 +18,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryanaldo34/tacklr/vfs/mount"
-
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
+	"github.com/ryanaldo34/tacklr/internal/google/drive"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
 const folderMIME = "application/vnd.google-apps.folder"
 
-// Node is one Drive file or folder in the fixture.
+// Node is one Drive file or folder in the fixture. API is the reply of
+// documents.get or spreadsheets.get.
 type Node struct {
-	Meta   vfs.DriveMeta
+	Meta   drive.File
 	Parent string
 	Body   []byte
-	Export []byte
+	API    []byte
 }
 
 // FX is an in-memory Drive tree that speaks Drive v3, Docs, and Sheets HTTP.
@@ -39,25 +39,18 @@ type FX struct {
 	nodes  map[string]*Node
 	faults []*Fault
 	seq    int
-
-	// docs and books are the documents.get and spreadsheets.get replies,
-	// as JSON values.
-	docs  map[string]any
-	books map[string]any
-	mux   *http.ServeMux
+	mux    *http.ServeMux
 }
 
 // Fault is one planned failure of a call to the fixture.
 type Fault struct {
 	// Call is the API method that fails: files.get, files.media,
-	// files.list, files.export, files.create, files.update, documents.get
+	// files.list, files.create, files.update, documents.get
 	// or spreadsheets.get.
 	Call string
 	// ID is the file, document or spreadsheet the call names (the folder
 	// for files.list). An empty ID matches every call.
 	ID string
-	// Skip is the number of matching calls that pass before the fault.
-	Skip int
 	// Status is the HTTP status of the Google error reply.
 	Status int
 	// Message is the message of the Google error reply.
@@ -66,17 +59,11 @@ type Fault struct {
 	// for drops: a request that gets no reply at all is sent again by
 	// net/http, so the call does not fail.
 	Cut bool
-	// Then runs when the fault occurs, before the reply.
-	Then func()
 }
 
 // New returns an empty fixture.
 func New() *FX {
-	d := &FX{
-		nodes: make(map[string]*Node),
-		docs:  make(map[string]any),
-		books: make(map[string]any),
-	}
+	d := &FX{nodes: make(map[string]*Node)}
 	d.mux = d.routes()
 	return d
 }
@@ -84,47 +71,36 @@ func New() *FX {
 // Tree is the shared Drive fixture used by mount tests.
 func Tree() *FX {
 	d := New()
-	d.Add("", vfs.DriveMeta{ID: "root-a", Name: "Contracts", MimeType: folderMIME}, nil)
-	d.Add("", vfs.DriveMeta{ID: "root-b", Name: "Notes", MimeType: folderMIME}, nil)
-	d.Add("root-a", vfs.DriveMeta{ID: "nda", Name: "nda.pdf", MimeType: "application/pdf", Size: 4}, []byte("%PDF"))
-	d.Add("root-a", vfs.DriveMeta{ID: "sub", Name: "acme", MimeType: folderMIME}, nil)
-	d.Add("sub", vfs.DriveMeta{ID: "note", Name: "note.md", MimeType: "text/markdown", Size: 6}, []byte("# hi\n\n"))
-	d.Add("root-a", vfs.DriveMeta{ID: "dup1", Name: "dup.txt", MimeType: "text/plain", Size: 1}, []byte("a"))
-	d.Add("root-a", vfs.DriveMeta{ID: "dup2", Name: "dup.txt", MimeType: "text/plain", Size: 1}, []byte("b"))
-	d.Add("root-a", vfs.DriveMeta{ID: "doc1", Name: "Spec", MimeType: "application/vnd.google-apps.document"}, nil)
-	d.Add("root-a", vfs.DriveMeta{ID: "sheet1", Name: "Budget", MimeType: "application/vnd.google-apps.spreadsheet"}, nil)
-	d.Add("root-a", vfs.DriveMeta{ID: "slides1", Name: "Deck", MimeType: "application/vnd.google-apps.presentation"}, nil)
-	d.Add("root-b", vfs.DriveMeta{ID: "readme", Name: "readme.txt", MimeType: "text/plain", Size: 5}, []byte("hello"))
-	d.Add("root-b", vfs.DriveMeta{
+	d.Add("", drive.File{ID: "root-a", Name: "Contracts", MimeType: folderMIME}, nil)
+	d.Add("", drive.File{ID: "root-b", Name: "Notes", MimeType: folderMIME}, nil)
+	d.Add("root-a", drive.File{ID: "nda", Name: "nda.pdf", MimeType: "application/pdf", Size: 4}, []byte("%PDF"))
+	d.Add("root-a", drive.File{ID: "sub", Name: "acme", MimeType: folderMIME}, nil)
+	d.Add("sub", drive.File{ID: "note", Name: "note.md", MimeType: "text/markdown", Size: 6}, []byte("# hi\n\n"))
+	d.Add("root-a", drive.File{ID: "dup1", Name: "dup.txt", MimeType: "text/plain", Size: 1}, []byte("a"))
+	d.Add("root-a", drive.File{ID: "dup2", Name: "dup.txt", MimeType: "text/plain", Size: 1}, []byte("b"))
+	d.Add("root-a", drive.File{ID: "doc1", Name: "Spec", MimeType: "application/vnd.google-apps.document"}, nil)
+	d.Add("root-a", drive.File{ID: "sheet1", Name: "Budget", MimeType: "application/vnd.google-apps.spreadsheet"}, nil)
+	d.Add("root-a", drive.File{ID: "slides1", Name: "Deck", MimeType: "application/vnd.google-apps.presentation"}, nil)
+	d.Add("root-b", drive.File{ID: "readme", Name: "readme.txt", MimeType: "text/plain", Size: 5}, []byte("hello"))
+	d.Add("root-b", drive.File{
 		ID: "sc-folder", Name: "alias", MimeType: "application/vnd.google-apps.shortcut",
-		TargetID: "sub", TargetMime: folderMIME,
+		ShortcutDetails: &drive.ShortcutDetails{TargetID: "sub", TargetMimeType: folderMIME},
 	}, nil)
-	d.Add("root-a", vfs.DriveMeta{ID: "huge", Name: "huge.bin", MimeType: "application/octet-stream", Size: int64(vfs.MaxReadFileBytes) + 1}, nil)
-	d.nodes["huge"].Body, d.nodes["huge"].Meta.MD5 = hugeBody()
 	return d
 }
 
-// hugeBody is the bytes of huge.bin, one byte over the read cap, and
-// their checksum. Every Tree shares them and no handler changes them in
-// place.
-var hugeBody = sync.OnceValues(func() ([]byte, string) {
-	body := make([]byte, vfs.MaxReadFileBytes+1)
-	return body, checksum("application/octet-stream", body)
-})
-
 // Add inserts a node.
-func (d *FX) Add(parent string, meta vfs.DriveMeta, body []byte) {
+func (d *FX) Add(parent string, meta drive.File, body []byte) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if meta.ModTime.IsZero() {
-		meta.ModTime = time.Now().UTC()
+	if meta.ModifiedTime.IsZero() {
+		meta.ModifiedTime = time.Now().UTC()
 	}
-	if meta.Version == "" && meta.MimeType != folderMIME {
-		meta.Version = "1"
+	if meta.Version == 0 && meta.MimeType != folderMIME {
+		meta.Version = 1
 	}
-	meta.IsDir = meta.MimeType == folderMIME
-	meta.MD5 = checksum(meta.MimeType, body)
-	d.nodes[meta.ID] = &Node{Meta: meta, Parent: parent, Body: append([]byte(nil), body...)}
+	meta.MD5Checksum = checksum(meta.MimeType, body)
+	d.nodes[meta.ID] = &Node{Meta: meta, Parent: parent, Body: slices.Clone(body)}
 }
 
 // Edit changes the node id with fn, as another Drive client would. It
@@ -157,24 +133,17 @@ func (d *FX) Fail(f Fault) {
 	d.faults = append(d.faults, &f)
 }
 
-// Open builds Drive, Docs, and Sheets clients against this fixture over httptest.
-func Open(t testing.TB, fx *FX, holder *vfs.TokenHolder) vfs.Open {
+// Open opens Drive against this fixture over httptest.
+func Open(t testing.TB, fx *FX) vfs.Open {
 	t.Helper()
-	if holder == nil {
-		holder = vfs.NewTokenHolder(mount.Credential{Token: "tok"})
-	}
-	srv := testhttp.New(t, fx)
-	base, hc := srv.URL+"/", srv.Client()
-	return vfs.DriveWith(vfs.NewGoogleDrive(holder, base, hc), vfs.NewGoogleDocs(holder, base, hc), vfs.NewGoogleSheets(holder, base, hc), holder)
+	srv := httptest.NewServer(fx)
+	t.Cleanup(srv.Close)
+	return vfs.Drive(srv.URL+"/", srv.Client())
 }
 
 // ServeHTTP answers the Drive v3, Docs v1 and Sheets v4 calls of the vfs
-// clients. A request with no bearer token gets 401.
+// clients.
 func (d *FX) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer")) == "" {
-		writeDriveErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.mux.ServeHTTP(w, r)
@@ -204,11 +173,10 @@ func (d *FX) routes() *http.ServeMux {
 	handle("POST /drive/v3/files", "files.create", none, d.serveCreate)
 	handle("POST /upload/drive/v3/files", "files.create", none, d.serveCreate)
 	handle("GET /drive/v3/files/{id}", "files.get", file, d.withNode(d.serveGet))
-	handle("GET /drive/v3/files/{id}/export", "files.export", file, d.withNode(d.serveExport))
 	handle("PATCH /drive/v3/files/{id}", "files.update", file, d.withNode(d.servePatch))
 	handle("PATCH /upload/drive/v3/files/{id}", "files.update", file, d.withNode(d.servePatch))
-	handle("GET /v1/documents/{id}", "documents.get", file, d.serveDocsGet)
-	handle("GET /v4/spreadsheets/{id}", "spreadsheets.get", file, d.serveSheetsGet)
+	handle("GET /v1/documents/{id}", "documents.get", file, d.withNode(d.serveAPI))
+	handle("GET /v4/spreadsheets/{id}", "spreadsheets.get", file, d.withNode(d.serveAPI))
 	return mux
 }
 
@@ -222,14 +190,7 @@ func (d *FX) fault(w http.ResponseWriter, call, id string) bool {
 		return false
 	}
 	f := d.faults[i]
-	if f.Skip > 0 {
-		f.Skip--
-		return false
-	}
 	d.faults = slices.Delete(d.faults, i, i+1)
-	if f.Then != nil {
-		f.Then()
-	}
 	if !f.Cut {
 		writeDriveErr(w, f.Status, f.Message)
 		return true
@@ -275,13 +236,11 @@ func (d *FX) serveList(w http.ResponseWriter, r *http.Request, parent string) {
 		}
 	}
 	slices.SortFunc(nodes, func(a, b *Node) int { return strings.Compare(a.Meta.ID, b.Meta.ID) })
-	// Drive may return fewer files than pageSize; the fake pages by two, so
-	// every listing follows nextPageToken.
 	from, _ := strconv.Atoi(r.URL.Query().Get("pageToken"))
 	to := min(from+2, len(nodes))
-	files := []map[string]any{}
+	files := []drive.File{}
 	for _, n := range nodes[from:to] {
-		files = append(files, fileJSON(n))
+		files = append(files, n.Meta)
 	}
 	page := map[string]any{"files": files}
 	if to < len(nodes) {
@@ -293,18 +252,16 @@ func (d *FX) serveList(w http.ResponseWriter, r *http.Request, parent string) {
 // serveGet answers files.get: the metadata, or the bytes for alt=media.
 func (d *FX) serveGet(w http.ResponseWriter, r *http.Request, n *Node) {
 	if r.URL.Query().Get("alt") != "media" {
-		writeDriveJSON(w, http.StatusOK, fileJSON(n))
+		writeDriveJSON(w, http.StatusOK, n.Meta)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(n.Body))
 }
 
-func (d *FX) serveExport(w http.ResponseWriter, _ *http.Request, n *Node) {
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Length", strconv.Itoa(len(n.Export)))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(n.Export)
+func (d *FX) serveAPI(w http.ResponseWriter, _ *http.Request, n *Node) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(n.API)
 }
 
 // serveCreate answers files.create.
@@ -321,14 +278,14 @@ func (d *FX) serveCreate(w http.ResponseWriter, r *http.Request, _ string) {
 	n := &Node{
 		Parent: parent,
 		Body:   media,
-		Meta: vfs.DriveMeta{
+		Meta: drive.File{
 			ID: id, Name: name, MimeType: mimeType,
-			Size: int64(len(media)), ModTime: time.Now().UTC(), Version: "1",
-			IsDir: mimeType == folderMIME, MD5: checksum(mimeType, media),
+			Size: int64(len(media)), ModifiedTime: time.Now().UTC(), Version: 1,
+			MD5Checksum: checksum(mimeType, media),
 		},
 	}
 	d.nodes[id] = n
-	writeDriveJSON(w, http.StatusOK, fileJSON(n))
+	writeDriveJSON(w, http.StatusOK, n.Meta)
 }
 
 // servePatch answers files.update: a trash, or new bytes.
@@ -336,36 +293,14 @@ func (d *FX) servePatch(w http.ResponseWriter, r *http.Request, n *Node) {
 	meta, media := readDriveUpload(r)
 	if trashed, _ := meta["trashed"].(bool); trashed {
 		delete(d.nodes, n.Meta.ID)
-		writeDriveJSON(w, http.StatusOK, fileJSON(n))
+		writeDriveJSON(w, http.StatusOK, n.Meta)
 		return
 	}
 	n.Body = media
 	n.Meta.Size = int64(len(media))
-	n.Meta.ModTime = time.Now().UTC()
-	n.Meta.MD5 = checksum(n.Meta.MimeType, media)
-	writeDriveJSON(w, http.StatusOK, fileJSON(n))
-}
-
-func fileJSON(n *Node) map[string]any {
-	out := map[string]any{
-		"id": n.Meta.ID, "name": n.Meta.Name, "mimeType": n.Meta.MimeType,
-		"modifiedTime": n.Meta.ModTime.UTC().Format(time.RFC3339Nano),
-	}
-	if n.Meta.Size > 0 {
-		out["size"] = strconv.FormatInt(n.Meta.Size, 10)
-	}
-	if n.Meta.Version != "" {
-		out["version"] = n.Meta.Version
-	}
-	if n.Meta.MD5 != "" {
-		out["md5Checksum"] = n.Meta.MD5
-	}
-	if n.Meta.TargetID != "" {
-		out["shortcutDetails"] = map[string]any{
-			"targetId": n.Meta.TargetID, "targetMimeType": n.Meta.TargetMime,
-		}
-	}
-	return out
+	n.Meta.ModifiedTime = time.Now().UTC()
+	n.Meta.MD5Checksum = checksum(n.Meta.MimeType, media)
+	writeDriveJSON(w, http.StatusOK, n.Meta)
 }
 
 func writeDriveJSON(w http.ResponseWriter, status int, body any) {

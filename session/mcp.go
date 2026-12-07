@@ -2,8 +2,10 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -32,25 +34,14 @@ type MCPHeader struct {
 	Value string `json:"value"`
 }
 
-// MCPCredentials are ephemeral values returned for a durable CredentialRef.
-type MCPCredentials struct {
-	Env     []MCPEnv
-	Headers []MCPHeader
-}
-
-// MCPCredentialResolver resolves host-owned MCP credential references immediately before an MCP
-// connection. Implementations should return short-lived credentials.
-type MCPCredentialResolver interface {
-	ResolveMCP(context.Context, string) (MCPCredentials, error)
-}
-
 // MCPClient connects a harness to its MCP servers. Package mcp is the
 // implementation; a harness with MCP servers requires one.
 type MCPClient interface {
-	// Connect connects to each server and returns the tools of those that
-	// answered, and a func that closes the connections. A server that
-	// fails is logged and skipped.
-	Connect(ctx context.Context, servers []MCPServer) ([]MCPTool, func())
+	// Connect connects to the servers and returns their tools, and a
+	// func that closes the connections and returns the errors of those
+	// that failed to close. It fails with the error of each server that
+	// failed to connect or to list its tools, once it closed the others.
+	Connect(ctx context.Context, servers []MCPServer) ([]MCPTool, func() error, error)
 }
 
 // MCPTool is one tool an MCP server offers.
@@ -61,8 +52,9 @@ type MCPTool struct {
 	Description string
 	// Schema is the tool's JSON Schema for its arguments.
 	Schema map[string]any
-	// Call runs the tool on the server and returns its text result.
-	Call func(ctx context.Context, args map[string]any) (string, error)
+	// Call runs the tool on the server with the arguments the model sent,
+	// as JSON, and returns its text result.
+	Call func(ctx context.Context, args json.RawMessage) (string, error)
 }
 
 // MCPServer is one MCP server a session connects to, which the session's
@@ -87,66 +79,43 @@ type MCPServer struct {
 	Args []string `json:"args,omitempty"`
 
 	// Env are explicit environment variables set when launching the server.
-	// Host process variables are inherited only through host-only policy.
+	// Host process variables are inherited only as the host's MCP client
+	// allows. They are logged with the session: no secret goes here
+	// (Credential).
 	Env []MCPEnv `json:"env,omitempty"`
 
 	// URL is the endpoint URL (http and sse transports).
 	URL string `json:"url,omitempty"`
 
 	// Headers are HTTP headers included in requests to the server (http and
-	// sse transports). Authorization and other credentials are carried here.
+	// sse transports). They are logged with the session like Env.
 	Headers []MCPHeader `json:"headers,omitempty"`
 
-	// CredentialRef is a durable opaque reference resolved by the host. Inline
-	// Env and Headers remain connection-scoped and are never persisted.
-	CredentialRef string `json:"credentialRef,omitempty"`
-
-	// HostEnv is a host-only allowlist of environment variable names inherited
-	// by a stdio subprocess. It is never decoded from JSON.
-	HostEnv []string `json:"-"`
-
-	// InheritHostEnv is a host-only trusted escape hatch. Client-supplied JSON
-	// cannot enable full process environment inheritance.
-	InheritHostEnv bool `json:"-"`
+	// Credential, when set, is where the token of the server's credential
+	// goes, which the host's Credentials gives by the name
+	// MCPCredential(Name) when the harness connects: the environment
+	// variable of a stdio server, or the header of an http or sse one,
+	// where Authorization gets "Bearer <token>".
+	Credential string `json:"credential,omitempty"`
 }
 
-// Durable returns the non-secret topology safe for a wire session store.
-func (c MCPServer) Durable() MCPServer {
-	c.Args = append([]string(nil), c.Args...)
-	c.Env = nil
-	c.Headers = nil
-	c.HostEnv = nil
-	c.InheritHostEnv = false
+// MCPCredential is the name of the credential of MCP server server in the
+// host's Credentials: mcp:<server>.
+func MCPCredential(server string) string { return "mcp:" + server }
+
+// WithToken is c with token where its Credential says: in its
+// environment for a stdio server, else in its headers, where
+// Authorization gets "Bearer <token>". c is not modified.
+func (c MCPServer) WithToken(token string) MCPServer {
+	if c.Type == "" || c.Type == MCPStdio {
+		c.Env = append(slices.Clone(c.Env), MCPEnv{Name: c.Credential, Value: token})
+		return c
+	}
+	if strings.EqualFold(c.Credential, "Authorization") {
+		token = "Bearer " + token
+	}
+	c.Headers = append(slices.Clone(c.Headers), MCPHeader{Name: c.Credential, Value: token})
 	return c
-}
-
-// DurableMCPServers copies MCP server topology while removing inline credentials.
-func DurableMCPServers(configs []MCPServer) []MCPServer {
-	if len(configs) == 0 {
-		return nil
-	}
-	out := make([]MCPServer, len(configs))
-	for i := range configs {
-		out[i] = configs[i].Durable()
-	}
-	return out
-}
-
-// Resolve applies a host credential reference to an ephemeral config copy.
-func (c MCPServer) Resolve(ctx context.Context, resolver MCPCredentialResolver) (MCPServer, error) {
-	if c.CredentialRef == "" {
-		return c, nil
-	}
-	if resolver == nil {
-		return MCPServer{}, fmt.Errorf("mcp server %q: credential resolver is required for reference %q", c.Name, c.CredentialRef)
-	}
-	credentials, err := resolver.ResolveMCP(ctx, c.CredentialRef)
-	if err != nil {
-		return MCPServer{}, fmt.Errorf("mcp server %q: resolve credential %q: %w", c.Name, c.CredentialRef, err)
-	}
-	c.Env = append(append([]MCPEnv(nil), c.Env...), credentials.Env...)
-	c.Headers = append(append([]MCPHeader(nil), c.Headers...), credentials.Headers...)
-	return c, nil
 }
 
 // Validate rejects incomplete transports and unsafe environment/header names.
@@ -171,6 +140,9 @@ func (c MCPServer) Validate() error {
 		if strings.TrimSpace(env.Name) == "" || strings.ContainsAny(env.Name, "=\r\n") {
 			return fmt.Errorf("mcp server %q: invalid environment variable name", c.Name)
 		}
+	}
+	if strings.ContainsAny(c.Credential, "=\r\n") {
+		return fmt.Errorf("mcp server %q: invalid credential name", c.Name)
 	}
 	for _, header := range c.Headers {
 		if strings.TrimSpace(header.Name) == "" || strings.ContainsAny(header.Name, "\r\n") ||

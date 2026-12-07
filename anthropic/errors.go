@@ -1,14 +1,14 @@
 package anthropic
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
-	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/model"
 )
 
 // apiError is the error object of an error answer or an error event.
@@ -20,31 +20,25 @@ type apiError struct {
 // classifyStatus is the error of an HTTP error answer.
 func classifyStatus(status int, body []byte) error {
 	var answer struct {
-		Error *apiError `json:"error"`
+		Error apiError `json:"error"`
 	}
-	if json.Unmarshal(body, &answer) != nil || answer.Error == nil {
-		answer.Error = &apiError{Message: string(body)}
-	}
+	_ = json.Unmarshal(body, &answer)
+	answer.Error.Message = cmp.Or(answer.Error.Message, string(body))
 	return classifyError(status, answer.Error)
 }
 
-// classifyError is the error of a failed request. A request over the
-// context window is session.ErrContextLength, and an overload, a rate
-// limit or a server failure is tacklr.ErrNetwork, which the runtime
-// retries.
-func classifyError(status int, e *apiError) error {
-	if e == nil {
-		e = &apiError{}
-	}
-	failed := &APIStatusError{Status: status, Body: e.Message, Code: e.Type}
+// streamStatus is the HTTP status of an error event's type: the status
+// the API answers the same error with before a stream starts.
+var streamStatus = map[string]int{"rate_limit_error": http.StatusTooManyRequests, "api_error": http.StatusInternalServerError, "overloaded_error": 529}
+
+// classifyError is the error of a failed request: a request over the
+// context window is model.ErrContextLength, else *provider.APIStatusError.
+func classifyError(status int, e apiError) error {
+	failed := &provider.APIStatusError{Status: status, Body: e.Message, Code: e.Type}
 	msg := strings.ToLower(e.Message)
-	switch {
-	case status == http.StatusRequestEntityTooLarge || e.Type == "request_too_large",
-		strings.Contains(msg, "prompt is too long"),
-		strings.Contains(msg, "exceed context limit"):
-		return fmt.Errorf("%w: %w", session.ErrContextLength, failed)
-	case provider.Retryable(status), e.Type == "overloaded_error", e.Type == "api_error", e.Type == "rate_limit_error":
-		return tacklr.Network(failed)
+	if status == http.StatusRequestEntityTooLarge || e.Type == "request_too_large" ||
+		strings.Contains(msg, "prompt is too long") || strings.Contains(msg, "exceed context limit") {
+		return fmt.Errorf("%w: %w", model.ErrContextLength, failed)
 	}
 	return failed
 }

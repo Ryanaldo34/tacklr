@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"log/slog"
 	"slices"
 	"sync"
 
@@ -61,6 +62,21 @@ func (e Embedding) Embed(ctx context.Context, texts []string) ([][]float32, erro
 	return vecs, nil
 }
 
+// Index returns in's object with the embedding of its text (none without an
+// Embedder or a text), ready to store.
+func (e Embedding) Index(ctx context.Context, in Indexed) (Object, error) {
+	obj := in.Object
+	vec, err := e.EmbedOne(ctx, in.Text)
+	if err != nil {
+		return Object{}, fmt.Errorf("brain: embed object: %w", err)
+	}
+	obj.Embedding, obj.EmbeddingModel = vec, ""
+	if vec != nil {
+		obj.EmbeddingModel = e.Model()
+	}
+	return obj, nil
+}
+
 // EmbedOne embeds text, or returns nil without an Embedder or text.
 func (e Embedding) EmbedOne(ctx context.Context, text string) ([]float32, error) {
 	if text == "" {
@@ -73,10 +89,20 @@ func (e Embedding) EmbedOne(ctx context.Context, text string) ([]float32, error)
 	return vecs[0], nil
 }
 
+// EmbedQuery embeds a search query. A query that does not embed is logged
+// and returns nil: the backend ranks it by its words alone.
+func (e Embedding) EmbedQuery(ctx context.Context, query string) []float32 {
+	vec, err := e.EmbedOne(ctx, query)
+	if err != nil {
+		slog.WarnContext(ctx, "query embed failed; searching text only", "error", err)
+	}
+	return vec
+}
+
 // TreePart is one part of a tree write as EmbedBatches hands it to a
 // backend. A Reused part is live already: only its ID, ParentID, Namespace,
-// Position and Properties are set. A new part is the whole object, with its
-// embedding when the backend embeds.
+// Readers, Position and Properties are set. A new part is the whole object,
+// with its embedding when the backend embeds.
 type TreePart struct {
 	Object Object
 	Reused bool
@@ -96,12 +122,10 @@ func (e Embedding) EmbedBatches(ctx context.Context, parts iter.Seq2[Indexed, er
 	defer cancel(nil)
 	var wg sync.WaitGroup
 	flush := func(batch []TreePart, texts []string) {
-		// A full set of slots blocks the reader: backpressure. A cancelled
-		// batch still returns its slot, so this never waits forever.
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if ctx.Err() != nil { // an earlier batch failed
+			if ctx.Err() != nil {
 				return
 			}
 			if err := e.embedBatch(ctx, batch, texts); err != nil {
@@ -127,7 +151,7 @@ func (e Embedding) EmbedBatches(ctx context.Context, parts iter.Seq2[Indexed, er
 		n++
 		if reuse(p.ID) {
 			batch = append(batch, TreePart{Reused: true, Object: Object{
-				ID: p.ID, ParentID: p.ParentID, Namespace: p.Namespace,
+				ID: p.ID, ParentID: p.ParentID, Namespace: p.Namespace, Readers: p.Readers,
 				Position: p.Position, Properties: p.Properties,
 			}})
 			texts = append(texts, "")

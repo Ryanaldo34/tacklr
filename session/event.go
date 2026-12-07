@@ -1,10 +1,7 @@
 package session
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
-
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
 )
 
@@ -18,69 +15,63 @@ const (
 	EventToolResult   EventType = "tool_result"
 	EventComplete     EventType = "complete"
 	EventError        EventType = "error"
-	EventInterrupt    EventType = "yield"
+	EventAsk          EventType = "ask"
+	EventExpired      EventType = "expired"
 	EventToolUpdate   EventType = "tool_update"
 	EventPlanUpdate   EventType = "plan_update"
+	// The session's lifecycle, as the engine applies it: a cancel it took,
+	// the user's interrupt that parked its turn, a renewal of the
+	// credentials it or a job waited for, the end of a job or a specialist
+	// it took (Job, and its output as Content), its close, and its end,
+	// after which it takes no wake but a close.
+	EventCancelled   EventType = "cancelled"
+	EventInterrupted EventType = "interrupted"
+	EventRenewed     EventType = "renewed"
+	EventDelivered   EventType = "delivered"
+	EventClosed      EventType = "closed"
+	EventEnded       EventType = "ended"
 )
 
-// Event is the harness interior event bus. Protocols map these events
-// to wire formats; the harness does not own protocol framing.
+// Event is one thing a session did, for its subscribers.
 type Event struct {
-	Type      EventType
-	TurnID    string
-	MessageID string
-	Content   string
-	Data      []byte
-	ToolCalls []message.ToolCall
+	Type      EventType          `json:"type"`
+	MessageID string             `json:"messageId,omitempty"`
+	Content   string             `json:"content,omitempty"`
+	Data      []byte             `json:"data,omitempty"`
+	ToolCalls []message.ToolCall `json:"toolCalls,omitempty"`
 	// Delta marks a piece of a message or reasoning text as the model
 	// streams it. A delta goes live to the subscribers that listen now and
 	// is never stored: the message's complete event, which is stored,
-	// carries its full text. Offset is where the delta's Content starts in
-	// that text, in bytes, so a reader sees a gap or a repeat.
-	Delta  bool `json:"delta,omitempty"`
-	Offset int  `json:"offset,omitempty"`
-	// Error is in-process only. Workflow Streams cannot encode error values;
-	// Fail is the durable stand-in (the error's text) and FailKind names the
-	// sentinel a client acts on: encoding the event writes them from Error,
-	// and decoding it rebuilds Error (MarshalJSON, UnmarshalJSON).
-	Error    error    `json:"-"`
-	Fail     string   `json:"fail,omitempty"`
-	FailKind FailKind `json:"failKind,omitempty"`
-}
-
-// MarshalJSON encodes an event; a failure's Error goes as its text (Fail)
-// and its kind (FailKind), since an error value cannot cross a log, a store
-// or a wire. UnmarshalJSON gives it back. The event type owns both
-// directions, so no writer or reader converts on its own. (A struct that
-// embeds Event gets these methods for itself: name the field instead.)
-func (ev Event) MarshalJSON() ([]byte, error) {
-	type plain Event
-	if ev.Error != nil && ev.Fail == "" {
-		ev.Fail, ev.FailKind = ev.Error.Error(), KindOf(ev.Error)
-	}
-	return json.Marshal(plain(ev))
-}
-
-// UnmarshalJSON decodes an event and gives a failure back its Error, which
-// errors.Is finds the kind's sentinel in.
-func (ev *Event) UnmarshalJSON(raw []byte) error {
-	type plain Event
-	if err := json.Unmarshal(raw, (*plain)(ev)); err != nil {
-		return err
-	}
-	if ev.Fail != "" {
-		ev.Error = ev.FailKind.WithText(ev.Fail)
-	}
-	return nil
+	// carries its full text.
+	Delta bool `json:"delta,omitempty"`
+	// Failure is why the turn failed, on its error event.
+	Failure *Failure `json:"failure,omitempty"`
+	// Ask is what a parked call asks its user, on its ask event.
+	Ask *Ask `json:"ask,omitempty"`
+	// Expired is the user credentials the session waits for, on its
+	// expired event.
+	Expired *credential.Expired `json:"expired,omitempty"`
+	// Job is the id of the job or specialist whose end a delivered event
+	// is.
+	Job string `json:"job,omitempty"`
 }
 
 // Live reports whether ev goes only to the subscribers that listen now and
 // is never stored: a delta, or a tool's progress update.
-func (ev Event) Live() bool { return ev.Delta || ev.Type == EventToolUpdate }
+func (ev Event) Live() bool {
+	return ev.Delta || ev.Type == EventToolUpdate
+}
 
-// FailKind names a turn failure a client acts on: a refusal, the token
-// limit, a request over the context window, or a cancel. Empty is any
-// other failure.
+// Failure is why a turn failed, as plain data that a log and a wire keep:
+// its text, and its kind when a client acts on it.
+type Failure struct {
+	Text string   `json:"text"`
+	Kind FailKind `json:"kind,omitempty"`
+}
+
+// FailKind names a turn failure a client acts on: a cancel, or the class
+// of the model's stop (model.StopClass): a refusal, the token limit, a
+// request over the context window. Empty is any other failure.
 type FailKind string
 
 const (
@@ -89,58 +80,3 @@ const (
 	FailContextLength FailKind = "context_length"
 	FailCancelled     FailKind = "cancelled"
 )
-
-// KindOf is the kind of failure err is, or empty.
-func KindOf(err error) FailKind {
-	switch {
-	case errors.Is(err, ErrModelRefused):
-		return FailRefused
-	case errors.Is(err, ErrContextLength):
-		return FailContextLength
-	case errors.Is(err, ErrMaxTokens):
-		return FailMaxTokens
-	case errors.Is(err, context.Canceled):
-		return FailCancelled
-	}
-	return ""
-}
-
-// FailureEvent is the error event that reports a turn ended with err. It
-// carries err for the readers in this process, and its text and kind for
-// the ones after a wire, which get it back when they decode the event.
-func FailureEvent(err error) Event {
-	kind := KindOf(err)
-	if kind == FailCancelled {
-		err = context.Canceled
-	}
-	return Event{Type: EventError, Fail: err.Error(), Content: err.Error(), FailKind: kind, Error: err}
-}
-
-// WithText is a failure of kind k with its text: errors.Is finds k's
-// sentinel after the failure crossed a step boundary or a wire as text.
-// With no kind it is an error with text.
-func (k FailKind) WithText(text string) error {
-	sentinel, ok := kindSentinels[k]
-	if !ok {
-		return errors.New(text)
-	}
-	return kindError{text: text, kind: sentinel}
-}
-
-// kindSentinels is the sentinel each failure kind names.
-var kindSentinels = map[FailKind]error{
-	FailRefused:       ErrModelRefused,
-	FailMaxTokens:     ErrMaxTokens,
-	FailContextLength: ErrContextLength,
-	FailCancelled:     context.Canceled,
-}
-
-// kindError is a failure's text that unwraps to its kind's sentinel.
-type kindError struct {
-	text string
-	kind error
-}
-
-func (e kindError) Error() string { return e.text }
-
-func (e kindError) Unwrap() error { return e.kind }

@@ -1,7 +1,6 @@
 package vfs
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -14,7 +13,7 @@ import (
 // GitCredential is a service-account credential for cloning one git remote.
 // Only GitToken and GitSSHKey make one. It reaches the clone through the git
 // process environment and temp files that are removed after the clone, so it
-// never lands in the checkout's .git/config, a Binding or a checkpoint.
+// never lands in the checkout's .git/config, a Binding or the ledger.
 type GitCredential interface {
 	// cloneEnv returns environment entries for `git clone` and a cleanup that
 	// removes anything it wrote to disk.
@@ -34,19 +33,11 @@ type gitToken struct {
 }
 
 func (c gitToken) cloneEnv(ctx context.Context, url string) ([]string, func(), error) {
-	if c.token == nil {
-		return nil, nil, errors.New("vfs: git token source required")
-	}
 	tok, err := c.token(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("vfs: git token: %w", err)
 	}
-	if strings.TrimSpace(tok) == "" {
-		return nil, nil, errors.New("vfs: git token is empty")
-	}
 	basic := base64.StdEncoding.EncodeToString([]byte(c.user + ":" + tok))
-	// http.<url>.extraHeader scopes the header to this remote. Config from
-	// the environment is not written to .git/config.
 	return []string{
 		"GIT_CONFIG_COUNT=1",
 		"GIT_CONFIG_KEY_0=http." + url + ".extraHeader",
@@ -68,10 +59,6 @@ type gitSSHKey struct {
 }
 
 func (c gitSSHKey) cloneEnv(context.Context, string) ([]string, func(), error) {
-	if len(bytes.TrimSpace(c.key)) == 0 || len(bytes.TrimSpace(c.knownHosts)) == 0 {
-		return nil, nil, errors.New("vfs: git ssh key and known_hosts are required")
-	}
-	// MkdirTemp makes the directory 0700, so only this user reads the key.
 	dir, err := os.MkdirTemp("", "tacklr-git-*")
 	if err != nil {
 		return nil, nil, fmt.Errorf("vfs: git ssh key dir: %w", err)
@@ -82,7 +69,8 @@ func (c gitSSHKey) cloneEnv(context.Context, string) ([]string, func(), error) {
 		cleanup()
 		return nil, nil, fmt.Errorf("vfs: git ssh key: %w", err)
 	}
-	ssh := fmt.Sprintf("ssh -F /dev/null -i %q -o IdentitiesOnly=yes -o BatchMode=yes "+
-		"-o StrictHostKeyChecking=yes -o UserKnownHostsFile=%q", key, hosts)
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	ssh := "ssh -F /dev/null -i " + quote(key) + " -o IdentitiesOnly=yes -o BatchMode=yes " +
+		"-o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + quote(hosts)
 	return []string{"GIT_SSH_COMMAND=" + ssh}, cleanup, nil
 }

@@ -4,14 +4,14 @@
 // client opens one HTTP/2 stream over mTLS to it for each worker. The
 // worker is a Firecracker microVM with no network: it runs untrusted,
 // agent-written code. Run runs a bash script in the VM's /workspace,
-// which the supervisor serves from the session's tree.
+// which the supervisor serves from the session's tree, opened with the
+// bindings of the run.
 //
 //	client := sandbox.NewClient("worker-host:7443", tlsConfig)
-//	worker, err := client.Start(ctx, sessionID, bindings)
+//	worker, err := client.Start(ctx, sessionID, rootID)
 //	if err != nil { ... }
 //	defer worker.Close()
-//	code, err := worker.Run(ctx, "ls work | wc -l", &stdout, &stderr)
-//	exit, err := worker.Stop(ctx)
+//	code, err := worker.Run(ctx, "ls work | wc -l", bindings, &stdout, &stderr)
 //
 // A worker lives as long as its stream. Close ends the stream, and the
 // supervisor then kills the worker.
@@ -29,40 +29,40 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
+	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // maxRefusal is the most bytes of a refusal's body that an error keeps.
 const maxRefusal = 1 << 10
 
-// Enforcement is how the supervisor isolates a worker.
-type Enforcement = wire.Enforcement
-
 // Exit is how a worker's VM ended: the exit of its Firecracker process.
 // Signal SIGKILL means that the supervisor killed the VM.
 type Exit = wire.Exit
 
-// ErrExited is the error of a request to a worker that has ended.
+// ErrExited is the error of a run on a worker that has ended: an
+// *ExitError when the supervisor sent the VM's exit.
 var ErrExited = errors.New("sandbox: the worker has ended")
 
-// errEmptyScript is the error of Run with an empty script.
-var errEmptyScript = errors.New("sandbox: the script is empty")
-
-// errClosed ends the request body when the client closes a worker.
-var errClosed = errors.New("sandbox: the client closed the worker")
-
-// ExitError is the error of Start when the worker ends before it is ready.
+// ExitError is the error of Start and Run when the worker's VM ends first.
+// It is ErrExited.
 type ExitError struct {
 	Exit Exit
 }
 
 func (e *ExitError) Error() string {
-	return strings.TrimSpace(fmt.Sprintf("sandbox: the worker ended before it was ready: code %d %s", e.Exit.Code, e.Exit.Signal))
+	return strings.TrimSpace(fmt.Sprintf("sandbox: the worker ended: code %d %s", e.Exit.Code, e.Exit.Signal))
+}
+
+func (e *ExitError) Unwrap() error {
+	return ErrExited
 }
 
 // RunError is the error of Run when the worker's runtime could not run the
-// script, for a reason other than the script's exit.
+// script, or the session's tree could not open with the run's bindings: a
+// reason other than the script's exit. The worker stays up.
 type RunError struct {
 	Message string
 }
@@ -73,8 +73,7 @@ func (e *RunError) Error() string {
 
 // RefusedError is the error of Start when the supervisor refuses to start a
 // worker: 400 when the stream does not start with open, 403 when the client
-// is not authorized, 502 when the session's workspace cannot open, 500 when
-// Firecracker cannot start.
+// is not authorized, 500 when Firecracker cannot start.
 type RefusedError struct {
 	StatusCode int
 	Message    string
@@ -86,13 +85,6 @@ func (e *RefusedError) Error() string {
 
 // Client starts workers on one supervisor.
 type Client struct {
-	// Refresh, if set, gets a new credential for one of a worker's
-	// bindings when the supervisor asks: the binding's token is near
-	// expiry, or its source refused it. It gets the worker's session and
-	// the binding without its token. Nil refuses each refresh. Set it
-	// before Start.
-	Refresh func(ctx context.Context, session string, binding mount.Binding) (mount.Credential, error)
-
 	url  *url.URL
 	http *http.Client
 }
@@ -114,20 +106,19 @@ func NewClient(address string, config *tls.Config) *Client {
 	}
 }
 
-// Start starts a worker for session and returns when it is ready. The
-// supervisor opens the session's tree with bindings (the turn's mounts and
-// their credentials), and the worker sees it at /workspace. While it does,
-// Start answers its token requests with Refresh. ctx limits only the wait.
-// The worker lives until Close, or until it ends.
-func (c *Client) Start(ctx context.Context, session string, bindings []mount.Binding) (*Worker, error) {
+// Start starts a worker for session, of the tree whose root is root,
+// whose credentials the supervisor's tree uses, and returns when it is
+// ready. The worker's /workspace is empty until its first run. ctx limits
+// only the wait, and its trace has the VM's boot. The worker lives until
+// Close, or until it ends.
+//
+// Start returns a *RefusedError if the supervisor refuses the worker, an
+// *ExitError if the worker ends before it is ready, and ctx.Err() if ctx
+// ends first.
+func (c *Client) Start(ctx context.Context, session, root string) (*Worker, error) {
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	stopWaiting := context.AfterFunc(ctx, cancel)
-	defer stopWaiting()
 	var open bytes.Buffer
-	if err := wire.Write(&open, wire.Message{Type: wire.TypeOpen, Session: session, Bindings: bindings}); err != nil {
-		cancel()
-		return nil, err
-	}
+	_ = wire.Write(&open, wire.ClientMessage{Type: wire.TypeOpen, Session: session, Root: root, Trace: telemetry.Inject(ctx)})
 	requests, send := io.Pipe()
 	request := (&http.Request{
 		Method: http.MethodPost,
@@ -138,6 +129,8 @@ func (c *Client) Start(ctx context.Context, session string, bindings []mount.Bin
 			io.Closer
 		}{io.MultiReader(&open, requests), requests},
 	}).WithContext(streamCtx)
+	stopWaiting := context.AfterFunc(ctx, cancel)
+	defer stopWaiting()
 	response, err := c.http.Do(request)
 	if err != nil {
 		cancel()
@@ -149,226 +142,94 @@ func (c *Client) Start(ctx context.Context, session string, bindings []mount.Bin
 		cancel()
 		return nil, &RefusedError{StatusCode: response.StatusCode, Message: strings.TrimSpace(string(message))}
 	}
-	w := &Worker{
-		session: session,
-		refresh: c.Refresh,
-		cancel:  cancel,
-		send:    send,
-		pongs:   map[uint64]chan struct{}{},
-		done:    make(chan struct{}),
-	}
-	for {
-		frame, err := wire.Read(response.Body)
-		m := frame.Message
-		switch {
-		case err == nil && m.Type == wire.TypeToken && m.Binding != nil:
-			w.answerToken(streamCtx, m.ID, *m.Binding)
-			continue
-		case err == nil && m.Type == wire.TypeReady && m.Enforcement != nil:
-			w.enforcement = *m.Enforcement
-			go w.read(streamCtx, response.Body)
-			return w, nil
-		case err == nil:
-			err = startError(m)
-		}
-		_ = response.Body.Close()
-		cancel()
+	w := &Worker{cancel: cancel, send: send, body: response.Body}
+	if _, err := w.read(ctx, io.Discard, io.Discard); err != nil {
 		return nil, err
 	}
+	return w, nil
 }
 
-// startError is the error of a message before ready that is not a token
-// request.
-func startError(m wire.Message) error {
-	switch {
-	case m.Type == wire.TypeExit && m.Exit != nil:
-		return &ExitError{Exit: *m.Exit}
-	case m.Type == wire.TypeRefused && m.Code != nil:
-		return &RefusedError{StatusCode: *m.Code, Message: m.Error}
-	}
-	return fmt.Errorf("sandbox: the supervisor sent %q before ready", m.Type)
-}
-
-// Worker is one running worker.
+// Worker is one running worker. Runs on it go one at a time (running).
 type Worker struct {
-	enforcement Enforcement
-	session     string
-	refresh     func(ctx context.Context, session string, binding mount.Binding) (mount.Credential, error)
-	cancel      context.CancelFunc
-
-	// running lets one run go at a time.
-	running sync.Mutex
-
-	// mu guards send, nextID, pongs and run.
-	mu     sync.Mutex
+	cancel context.CancelFunc
 	send   *io.PipeWriter
-	nextID uint64
-	pongs  map[uint64]chan struct{}
-	run    *run
+	body   io.ReadCloser
 
-	// done closes when the stream has ended. exit and err are set before.
-	done chan struct{}
-	exit *Exit
-	err  error
-}
-
-// Enforcement is how the supervisor isolates the worker.
-func (w *Worker) Enforcement() Enforcement {
-	return w.enforcement
-}
-
-// Ping asks the worker to answer and waits for the answer. It returns
-// ErrExited if the worker ends first.
-func (w *Worker) Ping(ctx context.Context) error {
-	w.mu.Lock()
-	w.nextID++
-	id := w.nextID
-	pong := make(chan struct{})
-	w.pongs[id] = pong
-	_ = wire.Write(w.send, wire.Message{Type: wire.TypePing, ID: id})
-	w.mu.Unlock()
-	select {
-	case <-pong:
-		return nil
-	case <-w.done:
-		return ErrExited
-	case <-ctx.Done():
-		w.mu.Lock()
-		delete(w.pongs, id)
-		w.mu.Unlock()
-		return ctx.Err()
-	}
-}
-
-// Stop asks the worker to exit and returns its exit. A worker that does not
-// exit in the supervisor's stop timeout is killed (SIGKILL). If the worker
-// has already ended, Stop returns how it ended.
-func (w *Worker) Stop(ctx context.Context) (Exit, error) {
-	w.mu.Lock()
-	_ = wire.Write(w.send, wire.Message{Type: wire.TypeStop})
-	w.mu.Unlock()
-	select {
-	case <-w.done:
-		if w.exit == nil {
-			return Exit{}, w.err
-		}
-		return *w.exit, nil
-	case <-ctx.Done():
-		return Exit{}, ctx.Err()
-	}
+	running sync.Mutex
 }
 
 // Run runs script with bash in the worker's /workspace and returns its exit
-// code. The script's stdout and stderr go to stdout and stderr as they come.
-// Runs on one worker go one at a time.
+// code. The supervisor serves /workspace from the session's tree opened
+// with bindings, the run's own (the turn's mounts, which hold no secret),
+// and opens it again only when they differ from the last run's. The
+// script's stdout and stderr go to stdout and stderr as they come, one
+// write at a time. Runs on one worker go one at a time.
 //
-// Run returns a *RunError if the worker's runtime could not run the script,
-// and ErrExited if the worker ends first. A run cannot be stopped part way:
-// if ctx ends first, Run closes the worker and returns ctx.Err().
-func (w *Worker) Run(ctx context.Context, script string, stdout, stderr io.Writer) (int, error) {
-	if script == "" {
-		return -1, errEmptyScript
-	}
+// Run returns an error if script and bindings are larger than a frame
+// (1 MiB); a *credential.Expired naming the credentials that lapsed during the
+// run, the names of their folders, which the supervisor stopped at the
+// first; and a *RunError if the worker's runtime could not run the script
+// or the tree could not open with bindings. After these, the worker stays
+// up. Run returns an error that is ErrExited if the worker has ended or
+// ends first. A run cannot be stopped part way: if ctx ends first, Run
+// closes the worker and returns ctx.Err(). After these, the worker is
+// closed.
+func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Binding, stdout, stderr io.Writer) (int, error) {
 	w.running.Lock()
 	defer w.running.Unlock()
-	w.mu.Lock()
-	w.nextID++
-	current := &run{id: w.nextID, stdout: stdout, stderr: stderr, done: make(chan wire.Message, 1)}
-	w.run = current
-	_ = wire.Write(w.send, wire.Message{Type: wire.TypeRun, ID: current.id, Script: script})
-	w.mu.Unlock()
-	select {
-	case done := <-current.done:
-		if done.Error != "" {
-			return -1, &RunError{Message: done.Error}
-		}
-		return *done.Code, nil
-	case <-w.done:
-		return -1, ErrExited
-	case <-ctx.Done():
-		w.Close()
-		return -1, ctx.Err()
+	var run bytes.Buffer
+	if err := wire.Write(&run, wire.ClientMessage{Type: wire.TypeRun, Script: script, Bindings: bindings, Trace: telemetry.Inject(ctx)}); err != nil {
+		return -1, err
 	}
+	_, _ = w.send.Write(run.Bytes())
+	done, err := w.read(ctx, stdout, stderr)
+	if err != nil {
+		return -1, err
+	}
+	switch {
+	case len(done.Expired) > 0:
+		return -1, &credential.Expired{Credentials: done.Expired}
+	case done.Error != "":
+		return -1, &RunError{Message: done.Error}
+	}
+	return done.Code, nil
 }
 
-// run is the run in progress on a worker.
-type run struct {
-	id             uint64
-	stdout, stderr io.Writer
-	done           chan wire.Message
-}
-
-// Close ends the stream, so the supervisor kills the worker, and waits for
-// the stream to end. Call it when done with the worker, also after Stop.
+// Close ends the stream, so the supervisor kills the worker. Call it when
+// done with the worker.
 func (w *Worker) Close() {
-	_ = w.send.CloseWithError(errClosed)
+	_ = w.send.CloseWithError(ErrExited)
 	w.cancel()
-	<-w.done
+	_ = w.body.Close()
 }
 
-// read takes the supervisor's messages until the stream ends. It answers
-// each token request on its own, so output keeps coming while a refresh
-// waits.
-func (w *Worker) read(ctx context.Context, body io.ReadCloser) {
-	defer close(w.done)
-	defer w.cancel()
-	defer body.Close()
+// read takes the supervisor's frames, and writes a run's output to stdout
+// and stderr, until ready or done, which it returns. It closes the worker
+// and returns an error when the worker ends, the stream fails, or ctx ends
+// first.
+func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.ClientMessage, error) {
+	stop := context.AfterFunc(ctx, w.Close)
+	defer stop()
 	for {
-		frame, err := wire.Read(body)
-		if err != nil {
-			w.end(fmt.Errorf("sandbox: the stream ended before the worker's exit: %w", err))
-			return
-		}
-		w.mu.Lock()
-		current := w.run
-		w.mu.Unlock()
+		frame, err := wire.Read[wire.ClientMessage](w.body)
 		m := frame.Message
 		switch {
+		case err != nil && ctx.Err() != nil:
+			err = ctx.Err()
+		case err != nil:
+			err = fmt.Errorf("%w: the stream ended before the worker's exit: %w", ErrExited, err)
 		case frame.Kind == wire.KindStdout:
-			_, _ = current.stdout.Write(frame.Data)
+			_, _ = stdout.Write(frame.Data)
+			continue
 		case frame.Kind == wire.KindStderr:
-			_, _ = current.stderr.Write(frame.Data)
-		case m.Type == wire.TypeDone:
-			w.mu.Lock()
-			w.run = nil
-			w.mu.Unlock()
-			current.done <- m
-		case m.Type == wire.TypePong:
-			w.mu.Lock()
-			pong := w.pongs[m.ID]
-			delete(w.pongs, m.ID)
-			w.mu.Unlock()
-			if pong != nil {
-				close(pong)
-			}
-		case m.Type == wire.TypeToken && m.Binding != nil:
-			go w.answerToken(ctx, m.ID, *m.Binding)
+			_, _ = stderr.Write(frame.Data)
+			continue
 		case m.Type == wire.TypeExit:
-			w.exit = m.Exit
-			w.end(ErrExited)
-			return
+			err = &ExitError{Exit: *m.Exit}
+		default:
+			return m, nil
 		}
+		w.Close()
+		return wire.ClientMessage{}, err
 	}
-}
-
-// answerToken replies to the supervisor's token request id with a new
-// credential of binding from Refresh, or with why there is none.
-func (w *Worker) answerToken(ctx context.Context, id uint64, binding mount.Binding) {
-	reply := wire.Message{Type: wire.TypeToken, ID: id}
-	if w.refresh == nil {
-		reply.Error = "the session runtime does not refresh tokens"
-	} else if credential, err := w.refresh(ctx, w.session, binding); err != nil {
-		reply.Error = err.Error()
-	} else {
-		reply.Credential = &credential
-	}
-	w.mu.Lock()
-	_ = wire.Write(w.send, reply)
-	w.mu.Unlock()
-}
-
-// end records err and makes every later send fail.
-func (w *Worker) end(err error) {
-	w.err = err
-	_ = w.send.CloseWithError(ErrExited)
 }

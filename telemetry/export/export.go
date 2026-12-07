@@ -6,6 +6,7 @@
 package export
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,11 +24,13 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/log"
 	lognoop "go.opentelemetry.io/otel/log/noop"
+	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -38,91 +41,87 @@ import (
 type Config struct {
 	ServiceName    string
 	ServiceVersion string
-	OTLPEndpoint   string // host:port or URL; falls back to OTEL_EXPORTER_OTLP_ENDPOINT
-	Protocol       string // "grpc" (default) or "http"
-	Insecure       bool
-	SampleRatio    float64 // (0,1]; <=0 means always sample
+	// OTLPEndpoint is host:port or a URL; empty is
+	// OTEL_EXPORTER_OTLP_ENDPOINT.
+	OTLPEndpoint string
+	// Protocol is "grpc" (the default) or "http".
+	Protocol string
+	Insecure bool
+	// SampleRatio is the share of traces sampled, in (0,1]; zero or less
+	// samples every trace, and so does one or more.
+	SampleRatio    float64
 	DisableMetrics bool
 	DisableLogs    bool
 }
 
-// Init installs the process-wide TracerProvider, MeterProvider,
-// LoggerProvider, and the W3C propagator (trace context and baggage), so
-// a turn's trace crosses every process and system it touches. With no
-// endpoint the tracer still makes spans, which give the trace's context to
-// the next process, and exports nothing. It returns the shutdown of the
-// providers, which flushes them.
+// Init installs the W3C propagator (trace context and baggage) and the
+// process-wide TracerProvider, so a turn's trace crosses every process and
+// system it touches. With an endpoint, it also installs a MeterProvider
+// and a LoggerProvider that export there, unless DisableMetrics or
+// DisableLogs leaves the one installed as it is. With no endpoint the
+// tracer makes spans that export nothing, which give the trace's context
+// to the next process, and the meter and logger providers are no-ops. Its
+// traces are sampled by SampleRatio, parent-based: a span follows the
+// sampling decision of the trace it joins, so a trace is whole or absent.
+// It fails on an unknown protocol or an exporter the OTel SDK cannot
+// build, and then installs nothing. It returns the shutdown of the
+// providers it built, which flushes them.
 func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) {
-	endpoint := strings.TrimSpace(cfg.OTLPEndpoint)
-	if endpoint == "" {
-		endpoint = strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
-	}
-	protocol := strings.ToLower(strings.TrimSpace(cfg.Protocol))
-	if protocol == "" {
-		protocol = strings.ToLower(strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL")))
-	}
-	if protocol == "" {
-		protocol = "grpc"
-	}
-
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{},
-		propagation.Baggage{},
-	))
-
-	opts, err := traceProviderOptions(ctx, cfg, endpoint, protocol)
+	s, err := resolve(cfg)
 	if err != nil {
 		return nil, err
 	}
+	res := Resource(cfg.ServiceName, cfg.ServiceVersion)
+	var opts []sdktrace.TracerProviderOption
+	if s.host != "" {
+		traces, err := s.traceExporter(ctx)
+		if err != nil {
+			return nil, err
+		}
+		opts = []sdktrace.TracerProviderOption{
+			sdktrace.WithBatcher(traces, sdktrace.WithBatchTimeout(2*time.Second)),
+			sdktrace.WithResource(res),
+			sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(s.ratio))),
+		}
+	}
 	tp := sdktrace.NewTracerProvider(opts...)
-
-	// Build every provider first, so a failed Init installs none of them.
-	var (
-		mp *sdkmetric.MeterProvider
-		lp *sdklog.LoggerProvider
-	)
-	if endpoint != "" {
-		res := Resource(cfg.ServiceName, cfg.ServiceVersion)
-		insecure := cfg.Insecure || strings.HasPrefix(endpoint, "http://") || !strings.Contains(endpoint, "://")
-		host := stripScheme(endpoint)
-		if !cfg.DisableMetrics {
-			if mp, err = newMeterProvider(ctx, host, protocol, insecure, res); err != nil {
-				_ = tp.Shutdown(ctx)
-				return nil, err
-			}
+	shutdowns := []func(context.Context) error{tp.Shutdown}
+	shutdown := func(ctx context.Context) error {
+		var errs []error
+		for _, f := range shutdowns {
+			errs = append(errs, f(ctx))
 		}
-		if !cfg.DisableLogs {
-			if lp, err = newLoggerProvider(ctx, host, protocol, insecure, res); err != nil {
-				if mp != nil {
-					_ = mp.Shutdown(ctx)
-				}
-				_ = tp.Shutdown(ctx)
-				return nil, err
-			}
-		}
+		return errors.Join(errs...)
 	}
-
+	var mp metric.MeterProvider = metricnoop.NewMeterProvider()
+	var lp log.LoggerProvider = lognoop.NewLoggerProvider()
+	if s.host != "" && !cfg.DisableMetrics {
+		exp, err := s.metricExporter(ctx)
+		if err != nil {
+			_ = shutdown(ctx)
+			return nil, err
+		}
+		sdk := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res), sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exp, sdkmetric.WithInterval(10*time.Second))))
+		mp, shutdowns = sdk, append(shutdowns, sdk.Shutdown)
+	}
+	if s.host != "" && !cfg.DisableLogs {
+		exp, err := s.logExporter(ctx)
+		if err != nil {
+			_ = shutdown(ctx)
+			return nil, err
+		}
+		sdk := sdklog.NewLoggerProvider(sdklog.WithResource(res), sdklog.WithProcessor(sdklog.NewBatchProcessor(exp)))
+		lp, shutdowns = sdk, append(shutdowns, sdk.Shutdown)
+	}
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	otel.SetTracerProvider(tp)
-	if endpoint == "" {
-		telemetry.SetMeterProvider(nil)
-		otel.SetLoggerProvider(lognoop.NewLoggerProvider())
+	if s.host == "" || !cfg.DisableMetrics {
+		otel.SetMeterProvider(mp)
 	}
-	if mp != nil {
-		telemetry.SetMeterProvider(mp)
-	}
-	if lp != nil {
+	if s.host == "" || !cfg.DisableLogs {
 		otel.SetLoggerProvider(lp)
 	}
-	return func(ctx context.Context) error {
-		var errs []error
-		if lp != nil {
-			errs = append(errs, lp.Shutdown(ctx))
-		}
-		if mp != nil {
-			errs = append(errs, mp.Shutdown(ctx))
-		}
-		return errors.Join(append(errs, tp.Shutdown(ctx))...)
-	}, nil
+	return shutdown, nil
 }
 
 // SlogHandler is a slog.Handler that sends each record to the process-wide
@@ -133,117 +132,78 @@ func SlogHandler() slog.Handler {
 	return otelslog.NewHandler(telemetry.InstrumentationName)
 }
 
-func traceProviderOptions(ctx context.Context, cfg Config, endpoint, protocol string) ([]sdktrace.TracerProviderOption, error) {
-	if endpoint == "" {
-		return nil, nil
-	}
-	res := Resource(cfg.ServiceName, cfg.ServiceVersion)
-	insecure := cfg.Insecure || strings.HasPrefix(endpoint, "http://") || !strings.Contains(endpoint, "://")
-	host := stripScheme(endpoint)
-	exp, err := newTraceExporter(ctx, host, protocol, insecure)
-	if err != nil {
-		return nil, err
-	}
-	ratio := cfg.SampleRatio
-	if ratio <= 0 || ratio > 1 {
-		ratio = 1
-	}
-	// Parent-based: a turn's spans follow the sampling decision of the
-	// trace they join, in every process, so a trace is whole or absent.
-	sampler := sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))
-	return []sdktrace.TracerProviderOption{
-		sdktrace.WithBatcher(exp, sdktrace.WithBatchTimeout(2*time.Second)),
-		sdktrace.WithResource(res),
-		sdktrace.WithSampler(sampler),
-	}, nil
+// settings is where and how the exporters send.
+type settings struct {
+	// host is the endpoint without its scheme. Empty exports nothing.
+	host     string
+	http     bool
+	insecure bool
+	ratio    float64
 }
 
-func newTraceExporter(ctx context.Context, host, protocol string, insecure bool) (*otlptrace.Exporter, error) {
-	var client otlptrace.Client
-	switch {
-	case isHTTP(protocol):
-		opts := []otlptracehttp.Option{otlptracehttp.WithEndpoint(host)}
-		if insecure {
+// resolve is cfg's settings, with the endpoint and protocol from the
+// environment (OTEL_EXPORTER_OTLP_ENDPOINT and _PROTOCOL) when cfg has
+// none. The protocol defaults to gRPC; an endpoint without https:// is
+// insecure; a sample ratio of zero or less samples every trace.
+func resolve(cfg Config) (settings, error) {
+	endpoint := cmp.Or(cfg.OTLPEndpoint, os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+	protocol := cmp.Or(cfg.Protocol, os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"), "grpc")
+	s := settings{
+		http:     protocol == "http" || protocol == "http/protobuf",
+		insecure: cfg.Insecure || !strings.HasPrefix(endpoint, "https://"),
+		ratio:    cfg.SampleRatio,
+	}
+	if !s.http && protocol != "grpc" {
+		return settings{}, fmt.Errorf("otel: unknown protocol %q", protocol)
+	}
+	if s.ratio <= 0 {
+		s.ratio = 1
+	}
+	s.host = strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://")
+	return s, nil
+}
+
+func (s settings) traceExporter(ctx context.Context) (*otlptrace.Exporter, error) {
+	if s.http {
+		opts := []otlptracehttp.Option{otlptracehttp.WithEndpoint(s.host)}
+		if s.insecure {
 			opts = append(opts, otlptracehttp.WithInsecure())
 		}
-		client = otlptracehttp.NewClient(opts...)
-	case protocol == "grpc":
-		opts := []otlptracegrpc.Option{otlptracegrpc.WithEndpoint(host)}
-		if insecure {
-			opts = append(opts, otlptracegrpc.WithInsecure())
-		}
-		client = otlptracegrpc.NewClient(opts...)
-	default:
-		return nil, fmt.Errorf("otel: unknown protocol %q", protocol)
+		return otlptrace.New(ctx, otlptracehttp.NewClient(opts...))
 	}
-	exp, err := otlptrace.New(ctx, client)
-	if err != nil {
-		return nil, fmt.Errorf("otel trace exporter: %w", err)
+	opts := []otlptracegrpc.Option{otlptracegrpc.WithEndpoint(s.host)}
+	if s.insecure {
+		opts = append(opts, otlptracegrpc.WithInsecure())
 	}
-	return exp, nil
+	return otlptrace.New(ctx, otlptracegrpc.NewClient(opts...))
 }
 
-// isHTTP reports whether protocol is OTLP over HTTP. Init builds the trace
-// exporter first, which refuses a protocol that is neither HTTP nor gRPC,
-// so the metric and log exporters take any other protocol as gRPC.
-func isHTTP(protocol string) bool {
-	return protocol == "http" || protocol == "http/protobuf"
-}
-
-func newMeterProvider(ctx context.Context, host, protocol string, insecure bool, res *resource.Resource) (*sdkmetric.MeterProvider, error) {
-	var exp sdkmetric.Exporter
-	var err error
-	if isHTTP(protocol) {
-		opts := []otlpmetrichttp.Option{otlpmetrichttp.WithEndpoint(host)}
-		if insecure {
+func (s settings) metricExporter(ctx context.Context) (sdkmetric.Exporter, error) {
+	if s.http {
+		opts := []otlpmetrichttp.Option{otlpmetrichttp.WithEndpoint(s.host)}
+		if s.insecure {
 			opts = append(opts, otlpmetrichttp.WithInsecure())
 		}
-		exp, err = otlpmetrichttp.New(ctx, opts...)
-	} else {
-		opts := []otlpmetricgrpc.Option{otlpmetricgrpc.WithEndpoint(host)}
-		if insecure {
-			opts = append(opts, otlpmetricgrpc.WithInsecure())
-		}
-		exp, err = otlpmetricgrpc.New(ctx, opts...)
+		return otlpmetrichttp.New(ctx, opts...)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("otel metric exporter: %w", err)
+	opts := []otlpmetricgrpc.Option{otlpmetricgrpc.WithEndpoint(s.host)}
+	if s.insecure {
+		opts = append(opts, otlpmetricgrpc.WithInsecure())
 	}
-	reader := sdkmetric.NewPeriodicReader(exp, sdkmetric.WithInterval(10*time.Second))
-	return sdkmetric.NewMeterProvider(sdkmetric.WithResource(res), sdkmetric.WithReader(reader)), nil
+	return otlpmetricgrpc.New(ctx, opts...)
 }
 
-func newLoggerProvider(ctx context.Context, host, protocol string, insecure bool, res *resource.Resource) (*sdklog.LoggerProvider, error) {
-	var exporter sdklog.Exporter
-	var err error
-	if isHTTP(protocol) {
-		opts := []otlploghttp.Option{otlploghttp.WithEndpoint(host)}
-		if insecure {
+func (s settings) logExporter(ctx context.Context) (sdklog.Exporter, error) {
+	if s.http {
+		opts := []otlploghttp.Option{otlploghttp.WithEndpoint(s.host)}
+		if s.insecure {
 			opts = append(opts, otlploghttp.WithInsecure())
 		}
-		exporter, err = otlploghttp.New(ctx, opts...)
-	} else {
-		opts := []otlploggrpc.Option{otlploggrpc.WithEndpoint(host)}
-		if insecure {
-			opts = append(opts, otlploggrpc.WithInsecure())
-		}
-		exporter, err = otlploggrpc.New(ctx, opts...)
+		return otlploghttp.New(ctx, opts...)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("otel log exporter: %w", err)
+	opts := []otlploggrpc.Option{otlploggrpc.WithEndpoint(s.host)}
+	if s.insecure {
+		opts = append(opts, otlploggrpc.WithInsecure())
 	}
-	return sdklog.NewLoggerProvider(
-		sdklog.WithResource(res),
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter)),
-	), nil
-}
-
-func stripScheme(endpoint string) string {
-	endpoint = strings.TrimSpace(endpoint)
-	for _, p := range []string{"https://", "http://"} {
-		if after, ok := strings.CutPrefix(endpoint, p); ok {
-			return after
-		}
-	}
-	return endpoint
+	return otlploggrpc.New(ctx, opts...)
 }

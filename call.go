@@ -9,107 +9,132 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
+	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// CallContext is what a tool call's tool gets: the session's id and plan,
-// the turn's credentials, progress events, the session's user state, Park,
-// and the session's Runtime jobs. Each call of
-// a reply gets its own, so calls run at once without sharing state. A call
-// reads its own writes first, then the committed state; it writes only
-// here, and Commit applies its writes in call order. A tool may use it from
-// goroutines. Only the harness makes one.
-type CallContext struct {
-	out     chan session.Event
-	turn    *Harness
-	session *sessionManager
-	// running are the session's running jobs, and maxChildren how many it
-	// may run at once (zero: no limit).
-	running     []string
-	maxChildren int
-	mu          sync.Mutex
-	// call is the call the run changes: its body (park, layers, writes),
-	// the jobs it starts and cancels, and the job it waits on.
-	call Call
-	// user is the call's own user-state values by key, as its tools set
-	// them; a deleted key maps to deleted.
-	user map[string]userValue
+// RunContext is what a run of a tool's call (*CallContext) and a run of
+// a job it queued (*JobContext) share: their side effects (SideEffect),
+// the resources the session keeps open (Resource), the session, the
+// turn's mounts and progress updates.
+type RunContext interface {
+	run() *runContext
 }
 
-type userValue struct {
-	value   any
-	deleted bool
+// runContext is a RunContext: the run's context, which side effects run
+// in; the session's id and its root's, whose credentials creds gives; the
+// turn's mounts; the call's id and emit for its progress updates; the
+// prefix of the stable keys of its side effects and the ids of its jobs
+// ({session}/{call}, or a job's id); its side effects as the session's
+// log holds them, and whether the run is a replay (ToolRunner.Replay),
+// which runs none; with the keys this run used and the error that failed
+// the run whatever its code returns.
+type runContext struct {
+	ctx       context.Context
+	sessionID string
+	root      string
+	creds     credential.Credentials
+	bindings  []mount.Binding
+	callID    string
+	emit      func(session.Event)
+	scope     string
+	resources *resources
+	effects   Effects
+	replay    bool
+
+	mu    sync.Mutex
+	used  map[string]bool
+	fatal error
 }
 
-// newCallContext opens a run of c on turn. It reads and keeps what c's
-// earlier runs wrote (before a park).
-func newCallContext(out chan session.Event, turn *Harness, c Call, running []string, maxChildren int) *CallContext {
-	cc := &CallContext{out: out, turn: turn, session: turn.session, running: running, maxChildren: maxChildren, call: c, user: map[string]userValue{}}
-	for _, w := range c.Body.writes.State {
-		v := userValue{deleted: w.Deleted}
-		// The value is JSON a StateSet of this call encoded.
-		_ = json.Unmarshal(w.Value, &v.value)
-		cc.user[w.Key] = v
-	}
-	return cc
-}
+func (r *runContext) run() *runContext { return r }
 
-// CurrentToolCallID is this call's id. A runtime may run a call's step
-// again when it did not record the step's result (a worker died), so a
-// tool with external side effects (a write, a send, a charge) passes the
-// id as its idempotency key.
-func (cc *CallContext) CurrentToolCallID() string {
-	return cc.call.Key()
-}
+// SessionID is the id of the session the run belongs to.
+func (r *runContext) SessionID() string { return r.sessionID }
 
-// SessionID is the id of the session the call runs in.
-func (cc *CallContext) SessionID() string {
-	return cc.turn.sessionId
-}
+// RootID is the id of the root of the session's tree: the session whose
+// credentials and workspace the run's session uses (a specialist's are
+// its root's).
+func (r *runContext) RootID() string { return r.root }
 
-// Bindings are the turn's mounts with their credentials: the ones the
-// workspace mounts, including those it leaves unmounted. A tool that calls a
-// connected source itself takes the source's token from here. Each call gets
-// its own copy.
-func (cc *CallContext) Bindings() []mount.Binding {
-	out := make([]mount.Binding, len(cc.turn.bindings))
-	for i, b := range cc.turn.bindings {
+// Bindings are the turn's mounts: the user's folders the workspace
+// mounts, which hold no secret. A run reads a folder's token in a side
+// effect (Attempt.Credential). Each call gets its own copy.
+func (r *runContext) Bindings() []mount.Binding {
+	out := make([]mount.Binding, len(r.bindings))
+	for i, b := range r.bindings {
 		b.Params = maps.Clone(b.Params)
 		out[i] = b
 	}
 	return out
 }
 
-// Plan is the session's plan as the call sees it: the committed todos with
-// this call's own plan changes on top.
-func (cc *CallContext) Plan() []Todo {
-	todos, _ := cc.plan()
-	return slices.Clone(todos)
+// EmitUpdate sends a progress update of the call to the subscribers that
+// listen now.
+func (r *runContext) EmitUpdate(message string) {
+	r.emit(session.Event{Type: session.EventToolUpdate, Content: message, MessageID: r.callID})
 }
 
-// EmitUpdate sends a non-blocking progress update for the call.
-func (cc *CallContext) EmitUpdate(message string) {
-	select {
-	case cc.out <- session.Event{Type: session.EventToolUpdate, Content: message, MessageID: cc.CurrentToolCallID()}:
-	default:
+// fail fails the run with err, unless it failed already, and returns err.
+func (r *runContext) fail(err error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fatal == nil {
+		r.fatal = err
 	}
+	return err
 }
 
-// StateGet reads the call's own write of key first, then committed state.
-func (cc *CallContext) StateGet(key string) (any, bool) {
+// failure is the error the run failed with, if any.
+func (r *runContext) failure() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fatal
+}
+
+// CallContext is what a tool call's tool gets for its run (RunContext),
+// and the session's state, plan and jobs. Each call gets its own, so calls
+// run at once without sharing state. A run reads its own writes first,
+// then the session's State; it writes only here, and Commit applies the
+// writes once the call's round commits.
+type CallContext struct {
+	runContext
+	in          CallIn
+	st          State
+	specialists []string
+	out         CallOut
+	runs        map[string]JobRun
+}
+
+// view is the session's State as the run sees it: its own writes on top,
+// as Commit will apply them.
+func (cc *CallContext) view() State {
 	cc.mu.Lock()
-	v, ok := cc.user[key]
+	w := cc.out.Writes
 	cc.mu.Unlock()
-	if ok {
-		return v.value, !v.deleted
-	}
-	return cc.session.state(key)
+	return cc.st.apply(w)
 }
 
-// StateSet records a write of key on the call; Commit applies it.
+// Plan is the session's plan as the call sees it: the committed todos with
+// this run's own plan changes on top.
+func (cc *CallContext) Plan() []Todo {
+	return cc.view().Todos
+}
+
+// StateGet reads key as the call sees it: its own write, else the
+// committed value, as JSON gives it back.
+func (cc *CallContext) StateGet(key string) (any, bool) {
+	raw, ok := cc.view().Values[key]
+	var v any
+	_ = json.Unmarshal(raw, &v)
+	return v, ok
+}
+
+// StateSet records a write of key on the run; Commit applies it.
 func (cc *CallContext) StateSet(key string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -117,239 +142,134 @@ func (cc *CallContext) StateSet(key string, value any) error {
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.user[key] = userValue{value: value}
-	cc.call.Body.writes.State = append(cc.call.Body.writes.State, stateWrite{Key: key, Value: raw})
+	cc.out.Writes.State = append(cc.out.Writes.State, stateWrite{Key: key, Value: raw})
 	return nil
 }
 
-// StateDelete records a delete of key on the call; Commit applies it.
+// StateDelete records a delete of key on the run; Commit applies it.
 func (cc *CallContext) StateDelete(key string) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.user[key] = userValue{deleted: true}
-	cc.call.Body.writes.State = append(cc.call.Body.writes.State, stateWrite{Key: key, Deleted: true})
+	cc.out.Writes.State = append(cc.out.Writes.State, stateWrite{Key: key, Deleted: true})
 }
 
-// Park parks the call on intr and returns it as the error the tool
-// propagates. The call's run after resume gets the answered interrupt of
-// intr's type and a nil error. intr's type must be registered
-// (RegisterInterrupt), so a parked call can be read back.
-func (cc *CallContext) Park(intr Interrupt) (Interrupt, error) {
-	if answered, ok := cc.takeAnswer(intr.TypeName()); ok {
-		return answered, nil
-	}
-	if _, ok := NewInterrupt(intr.TypeName()); !ok {
-		return nil, fmt.Errorf("interrupt type %q is not registered: %w", intr.TypeName(), ErrInvalid)
-	}
-	return nil, cc.park(intr)
-}
-
-// park makes intr the call's park and returns it as the error tools
-// propagate.
-func (cc *CallContext) park(intr Interrupt) error {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	cc.call.Body.park = &callPark{Interrupt: intr}
-	return intr
-}
-
-// resume answers the call's park through Interrupt.Return. An invalid
-// payload leaves it unanswered.
-func (cc *CallContext) resume(payload []byte) error {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	p := cc.call.Body.park
-	if p == nil || p.Answered {
-		return fmt.Errorf("interrupt %q: %w", cc.call.Key(), ErrInterruptNotFound)
-	}
-	if err := p.Interrupt.Return(payload); err != nil {
-		return err
-	}
-	p.Answered = true
-	return nil
-}
-
-// takeAnswer removes and returns the call's answered park of typeName.
-func (cc *CallContext) takeAnswer(typeName string) (Interrupt, bool) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	p := cc.call.Body.park
-	if p == nil || !p.Answered || p.Interrupt.TypeName() != typeName {
-		return nil, false
-	}
-	cc.call.Body.park = nil
-	return p.Interrupt, true
-}
-
-// layer is the call's completed OnCall layer of typeName.
-func (cc *CallContext) layer(typeName string) (onCallLayer, bool) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	return cc.call.Body.layer(typeName)
-}
-
-// recordLayer keeps a completed OnCall layer, so the call's run after a
-// later park skips it.
-func (cc *CallContext) recordLayer(l onCallLayer) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	cc.call.Body.layers = append(cc.call.Body.layers, l)
-}
-
-// decision is the permission answer for the tool qualified-named name: the
-// call's own answer, else the committed one.
-func (cc *CallContext) decision(name string) permissionDecision {
-	cc.mu.Lock()
-	for i := len(cc.call.Body.writes.Permissions) - 1; i >= 0; i-- {
-		if w := cc.call.Body.writes.Permissions[i]; w.Tool == name {
-			cc.mu.Unlock()
-			return w.Decision
-		}
-	}
-	cc.mu.Unlock()
-	return cc.session.Permissions.Decision(name)
-}
-
-// rememberAnswer keeps the always-answer a resolved permission prompt
-// carries; a once-answer is not remembered.
-func (cc *CallContext) rememberAnswer(perm *ToolPermissionInterrupt) {
-	var d permissionDecision
-	switch perm.SelectedKind {
-	case PermissionAllowAlways:
-		d = permAllowAlways
-	case PermissionRejectAlways:
-		d = permDenyAlways
-	default:
-		return
-	}
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	cc.call.Body.writes.Permissions = append(cc.call.Body.writes.Permissions, permissionWrite{Tool: perm.ToolName, Decision: d})
-}
-
-// rest is the ranked remainder of the last call of tool: the call's own,
-// else the committed one.
+// rest is the ranked remainder of the last call of tool, as the call
+// sees it.
 func (cc *CallContext) rest(tool string) brain.Rest {
-	cc.mu.Lock()
-	for i := len(cc.call.Body.writes.Rests) - 1; i >= 0; i-- {
-		if w := cc.call.Body.writes.Rests[i]; w.Key == tool {
-			cc.mu.Unlock()
-			return w.Rest
-		}
-	}
-	cc.mu.Unlock()
-	return cc.session.Search.Rest(tool)
+	return cc.view().Rests[tool]
 }
 
 func (cc *CallContext) setRest(tool string, rest brain.Rest) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Body.writes.Rests = append(cc.call.Body.writes.Rests, restWrite{Key: tool, Rest: rest})
-}
-
-// plan is the plan the call sees: the committed plan with the call's own
-// plan changes on top.
-func (cc *CallContext) plan() ([]Todo, string) {
-	todos, doc := cc.session.Plan.snapshot()
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	for _, op := range cc.call.Body.writes.Plan {
-		if next, nextDoc, _, err := op.change()(todos, doc); err == nil {
-			todos, doc = next, nextDoc
-		}
-	}
-	return todos, doc
+	cc.out.Writes.Rests = append(cc.out.Writes.Rests, restWrite{Key: tool, Rest: rest})
 }
 
 // changePlan applies a plan tool's change to the plan the call sees and
-// keeps it for Commit, which replays it on the committed plan.
-func (cc *CallContext) changePlan(op planOp) (ToolOutcome, error) {
-	todos, doc := cc.plan()
-	_, _, out, err := op.change()(todos, doc)
+// keeps the plan it leaves, and the window effect it asks for, for
+// Commit.
+func (cc *CallContext) changePlan(change planChange) (string, error) {
+	v := cc.view()
+	todos, doc, effect, out, err := change(slices.Clone(v.Todos), v.Document)
 	if err != nil {
-		return ToolOutcome{}, err
+		return "", err
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Body.writes.Plan = append(cc.call.Body.writes.Plan, op)
+	cc.out.Writes.Plan = &planWrite{Todos: todos, Document: doc, Effect: effect}
 	return out, nil
 }
 
-// Schedule starts a job of this session: a Runtime job worker (a shell
-// pipeline, a long data job). Specialists are not scheduled by tools: the
-// model starts them with spawn_specialist. With JobRequest.Wait the call
-// waits and the job's output is its result; otherwise the output arrives
-// later as an inbox message. Pass the id to Jobs or CancelJob.
-func (cc *CallContext) Schedule(_ context.Context, job JobRequest) (Job, error) {
-	return cc.startJob(job, false)
-}
-
-// startJob starts the child job names, once: a call that runs again names
-// the same child. specialist says which kind job must name; only
-// spawn_specialist starts specialists. With Wait the call waits for it and
-// the child's output is the call's result.
-func (cc *CallContext) startJob(job JobRequest, specialist bool) (Job, error) {
-	name, task := strings.TrimSpace(job.Name), strings.TrimSpace(job.Task)
-	if err := validateJob(name, task, specialist, cc.turn.specialists[name] != nil, slices.Contains(cc.turn.jobs, name)); err != nil {
-		return Job{}, err
-	}
-	s := JobStart{ID: ChildID(cc.turn.sessionId, name, cc.CurrentToolCallID(), specialist), Name: name, Task: task, Specialist: specialist}
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	if !slices.Contains(cc.running, s.ID) && !slices.ContainsFunc(cc.call.Starts, func(o JobStart) bool { return o.ID == s.ID }) {
-		if n := len(cc.running) + len(cc.call.Starts); cc.maxChildren > 0 && n >= cc.maxChildren {
-			return Job{}, Correctionf(ErrInvalid, "%s: this session already runs %d jobs, the most it may run at once. Wait for one to finish, or stop one with cancel_child", name, n)
-		}
-		cc.call.Starts = append(cc.call.Starts, s)
-	}
-	if job.Wait {
-		cc.call.Await = s.ID
-	}
-	return Job{ID: s.ID, Name: s.Name, State: JobRunning}, nil
-}
-
-// validateJob is why a job of name and task cannot start, or nil.
-// specialist says which kind it must name; isSpecialist and registered say
-// whether name is a registered specialist and a registered job.
-func validateJob(name, task string, specialist, isSpecialist, registered bool) error {
+// spawn starts a child session of this session that runs the specialist
+// name on task: with fork, from a copy of the session's context window and
+// user state as of the call, else from task alone. Its id,
+// {session}/j/{name}/{unique}, is made once, and logged with the call's
+// outcome. With wait the call waits and the child's output is its result,
+// without its tool running again; otherwise the output arrives later as
+// an inbox message. A request the model can fix fails with a correction.
+func (cc *CallContext) spawn(name, task string, wait, fork bool) (Job, error) {
+	name, task = strings.TrimSpace(name), strings.TrimSpace(task)
 	switch {
-	case name == "":
-		return fmt.Errorf("job name is required: %w", ErrInvalid)
-	case isSpecialist && !specialist:
-		return fmt.Errorf("%w: %s is a specialist; the model starts specialists with spawn_specialist", ErrInvalid, name)
-	case !isSpecialist && specialist:
-		return fmt.Errorf("%w: %s is not a specialist", ErrNotFound, name)
-	case !specialist && !registered:
-		return fmt.Errorf("%w: %s is not a registered job", ErrNotFound, name)
+	case !slices.Contains(cc.specialists, name):
+		return Job{}, Correctionf(ErrNotFound, "%q is not a registered specialist. Pass a name from the available specialists", name)
 	case task == "":
-		return fmt.Errorf("task is required: %w", ErrInvalid)
+		return Job{}, Correctionf(ErrInvalid, "a task is required. Describe the specialist's goal and constraints")
 	}
-	return nil
+	j := Job{ID: fmt.Sprintf("%s/j/%s/%s", cc.sessionID, name, uuid.NewString()), Name: name}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	cc.out.Starts = append(cc.out.Starts, JobStart{ID: j.ID, Name: name, Task: task, Fork: fork})
+	if wait {
+		cc.out.Await = j.ID
+	}
+	return j, nil
 }
 
-// Jobs is the session's running children and the ones this call started
-// (a call records a start only for a child that is not running yet).
-// Waiting specialist children appear as running.
-func (cc *CallContext) Jobs() []Job {
-	out := make([]Job, 0, len(cc.running))
-	for _, id := range cc.running {
-		out = append(out, Job{ID: id, State: JobRunning})
+// JobContext is what a queued job's run gets (RunContext): its side
+// effects are the job's own, apart from its call's.
+type JobContext struct {
+	runContext
+}
+
+// JobRun is the run of a job a call queued (CallContext.Queue), as the
+// runtime runs it in the background: on ctx, with the job's side effects
+// as the session's log holds them, and emit for its progress updates. It
+// returns the job's output, and why it failed.
+type JobRun func(ctx context.Context, effects Effects, emit func(session.Event)) (string, error)
+
+// Queue queues fn as the job key of the call: a long-running side effect
+// that runs in the background, and returns its id at once, for the tool to
+// return to the model, which goes on with its next reply. The job starts
+// once the call's result is logged, with it; its end (fn's output, or its
+// error) is logged as a side effect of the call and arrives as a message
+// to the session, whose turn waits for it. list_children lists it and
+// cancel_child stops it.
+//
+// key names the job in its call, as a side effect's key does (a key used
+// twice fails the call). fn gets a JobContext, whose side effects
+// (SideEffect) are the job's: a restart that stopped the job runs the
+// call's tool again from its logged arguments, on the same rule as a side
+// effect's rerun: its side effects return their records, its result is
+// dropped, and the Queue of key gives back fn, which runs again with the
+// job's finished side effects returning their records. A job that ended
+// returns its id without running. A job whose key the tool's rerun does
+// not queue again fails, so a tool queues each of its jobs on every run.
+// A job whose side effect ends with credentials that lapsed (SideEffect)
+// waits, as a call does, until the host renews them, then runs again.
+func (cc *CallContext) Queue(key string, fn func(ctx context.Context, jc *JobContext) (string, error)) (Job, error) {
+	j := Job{ID: cc.scope + "/" + key, Name: key}
+	rec, err := cc.beginEffect(key)
+	if err != nil || rec.Value != nil || rec.Err != nil {
+		return j, err
+	}
+	base := &cc.runContext
+	run := func(ctx context.Context, effects Effects, emit func(session.Event)) (string, error) {
+		jc := &JobContext{runContext{ctx: ctx, sessionID: base.sessionID, root: base.root, creds: base.creds, bindings: base.bindings, callID: base.callID, emit: emit, scope: j.ID, resources: base.resources, effects: effects}}
+		out, err := fn(ctx, jc)
+		if fatal := jc.failure(); fatal != nil {
+			return out, fatal
+		}
+		return out, err
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	for _, s := range cc.call.Starts {
-		out = append(out, Job{ID: s.ID, Name: s.Name, State: JobRunning})
+	cc.out.Queued = append(cc.out.Queued, j)
+	if cc.runs == nil {
+		cc.runs = map[string]JobRun{}
 	}
-	return out
+	cc.runs[j.ID] = run
+	return j, nil
 }
 
-// CancelJob stops one job of this session and drops it from Jobs.
-func (cc *CallContext) CancelJob(_ context.Context, id string) error {
-	if !slices.ContainsFunc(cc.Jobs(), func(j Job) bool { return j.ID == id }) {
-		return fmt.Errorf("job %q is unknown: %w", id, ErrNotFound)
+// cancelChild stops one running job or specialist of this session and
+// drops it from the children. An id that names none fails with a
+// correction.
+func (cc *CallContext) cancelChild(id string) error {
+	if !slices.ContainsFunc(cc.in.Running, func(j Job) bool { return j.ID == id }) {
+		return Correctionf(ErrNotFound, "%q is none of the session's jobs or specialists. Call list_children and pass an id from that list", id)
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.call.Cancels = append(cc.call.Cancels, id)
+	cc.out.Cancels = append(cc.out.Cancels, id)
 	return nil
 }

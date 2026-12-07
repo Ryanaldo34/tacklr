@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/brain/storetest"
 )
@@ -15,21 +17,21 @@ import (
 func TestEngine_aWriteCancelledWhileEmbeddingStoresNothing(t *testing.T) {
 	t.Parallel()
 	scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a"), SessionID: "s1"}
-	msgs := []brain.SessionMessage{{Role: "user", SearchText: "one"}, {Role: "user", SearchText: "two"}, {Role: "user", SearchText: "three"}}
+	msgs := []brain.SessionMessage{{ID: uuid.New(), Role: "user", SearchText: "one"}, {ID: uuid.New(), Role: "user", SearchText: "two"}, {ID: uuid.New(), Role: "user", SearchText: "three"}}
 	parts := []brain.Object{{Kind: "Chunk", Content: "one"}, {Kind: "Chunk", Content: "two"}, {Kind: "Chunk", Content: "three"}}
 	run := func(write func(context.Context, *brain.Engine) error) (int, error) {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		emb := embedFunc(func(_ context.Context, texts []string) ([][]float32, error) {
 			cancel()
 			return repeatVector([]float32{1, 0}, len(texts)), nil
 		})
-		eng, err := brain.NewEngine(brain.NewMemoryStore(brain.WithMemoryEmbedding(brain.Embedding{Embedder: emb, BatchSize: 1})))
+		eng, err := brain.NewEngine(embeddingStore(brain.Embedding{Embedder: emb, BatchSize: 1}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		err = write(ctx, eng)
-		page, searchErr := eng.Search(context.Background(), scope, brain.SearchRequest{Query: "one two three"})
+		page, _, searchErr := eng.Search(t.Context(), scope, brain.SearchRequest{Query: "one two three"})
 		if searchErr != nil {
 			t.Fatal(searchErr)
 		}
@@ -37,8 +39,7 @@ func TestEngine_aWriteCancelledWhileEmbeddingStoresNothing(t *testing.T) {
 	}
 
 	saved, saveErr := run(func(ctx context.Context, eng *brain.Engine) error {
-		_, err := eng.SaveSessionMessages(ctx, scope.Namespace, "s1", "k", msgs)
-		return err
+		return eng.SaveSessionMessages(ctx, scope.Namespace, "s1", uuid.New(), msgs)
 	})
 	stored, treeErr := run(func(ctx context.Context, eng *brain.Engine) error {
 		_, err := eng.PutTree(ctx, scope, brain.Object{Kind: "Document", Title: "doc"}, brain.Parts(parts...))

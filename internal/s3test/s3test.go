@@ -26,35 +26,33 @@ const Image = "rustfs/rustfs:1.0.4"
 
 const key, secret = "tacklr", "tacklr-secret"
 
-var (
-	serverOnce sync.Once
-	serverURL  *url.URL
-	serverErr  error
-)
-
-// server returns the shared server's base URL, starting it on first use.
-func server(t testing.TB) *url.URL {
-	t.Helper()
-	serverOnce.Do(func() {
-		ctx := context.Background()
-		ctr, err := testcontainers.Run(ctx, Image,
-			testcontainers.WithEnv(map[string]string{"RUSTFS_ACCESS_KEY": key, "RUSTFS_SECRET_KEY": secret}),
-			testcontainers.WithExposedPorts("9000/tcp"),
-			testcontainers.WithWaitStrategy(wait.ForHTTP("/health").WithPort("9000/tcp")),
-		)
-		if err != nil {
-			serverErr = err
-			return
-		}
-		var endpoint string
-		if endpoint, serverErr = ctr.PortEndpoint(ctx, "9000/tcp", "http"); serverErr == nil {
-			serverURL, serverErr = url.Parse(endpoint)
-		}
-	})
-	if serverErr != nil {
-		t.Fatalf("S3 server: %v", serverErr)
+// server starts the shared server on first use, and is its base URL.
+var server = sync.OnceValues(func() (*url.URL, error) {
+	ctx := context.Background()
+	ctr, err := testcontainers.Run(ctx, Image,
+		testcontainers.WithEnv(map[string]string{"RUSTFS_ACCESS_KEY": key, "RUSTFS_SECRET_KEY": secret}),
+		testcontainers.WithExposedPorts("9000/tcp"),
+		testcontainers.WithWaitStrategy(wait.ForHTTP("/health").WithPort("9000/tcp")),
+	)
+	if err != nil {
+		return nil, err
 	}
-	return serverURL
+	endpoint, err := ctr.PortEndpoint(ctx, "9000/tcp", "http")
+	if err != nil {
+		return nil, err
+	}
+	return url.Parse(endpoint)
+})
+
+// serverURL is the shared server's base URL. It fails t if the server
+// cannot start.
+func serverURL(t testing.TB) *url.URL {
+	t.Helper()
+	u, err := server()
+	if err != nil {
+		t.Fatalf("S3 server: %v", err)
+	}
+	return u
 }
 
 // client is a path-style client for the server at endpoint. A client of the
@@ -75,7 +73,7 @@ func client(endpoint string, retryer aws.Retryer) *s3.Client {
 // no other test uses.
 func Start(t testing.TB) (*s3.Client, string) {
 	t.Helper()
-	c := client(server(t).String(), retry.NewStandard(func(o *retry.StandardOptions) { o.MaxAttempts = 10 }))
+	c := client(serverURL(t).String(), retry.NewStandard(func(o *retry.StandardOptions) { o.MaxAttempts = 10 }))
 	bucket := "t-" + strings.ToLower(rand.Text())
 	if _, err := c.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: aws.String(bucket)}); err != nil {
 		t.Fatalf("create bucket %s: %v", bucket, err)
@@ -87,6 +85,6 @@ func Start(t testing.TB) (*s3.Client, string) {
 // with a client that goes through it.
 func Proxy(t testing.TB) (*faultproxy.Proxy, *s3.Client) {
 	t.Helper()
-	p := faultproxy.Start(t, server(t))
+	p := faultproxy.Start(t, serverURL(t))
 	return p, client(p.URL(), aws.NopRetryer{})
 }

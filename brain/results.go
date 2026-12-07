@@ -1,14 +1,11 @@
 package brain
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"iter"
 	"maps"
-	"slices"
-	"strings"
 
 	"github.com/google/uuid"
 )
@@ -55,7 +52,8 @@ type LinkResult struct {
 }
 
 // Page is one page of Search or Related results, best first. More reports
-// that Rest holds further results; Next returns the next page of Rest.
+// that the Rest returned with it holds further results; Next returns the
+// next page of that Rest.
 type Page struct {
 	Results Results `json:"results"`
 	Facets  Facets  `json:"facets"`
@@ -65,7 +63,6 @@ type Page struct {
 	// Truncated reports a graph walk with a hop past FrontierK: its later
 	// hops, or the records a near search ranked, left some out.
 	Truncated bool `json:"truncated,omitempty"`
-	Rest      Rest `json:"-"`
 }
 
 // Facets count the kinds and the common property values of a page's
@@ -82,13 +79,15 @@ type Facets struct {
 const maxFacetValues = 5
 
 // Rest is the remainder of a Search or Related call: ranked ids, scores
-// and evidence, not rows, and for Related the cursor of its graph walk, so
-// it stays small. Next reads its next page from the store, continuing the
-// walk when the ids run out. It marshals to JSON, so a caller can keep it
-// across processes (a SearchContext does, for the agent tools).
+// and evidence, not rows, and for Related the cursors of a record's
+// children and of its graph walk, so it stays small. Next reads its next
+// page from the store, continuing the children, then the walk, when the
+// ids run out. It marshals to JSON, so a caller can keep it
+// across processes (the agent tools keep it in the session checkpoint).
 type Rest struct {
 	refs      []ref
-	filter    Filter
+	filter    FilterPlan
+	parts     *partRest
 	walk      *walkRest
 	truncated bool
 }
@@ -121,18 +120,19 @@ func (r ref) key() string {
 }
 
 type restJSON struct {
-	Refs      []ref     `json:"refs,omitempty"`
-	Filter    Filter    `json:"filter,omitzero"`
-	Walk      *walkRest `json:"walk,omitempty"`
-	Truncated bool      `json:"truncated,omitempty"`
+	Refs      []ref      `json:"refs,omitempty"`
+	Filter    FilterPlan `json:"filter,omitempty"`
+	Parts     *partRest  `json:"parts,omitempty"`
+	Walk      *walkRest  `json:"walk,omitempty"`
+	Truncated bool       `json:"truncated,omitempty"`
 }
 
 // Empty reports whether r holds no results.
-func (r Rest) Empty() bool { return len(r.refs) == 0 && r.walk == nil }
+func (r Rest) Empty() bool { return len(r.refs) == 0 && r.parts == nil && r.walk == nil }
 
 // MarshalJSON implements json.Marshaler.
 func (r Rest) MarshalJSON() ([]byte, error) {
-	return json.Marshal(restJSON{Refs: r.refs, Filter: r.filter, Walk: r.walk, Truncated: r.truncated})
+	return json.Marshal(restJSON{Refs: r.refs, Filter: r.filter, Parts: r.parts, Walk: r.walk, Truncated: r.truncated})
 }
 
 // UnmarshalJSON implements json.Unmarshaler.
@@ -141,46 +141,52 @@ func (r *Rest) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &v); err != nil {
 		return err
 	}
-	r.refs, r.filter, r.walk, r.truncated = v.Refs, v.Filter, v.Walk, v.Truncated
+	r.refs, r.filter, r.parts, r.walk, r.truncated = v.Refs, v.Filter, v.Parts, v.Walk, v.Truncated
 	return nil
 }
 
 // Next returns the next page of rest, at most limit results.
-func (e *Engine) Next(ctx context.Context, scope Scope, rest Rest, limit int) (Page, error) {
+func (e *Engine) Next(ctx context.Context, scope Scope, rest Rest, limit int) (Page, Rest, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	return e.page(ctx, scope, rest, e.normalizeLimit(limit))
 }
 
 // page reads results from the front of rest until it has limit of them or
-// rest runs out, asking the graph for the walk's next page when its ids run
-// out. A result whose row the scope cannot read, or a graph hit whose
-// stored row fails the filter, is skipped.
-func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (Page, error) {
-	plan, err := rest.filter.Compile()
-	if err != nil {
-		return Page{}, err
-	}
+// rest runs out. When its ids run out it reads the store's next page of
+// children, then asks the graph for the walk's next page. A result whose
+// row the scope cannot read, or a graph hit whose stored row fails the
+// filter, is skipped.
+func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (Page, Rest, error) {
 	var results Results
-	refs, walk, truncated := rest.refs, rest.walk, rest.truncated
-	for len(results) < limit && (len(refs) > 0 || walk != nil) {
+	refs, parts, walk, truncated := rest.refs, rest.parts, rest.walk, rest.truncated
+	for len(results) < limit && (len(refs) > 0 || parts != nil || walk != nil) {
+		if len(refs) == 0 && parts != nil {
+			n := limit - len(results)
+			t, err := e.store.GetTree(ctx, scope, parts.ID, PartQuery{Filters: rest.filter, After: &parts.After, Limit: n + 1})
+			if err != nil {
+				return Page{}, Rest{}, fmt.Errorf("brain: children of %s: %w", parts.ID, err)
+			}
+			refs, parts = childRefs(parts.ID, t.Parts, n)
+			continue
+		}
 		if len(refs) == 0 {
 			if e.graph == nil {
-				return Page{}, fmt.Errorf("%w: continuing a graph walk needs a graph", ErrUnsupported)
+				return Page{}, Rest{}, fmt.Errorf("%w: continuing a graph walk needs a graph", ErrUnsupported)
 			}
-			next, err := e.graph.Neighborhood(ctx, e.walkQuery(scope, walk, rest.filter, limit-len(results), false))
+			next, err := e.graph.Neighborhood(ctx, scope, e.walkQuery(walk, rest.filter, limit-len(results), false))
 			if err != nil {
-				return Page{}, fmt.Errorf("brain: graph walk: %w", err)
+				return Page{}, Rest{}, fmt.Errorf("brain: graph walk: %w", err)
 			}
 			refs, walk, truncated = neighborRefs(next.Neighbors), walk.after(next), truncated || next.Truncated
 			continue
 		}
 		batch := refs[:min(limit-len(results), len(refs))]
 		refs = refs[len(batch):]
-		got, err := e.read(ctx, scope, batch, plan)
+		got, err := e.read(ctx, scope, batch, rest.filter)
 		if err != nil {
-			return Page{}, err
+			return Page{}, Rest{}, err
 		}
 		results = append(results, got...)
 	}
@@ -192,7 +198,7 @@ func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (P
 		ids = append(ids, l.From.ID, l.To.ID)
 	}
 	if err := e.recordRead(ctx, scope, uniqueUUIDs(ids)); err != nil {
-		return Page{}, err
+		return Page{}, Rest{}, err
 	}
 	if results == nil {
 		results = Results{}
@@ -200,10 +206,9 @@ func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (P
 	return Page{
 		Results:   results,
 		Facets:    e.facets(results),
-		More:      len(refs) > 0 || walk != nil,
+		More:      len(refs) > 0 || parts != nil || walk != nil,
 		Truncated: truncated,
-		Rest:      Rest{refs: refs, filter: rest.filter, walk: walk, truncated: truncated},
-	}, nil
+	}, Rest{refs: refs, filter: rest.filter, parts: parts, walk: walk, truncated: truncated}, nil
 }
 
 // read reads the rows of refs in one GetMany and builds their results in
@@ -258,13 +263,13 @@ func (e *Engine) facets(results Results) Facets {
 	f := Facets{Kinds: map[string]int{}, Properties: map[string]map[string]int{}}
 	for o := range results.Objects() {
 		f.Kinds[o.Kind]++
-		spec, registered := e.catalog.Get(o.Kind)
+		spec, registered := e.kinds[o.Kind]
 		for k, v := range o.Properties {
 			if registered {
 				if _, ok := spec.Field(k); !ok {
 					continue
 				}
-			} else if !isFilterScalar(v) {
+			} else if _, ok := FilterValueKey(v); !ok {
 				continue
 			}
 			val := fmt.Sprint(v)
@@ -274,7 +279,7 @@ func (e *Engine) facets(results Results) Facets {
 			f.Properties[k][val]++
 		}
 	}
-	if e.catalog.Empty() {
+	if len(e.kinds) == 0 {
 		maps.DeleteFunc(f.Properties, func(_ string, vals map[string]int) bool { return len(vals) > maxFacetValues })
 	}
 	if len(f.Kinds) == 0 {
@@ -284,44 +289,4 @@ func (e *Engine) facets(results Results) Facets {
 		f.Properties = nil
 	}
 	return f
-}
-
-// source is one ranked list a search or related call fuses, with its weight.
-// fuse merges ranked lists by reciprocal rank fusion: a result scores the
-// sum of 1/(k+rank) over the lists that rank it, so the backends' scores,
-// which are not comparable, play no part. The first list that ranks a
-// result supplies its evidence and relation. Ties sort by key, so the order
-// is deterministic.
-func fuse(k int, lists ...[]ref) []ref {
-	type acc struct {
-		ref   ref
-		score float64
-	}
-	byKey := map[string]*acc{}
-	var order []string
-	for _, list := range lists {
-		for rank, r := range list {
-			key := r.key()
-			a, ok := byKey[key]
-			if !ok {
-				a = &acc{ref: r}
-				byKey[key] = a
-				order = append(order, key)
-			} else if a.ref.Evidence == nil {
-				a.ref.Evidence = r.Evidence
-			}
-			a.ref.Check = a.ref.Check && r.Check
-			a.score += 1 / float64(k+rank+1)
-		}
-	}
-	out := make([]ref, len(order))
-	for i, key := range order {
-		a := byKey[key]
-		a.ref.Score = a.score
-		out[i] = a.ref
-	}
-	slices.SortStableFunc(out, func(a, b ref) int {
-		return cmp.Or(cmp.Compare(b.Score, a.Score), strings.Compare(a.key(), b.key()))
-	})
-	return out
 }

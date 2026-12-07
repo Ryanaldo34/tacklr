@@ -1,16 +1,12 @@
 package brain_test
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"iter"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/brain/storetest"
@@ -24,7 +20,7 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 	ctx := t.Context()
 	emb := &storetest.Embedder{}
 	const batch, slots, total = 4, 2, 1000
-	store := brain.NewMemoryStore(brain.WithMemoryEmbedding(brain.Embedding{Embedder: emb, BatchSize: batch, Concurrency: slots}))
+	store := embeddingStore(brain.Embedding{Embedder: emb, BatchSize: batch, Concurrency: slots})
 	eng, err := brain.NewEngine(store)
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +29,6 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 	var held int
 	parts := func(yield func(brain.Object, error) bool) {
 		for i := range total {
-			// Every part is new, so a part read but not yet embedded is held in memory.
 			held = max(held, i-emb.Texts())
 			if !yield(brain.Object{Kind: "Chunk", Content: fmt.Sprintf("part %d", i)}, nil) {
 				return
@@ -42,7 +37,7 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 	}
 
 	doc, err := eng.PutTree(ctx, scope, brain.Object{Kind: "Document", Title: "big"}, parts)
-	kidsTree, treeErr := store.GetTree(ctx, scope, doc.ID, 0)
+	kidsTree, treeErr := store.GetTree(ctx, scope, doc.ID, brain.PartQuery{})
 	kids := kidsTree.Parts
 
 	if err != nil || treeErr != nil {
@@ -56,9 +51,9 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 	}
 }
 
-// TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree: a bad
-// parent or part, a failed read of the parts, or an embedder that fails or
-// answers short fails the tree write and leaves the previous tree as it was.
+// TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree: a part
+// of an unknown kind, a failed read of the parts, or an embedder that answers
+// short fails the tree write and leaves the previous tree as it was.
 func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -70,14 +65,9 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 	}
 	catalog := brain.WithKinds(brain.KindSpec{Kind: "Document", IsParent: true}, brain.KindSpec{Kind: "Chunk", IsPart: true})
 
-	// The provider fails a batch with the word poison and answers a batch with
-	// the word short one vector too few.
 	emb := embedFunc(func(_ context.Context, texts []string) ([][]float32, error) {
 		n := len(texts)
 		for _, text := range texts {
-			if strings.Contains(text, "poison") {
-				return nil, errors.New("embedding API down")
-			}
 			if strings.Contains(text, "short") {
 				n--
 			}
@@ -87,21 +77,15 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 
 	for name, tc := range map[string]struct {
 		opts  []brain.EngineOption
-		title string // the new parent title
+		title string
 		parts iter.Seq2[brain.Object, error]
 		want  string
-		kind  string // the new parent kind; empty keeps it
 	}{
-		"a part with an id":                   {nil, "v2", brain.Parts(brain.Object{ID: uuid.New(), Kind: "Chunk", Content: "x"}), "part ids come from content", ""},
-		"a part in another namespace":         {nil, "v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x", Namespace: storetest.Namespace(t, "org", "b")}), "is not the parent's", ""},
-		"a soft-deleted part":                 {nil, "v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x", DeletedAt: new(time.Now())}), "soft-deleted", ""},
-		"a source read error":                 {nil, "v2", failing, "disk read failed", ""},
-		"a parent the embedder answers short": {nil, "short v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x"}), "returned 0 vectors for 1 texts", ""},
-		"a part the embedder fails on":        {nil, "v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "poison"}), "embedding API down", ""},
-		"a part of an unknown kind":           {[]brain.EngineOption{catalog}, "v2", brain.Parts(brain.Object{Kind: "Unknown", Content: "x"}), "Unknown", ""},
-		"a parent with no kind":               {nil, "v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x"}), "kind is required", " "},
+		"a source read error":                 {nil, "v2", failing, "disk read failed"},
+		"a parent the embedder answers short": {nil, "short v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x"}), "returned 0 vectors for 1 texts"},
+		"a part of an unknown kind":           {[]brain.EngineOption{catalog}, "v2", brain.Parts(brain.Object{Kind: "Unknown", Content: "x"}), "Unknown"},
 	} {
-		store := brain.NewMemoryStore(brain.WithMemoryEmbedding(brain.Embedding{Embedder: emb}))
+		store := embeddingStore(brain.Embedding{Embedder: emb})
 		eng, err := brain.NewEngine(store, tc.opts...)
 		if err != nil {
 			t.Fatal(err)
@@ -112,10 +96,9 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 		}
 		renamed := doc
 		renamed.Title = tc.title
-		renamed.Kind = cmp.Or(tc.kind, renamed.Kind)
 
 		_, err = eng.PutTree(ctx, scope, renamed, tc.parts)
-		kidsTree, _ := store.GetTree(ctx, scope, doc.ID, 0)
+		kidsTree, _ := store.GetTree(ctx, scope, doc.ID, brain.PartQuery{})
 		kids := kidsTree.Parts
 		parent, _ := store.Get(ctx, scope, doc.ID)
 
@@ -125,32 +108,5 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 		if len(kids) != 1 || kids[0].Content != "kept" || parent.Title != "v1" {
 			t.Errorf("%s: parent %q, parts %v, want the previous tree", name, parent.Title, kids)
 		}
-	}
-}
-
-// TestObject_indexTextWithParentPutsTheRecordsTitleOverThePart: a part is
-// indexed as its record's title over its own text; a part with no text takes
-// the title alone, and a part of an untitled record takes its own text alone.
-func TestObject_indexTextWithParentPutsTheRecordsTitleOverThePart(t *testing.T) {
-	t.Parallel()
-	cases := map[string]struct {
-		part   brain.Object
-		parent string
-		want   string
-	}{
-		"a titled record":     {brain.Object{Title: "Setup", Content: "steps"}, "Manual", "Manual\nSetup\nsteps"},
-		"a part with no text": {brain.Object{}, "Manual", "Manual"},
-		"an untitled record":  {brain.Object{Content: "loose notes"}, " ", "loose notes"},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			got := tc.part.IndexTextWithParent(tc.parent)
-
-			if got != tc.want {
-				t.Errorf("index text = %q, want %q", got, tc.want)
-			}
-		})
 	}
 }

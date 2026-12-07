@@ -3,147 +3,217 @@ package provider_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
-	"slices"
+	"net/http/httptest"
 	"strings"
 	"testing"
-	"testing/iotest"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/provider"
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
-	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/model"
 )
 
-func TestPost_sendsTheBodyAsJSONWithTheCallersHeader(t *testing.T) {
+// answer is a handler that answers status and body. A length longer than
+// the body cuts the connection.
+func answer(status int, body string, length int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if length > 0 {
+			w.Header().Set("Content-Length", fmt.Sprint(length))
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+// classify is a status classifier that keeps the status and body.
+func classify(status int, body []byte) error {
+	return &provider.APIStatusError{Status: status, Body: string(body), Code: "code"}
+}
+
+// request is a request to srv, or to a closed server when gone.
+func request(t *testing.T, h http.Handler, gone bool) provider.Request {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	if gone {
+		srv.Close()
+	}
+	return provider.Request{Client: srv.Client(), URL: srv.URL, Body: []byte(`{}`), Classify: classify}
+}
+
+type event struct{ Type, Text string }
+
+// stream runs r with a handler that keeps each text event's text, ends at
+// an end event and fails at a fail event, and returns the texts and the
+// stream's error.
+func stream(ctx context.Context, r provider.Request) ([]string, error) {
+	var texts []string
+	err := provider.Stream(ctx, r, func(ev event) (bool, error) {
+		switch ev.Type {
+		case "end":
+			return true, nil
+		case "fail":
+			return true, errors.New(ev.Text)
+		}
+		texts = append(texts, ev.Text)
+		return false, nil
+	})
+	return texts, err
+}
+
+func TestStream_postsTheBodyAsJSONAndHandsEachDataPayloadToItsHandler(t *testing.T) {
 	t.Parallel()
+	long := strings.Repeat("x", 1<<20)
 	var method, contentType, key, body string
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	r := request(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		method, contentType, key, body = r.Method, r.Header.Get("Content-Type"), r.Header.Get("X-Api-Key"), string(raw)
-	}))
+		_, _ = io.WriteString(w, "event: a\ndata: {\"text\":\"one\"}\n\n: comment\ndata:{\"text\":\""+long+"\"}\n\ndata: {\"type\":\"end\"}\ndata: {\"text\":\"after\"}\n")
+	}), false)
+	r.Header = http.Header{"X-Api-Key": {"key"}}
 
-	resp, err := provider.Post(t.Context(), srv.Client(), srv.URL, http.Header{"X-Api-Key": {"key"}}, []byte(`{"a":1}`))
+	texts, err := stream(t.Context(), r)
 
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(texts) != 2 || texts[0] != "one" || texts[1] != long {
+		t.Errorf("got %d texts, %v; want the two text payloads up to the end", len(texts), err)
 	}
-	_ = resp.Body.Close()
-	if method != http.MethodPost || contentType != "application/json" || key != "key" || body != `{"a":1}` {
+	if method != http.MethodPost || contentType != "application/json" || key != "key" || body != `{}` {
 		t.Errorf("got %s %q key %q body %s, want a JSON POST with the key", method, contentType, key, body)
 	}
 }
 
-func TestPost_aProviderThatIsGoneIsANetworkError(t *testing.T) {
+// TestStream_eachFailureIsTheStreamsError: an HTTP error answer
+// is the classifier's error of its status, even with its body cut; a
+// provider that is gone, a stream that ends, is cut off or says [DONE]
+// before its end are network errors the runtime retries; an event that is
+// not JSON is malformed; a handler's error is the stream's; a stream whose
+// context ended fails with the context's error.
+func TestStream_eachFailureIsTheStreamsError(t *testing.T) {
 	t.Parallel()
-	srv := testhttp.New(t, http.NotFoundHandler())
-	srv.Close()
-
-	_, err := provider.Post(t.Context(), srv.Client(), srv.URL, nil, nil)
-
-	if !errors.Is(err, tacklr.ErrNetwork) {
-		t.Errorf("err = %v, want a network error", err)
-	}
-}
-
-func TestPost_aURLThatDoesNotParseFailsBeforeSending(t *testing.T) {
-	t.Parallel()
-
-	_, err := provider.Post(t.Context(), http.DefaultClient, "http://bad\x7f", nil, nil)
-
-	if err == nil || errors.Is(err, tacklr.ErrNetwork) || !strings.Contains(err.Error(), "build provider request") {
-		t.Errorf("err = %v, want a request that could not be built, not a network error", err)
-	}
-}
-
-func TestSSE_readsEachDataPayloadAndSkipsOtherLines(t *testing.T) {
-	t.Parallel()
-	sse := provider.NewSSE(strings.NewReader("event: a\ndata: one\n\n: comment\ndata:two\nid: 3\n\ndata: [DONE]\n"))
-
-	var got []string
-	for data, ok := sse.Next(); ok; data, ok = sse.Next() {
-		got = append(got, data)
-	}
-
-	if want := []string{"one", "two", "[DONE]"}; !slices.Equal(got, want) || sse.Err() != nil {
-		t.Errorf("payloads = %q (err %v), want %q", got, sse.Err(), want)
-	}
-}
-
-func TestSSE_aBodyCutOffEndsWithItsReadError(t *testing.T) {
-	t.Parallel()
-	sse := provider.NewSSE(io.MultiReader(strings.NewReader("data: one\n"), iotest.ErrReader(io.ErrUnexpectedEOF)))
-
-	first, _ := sse.Next()
-	_, more := sse.Next()
-
-	if first != "one" || more || !errors.Is(sse.Err(), io.ErrUnexpectedEOF) {
-		t.Errorf("first %q, more %v, err %v; want the payload, then the cut", first, more, sse.Err())
-	}
-}
-
-func TestSSE_readsALineOfAMebibyte(t *testing.T) {
-	t.Parallel()
-	payload := strings.Repeat("x", 1<<20)
-	sse := provider.NewSSE(strings.NewReader("data: " + payload + "\n"))
-
-	got, ok := sse.Next()
-
-	if !ok || got != payload {
-		t.Errorf("read %d bytes (ok %v, err %v), want the whole line", len(got), ok, sse.Err())
-	}
-}
-
-func TestChunks_sendGivesUpOnceTheContextEndsWhileNoOneReads(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	chunks := provider.NewChunks(ctx)
-	for len(chunks.C) < cap(chunks.C) {
-		chunks.Send(tacklr.LLMResponseChunk{})
-	}
-	cancel()
-
-	sent := chunks.Send(tacklr.LLMResponseChunk{})
-
-	if sent {
-		t.Error("send to a full stream after its context ended = true, want false")
-	}
-}
-
-func TestChunks_failEndsTheStreamWithACompleteErrorChunk(t *testing.T) {
-	t.Parallel()
-	chunks := provider.NewChunks(t.Context())
-	failure := errors.New("boom")
-
-	chunks.Fail(failure)
-
-	got := <-chunks.C
-	if got.Type != session.EventError || !got.IsComplete || got.Content != "boom" || !errors.Is(got.Error, failure) {
-		t.Errorf("chunk = %+v, want a complete error chunk of the failure", got)
-	}
-}
-
-func TestAPIStatusError_saysItsStatusCodeAndMessage(t *testing.T) {
-	t.Parallel()
-	for want, err := range map[string]*provider.APIStatusError{
-		"provider HTTP 401 (auth): bad key": {Status: 401, Code: "auth", Body: " bad key\n"},
-		"provider HTTP 500: down":           {Status: 500, Body: "down"},
-		"provider HTTP 502: no error body":  {Status: 502},
+	text := "data: {\"text\":\"partial\"}\n"
+	for name, tc := range map[string]struct {
+		handler http.HandlerFunc
+		gone    bool
+		ended   bool
+		want    func(err error) bool
+	}{
+		"an error answer": {handler: answer(http.StatusTooManyRequests, "slow down", 0), want: func(err error) bool {
+			return err.Error() == "provider HTTP 429 (code): slow down"
+		}},
+		"an error answer cut off": {handler: answer(http.StatusInternalServerError, `{"error":`, 100), want: func(err error) bool {
+			api, ok := errors.AsType[*provider.APIStatusError](err)
+			return ok && api.Status == http.StatusInternalServerError
+		}},
+		"a provider that is gone": {gone: true, handler: answer(http.StatusOK, "", 0), want: func(err error) bool { return errors.Is(err, model.ErrNetwork) }},
+		"a stream that stops early": {handler: answer(http.StatusOK, text, 0), want: func(err error) bool {
+			return errors.Is(err, provider.ErrIncompleteStream) && errors.Is(err, model.ErrNetwork)
+		}},
+		"done before the end": {handler: answer(http.StatusOK, text+"data: [DONE]\n", 0), want: func(err error) bool {
+			return errors.Is(err, provider.ErrIncompleteStream) && errors.Is(err, model.ErrNetwork)
+		}},
+		"a stream cut off": {handler: answer(http.StatusOK, text, 10_000), want: func(err error) bool {
+			return errors.Is(err, provider.ErrIncompleteStream) && errors.Is(err, model.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
+		}},
+		"an event that is not JSON": {handler: answer(http.StatusOK, text+"data: {nope\n", 0), want: func(err error) bool { return errors.Is(err, provider.ErrMalformedStream) }},
+		"a handler's error":         {handler: answer(http.StatusOK, text+`data: {"type":"fail","text":"refused"}`+"\n", 0), want: func(err error) bool { return err.Error() == "refused" }},
+		"a context that ended":      {ended: true, handler: answer(http.StatusOK, text, 0), want: func(err error) bool { return errors.Is(err, context.Canceled) }},
 	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := request(t, tc.handler, tc.gone)
+			ctx, cancel := context.WithCancel(t.Context())
+			if tc.ended {
+				cancel()
+			}
+			defer cancel()
+
+			_, err := stream(ctx, r)
+
+			if !tc.want(err) {
+				t.Errorf("err = %v", err)
+			}
+		})
+	}
+}
+
+// TestCount_isTheAnswersInputTokens: a count is the answer's input_tokens.
+// An API without the endpoint fails with ErrCannotCount, which no retry
+// runs again, and names it;
+// another error answer is the classifier's; a body that is not JSON, a
+// body cut off, an API that is gone and a URL that does not parse fail.
+func TestCount_isTheAnswersInputTokens(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		handler http.HandlerFunc
+		gone    bool
+		url     string
+		want    func(n int, err error) bool
+	}{
+		"a count": {handler: answer(http.StatusOK, `{"input_tokens":42}`, 0), want: func(n int, err error) bool { return err == nil && n == 42 }},
+		"an API without the endpoint": {handler: answer(http.StatusNotImplemented, "", 0), want: func(_ int, err error) bool {
+			return errors.Is(err, model.ErrCannotCount) && !errors.Is(err, model.ErrNetwork) && strings.Contains(err.Error(), "http://127.0.0.1")
+		}},
+		"an error answer": {handler: answer(http.StatusBadRequest, "too long", 0), want: func(_ int, err error) bool {
+			return err.Error() == "provider HTTP 400 (code): too long"
+		}},
+		"a body that is not JSON": {handler: answer(http.StatusOK, "nope", 0), want: func(_ int, err error) bool {
+			return err != nil && strings.Contains(err.Error(), "decode token count")
+		}},
+		"a body cut off": {handler: answer(http.StatusOK, `{"input_tokens":`, 100), want: func(_ int, err error) bool {
+			return errors.Is(err, model.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
+		}},
+		"an API that is gone": {gone: true, handler: answer(http.StatusOK, "", 0), want: func(_ int, err error) bool { return errors.Is(err, model.ErrNetwork) }},
+		"a URL that does not parse": {url: "http://bad\x7f", handler: answer(http.StatusOK, "", 0), want: func(_ int, err error) bool {
+			return err != nil && !errors.Is(err, model.ErrNetwork) && strings.Contains(err.Error(), "build provider request")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := request(t, tc.handler, tc.gone)
+			if tc.url != "" {
+				r.URL = tc.url
+			}
+
+			n, err := provider.Count(t.Context(), r)
+
+			if !tc.want(n, err) {
+				t.Errorf("count = %d %v", n, err)
+			}
+		})
+	}
+}
+
+func TestReady_needsAKeyThenAModel(t *testing.T) {
+	t.Parallel()
+
+	noKey, noModel, ready := provider.Ready("", "m"), provider.Ready("k", ""), provider.Ready("k", "m")
+
+	if !errors.Is(noKey, provider.ErrAPIKeyNotSet) || !errors.Is(noModel, provider.ErrModelNotSet) || ready != nil {
+		t.Errorf("no key = %v, no model = %v, ready = %v", noKey, noModel, ready)
+	}
+}
+
+// TestAPIStatusError_saysItsStatusCodeMessageAndClass: a timeout, a rate
+// limit and a server failure are network errors the runtime retries.
+func TestAPIStatusError_saysItsStatusCodeMessageAndClass(t *testing.T) {
+	t.Parallel()
+	for want, tc := range map[string]struct {
+		err     *provider.APIStatusError
+		class   string
+		network bool
+	}{
+		"provider HTTP 401 (auth): bad key": {&provider.APIStatusError{Status: 401, Code: "auth", Body: " bad key\n"}, "provider_4xx", false},
+		"provider HTTP 408: slow":           {&provider.APIStatusError{Status: 408, Body: "slow"}, "provider_4xx", true},
+		"provider HTTP 429: slow down":      {&provider.APIStatusError{Status: 429, Body: "slow down"}, "provider_4xx", true},
+		"provider HTTP 529: down":           {&provider.APIStatusError{Status: 529, Body: "down"}, "provider_5xx", true},
+		"provider HTTP 200: no error body":  {&provider.APIStatusError{Status: 200}, "other", false},
+	} {
+		err := tc.err
 		got := err.Error()
 
-		if got != want || err.ProviderHTTPStatus() != err.Status || err.ProviderErrorCode() != err.Code {
-			t.Errorf("error = %q (status %d, code %q), want %q", got, err.ProviderHTTPStatus(), err.ProviderErrorCode(), want)
-		}
-	}
-}
-
-func TestRetryable_isATimeoutARateLimitOrAServerFailure(t *testing.T) {
-	t.Parallel()
-	for status, want := range map[int]bool{408: true, 429: true, 500: true, 529: true, 400: false, 401: false, 404: false} {
-		if got := provider.Retryable(status); got != want {
-			t.Errorf("Retryable(%d) = %v, want %v", status, got, want)
+		if got != want || err.ProviderHTTPStatus() != err.Status || err.ProviderErrorCode() != err.Code || err.ErrorClass() != tc.class || errors.Is(fmt.Errorf("wrapped: %w", err), model.ErrNetwork) != tc.network {
+			t.Errorf("error = %q (status %d, code %q, class %s), want %q of class %s, network %v", got, err.ProviderHTTPStatus(), err.ProviderErrorCode(), err.ErrorClass(), want, tc.class, tc.network)
 		}
 	}
 }

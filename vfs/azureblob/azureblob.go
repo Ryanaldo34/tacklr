@@ -7,11 +7,9 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
-	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 
 	"github.com/ryanaldo34/tacklr/vfs"
@@ -44,7 +42,7 @@ func (a API) Head(ctx context.Context, bucket, key string) (vfs.S3Object, error)
 // Get implements vfs.S3API.
 func (a API) Get(ctx context.Context, bucket, key string, off, n int64) (io.ReadCloser, error) {
 	out, err := a.Client.DownloadStream(ctx, bucket, key, &azblob.DownloadStreamOptions{
-		Range: azblob.HTTPRange{Offset: off, Count: max(n, 0)},
+		Range: azblob.HTTPRange{Offset: off, Count: n},
 	})
 	if err != nil {
 		return nil, mapBlobError(err)
@@ -52,9 +50,9 @@ func (a API) Get(ctx context.Context, bucket, key string, off, n int64) (io.Read
 	return out.Body, nil
 }
 
-// Put implements vfs.S3API. UploadStream reads body in blocks; size is unused.
-func (a API) Put(ctx context.Context, bucket, key string, body io.Reader, _ int64) error {
-	_, err := a.Client.UploadStream(ctx, bucket, key, body, nil)
+// Put implements vfs.S3API.
+func (a API) Put(ctx context.Context, bucket, key string, body []byte) error {
+	_, err := a.Client.UploadBuffer(ctx, bucket, key, body, nil)
 	return mapBlobError(err)
 }
 
@@ -65,13 +63,16 @@ func (a API) Delete(ctx context.Context, bucket, key string) error {
 }
 
 // List implements vfs.S3API with delimiter "/" for virtual directories.
-func (a API) List(ctx context.Context, bucket, prefix string) (keys []string, dirs []string, err error) {
+func (a API) List(ctx context.Context, bucket, prefix string, limit int32) (keys []string, dirs []string, err error) {
 	opts := &container.ListBlobsHierarchyOptions{}
 	if prefix != "" {
 		opts.Prefix = &prefix
 	}
+	if limit > 0 {
+		opts.MaxResults = &limit
+	}
 	pager := a.Client.ServiceClient().NewContainerClient(bucket).NewListBlobsHierarchyPager("/", opts)
-	for pager.More() {
+	for pager.More() && (limit == 0 || len(keys)+len(dirs) < int(limit)) {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
 			return nil, nil, mapBlobError(err)
@@ -101,15 +102,10 @@ func deref[T any](p *T) T {
 	return *p
 }
 
+// mapBlobError is the vfs.StatusErr of the HTTP reply err carries, or err.
 func mapBlobError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if bloberror.HasCode(err, bloberror.BlobNotFound, bloberror.ContainerNotFound) {
-		return vfs.ErrNotExist
-	}
-	if re, ok := errors.AsType[*azcore.ResponseError](err); ok && re.StatusCode == http.StatusNotFound {
-		return vfs.ErrNotExist
+	if re, ok := errors.AsType[*azcore.ResponseError](err); ok {
+		return vfs.StatusErr(re.StatusCode, err)
 	}
 	return err
 }

@@ -2,19 +2,14 @@ package brain
 
 import (
 	"cmp"
-	"context"
-	"fmt"
-	"sync"
-	"time"
+	"maps"
 )
 
 // EngineConfig holds engine-owned knobs (not tool arguments). Ranking,
 // fusion within a backend, recency decay and embedding are each backend's
 // own options. SnippetCap is the evidence quote length in runes (0 selects
 // 240). CandidateK is how many hits Engine asks each source for before it
-// fuses, reranks and pages them. FailOnGraphError false (default) lets
-// Related fall back to the children when the graph fails; true surfaces the
-// error.
+// fuses and pages them.
 type EngineConfig struct {
 	CandidateK       int
 	EvidenceN        int
@@ -25,8 +20,6 @@ type EngineConfig struct {
 	FrontierK        int // max records one hop of a graph walk continues from (default 1000)
 	MaxExpandHops    int // max Depth on Related (default 4)
 	MaxResultSetSize int
-	FailOnGraphError bool
-	Now              func() time.Time
 }
 
 // DefaultEngineConfig returns the engine defaults. A zero count on
@@ -42,7 +35,6 @@ func DefaultEngineConfig() EngineConfig {
 		FrontierK:        1000,
 		MaxExpandHops:    4,
 		MaxResultSetSize: 1000,
-		Now:              func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -57,119 +49,57 @@ func (c EngineConfig) withDefaults() EngineConfig {
 	c.FrontierK = cmp.Or(c.FrontierK, d.FrontierK)
 	c.MaxExpandHops = cmp.Or(c.MaxExpandHops, d.MaxExpandHops)
 	c.MaxResultSetSize = cmp.Or(c.MaxResultSetSize, d.MaxResultSetSize)
-	if c.Now == nil {
-		c.Now = d.Now
-	}
 	return c
 }
 
 // EngineOption configures NewEngine.
 type EngineOption func(*Engine)
 
-// IndexTextFunc returns the text that represents obj in the store and the
-// graph (Indexed.Text), which each backend indexes and embeds its own way.
-// defaultText is Engine's index text for this object (SkipIndex already applied).
-// Return defaultText to keep it, or any rewrite that should occupy the vector
-// space (prefix, replace, drop the body, join related titles, …). Empty means
-// do not index. Title, Summary, Content, and Properties on the stored object
-// are not modified.
-type IndexTextFunc func(obj Object, defaultText string) string
-
-// WithIndexText sets how Save builds an object's index text.
-func WithIndexText(fn IndexTextFunc) EngineOption {
-	return func(eng *Engine) { eng.indexTextFn = fn }
-}
-
 // WithConfig sets the engine configuration (normalized by NewEngine).
 func WithConfig(cfg EngineConfig) EngineOption {
 	return func(eng *Engine) { eng.cfg = cfg }
 }
 
-// WithGraph adds the knowledge graph: it receives every committed write as
-// an Index, ranks objects and links for Search, and walks relations for
+// WithGraph adds the knowledge graph: it receives every committed write of
+// a record, ranks objects and links for Search, and walks relations for
 // Related. It also enables Link.
 func WithGraph(g Graph) EngineOption {
-	return func(eng *Engine) {
-		eng.graph = g
-		eng.indexes = append(eng.indexes, g)
-	}
+	return func(eng *Engine) { eng.graph = g }
 }
 
-// WithIndex adds an index that receives every committed write of a
-// first-class object (a second search system, a change feed).
-func WithIndex(ix Index) EngineOption {
-	return func(eng *Engine) { eng.indexes = append(eng.indexes, ix) }
-}
-
-// RerankFunc reorders the objects at the head of a search for query, for
-// example with a cross-encoder. It returns the objects to keep, in order;
-// an object it leaves out is dropped from the results.
-type RerankFunc func(ctx context.Context, query string, objects []RichObject) ([]RichObject, error)
-
-// WithReranker reranks the head of every search with fn. Without it, Search
-// keeps the fused order.
-func WithReranker(fn RerankFunc) EngineOption {
-	return func(eng *Engine) {
-		eng.rerank = func(ctx context.Context, scope Scope, query string, refs []ref) ([]ref, error) {
-			return eng.rerankHead(ctx, scope, query, refs, fn)
-		}
-	}
-}
-
-// WithKinds registers host-defined object kinds at construct time.
-// Invalid specs cause NewEngine to fail. Kinds are host/user-owned for determinism.
+// WithKinds registers host-defined object kinds; NewEngine fails when one
+// is invalid or repeated. A host that keeps its kinds in the store passes
+// what Store.ListKinds returns.
 func WithKinds(specs ...KindSpec) EngineOption {
-	return func(eng *Engine) {
-		if eng.bootErr != nil {
-			return
-		}
-		eng.bootErr = eng.catalog.register(specs...)
-	}
+	return func(eng *Engine) { eng.specs = append(eng.specs, specs...) }
 }
 
-// Engine is the boundary over a Store, an optional Graph and other
-// indexes. It validates requests, shapes index text from the kind catalog,
-// writes the store and then every index, fuses the backends' ranked lists,
-// reads every result from the store, pages, and audits. The backends own
-// retrieval.
+// Engine is the boundary over a Store and an optional Graph. It validates
+// requests, shapes index text from the kind catalog, writes the store and
+// then the graph, fuses the backends' ranked lists, reads every result from
+// the store, pages, and audits. The backends own retrieval.
 type Engine struct {
-	store   Store
-	graph   Graph // optional; also in indexes
-	indexes []Index
-	// rerank orders a search's fused refs: keepOrder unless WithReranker.
-	rerank      func(ctx context.Context, scope Scope, query string, refs []ref) ([]ref, error)
-	audit       AuditFunc
-	cfg         EngineConfig
-	catalog     *KindCatalog // always non-nil; empty ⇒ open mode
-	bootErr     error        // set by WithKinds when registration fails
-	indexTextFn IndexTextFunc
-	// registry is the store's kind registry, read once by the first Open in
-	// open mode (a failed read is retried by the next).
-	registry struct {
-		sync.Mutex
-		kinds map[string]ObjectKind
-	}
+	store     Store
+	graph     Graph // optional
+	relations []RelationSpec
+	audit     AuditFunc
+	cfg       EngineConfig
+	specs     []KindSpec
+	kinds     KindCatalog
 }
 
-// NewEngine builds an Engine over a Store. store must be non-nil.
+// NewEngine builds an Engine over store. It fails when a kind is invalid
+// or repeated.
 func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
-	if store == nil {
-		return nil, fmt.Errorf("brain: store is required")
-	}
-	e := &Engine{
-		store:   store,
-		cfg:     DefaultEngineConfig(),
-		catalog: newKindCatalog(),
-		rerank:  keepOrder,
-	}
+	e := &Engine{store: store, cfg: DefaultEngineConfig()}
 	for _, opt := range opts {
-		if opt != nil {
-			opt(e)
-		}
+		opt(e)
 	}
-	if e.bootErr != nil {
-		return nil, e.bootErr
+	kinds, err := newKindCatalog(e.specs)
+	if err != nil {
+		return nil, err
 	}
+	e.kinds, e.specs = kinds, nil
 	e.cfg = e.cfg.withDefaults()
 	return e, nil
 }
@@ -178,11 +108,9 @@ func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
 // the link tool.
 func (e *Engine) HasGraph() bool { return e.graph != nil }
 
-// Catalog returns the process kind catalog for inspection. Empty means open
-// mode. Prefer store.Setup plus LoadKindsFromStore, or ApplyKinds; do not
-// mutate catalog fields directly.
-func (e *Engine) Catalog() *KindCatalog {
-	return e.catalog
+// Kinds returns a copy of the engine's kind catalog; empty is open mode.
+func (e *Engine) Kinds() KindCatalog {
+	return maps.Clone(e.kinds)
 }
 
 func (e *Engine) normalizeLimit(limit int) int {

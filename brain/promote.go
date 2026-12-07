@@ -29,7 +29,7 @@ type promotedParent struct {
 // evidenceN best parts, each quoted in at most snippetCap runes around query.
 func promoteParents(parts []ScoredID, evidenceN int, query string, snippetCap int) []promotedParent {
 	type bucket struct {
-		own      float64 // the record's own hit
+		own      float64
 		evidence []Evidence
 	}
 	byParent := make(map[uuid.UUID]bucket, len(parts))
@@ -49,12 +49,11 @@ func promoteParents(parts []ScoredID, evidenceN int, query string, snippetCap in
 			b.own = max(b.own, p.Score)
 		} else {
 			b.evidence = append(b.evidence, Evidence{
-				PartID:     p.ID,
-				Title:      p.Title,
-				Snippet:    snippetAround(p.Content, query, snippetCap),
-				Score:      p.Score,
-				Position:   p.Position,
-				Properties: p.Properties,
+				PartID:   p.ID,
+				Title:    p.Title,
+				Snippet:  snippetAround(p.Content, query, snippetCap),
+				Score:    p.Score,
+				Position: p.Position,
 			})
 		}
 		byParent[pid] = b

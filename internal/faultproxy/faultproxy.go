@@ -1,14 +1,14 @@
 // Package faultproxy is an HTTP proxy that live tests put in front of a
 // backend (a container such as Helix, an S3 server or Azurite) to fail its
 // traffic at the network. With no rule set, the proxy forwards every request.
-// A rule makes it refuse, reset, cut a response in the middle of its body,
-// hang, or answer with a status and body of its own, for every request or
-// for the requests that match.
+// A rule makes it reset the connection, or answer with a status and body of
+// its own, for every request or for the requests that match. Rules are ordered: a request takes the first
+// rule that matches it, so a test scripts a sequence of answers with Once
+// rules.
 package faultproxy
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"log"
 	"net"
@@ -16,15 +16,16 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
-	"sync/atomic"
+	"sync"
 	"testing"
 )
 
-// Proxy forwards to one backend and applies the rule that is set.
+// Proxy forwards to one backend and applies the rules that are set.
 type Proxy struct {
 	srv    *httptest.Server
 	target *url.URL
-	rule   atomic.Pointer[Rule]
+	mu     sync.Mutex
+	rules  []Rule
 }
 
 // Rule chooses the requests that get a fault.
@@ -33,45 +34,24 @@ type Rule struct {
 	// the request body: the proxy gives the body again to the backend.
 	Match func(*http.Request) bool
 	Fault Fault
-	// Once applies the fault to one request only, then clears the rule.
+	// Once applies the fault to one request only, then removes the rule.
 	Once bool
 }
 
-// Fault is what the proxy does with a matched request.
+// Fault is what the proxy does with a matched request: answer with a status
+// and body, or reset the connection.
 type Fault struct {
-	kind   kind
+	reset  bool
 	status int
 	body   string
-	cut    int64
 }
 
-type kind int
-
-const (
-	answer kind = iota
-	refuse
-	reset
-	cut
-	hang
-)
-
 // Answer answers with status and body, and does not forward the request.
-func Answer(status int, body string) Fault { return Fault{kind: answer, status: status, body: body} }
-
-// Refuse closes the connection before it answers. The client reads EOF.
-func Refuse() Fault { return Fault{kind: refuse} }
+func Answer(status int, body string) Fault { return Fault{status: status, body: body} }
 
 // Reset closes the connection with a TCP reset before it answers. The client
 // reads "connection reset by peer".
-func Reset() Fault { return Fault{kind: reset} }
-
-// Cut forwards the request, sends the response headers and the first n bytes
-// of the body, then closes the connection. The client reads an unexpected EOF
-// in the middle of the body.
-func Cut(n int64) Fault { return Fault{kind: cut, cut: n} }
-
-// Hang holds the request and does not answer until the client stops waiting.
-func Hang() Fault { return Fault{kind: hang} }
+func Reset() Fault { return Fault{reset: true} }
 
 // Start starts a proxy in front of target, the backend's base URL. The proxy
 // stops when t ends.
@@ -86,85 +66,61 @@ func Start(t testing.TB, target *url.URL) *Proxy {
 // URL is the base URL a client uses in place of the backend's.
 func (p *Proxy) URL() string { return p.srv.URL }
 
-// Set replaces the rule.
-func (p *Proxy) Set(r Rule) { p.rule.Store(&r) }
+// Set replaces the rules with rules, in order.
+func (p *Proxy) Set(rules ...Rule) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rules = rules
+}
 
-// Clear removes the rule: the proxy forwards every request again.
-func (p *Proxy) Clear() { p.rule.Store(nil) }
-
-// ServeHTTP applies the rule to r, or forwards it.
+// ServeHTTP applies the first rule that matches r, or forwards it.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// A body the client does not send in full fails at the backend.
 	body, _ := io.ReadAll(r.Body)
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	rule := p.rule.Load()
-	if rule == nil || !p.claim(rule, r, body) {
-		p.forward(w, r, -1)
-		return
-	}
-	switch f := rule.Fault; f.kind {
-	case answer:
-		w.WriteHeader(f.status)
-		_, _ = io.WriteString(w, f.body)
-	case refuse, reset:
-		// httptest serves HTTP/1.1, where Hijack does not fail.
+	f, ok := p.claim(r, body)
+	switch {
+	case !ok:
+		p.forward(w, r)
+	case f.reset:
 		conn, _, _ := http.NewResponseController(w).Hijack()
-		if tcp, ok := conn.(*net.TCPConn); ok && f.kind == reset {
+		if tcp, ok := conn.(*net.TCPConn); ok {
 			_ = tcp.SetLinger(0)
 		}
 		_ = conn.Close()
-	case cut:
-		p.forward(w, r, f.cut)
-	case hang:
-		<-r.Context().Done()
+	default:
+		w.WriteHeader(f.status)
+		_, _ = io.WriteString(w, f.body)
 	}
 }
 
-// claim reports whether rule matches r, and takes a Once rule so that no
-// other request gets it. It gives the body back to r for the backend.
-func (p *Proxy) claim(rule *Rule, r *http.Request, body []byte) bool {
-	matched := rule.Match == nil || rule.Match(r)
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	return matched && (!rule.Once || p.rule.CompareAndSwap(rule, nil))
+// claim returns the fault of the first rule that matches r, and removes a
+// Once rule so that no other request gets it. Each Match reads the body
+// afresh, and r keeps it for the backend.
+func (p *Proxy) claim(r *http.Request, body []byte) (Fault, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	defer func() { r.Body = io.NopCloser(bytes.NewReader(body)) }()
+	for i, rule := range p.rules {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if rule.Match != nil && !rule.Match(r) {
+			continue
+		}
+		if rule.Once {
+			p.rules = append(p.rules[:i:i], p.rules[i+1:]...)
+		}
+		return rule.Fault, true
+	}
+	return Fault{}, false
 }
 
-// forward sends r to the backend. With limit >= 0 it sends only limit bytes
-// of the response body, then aborts the connection.
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, limit int64) {
+// forward sends r to the backend.
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(p.target)
-			// Signed requests (S3, Azure) sign the Host header the client
-			// sent.
 			pr.Out.Host = pr.In.Host
 		},
 		FlushInterval: -1,
 		ErrorLog:      log.New(io.Discard, "", 0),
 	}
-	if limit >= 0 {
-		rp.ModifyResponse = func(res *http.Response) error {
-			res.Body = &cutBody{ReadCloser: res.Body, left: limit}
-			return nil
-		}
-	}
 	rp.ServeHTTP(w, r)
-}
-
-// errCut ends a body that Cut stops in the middle.
-var errCut = errors.New("faultproxy: body cut")
-
-// cutBody reads left bytes, then fails, so that the reverse proxy aborts the
-// connection after it flushes them.
-type cutBody struct {
-	io.ReadCloser
-	left int64
-}
-
-func (b *cutBody) Read(buf []byte) (int, error) {
-	if b.left <= 0 {
-		return 0, errCut
-	}
-	n, err := b.ReadCloser.Read(buf[:min(int64(len(buf)), b.left)])
-	b.left -= int64(n)
-	return n, err
 }

@@ -2,110 +2,100 @@ package tacklr_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/brain/storetest"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/openai"
 )
 
-// jobs is a harness of session "jobs" with the researcher specialist, the
-// ci job and a Brain with no Episode kind, whose build tool schedules a
-// job and twice schedules ci twice in one call.
-func jobs(t *testing.T) *tacklr.Harness {
+// jobs is the runner of session "jobs" of an agent with the researcher
+// specialist.
+func jobs(t *testing.T) *tacklr.ToolRunner {
 	t.Helper()
-	build := tacklr.NewTool(tacklr.ToolConfig{Name: "build", Handler: func(ctx context.Context, args struct {
-		Name string `json:"name"`
-		Task string `json:"task"`
-	}, cc *tacklr.CallContext) (string, error) {
-		job, err := cc.Schedule(ctx, tacklr.JobRequest{Name: args.Name, Task: args.Task})
-		return job.ID, err
-	}})
-	twice := tacklr.NewTool(tacklr.ToolConfig{Name: "twice", Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
-		for range 2 {
-			if _, err := cc.Schedule(ctx, tacklr.JobRequest{Name: "ci", Task: "test"}); err != nil {
-				return "", err
-			}
-		}
-		var ids []string
-		for _, j := range cc.Jobs() {
-			ids = append(ids, j.ID)
-		}
-		return strings.Join(ids, ","), nil
-	}})
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(brain.KindSpec{Kind: "Fact", IsParent: true}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	model, _ := scripted(t)
-	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{build, twice}, Brain: eng, SearchNamespace: storetest.Namespace(t, "org", "acme"),
-		Specialists: []*tacklr.Specialist{{Name: "researcher", Model: model}}}
-	h, err := tacklr.NewHarness(t.Context(), tacklr.BindTurn(opts, "jobs", []string{"ci"}, nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(h.Close)
-	prompt(t, h, "go")
-	return h
+	o3 := openai.New(nil).WithModel("o3")
+	return harness(t, tacklr.AgentOptions{Model: o3, Specialists: []*tacklr.Specialist{{Name: "researcher", Model: o3}}}, tacklr.Turn{ID: "jobs"}).ToolRunner
 }
 
-// runJobCall runs c on h with the session's running jobs and how many it
-// may run at once.
-func runJobCall(t *testing.T, h *tacklr.Harness, c tacklr.Call, running []string, most int) tacklr.Call {
+// runJobCall runs in on r with the session's running jobs.
+func runJobCall(t *testing.T, r *tacklr.ToolRunner, in tacklr.CallIn, running ...string) tacklr.CallOut {
 	t.Helper()
-	c.Jobs, c.MaxJobs = running, most
-	c, err := h.RunCall(t.Context(), c, newStream(t).out)
-	if err != nil {
-		t.Fatal(err)
+	for _, id := range running {
+		in.Running = append(in.Running, tacklr.Job{ID: id})
 	}
-	return c
+	return run(t, r, tacklr.State{}, in)
 }
 
-var (
-	researcher = tacklr.ChildID("jobs", "researcher", "sp1", true)
-	ciJob      = tacklr.ChildID("jobs", "ci", "b1", false)
-)
+// researcher is the id of a running researcher of session "jobs".
+const researcher = "jobs/j/researcher/1"
 
-// TestSpawnSpecialist_withoutBlockStartsAJobWhoseResultArrivesLater: a
-// spawn that does not block starts the specialist and is done at once.
-func TestSpawnSpecialist_withoutBlockStartsAJobWhoseResultArrivesLater(t *testing.T) {
+// spawn is a spawn_specialist call of researcher.
+func spawn(more string) tacklr.CallIn {
+	return tacklr.CallIn{Tool: call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look"`+more+`}`)}
+}
+
+// TestSpawnSpecialist_withoutBlockStartsASpecialistWhoseResultArrivesLater:
+// a spawn that does not block starts the specialist under the session's
+// id, forked when it asks, and is done at once.
+func TestSpawnSpecialist_withoutBlockStartsASpecialistWhoseResultArrivesLater(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
 
-	got := runJobCall(t, h, tacklr.NewCall(call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":false}`), 0), nil, 0)
+	got := runJobCall(t, h, spawn(`,"block":false,"fork":true`))
 
-	if !got.Done || !strings.Contains(got.Body.Text(), "Job "+researcher+" scheduled") || len(got.Starts) != 1 || !got.Starts[0].Specialist {
-		t.Fatalf("spawn = %+v, want a started specialist job", got)
+	if len(got.Starts) != 1 || !strings.HasPrefix(got.Starts[0].ID, "jobs/j/researcher/") || !strings.Contains(text(got), "Specialist "+got.Starts[0].ID+" started") ||
+		got.Starts[0].Name != "researcher" || got.Starts[0].Task != "look" || !got.Starts[0].Fork {
+		t.Fatalf("spawn = %+v, want a started forked specialist", got)
 	}
 }
 
 // TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist: a spawn that
-// blocks waits on the job it starts.
+// blocks waits on the specialist it starts.
 func TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
 
-	got := runJobCall(t, h, tacklr.NewCall(call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look"}`), 0), nil, 0)
+	waits := runJobCall(t, h, spawn(""))
 
-	if !got.Waits() || got.Await != researcher {
-		t.Fatalf("spawn = %+v, want it to wait on %s", got, researcher)
+	if len(waits.Starts) != 1 || !waits.Waits() || waits.Await != waits.Starts[0].ID {
+		t.Fatalf("spawn = %+v, want it to wait on the specialist it started", waits)
 	}
 }
 
-// TestListChildren_listsTheSessionsRunningJobs: list_children says there
-// are none, or lists each running job.
-func TestListChildren_listsTheSessionsRunningJobs(t *testing.T) {
+// TestRunCall_aWaitingCallEndsWithItsSpecialist: a call that waits on a
+// specialist is done with its output, or a failed one's error, once it
+// ended.
+func TestRunCall_aWaitingCallEndsWithItsSpecialist(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
+	ended := func(output string, failed bool) tacklr.CallIn {
+		c := spawn("")
+		c.JobEnd = &tacklr.JobEnd{Job: tacklr.Job{ID: researcher, Name: "researcher"}, Output: output, Failed: failed}
+		return c
+	}
 
-	none := runJobCall(t, h, tacklr.NewCall(call("l1", "list_children", "{}"), 0), nil, 0).Body.Text()
-	listed := runJobCall(t, h, tacklr.NewCall(call("l2", "list_children", "{}"), 0), []string{researcher}, 0).Body.Text()
+	found := runJobCall(t, h, ended("found it", false))
+	lost := runJobCall(t, h, ended("it broke", true))
 
-	if none != "No jobs." || !strings.Contains(listed, "id="+researcher) {
+	if text(found) != "found it" || text(lost) != "it broke" {
+		t.Fatalf("ends = %+v, %+v; want each output as the result", found, lost)
+	}
+}
+
+// TestListChildren_listsTheSessionsRunningJobs: list_children, which an
+// agent without specialists has for the jobs its tools queue, says there
+// are none, or lists each running one.
+func TestListChildren_listsTheSessionsRunningJobs(t *testing.T) {
+	t.Parallel()
+	h := harness(t, tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")}, tacklr.Turn{ID: "jobs"}).ToolRunner
+
+	none := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l1", "list_children", "{}")}))
+	listed := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l2", "list_children", "{}")}, "jobs/c1/compile"))
+
+	if none != "No jobs." || !strings.Contains(listed, "id=jobs/c1/compile") {
 		t.Fatalf("list = %q, then %q; want no jobs, then the running job", none, listed)
 	}
 }
@@ -115,73 +105,28 @@ func TestCancelChild_stopsARunningJob(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
 
-	got := runJobCall(t, h, tacklr.NewCall(call("x1", "cancel_child", `{"child_id":"`+researcher+`"}`), 0), []string{researcher}, 0)
+	got := runJobCall(t, h, tacklr.CallIn{Tool: call("x1", "cancel_child", `{"child_id":"`+researcher+`"}`)}, researcher)
 
 	if !slices.Equal(got.Cancels, []string{researcher}) {
 		t.Fatalf("cancel = %+v, want %s stopped", got.Cancels, researcher)
 	}
 }
 
-// TestSchedule_startsAJobOnceWithinTheSessionsLimit: a tool's Schedule
-// starts a job; one that already runs is not started again, two of one
-// call start it once and Jobs lists it, and a session at its limit
-// refuses another.
-func TestSchedule_startsAJobOnceWithinTheSessionsLimit(t *testing.T) {
-	t.Parallel()
-	h := jobs(t)
-	build := func(id string) tacklr.Call {
-		return tacklr.NewCall(call(id, "build", `{"name":"ci","task":"test"}`), 0)
-	}
-
-	scheduled := runJobCall(t, h, build("b1"), nil, 0)
-	again := runJobCall(t, h, build("b1"), []string{ciJob}, 1)
-	twice := runJobCall(t, h, tacklr.NewCall(call("t1", "twice", "{}"), 0), nil, 0)
-	full := runJobCall(t, h, build("b2"), []string{ciJob}, 1)
-
-	if scheduled.Body.Text() != ciJob || len(scheduled.Starts) != 1 || scheduled.Starts[0].Task != "test" || again.Body.Text() != ciJob || len(again.Starts) != 0 {
-		t.Fatalf("schedule %+v, again while it runs %+v; want one start", scheduled, again)
-	}
-	if want := tacklr.ChildID("jobs", "ci", "t1", false); twice.Body.Text() != want || len(twice.Starts) != 1 {
-		t.Fatalf("schedule twice in one call = %+v, want one start of %s that Jobs lists", twice, want)
-	}
-	if !strings.Contains(full.Body.Text(), "already runs 1 jobs") {
-		t.Fatalf("schedule at the limit = %q, want it refused", full.Body.Text())
-	}
-}
-
-// TestRunCall_aFinishedJobsOutputIsItsCallsResult: a finished job's
-// output, or a failed one's, is its call's result, even when the Brain
-// cannot keep it as an Episode.
-func TestRunCall_aFinishedJobsOutputIsItsCallsResult(t *testing.T) {
-	t.Parallel()
-	h := jobs(t)
-
-	found := runJobCall(t, h, tacklr.Call{Tool: call("sp2", "spawn_specialist", "{}"), JobEnd: &session.JobResult{Output: "found it"}}, nil, 0)
-	broke := runJobCall(t, h, tacklr.Call{Tool: call("sp3", "spawn_specialist", "{}"), JobEnd: &session.JobResult{Output: "it broke", Failed: true}}, nil, 0)
-
-	if found.Body.Text() != "found it" || broke.Body.Text() != "it broke" {
-		t.Fatalf("job ends = %q, %q; want each output as the result", found.Body.Text(), broke.Body.Text())
-	}
-}
-
-// TestJobTools_aBadRequestIsTheModelsToCorrect: a spawn with no task, no
-// specialist or an unknown one, a cancel with no id or an unknown one, and
-// a Schedule a job cannot start name what is wrong.
+// TestJobTools_aBadRequestIsTheModelsToCorrect: a spawn with no task, of
+// an unknown specialist, and a cancel of an unknown id name what is
+// wrong.
 func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
 	for want, tc := range map[string]message.ToolCall{
-		"task_description_and_context is required": call("s", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":" "}`),
-		"specialist is required":                   call("s", "spawn_specialist", `{"specialist":"","task_description_and_context":"x"}`),
-		"that specialist is not registered":        call("s", "spawn_specialist", `{"specialist":"nobody","task_description_and_context":"x"}`),
-		"child_id is required":                     call("x", "cancel_child", `{"child_id":""}`),
-		"that job is unknown":                      call("x", "cancel_child", `{"child_id":"job-1"}`),
-		"nightly is not a registered job":          call("b", "build", `{"name":"nightly","task":"x"}`),
+		"a task is required":                      call("s", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":" "}`),
+		`"nobody" is not a registered specialist`: call("s", "spawn_specialist", `{"specialist":"nobody","task_description_and_context":"x"}`),
+		`"job-1" is none of the session's jobs`:   call("x", "cancel_child", `{"child_id":"job-1"}`),
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			got := runJobCall(t, h, tacklr.NewCall(tc, 0), nil, 0).Body.Text()
+			got := text(runJobCall(t, h, tacklr.CallIn{Tool: tc}))
 
 			if !strings.Contains(got, want) {
 				t.Fatalf("result = %q, want %q", got, want)
@@ -190,46 +135,61 @@ func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 	}
 }
 
-// TestJobTools_aBlockingSpecialistsResultIsKeptAsAnEpisode: with the
-// Episode kinds in the brain's catalog, a blocking specialist's result,
-// once its round commits, is an Episode that later sessions can find.
-func TestJobTools_aBlockingSpecialistsResultIsKeptAsAnEpisode(t *testing.T) {
+// TestQueue_aJobIsASideEffectOfItsCall: Queue gives the job's id at once
+// and its run to the runtime; the job's side effects are its own, apart
+// from its call's of the same key. A fatal side effect fails its job whatever the job returns. A replay of
+// the call after a restart gives the job's run back; a replay of a tool
+// the agent no longer has, or whose side effect has no record, gives
+// none.
+func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	t.Parallel()
-	// Arrange
-	const token = "unique-episode-token"
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(tacklr.EpisodeKinds()...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ns := storetest.Namespace(t, "org", "acme")
-	model, _ := scripted(t)
-	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Brain: eng, SearchNamespace: ns,
-		Specialists: []*tacklr.Specialist{{Name: "researcher", Model: model}}}
-	h, err := tacklr.NewHarness(t.Context(), tacklr.BindTurn(opts, "episodes", nil, nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(h.Close)
-	prompt(t, h, "go")
-	r := tacklr.NewRound(reply(call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look"}`)))
-	r.Calls[0], err = h.RunCall(t.Context(), tacklr.Call{Tool: r.Calls[0].Tool, JobEnd: &session.JobResult{Output: token}}, newStream(t).out)
-	if err != nil {
-		t.Fatal(err)
-	}
+	keys := make(chan string, 2)
+	build := tool("build", func(cc *tacklr.CallContext) (string, error) {
+		if _, err := tacklr.SideEffect(cc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+			keys <- at.Key
+			return "prepared", nil
+		}); err != nil {
+			return "", err
+		}
+		job, err := cc.Queue("compile", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
+			return tacklr.SideEffect(jc, "make", tacklr.Retry{}, func(_ context.Context, at tacklr.Attempt) (string, error) {
+				keys <- at.Key
+				return "built", nil
+			})
+		})
+		return "started " + job.ID, err
+	})
+	doomed := tool("doomed", func(cc *tacklr.CallContext) (string, error) {
+		_, err := cc.Queue("charge", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
+			_, _ = tacklr.SideEffect(jc, "card", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 0, tacklr.ErrFailed })
+			return "charged", nil
+		})
+		return "queued", err
+	})
+	r := tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", []*tacklr.Tool{build, doomed})
+	calls, jobLog := &effectLog{}, &effectLog{}
 
-	// Act
-	commitErr := h.Commit(t.Context(), tacklr.CommitIn{Round: r}, newStream(t).out)
+	out, runs, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
+	output, jobErr := runs["jobs/c1/compile"](t.Context(), jobLog.effects(), newStream(t).out)
+	replayed := r.Replay(t.Context(), tacklr.State{}, nil, call("c1", "build", "{}"), calls.recorded)
+	gone := r.Replay(t.Context(), tacklr.State{}, nil, call("c3", "removed", "{}"), calls.recorded)
+	unrecorded := r.Replay(t.Context(), tacklr.State{}, nil, call("c4", "build", "{}"), nil)
+	_, doomedRuns, _ := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c5", "doomed", "{}")}, (&effectLog{}).effects(), newStream(t).out)
+	_, fatalErr := doomedRuns["jobs/c5/charge"](t.Context(), (&effectLog{}).effects(), newStream(t).out)
 
-	// Assert
-	page, err := eng.Search(t.Context(), brain.Scope{Namespace: ns}, brain.SearchRequest{Query: token, Kind: tacklr.KindEpisode})
-	if commitErr != nil || err != nil {
-		t.Fatal(commitErr, err)
+	if err != nil || text(out) != "started jobs/c1/compile" || !slices.Equal(out.Queued, []tacklr.Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
+		t.Fatalf("call %+v %v; want the job's id at once", out, err)
 	}
-	hits := slices.Collect(page.Results.Objects())
-	if len(hits) != 1 {
-		t.Fatalf("episodes %+v; want the specialist's result kept", hits)
+	if jobErr != nil || output != "built" {
+		t.Fatalf("job output %q %v; want its side effect's value", output, jobErr)
 	}
-	if kept, err := eng.Get(t.Context(), brain.Scope{Namespace: ns}, hits[0].ID); err != nil || kept.Content != token {
-		t.Fatalf("episode %+v %v; want the specialist's result", kept, err)
+	if got := []string{<-keys, <-keys}; !slices.Equal(got, []string{"jobs/c1/make", "jobs/c1/compile/make"}) || len(calls.recorded) != 1 || len(jobLog.recorded) != 1 {
+		t.Fatalf("side effect keys %v, logged %v and %v; want the call's and the job's apart", got, calls.recorded, jobLog.recorded)
+	}
+	if _, ok := replayed["jobs/c1/compile"]; !ok || len(replayed) != 1 || gone != nil || unrecorded != nil {
+		t.Fatalf("replayed %v, of a removed tool %v, without records %v; want the job's run again, then none", replayed, gone, unrecorded)
+	}
+	if !errors.Is(fatalErr, tacklr.ErrFailed) {
+		t.Fatalf("job with a fatal side effect: %v; want it failed with it", fatalErr)
 	}
 }

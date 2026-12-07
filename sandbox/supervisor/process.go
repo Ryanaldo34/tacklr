@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,18 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
-)
-
-// The vsock ports that the guest connects to on the host: the control
-// frames, and the 9P2000.L server of /workspace.
-const (
-	controlPort   = 1024
-	workspacePort = 564
 )
 
 // guestCID is the guest's vsock address. Each VM has its own vsock
@@ -80,42 +73,43 @@ type vmDrive struct {
 	IsReadOnly   bool   `json:"is_read_only"`
 }
 
-// process is one running VM: its Firecracker process, and the guest's
-// connections to the host.
+// process is one running VM: the listeners of the guest's connections to
+// the host, and its end. ended is done once the VM has ended, and status,
+// how it ended, is set before. cleanup removes what the VM left on the
+// host.
 type process struct {
-	cmd       *exec.Cmd
-	dir       string
 	control   net.Listener
 	workspace net.Listener
-	// conn is the guest's control connection, once it connects.
-	conn net.Conn
-	// exited closes after the process has ended and is reaped. state is set
-	// before it closes.
-	exited chan struct{}
-	state  *os.ProcessState
+	ended     context.Context
+	status    *wire.Exit
+	cleanup   func()
 }
 
 // startProcess boots a VM of m. Firecracker runs with no API socket, from
 // a configuration file in a new directory, in new namespaces, with an
-// empty environment. Its stdout (its log and the guest's console) goes to
+// empty environment, in the supervisor's working directory. Its stdout (its log and the guest's console) goes to
 // m.log. The guest connects to the listeners of the VM's vsock ports.
-func startProcess(m machine) (_ *process, err error) {
+// When ctx ends, Firecracker is killed: it is the first process of its pid
+// namespace, so the whole namespace, and the VM, ends with it.
+func startProcess(ctx context.Context, m machine) (_ *process, err error) {
 	dir, err := os.MkdirTemp("", "tacklr-vm-")
 	if err != nil {
 		return nil, fmt.Errorf("supervisor: the VM directory: %w", err)
 	}
-	p := &process{dir: dir, exited: make(chan struct{})}
+	ended, end := context.WithCancel(context.WithoutCancel(ctx))
+	p := &process{ended: ended, cleanup: func() { _ = os.RemoveAll(dir) }}
 	defer func() {
 		if err != nil {
+			end()
 			p.closeListeners()
 			_ = os.RemoveAll(dir)
 		}
 	}()
 	vsock := filepath.Join(dir, "v.sock")
-	if p.control, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, controlPort)); err != nil {
+	if p.control, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, wire.ControlPort)); err != nil {
 		return nil, fmt.Errorf("supervisor: the control socket: %w", err)
 	}
-	if p.workspace, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, workspacePort)); err != nil {
+	if p.workspace, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, wire.WorkspacePort)); err != nil {
 		return nil, fmt.Errorf("supervisor: the workspace socket: %w", err)
 	}
 	var config vmConfig
@@ -131,57 +125,35 @@ func startProcess(m machine) (_ *process, err error) {
 	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
 		return nil, fmt.Errorf("supervisor: the VM configuration: %w", err)
 	}
-	log := m.log
-	if log == nil {
-		log = io.Discard
+	cmd := exec.CommandContext(ctx, m.firecracker, "--no-api", "--config-file", configPath, "--level", "Warning") //nolint:gosec // G204: the host's own Firecracker, from its Config
+	cmd.Env = []string{}
+	cmd.Stdout, cmd.Stderr = m.log, m.log
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:                 vmmNamespaces,
+		UidMappings:                []syscall.SysProcIDMap{{ContainerID: vmmUID, HostID: os.Getuid(), Size: 1}},
+		GidMappings:                []syscall.SysProcIDMap{{ContainerID: vmmGID, HostID: os.Getgid(), Size: 1}},
+		GidMappingsEnableSetgroups: false,
+		Setsid:                     true,
+		Pdeathsig:                  syscall.SIGKILL,
 	}
-	p.cmd = &exec.Cmd{
-		Path:   m.firecracker,
-		Args:   []string{m.firecracker, "--no-api", "--config-file", configPath, "--level", "Warning"},
-		Env:    []string{},
-		Dir:    dir,
-		Stdout: log,
-		Stderr: log,
-		SysProcAttr: &syscall.SysProcAttr{
-			Cloneflags:                 vmmNamespaces,
-			UidMappings:                []syscall.SysProcIDMap{{ContainerID: vmmUID, HostID: os.Getuid(), Size: 1}},
-			GidMappings:                []syscall.SysProcIDMap{{ContainerID: vmmGID, HostID: os.Getgid(), Size: 1}},
-			GidMappingsEnableSetgroups: false,
-			Setsid:                     true,
-			Pdeathsig:                  syscall.SIGKILL,
-		},
-	}
-	if err := p.cmd.Start(); err != nil {
+	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("supervisor: start Firecracker: %w", err)
 	}
 	go func() {
-		_ = p.cmd.Wait()
-		p.state = p.cmd.ProcessState
-		close(p.exited)
+		_ = cmd.Wait()
+		p.status = exitOf(cmd.ProcessState)
+		end()
 	}()
 	return p, nil
 }
 
 // accept waits for the guest to connect to l, once, and stops listening.
-// It fails when the VM ends first, or after timeout.
-func (p *process) accept(l net.Listener, timeout time.Duration) (net.Conn, error) {
-	accepted := make(chan struct{})
-	defer close(accepted)
-	go func() {
-		select {
-		case <-p.exited:
-		case <-time.After(timeout):
-		case <-accepted:
-		}
-		_ = l.Close()
-	}()
+// It fails when ctx ends first.
+func accept(ctx context.Context, l net.Listener) (net.Conn, error) {
+	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
+	defer stop()
+	defer l.Close()
 	return l.Accept()
-}
-
-// kill sends SIGKILL to Firecracker. It is the first process of its pid
-// namespace, so the whole namespace, and the VM, ends with it.
-func (p *process) kill() {
-	_ = p.cmd.Process.Kill()
 }
 
 // closeListeners stops listening for the guest.
@@ -193,21 +165,16 @@ func (p *process) closeListeners() {
 	}
 }
 
-// close kills the VM, waits until Firecracker is reaped, and removes the
-// VM's directory.
+// close waits until the VM has ended, and removes what it left.
 func (p *process) close() {
-	p.kill()
-	<-p.exited
+	<-p.ended.Done()
 	p.closeListeners()
-	if p.conn != nil {
-		_ = p.conn.Close()
-	}
-	_ = os.RemoveAll(p.dir)
+	p.cleanup()
 }
 
-// exit is how the process ended. Call it after exited closes.
-func (p *process) exit() *wire.Exit {
-	status, _ := p.state.Sys().(syscall.WaitStatus)
+// exitOf is how a Firecracker process ended.
+func exitOf(state *os.ProcessState) *wire.Exit {
+	status, _ := state.Sys().(syscall.WaitStatus)
 	if status.Signaled() {
 		return &wire.Exit{Code: -1, Signal: unix.SignalName(status.Signal())}
 	}

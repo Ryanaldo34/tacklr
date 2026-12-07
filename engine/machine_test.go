@@ -1,0 +1,242 @@
+package engine
+
+import (
+	"reflect"
+	"testing"
+
+	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
+)
+
+// probe is a session's state, the step it asks for, and what the runner
+// would do for it.
+type probe struct {
+	st      *sessionState
+	events  []session.Event
+	cancels []session.ID
+	closes  int
+}
+
+// drive posts mail to st, which waits on the step it asks for.
+func drive(st *sessionState, mail ...wake) *probe {
+	return (&probe{st: st}).post(mail...)
+}
+
+// post logs ws in the session's mailbox.
+func (p *probe) post(ws ...wake) *probe {
+	for _, w := range ws {
+		p.st.Mail = append(p.st.Mail, queued{Seq: p.st.TakenThrough + session.Seq(len(p.st.Mail)) + 1, Wake: w})
+	}
+	return p
+}
+
+// feed advances the session with each input in turn, and records what it
+// does.
+func (p *probe) feed(ins ...input) *probe {
+	for _, in := range ins {
+		for _, out := range p.st.advance(in) {
+			switch {
+			case out.Emit != nil:
+				p.events = append(p.events, *out.Emit)
+			case out.Cancel != nil:
+				p.cancels = append(p.cancels, out.Cancel.ID)
+			case out.Children != nil && out.Children.Kind == wakeClose:
+				p.closes++
+			}
+		}
+	}
+	return p
+}
+
+// to feeds empty results (a commit that succeeded, the mailbox) until the
+// session asks for a step of kind, for at most 20 steps.
+func (p *probe) to(kind requestKind) *probe {
+	for i := 0; i < 20 && p.st.Next.Kind != kind; i++ {
+		p.feed(input{})
+	}
+	return p
+}
+
+// settle runs the session until it waits on an empty mailbox, for at
+// most 20 steps.
+func (p *probe) settle() *probe {
+	for i := 0; i < 20 && (p.st.Next.Kind != reqTake || !p.st.Next.Block || len(p.st.Mail) > 0); i++ {
+		p.feed(input{})
+	}
+	return p
+}
+
+func said(text string) wake {
+	return wake{Kind: wakePrompt, Prompt: Prompt{Text: text}}
+}
+
+// asking is a session whose turn asks the model for its reply.
+func asking() *probe {
+	return drive(newState("s", identity{}, nil), said("go")).to(reqInfer)
+}
+
+// reply is the model's reply with calls ids.
+func reply(ids ...string) input {
+	r := &tacklr.Round{}
+	for _, id := range ids {
+		r.Calls = append(r.Calls, tacklr.Call{In: tacklr.CallIn{Tool: message.ToolCall{ID: id, Name: id}}})
+	}
+	return input{Round: r}
+}
+
+// parked is call id asking its user a question.
+func parked(id string) input {
+	return input{Calls: []tacklr.Call{{In: tacklr.CallIn{Tool: message.ToolCall{ID: id, Name: id}}, Out: tacklr.CallOut{Ask: &session.Ask{CallID: id, Question: &session.QuestionAsk{Text: "?"}}}}}}
+}
+
+// TestAdvance_aResumeWithoutAnAnswerBringsItsMountsAndState: a resume
+// that answers no ask applies its mounts and state and runs no turn: it
+// drops folders by provider, replaces one by its alias, adds a new one,
+// and ignores a binding with no alias.
+func TestAdvance_aResumeWithoutAnAnswerBringsItsMountsAndState(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	folder := func(provider, alias, id string) mount.Binding {
+		return mount.Binding{Provider: provider, Params: map[string]string{mount.ParamName: alias, mount.ParamFolderID: id}}
+	}
+	st := newState("s", identity{Mounts: []mount.Binding{folder("gdrive", "docs", "fld-0"), folder("local", "scratch", "")}}, nil)
+	auth := wake{Kind: wakeResume, Resume: Resume{Auth: AuthContext{Drop: []string{"local"}, Bindings: []mount.Binding{
+		folder("gdrive", "docs", "fld-1"), {Provider: "gdrive"}, folder("msgraph", "drive", "fld-2"),
+	}}, State: map[string]any{"k": "v"}}}
+
+	// Act
+	p := drive(st, auth).settle()
+
+	// Assert
+	want := []mount.Binding{folder("gdrive", "docs", "fld-1"), folder("msgraph", "drive", "fld-2")}
+	if !reflect.DeepEqual(p.st.Mounts, want) || p.st.HostState["k"] != "v" || p.st.Phase != phaseIdle {
+		t.Fatalf("mounts %+v, state %v, phase %q; want %+v, the state queued and no turn", p.st.Mounts, p.st.HostState, p.st.Phase, want)
+	}
+}
+
+// TestAdvance_anInterruptDoesWhatTheTurnsPhaseSays: a steer (a prompt
+// that interrupts), a plain interrupt and a cancel, taken by a turn that
+// runs (its step interrupted), one parked on an ask, one waiting for
+// credentials, one the user interrupted, and a session between turns.
+// A steer runs the turn on with its prompt, a plain interrupt parks only
+// a running turn, and a cancel ends any turn.
+func TestAdvance_anInterruptDoesWhatTheTurnsPhaseSays(t *testing.T) {
+	t.Parallel()
+	steer := wake{Kind: wakePrompt, Prompt: Prompt{Text: "now", Interrupt: true}}
+	park := wake{Kind: wakeInterrupt}
+	cancel := wake{Kind: wakeInterrupt, Interrupt: Interrupt{Cancel: true}}
+	phases := map[string](func(wake) *probe){
+		"running": func(w wake) *probe {
+			return asking().post(w).feed(input{Err: tacklr.ErrInterrupted}, input{})
+		},
+		"parked": func(w wake) *probe {
+			return asking().feed(reply("c1"), parked("c1")).post(w).feed(input{})
+		},
+		"waiting for credentials": func(w wake) *probe {
+			return asking().feed(reply("c1"), input{Err: &credential.Expired{Credentials: []string{"crm"}}}).post(w).feed(input{})
+		},
+		"interrupted": func(w wake) *probe {
+			return asking().post(park).feed(input{Err: tacklr.ErrInterrupted}, input{}).post(w).feed(input{})
+		},
+		"idle": func(w wake) *probe {
+			return drive(newState("s", identity{}, nil), w).feed(input{})
+		},
+	}
+	type want struct {
+		phase     phase
+		next      requestKind
+		cancelled bool
+	}
+	cases := map[string]struct {
+		w     wake
+		wants map[string]want
+	}{
+		"steer": {steer, map[string]want{
+			"running":                 {phaseRunning, reqCommit, false},
+			"parked":                  {phaseRunning, reqCommit, false},
+			"waiting for credentials": {phaseRunning, reqCommit, false},
+			"interrupted":             {phaseRunning, reqCommit, false},
+			"idle":                    {phaseRunning, reqCommit, false},
+		}},
+		"park": {park, map[string]want{
+			"running":                 {phaseInterrupted, reqTake, false},
+			"parked":                  {phaseParked, reqTake, false},
+			"waiting for credentials": {phaseExpired, reqTake, false},
+			"interrupted":             {phaseInterrupted, reqTake, false},
+			"idle":                    {phaseIdle, reqTake, false},
+		}},
+		"cancel": {cancel, map[string]want{
+			"running":                 {phaseIdle, reqTake, true},
+			"parked":                  {phaseIdle, reqTake, true},
+			"waiting for credentials": {phaseIdle, reqTake, true},
+			"interrupted":             {phaseIdle, reqTake, true},
+			"idle":                    {phaseIdle, reqTake, false},
+		}},
+	}
+	for name, c := range cases {
+		for phaseName, w := range c.wants {
+			// Act
+			p := phases[phaseName](c.w)
+
+			// Assert
+			cancelled := p.st.Err != nil && p.st.Err.Kind == session.FailCancelled
+			if got := (want{p.st.Phase, p.st.Next.Kind, cancelled}); got != w {
+				t.Errorf("%s while %s: %+v; want %+v", name, phaseName, got, w)
+			}
+		}
+	}
+}
+
+// TestAdvance_aSteerCommitsItsPromptAfterTheCallsItInterrupted: a steer
+// of a parked turn commits the round, whose asking call has no result,
+// and then the prompt.
+func TestAdvance_aSteerCommitsItsPromptAfterTheCallsItInterrupted(t *testing.T) {
+	t.Parallel()
+	// Act
+	p := asking().feed(reply("c1"), parked("c1")).post(wake{Kind: wakePrompt, Prompt: Prompt{Text: "now", Interrupt: true}}).feed(input{})
+
+	// Assert
+	commit := p.st.Next.Commit
+	if commit.Round == nil || commit.Round.Complete() || len(commit.Users) != 1 || commit.Users[0].Content != "now" {
+		t.Fatalf("commit %+v; want the round with its asking call, then the prompt", commit)
+	}
+}
+
+// TestAdvance_stopJobsStopsTheSessionsJobsAndSpecialists: an interrupt
+// that stops jobs stops each job and specialist the session runs.
+func TestAdvance_stopJobsStopsTheSessionsJobsAndSpecialists(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	idle := newState("s", identity{}, nil)
+	idle.Jobs = []jobRef{{ID: "j1", Kind: jobQueued}, {ID: "sp1", Kind: jobSpecialist}}
+
+	// Act
+	p := drive(idle, wake{Kind: wakeInterrupt, Interrupt: Interrupt{StopJobs: true}}).feed(input{})
+
+	// Assert
+	if !reflect.DeepEqual(p.cancels, []session.ID{"j1", "sp1"}) || len(p.st.Jobs) != 0 {
+		t.Fatalf("stopped %v, running %v; want j1 and sp1 stopped", p.cancels, p.st.Jobs)
+	}
+}
+
+// TestAdvance_aCloseEndsTheRunningTurnAndTheSessionAtOnce: a close the
+// running turn takes ends it, closes the session and its children, and
+// ends the session.
+func TestAdvance_aCloseEndsTheRunningTurnAndTheSessionAtOnce(t *testing.T) {
+	t.Parallel()
+	// Act
+	p := asking().post(wake{Kind: wakeClose}).feed(input{Err: tacklr.ErrInterrupted}, input{})
+
+	// Assert
+	types := make([]session.EventType, len(p.events))
+	for i, ev := range p.events {
+		types[i] = ev.Type
+	}
+	if want := []session.EventType{session.EventClosed, session.EventEnded}; !reflect.DeepEqual(types, want) || p.closes != 1 || p.st.outcome() != telemetry.OutcomeCancelled {
+		t.Fatalf("events %v, %d child closes, outcome %s; want %v, its children closed and the turn cancelled", types, p.closes, p.st.outcome(), want)
+	}
+}

@@ -28,7 +28,7 @@ func TestLocal_contract(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return vfstest.Backend{Session: ms, Root: "/workspace/data", ReadsAfterRemove: true}
+		return vfstest.Backend{Session: ms, Root: "/workspace/data"}
 	})
 }
 
@@ -63,7 +63,7 @@ func TestGraph_contract(t *testing.T) {
 	t.Parallel()
 	vfstest.Run(t, func(t *testing.T) vfstest.Backend {
 		_, srv := startGraph(t)
-		ms, _ := mountGraphHTTP(t, srv, true)
+		ms := mountGraphHTTP(t, srv, true)
 		return vfstest.Backend{Session: ms, Root: "/workspace/legal"}
 	})
 }
@@ -72,7 +72,7 @@ func TestGraph_contract(t *testing.T) {
 func prefixedBackend(t *testing.T, open vfs.Open) vfstest.Backend {
 	t.Helper()
 	ms, err := vfs.Tree(vfs.At("data", open))(t.Context(), "sess-contract", vfs.Request{
-		Bindings: []mount.Binding{{Params: map[string]string{mount.ParamName: "data", "prefix": uuid.NewString()}}},
+		Bindings: []mount.Binding{{Writable: true, Params: map[string]string{mount.ParamName: "data", "prefix": uuid.NewString()}}},
 	})
 	if err != nil {
 		t.Fatal(err)
