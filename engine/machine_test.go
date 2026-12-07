@@ -224,12 +224,13 @@ func TestAdvance_stopJobsStopsTheSessionsJobsAndSpecialists(t *testing.T) {
 }
 
 // TestAdvance_aCloseEndsTheRunningTurnAndTheSessionAtOnce: a close the
-// running turn takes ends it, closes the session and its children, and
-// ends the session.
+// running turn takes ends it, closes the session and its children, and,
+// once the session's messages are forgotten, tells it closed and ends the
+// session.
 func TestAdvance_aCloseEndsTheRunningTurnAndTheSessionAtOnce(t *testing.T) {
 	t.Parallel()
 	// Act
-	p := asking().post(wake{Kind: wakeClose}).feed(input{Err: tacklr.ErrInterrupted}, input{})
+	p := asking().post(wake{Kind: wakeClose}).feed(input{Err: tacklr.ErrInterrupted}, input{}, input{})
 
 	// Assert
 	types := make([]session.EventType, len(p.events))
@@ -238,5 +239,38 @@ func TestAdvance_aCloseEndsTheRunningTurnAndTheSessionAtOnce(t *testing.T) {
 	}
 	if want := []session.EventType{session.EventClosed, session.EventEnded}; !reflect.DeepEqual(types, want) || p.closes != 1 || p.st.outcome() != telemetry.OutcomeCancelled {
 		t.Fatalf("events %v, %d child closes, outcome %s; want %v, its children closed and the turn cancelled", types, p.closes, p.st.outcome(), want)
+	}
+}
+
+// TestAdvance_aStepWhoseHarnessLapsedRunsAgainOnceRenewed: a commit or a
+// model step whose harness's credentials lapsed waits for them, and runs
+// again once they are renewed, or once a prompt, which steers the turn
+// even when it interrupts, renews them.
+func TestAdvance_aStepWhoseHarnessLapsedRunsAgainOnceRenewed(t *testing.T) {
+	t.Parallel()
+	lapsed := input{Err: &credential.Expired{Credentials: []string{"mcp:kb"}}}
+	renewed := wake{Kind: wakeRenewed, Renewed: []string{"mcp:kb"}}
+	steer := wake{Kind: wakePrompt, Prompt: Prompt{Text: "now", Interrupt: true}}
+	cases := map[string]struct {
+		at    func() *probe
+		renew wake
+		inbox int
+	}{
+		"a commit":              {func() *probe { return drive(newState("s", identity{}, nil), said("go")).feed(input{}) }, renewed, 0},
+		"a model step":          {asking, renewed, 0},
+		"a commit, then steers": {func() *probe { return drive(newState("s", identity{}, nil), said("go")).feed(input{}) }, steer, 1},
+	}
+	for name, c := range cases {
+		// Arrange
+		p := c.at()
+		want := p.st.Next
+
+		// Act
+		p.feed(lapsed).post(c.renew).feed(input{})
+
+		// Assert
+		if !reflect.DeepEqual(p.st.Next, want) || p.st.Phase != phaseRunning || len(p.st.Inbox) != c.inbox {
+			t.Errorf("%s: next %+v, phase %q, inbox %d; want %+v run again, running, with %d queued", name, p.st.Next, p.st.Phase, len(p.st.Inbox), want, c.inbox)
+		}
 	}
 }

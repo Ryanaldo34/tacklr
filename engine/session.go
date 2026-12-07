@@ -328,7 +328,7 @@ func (s *sess) loop() {
 			}
 		}
 		err := s.runOnce()
-		if err != nil && !errors.Is(err, registry.ErrLost) && !errors.Is(err, errUnbuilt) {
+		if err != nil && !errors.Is(err, registry.ErrLost) && !errors.Is(err, errUnbuilt) && !errors.Is(err, errHook) {
 			slog.Error("session run stopped", "area", telemetry.AreaRuntime, "session", s.id, "error", err)
 		}
 		return err

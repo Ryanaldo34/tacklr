@@ -109,7 +109,7 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, []Keep) {
 		attribute.String(telemetry.LabelAgent, a.label),
 		attribute.String(telemetry.LabelOutcome, outcome),
 	))
-	keeps := a.archive(msgs[1:])
+	keeps := a.archive(st.Scope, msgs[1:])
 	next := []*message.Message{msgs[0]}
 	if st.Document != "" {
 		next = append(next, planDocument(st.Document))

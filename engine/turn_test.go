@@ -304,8 +304,7 @@ func TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff(t *testing.T) {
 }
 
 // TestEngine_refusesABadRequest: MCP servers that share a name, one that
-// is not valid, one whose credential the engine has no Credentials for,
-// state with an empty key or that JSON cannot hold, an answer to no ask,
+// is not valid, state with an empty key or that JSON cannot hold, an answer to no ask,
 // and a renewal that names no credential are invalid; a session of an
 // agent or a specialist its agent host does not have is not found.
 func TestEngine_refusesABadRequest(t *testing.T) {
@@ -322,7 +321,6 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 	invalid := map[string]error{
 		"a prompt's MCP servers":        e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: []session.MCPServer{server, server}}),
 		"a prompt's server with no URL": e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: []session.MCPServer{{Name: "bare", Type: session.MCPHTTP}}}),
-		"a credential with no source":   e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: server.URL, Credential: "Authorization"}}}),
 		"a prompt's state with no key":  e.Prompt(ctx, id, engine.Prompt{Text: "x", State: map[string]any{"": 1}}),
 		"a resume's bad state":          e.Resume(ctx, id, engine.Resume{State: map[string]any{"f": func() {}}}),
 		"an answer to no ask":           e.Resume(ctx, id, engine.Resume{CallID: "nope", Answer: session.Answer{Text: "x"}}),

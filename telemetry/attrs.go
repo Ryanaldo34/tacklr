@@ -62,6 +62,9 @@ const (
 	AttrErrorCode = "tacklr.error.code"
 	// AttrAgentHostName is the name of an agent host a registration serves.
 	AttrAgentHostName = "tacklr.agent_host.name"
+	// AttrHookType is the type of a host hook the engine asks its agent
+	// host.
+	AttrHookType = "tacklr.hook.type"
 )
 
 // SpanRegister is the span of an agent host's registration with its engine, on

@@ -19,7 +19,7 @@ func planned(t *testing.T, id string, a agent, todos ...tacklr.Todo) (*tacklr.Ha
 	t.Helper()
 	a.tools = append(a.tools, tacklr.PlanTools()...)
 	h := harness(t, a, tacklr.Turn{ID: id})
-	st := prompt(t, h, tacklr.State{}, "goal")
+	st := prompt(t, h, tacklr.State{Scope: a.scope}, "goal")
 	args, _ := json.Marshal(map[string]any{"plan": "ship", "todos": todos})
 	st, _ = commit(t, h, st, tacklr.CommitIn{Round: round(t, h.ToolRunner, st, call("plan", "create_plan", string(args)))})
 	return h, st

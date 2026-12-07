@@ -22,7 +22,7 @@ host.Knowledge = &tacklr.Knowledge{
 }
 ```
 
-Its agents get the knowledge tools, `save` with the kinds in `WriteKinds`. The engine binds each call to the session's scope.
+Its agents get the knowledge tools, `save` with the kinds in `WriteKinds`. The engine binds each call to the scope of the session's turn: `Namespace` and `Principals`, or what `AgentHost.Scope` answers when the engine asks it at the turn's first step (see [Host hooks](session.md#host-hooks)), which the turn logs and keeps.
 
 In production, use Postgres and, for links between records, an optional Helix graph:
 

@@ -25,10 +25,11 @@
 // address, which the ledger records; a session's tree is all one
 // process's, which alone appends to its logs, and Recover takes back its
 // sessions that have not ended after a restart. The engine never stores a credential:
-// the host's Config.Credentials gives its users' tokens, by the root of a
-// session's tree, to the side effects that read them, and a session whose
-// credentials lapsed waits, in its log, until the host renews them
-// (Renewed). Engine is the API hosts drive sessions with.
+// the agent host's credentials host hook gives its users' tokens, by the
+// root of a session's tree, to what the engine connects with them (an MCP
+// server, a sandbox folder), and a session whose credentials lapsed
+// waits, in its log, until the host renews them (Renewed). Engine is the
+// API hosts drive sessions with.
 package engine
 
 import (
@@ -66,12 +67,6 @@ type Config struct {
 	// its steps wait for a registration while there is none. It is
 	// required.
 	Registry *registry.Server
-	// Credentials is the host's source of its users' credentials, by the
-	// id of a session tree's root: side effects read them
-	// (tacklr.Attempt.Credential), and refresh them when they expire. Nil
-	// has none: a call that needs one waits for it, and a session's own
-	// MCP server that names a Credential is refused.
-	Credentials credential.Credentials
 	// Addr is this process's stable address: the owner the ledger records
 	// for the sessions it creates, which Recover takes back after a
 	// restart. It is required.
@@ -107,9 +102,12 @@ func (e *OwnerError) Error() string {
 type Engine struct {
 	cfg  Config
 	live *live
-	ctx  context.Context
-	stop context.CancelFunc
-	wg   sync.WaitGroup
+	// creds is the users' credentials the engine connects with: its
+	// agent host's credentials hook.
+	creds credential.Credentials
+	ctx   context.Context
+	stop  context.CancelFunc
+	wg    sync.WaitGroup
 
 	mu       sync.Mutex
 	sessions map[session.ID]*sess
@@ -128,7 +126,8 @@ func New(cfg Config) (*Engine, error) {
 		return nil, errors.New("engine: Config.Addr is required")
 	}
 	run, stop := context.WithCancel(context.Background())
-	return &Engine{cfg: cfg, live: newLive(cfg.Registry), ctx: run, stop: stop, sessions: map[session.ID]*sess{}}, nil
+	creds := tacklr.HostCredentials{Registry: cfg.Registry}
+	return &Engine{cfg: cfg, live: newLive(cfg.Registry, creds), creds: creds, ctx: run, stop: stop, sessions: map[session.ID]*sess{}}, nil
 }
 
 // Recover takes back the sessions the ledger records this process as the
@@ -315,9 +314,9 @@ func (e *Engine) newSession(id session.ID, rec ledger.Session, st *sessionState,
 }
 
 // check fails with tacklr.ErrInvalid for a request a session cannot run:
-// host state JSON cannot hold, or an MCP server that is not valid, shares
-// a name, or names a Credential with no Config.Credentials.
-func (e *Engine) check(servers []session.MCPServer, state map[string]any) error {
+// host state JSON cannot hold, or an MCP server that is not valid or
+// shares a name.
+func check(servers []session.MCPServer, state map[string]any) error {
 	for key, value := range state {
 		if key == "" {
 			return fmt.Errorf("%w: session state key must not be empty", tacklr.ErrInvalid)
@@ -326,13 +325,7 @@ func (e *Engine) check(servers []session.MCPServer, state map[string]any) error 
 			return fmt.Errorf("%w: session state %q: %w", tacklr.ErrInvalid, key, err)
 		}
 	}
-	if err := tacklr.CheckMCP(servers); err != nil {
-		return err
-	}
-	if i := slices.IndexFunc(servers, func(c session.MCPServer) bool { return c.Credential != "" }); i >= 0 && e.cfg.Credentials == nil {
-		return fmt.Errorf("%w: MCP server %q names a Credential, but the host gave no Credentials to read it from", tacklr.ErrInvalid, servers[i].Name)
-	}
-	return nil
+	return tacklr.CheckMCP(servers)
 }
 
 // CreateSession creates a session of req.Agent, of the active
@@ -344,7 +337,7 @@ func (e *Engine) check(servers []session.MCPServer, state map[string]any) error 
 // request it cannot run (check), with session.ErrExists for an id that is
 // taken, and with an *OwnerError for a parent another process owns.
 func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.ID, error) {
-	if err := e.check(req.MCPServers, req.State); err != nil {
+	if err := check(req.MCPServers, req.State); err != nil {
 		return "", err
 	}
 	reg := e.cfg.Registry.Active()
@@ -383,7 +376,7 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 // session's next step. A session that waits for credentials and takes it
 // queued runs the step that lapsed again.
 func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
-	if err := e.check(p.MCPServers, p.State); err != nil {
+	if err := check(p.MCPServers, p.State); err != nil {
 		return err
 	}
 	return e.send(ctx, id, wake{Kind: wakePrompt, Prompt: p})
@@ -395,7 +388,7 @@ func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
 // answer to no call that waits on its user, or one that does not answer
 // its ask (tacklr.Round.Asked).
 func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
-	if err := e.check(nil, r.State); err != nil {
+	if err := check(nil, r.State); err != nil {
 		return err
 	}
 	return e.send(ctx, id, wake{Kind: wakeResume, Resume: r})

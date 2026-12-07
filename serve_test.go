@@ -571,3 +571,35 @@ func TestServeFailsWithTheErrorOfSkillsItCannotList(t *testing.T) {
 	// Assert
 	require.ErrorContains(t, err, "tacklr: list the agent host's skills: ")
 }
+
+func TestAnAgentHostAnswersTheHostHooksItImplements(t *testing.T) {
+	// Arrange
+	l := startEngine(t, registry.Config{})
+	b := AgentHost{
+		Name: "acme", Models: []ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk", Model: "gpt"}},
+		Agents: []HostedAgent{{Name: "support", Default: true, Model: "main"}},
+		Authorize: func(_ context.Context, a Authorization) (Decision, error) {
+			return Decision{Allow: a.Caller.Subject == "spiffe://acme/ops" && a.Action == "prompt", Reason: "ops prompts " + a.Session}, nil
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- Serve(ctx, Link{URL: l.url.String(), TLS: l.client, Backoff: time.Millisecond}, b) }()
+	t.Cleanup(func() {
+		cancel()
+		<-served
+	})
+	reg, err := l.registry.Current(t.Context())
+	require.NoError(t, err)
+
+	// Act
+	var decided agenthost.Decision
+	authorizeErr := hostHook(t.Context(), reg, agenthost.TypeAuthorize, agenthost.Authorize{Caller: agenthost.Caller{Subject: "spiffe://acme/ops"}, Action: "prompt", Session: "s1", Root: "s1"}, &decided)
+	scopeErr := hostHook(t.Context(), reg, agenthost.TypeScope, agenthost.ScopeRequest{Session: "s1"}, new(agenthost.ScopeOf))
+
+	// Assert
+	require.Equal(t, agenthost.HostHooks{Authorize: true}, reg.Manifest.HostHooks)
+	require.NoError(t, authorizeErr)
+	require.Equal(t, agenthost.Decision{Allow: true, Reason: "ops prompts s1"}, decided)
+	require.ErrorIs(t, scopeErr, ErrFailed)
+}

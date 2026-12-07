@@ -1,15 +1,13 @@
 package tacklr
 
 import (
-	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/internal/builtins"
 )
 
 // NewHarness is the harness of runner's session on profile, with no system
-// prompt, keeping the messages that leave its window in scope (nil: none),
-// for the harness's tests that run tools in process.
-func NewHarness(runner *ToolRunner, profile Profile, scope *brain.Scope) *Harness {
-	return newHarness(runner, profile, "", scope)
+// prompt, for the harness's tests that run tools in process.
+func NewHarness(runner *ToolRunner, profile Profile) *Harness {
+	return newHarness(runner, profile, "")
 }
 
 // PlanTools are the plan built-ins, for the harness's tests that plan in

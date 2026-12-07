@@ -37,7 +37,7 @@ func TestMain(m *testing.M) { sandboxtest.Main(m) }
 func start(t *testing.T, config supervisor.Config) (*sandbox.Worker, error) {
 	t.Helper()
 	ca := testtls.NewAuthority(t)
-	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, config), testtls.ClientConfig(t, ca, ca)).Start(t.Context(), "s", "root")
+	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, config), testtls.ClientConfig(t, ca, ca), nil).Start(t.Context(), "s", "root")
 	if err == nil {
 		t.Cleanup(worker.Close)
 	}
@@ -78,7 +78,7 @@ func TestAWorkersBootRunsAndTreeOpensAreSpansOfTheCallersTrace(t *testing.T) {
 			return nil, errors.New("no folder")
 		}
 		return vfs.Tree()(ctx, session, req)
-	}}), testtls.ClientConfig(t, ca, ca))
+	}}), testtls.ClientConfig(t, ca, ca), nil)
 	callerTrace := trace.TraceID{1}
 	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: callerTrace, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled}))
 	worker, err := client.Start(ctx, "s", "root")
@@ -139,7 +139,7 @@ func TestSupervisorRefusesAClientCertificateFromAnotherAuthority(t *testing.T) {
 	ca := testtls.NewAuthority(t)
 	address := sandboxtest.Start(t, ca, supervisor.Config{})
 
-	_, err := sandbox.NewClient(address, testtls.ClientConfig(t, ca, testtls.NewAuthority(t))).Start(t.Context(), "s", "s")
+	_, err := sandbox.NewClient(address, testtls.ClientConfig(t, ca, testtls.NewAuthority(t)), nil).Start(t.Context(), "s", "s")
 
 	require.ErrorContains(t, err, "sandbox: start a worker:")
 }

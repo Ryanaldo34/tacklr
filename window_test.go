@@ -23,7 +23,7 @@ import (
 func overPressure(t *testing.T, count func([]*message.Message) (int, error), reply ...[]openaitest.Chunk) (*tacklr.Harness, tacklr.State) {
 	t.Helper()
 	model, _ := counted(t, count, reply...)
-	opts := agent{profile: tacklr.Profile{Model: model, Window: 1000, Retry: tacklr.Retry{Attempts: 1}}, scope: &brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
+	opts := agent{profile: tacklr.Profile{Model: model, Window: 1000, Retry: tacklr.Retry{Attempts: 1}}, scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
 	h, st := planned(t, "collapse", opts, tacklr.Todo{Title: "t"})
 	st = prompt(t, h, st, strings.Repeat("a", 350))
 	return h, prompt(t, h, st, strings.Repeat("b", 350)+" "+collapsedToken)
@@ -97,7 +97,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 	const token = "unique-retain-handoff-token"
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Text("the handoff")})
 	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(context.Context) (string, error) { return token, nil }})
-	opts := agent{profile: tacklr.Profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup}, scope: &brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
+	opts := agent{profile: tacklr.Profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup}, scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
 	h, st := planned(t, "handoff", opts, tacklr.Todo{Title: "A", Description: "first"}, tacklr.Todo{Title: "B", Status: tacklr.TodoStatusCompleted}, tacklr.Todo{Title: "C", Description: "next"})
 	parts := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{
 		{Type: message.ContentTypeInputText, Text: "look it up"},

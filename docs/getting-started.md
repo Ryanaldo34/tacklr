@@ -167,9 +167,9 @@ In production the engine keeps its logs in Postgres, your backend serves your us
 - **The agent host** registers with the engine's registry and runs its tools. Deploy a new version and it replaces the old one's registration; sessions go on with the new one from their next step.
 
 ```go
-// ledgerpg is github.com/ryanaldo34/tacklr/ledger/postgres. tokens is your
-// store of your users' tokens, as a credential.Credentials (see Sessions in production).
-func runtime(ctx context.Context, pool *pgxpool.Pool, tokens credential.Credentials, reg *registry.Server) (*engine.Engine, error) {
+// ledgerpg is github.com/ryanaldo34/tacklr/ledger/postgres. Your users'
+// tokens come from your agent host's Credentials (see Sessions in production).
+func runtime(ctx context.Context, pool *pgxpool.Pool, reg *registry.Server) (*engine.Engine, error) {
 	ledger, err := ledgerpg.New(pool, ledgerpg.Options{})
 	if err == nil {
 		err = ledger.Setup(ctx) // creates the tables that do not exist
@@ -177,7 +177,7 @@ func runtime(ctx context.Context, pool *pgxpool.Pool, tokens credential.Credenti
 	if err != nil {
 		return nil, err
 	}
-	e, err := engine.New(engine.Config{Ledger: ledger, Registry: reg, Credentials: tokens, Addr: "runtime-1"})
+	e, err := engine.New(engine.Config{Ledger: ledger, Registry: reg, Addr: "runtime-1"})
 	if err != nil {
 		return nil, err
 	}

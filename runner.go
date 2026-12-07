@@ -14,7 +14,6 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/telemetry/credtrace"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -37,7 +36,7 @@ type ToolRunner struct {
 // spawn_specialist may start specialists, by name; label names the
 // session's agent in telemetry. Root defaults to the session.
 func NewToolRunner(turn Turn, label string, tools []*Tool, specialists ...string) *ToolRunner {
-	turn.Root, turn.Credentials = cmp.Or(turn.Root, turn.ID), credtrace.Credentials(turn.Credentials)
+	turn.Root = cmp.Or(turn.Root, turn.ID)
 	return &ToolRunner{turn: turn, label: label, tools: tools, specialists: specialists}
 }
 

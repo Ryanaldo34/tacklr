@@ -5,9 +5,10 @@
 // worker is a Firecracker microVM with no network: it runs untrusted,
 // agent-written code. Run runs a bash script in the VM's /workspace,
 // which the supervisor serves from the session's tree, opened with the
-// bindings of the run.
+// bindings of the run; its folders ask the client for their credentials,
+// which it gets from its own source for the root of the session's tree.
 //
-//	client := sandbox.NewClient("worker-host:7443", tlsConfig)
+//	client := sandbox.NewClient("worker-host:7443", tlsConfig, creds)
 //	worker, err := client.Start(ctx, sessionID, rootID)
 //	if err != nil { ... }
 //	defer worker.Close()
@@ -83,22 +84,28 @@ func (e *RefusedError) Error() string {
 	return fmt.Sprintf("sandbox: the supervisor refused the worker: %d %s", e.StatusCode, e.Message)
 }
 
-// Client starts workers on one supervisor.
+// Client starts workers on one supervisor, and answers their folders'
+// credential requests from creds.
 type Client struct {
-	url  *url.URL
-	http *http.Client
+	url   *url.URL
+	http  *http.Client
+	creds credential.Credentials
 }
 
 // NewClient returns a client for the supervisor at address (host:port).
 // config must have the client certificate and the roots that verify the
-// supervisor. The client requires TLS 1.3 and HTTP/2.
-func NewClient(address string, config *tls.Config) *Client {
+// supervisor. The client requires TLS 1.3 and HTTP/2. creds is where the
+// workers' folders get their credentials, for the root of the session's
+// tree: the supervisor holds none, and asks the client on the worker's
+// stream.
+func NewClient(address string, config *tls.Config, creds credential.Credentials) *Client {
 	clientTLS := config.Clone()
 	clientTLS.MinVersion = tls.VersionTLS13
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	return &Client{
-		url: &url.URL{Scheme: "https", Host: address, Path: wire.StreamPath},
+		creds: creds,
+		url:   &url.URL{Scheme: "https", Host: address, Path: wire.StreamPath},
 		http: &http.Client{Transport: &http.Transport{
 			TLSClientConfig: clientTLS,
 			Protocols:       protocols,
@@ -107,8 +114,8 @@ func NewClient(address string, config *tls.Config) *Client {
 }
 
 // Start starts a worker for session, of the tree whose root is root,
-// whose credentials the supervisor's tree uses, and returns when it is
-// ready. The worker's /workspace is empty until its first run. ctx limits
+// whose credentials the client gives the supervisor's tree, and returns
+// when it is ready. The worker's /workspace is empty until its first run. ctx limits
 // only the wait, and its trace has the VM's boot. The worker lives until
 // Close, or until it ends.
 //
@@ -118,7 +125,7 @@ func NewClient(address string, config *tls.Config) *Client {
 func (c *Client) Start(ctx context.Context, session, root string) (*Worker, error) {
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	var open bytes.Buffer
-	_ = wire.Write(&open, wire.ClientMessage{Type: wire.TypeOpen, Session: session, Root: root, Trace: telemetry.Inject(ctx)})
+	_ = wire.Write(&open, wire.ClientMessage{Type: wire.TypeOpen, Session: session, Trace: telemetry.Inject(ctx)})
 	requests, send := io.Pipe()
 	request := (&http.Request{
 		Method: http.MethodPost,
@@ -142,15 +149,19 @@ func (c *Client) Start(ctx context.Context, session, root string) (*Worker, erro
 		cancel()
 		return nil, &RefusedError{StatusCode: response.StatusCode, Message: strings.TrimSpace(string(message))}
 	}
-	w := &Worker{cancel: cancel, send: send, body: response.Body}
+	w := &Worker{root: root, creds: c.creds, cancel: cancel, send: send, body: response.Body}
 	if _, err := w.read(ctx, io.Discard, io.Discard); err != nil {
 		return nil, err
 	}
 	return w, nil
 }
 
-// Worker is one running worker. Runs on it go one at a time (running).
+// Worker is one running worker of a session of the tree whose root is
+// root, whose folders get their credentials from creds. Runs on it go one
+// at a time (running).
 type Worker struct {
+	root   string
+	creds  credential.Credentials
 	cancel context.CancelFunc
 	send   *io.PipeWriter
 	body   io.ReadCloser
@@ -203,10 +214,10 @@ func (w *Worker) Close() {
 	_ = w.body.Close()
 }
 
-// read takes the supervisor's frames, and writes a run's output to stdout
-// and stderr, until ready or done, which it returns. It closes the worker
-// and returns an error when the worker ends, the stream fails, or ctx ends
-// first.
+// read takes the supervisor's frames, writes a run's output to stdout
+// and stderr and answers its folders' credential requests, until ready or
+// done, which it returns. It closes the worker and returns an error when
+// the worker ends, the stream fails, or ctx ends first.
 func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.ClientMessage, error) {
 	stop := context.AfterFunc(ctx, w.Close)
 	defer stop()
@@ -224,6 +235,9 @@ func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.Clien
 		case frame.Kind == wire.KindStderr:
 			_, _ = stderr.Write(frame.Data)
 			continue
+		case m.Type == wire.TypeCredentialsGet || m.Type == wire.TypeCredentialsRefresh:
+			_ = wire.Write(w.send, w.answer(ctx, m))
+			continue
 		case m.Type == wire.TypeExit:
 			err = &ExitError{Exit: *m.Exit}
 		default:
@@ -232,4 +246,26 @@ func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.Clien
 		w.Close()
 		return wire.ClientMessage{}, err
 	}
+}
+
+// answer is the answer to the supervisor's credentials request m, for the
+// root of the worker's tree: the credential its creds give, Expired naming
+// it when the user has none or must reconnect, or the error of one it
+// could not get.
+func (w *Worker) answer(ctx context.Context, m wire.ClientMessage) wire.ClientMessage {
+	var c credential.Credential
+	var err error
+	if m.Type == wire.TypeCredentialsGet {
+		c, err = w.creds.Get(ctx, w.root, m.Name)
+	} else {
+		c, err = w.creds.Refresh(ctx, w.root, credential.Credential(m.Credential))
+	}
+	a := wire.ClientMessage{Type: wire.TypeCredentials, Re: m.ID, Credential: wire.Credential(c)}
+	switch {
+	case errors.Is(err, credential.ErrExpired):
+		a.Expired = []string{m.Name}
+	case err != nil:
+		a.Error = err.Error()
+	}
+	return a
 }

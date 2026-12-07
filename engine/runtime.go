@@ -204,10 +204,8 @@ func (r *run) write(in input) error {
 }
 
 // carryOut carries out the brain writes the last entry asks for, in the
-// brain of the active registration, which it waits for: a keep, and a
-// close's forget of the messages the session saved in the namespace of
-// its registration's knowledge. A registration with no brain saved none,
-// and keeps none. It fails with the error of one that failed, which stops
+// brain of the active registration, which it waits for: the messages a
+// step keeps. A registration with no brain keeps none. It fails with the error of one that failed, which stops
 // the run: the next carries them out again from its log after a backoff.
 func (r *run) carryOut() error {
 	ctx, s := r.stepContext(), r.s
@@ -219,16 +217,27 @@ func (r *run) carryOut() error {
 		return err
 	}
 	for _, w := range s.state.Writes {
-		if w.Keep != nil {
-			err = reg.Brain.SaveSessionMessages(ctx, w.Keep.Scope.Namespace, w.Keep.Session, w.Keep.ID, w.Keep.Messages)
-		} else {
-			err = reg.Brain.Erase(ctx, brain.Scope{Namespace: reg.Manifest.Knowledge.Namespace.ForSession(string(s.id))})
-		}
-		if err != nil {
+		if err := reg.Brain.SaveSessionMessages(ctx, w.Keep.Scope.Namespace, w.Keep.Session, w.Keep.ID, w.Keep.Messages); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// forget erases the messages the closed session kept in the brain, under
+// the scope its last turn logged; none for a session that kept none. It
+// stops with the brain's error, and registered's, which run it again
+// before the close is told.
+func (r *run) forget(ctx context.Context) error {
+	ns := r.s.st.Scope.Namespace
+	if len(ns) == 0 {
+		return nil
+	}
+	reg, err := r.registered(ctx)
+	if err != nil || reg.Brain == nil {
+		return err
+	}
+	return reg.Brain.Erase(ctx, brain.Scope{Namespace: ns.ForSession(string(r.s.id))})
 }
 
 // take reports whether the state can take from its mailbox. With block
@@ -322,6 +331,28 @@ func (r *run) registered(ctx context.Context) (*tacklr.Registered, error) {
 // configures could not be built.
 var errUnbuilt = errors.New("engine: the agent host's registration could not be built")
 
+// errHook is a step that stopped because its agent host's host hook
+// failed.
+var errHook = errors.New("engine: the agent host's host hook failed")
+
+// scope asks the knowledge scope of the session's turn, which the step's
+// entry logs (tacklr.State.Scope), at the turn's first step: that of the
+// registration its harness was built of (tacklr.TurnScope). It stops with
+// the hook's error, which runs the step again.
+func (r *run) scope(ctx context.Context) error {
+	s := r.s
+	s.mu.Lock()
+	parent, ident := s.state.Parent, s.state.identity
+	s.mu.Unlock()
+	scope, err := tacklr.TurnScope(ctx, s.reg, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist})
+	if err != nil {
+		failed(ctx, s.id, "scope", err)
+		return fmt.Errorf("%w: %w", errHook, err)
+	}
+	r.st.Scope = scope
+	return nil
+}
+
 // failed logs and counts a failure of the agent host a step needed: its
 // stream was lost, or what its registration configures could not be
 // built. The step runs again.
@@ -332,11 +363,13 @@ func failed(ctx context.Context, id session.ID, reason string, err error) {
 }
 
 // harness is the session's harness, in the session's tree with the
-// host's Credentials, of the active registration, which it waits for,
+// engine's credentials, of the active registration, which it waits for,
 // and the turn's mounts. The session keeps its harness while it is in
 // memory: it is built again only once its MCP servers or the active
 // registration changed. It fails with the harness's error, which fails
-// the step, and stops with registered's, which runs it again.
+// the step, or lapses it for an expiry, and stops with registered's, and
+// with an agent host that failed to give a credential, which run it
+// again.
 func (r *run) harness(ctx context.Context) (h *tacklr.Harness, bindings []mount.Binding, err, stop error) {
 	s := r.s
 	s.mu.Lock()
@@ -348,8 +381,13 @@ func (r *run) harness(ctx context.Context) (h *tacklr.Harness, bindings []mount.
 	}
 	if s.h == nil || registered.Registration != s.reg || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
 		s.closeHarness()
-		h, err := registered.Harness(ctx, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist, MCP: servers, Credentials: r.e.cfg.Credentials})
-		if err != nil {
+		h, err := registered.Harness(ctx, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist, MCP: servers, Credentials: r.e.creds})
+		_, host := errors.AsType[*tacklr.EffectError](err)
+		switch {
+		case host || errors.Is(err, registry.ErrLost):
+			failed(ctx, s.id, "credentials", err)
+			return nil, nil, nil, fmt.Errorf("%w: %w", errHook, err)
+		case err != nil:
 			return nil, nil, err, nil
 		}
 		s.h, s.mcp, s.reg = h, servers, registered.Registration
@@ -474,12 +512,20 @@ func (r *run) steps() (err error) {
 		req := r.s.state.Next
 		var in input
 		var stop error
-		if req.Kind == reqTake {
+		switch req.Kind {
+		case reqTake:
 			if !r.take(req.Block) {
 				return nil
 			}
-		} else {
+		case reqForget:
+			if err := r.forget(r.stepContext()); err != nil {
+				return err
+			}
+		default:
 			h, bindings, err, stopped := r.harness(r.stepContext())
+			if stopped == nil && err == nil && r.s.state.AskScope {
+				in.Scoped, stopped = true, r.scope(r.stepContext())
+			}
 			switch {
 			case stopped != nil:
 				return stopped

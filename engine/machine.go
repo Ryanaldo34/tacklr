@@ -54,6 +54,9 @@ const (
 	reqInfer requestKind = "infer"
 	// reqTools runs calls: their outcomes are the result.
 	reqTools requestKind = "tools"
+	// reqForget erases the messages a closed session kept in the brain,
+	// under the scope its last turn logged, before its close is told.
+	reqForget requestKind = "forget"
 )
 
 // request is the step a session asks for, whose result is its next input.
@@ -65,12 +68,11 @@ type request struct {
 }
 
 // brainWrite is a write a step asks of the agent's brain: a record to
-// keep, or, after a close, forgetting the messages the session saved. The
-// runner carries a step's brain writes out once its entry is logged, and
-// again after a crash until the next entry: each is idempotent.
+// keep. The runner carries a step's brain writes out once its entry is
+// logged, and again after a crash until the next entry: each is
+// idempotent.
 type brainWrite struct {
-	Keep   *tacklr.Keep `json:"keep,omitempty"`
-	Forget bool         `json:"forget,omitempty"`
+	Keep *tacklr.Keep `json:"keep,omitempty"`
 }
 
 // output is what a step does, in order: an event it emits, the start or
@@ -93,11 +95,13 @@ type output struct {
 
 // input is the result of the step a session asked for: a step's result
 // and error; a take has none. A Tools step's calls are those that ran;
-// Err is why the others did not.
+// Err is why the others did not. Scoped says the step asked the turn's
+// knowledge scope.
 type input struct {
-	Round *tacklr.Round
-	Calls []tacklr.Call
-	Err   error
+	Round  *tacklr.Round
+	Calls  []tacklr.Call
+	Err    error
+	Scoped bool
 }
 
 // commitFor is what a commit the session waits on was for.
@@ -148,6 +152,12 @@ type sessionState struct {
 	// Expired is the user credentials the turn waits for in
 	// phaseExpired.
 	Expired *credential.Expired `json:"expired,omitempty"`
+	// Redo is the commit or model step whose harness lapsed, which the
+	// turn runs again once its credentials are renewed.
+	Redo *request `json:"redo,omitempty"`
+	// AskScope says the turn's next step asks its knowledge scope: the
+	// first step of each turn does.
+	AskScope bool `json:"askScope,omitempty"`
 	// MCP are the session's own MCP servers: its creator's, or the last
 	// prompt's that named some.
 	MCP []session.MCPServer `json:"mcp,omitempty"`
@@ -313,23 +323,32 @@ type stepper struct {
 }
 
 func (t *stepper) step(in input) request {
-	switch t.Next.Kind {
-	case reqCommit:
+	if in.Scoped {
+		t.AskScope = false
+	}
+	if t.Next.Kind == reqTools {
+		t.record(in.Calls)
+	}
+	exp, lapsed := errors.AsType[*credential.Expired](in.Err)
+	switch {
+	case lapsed && t.Next.Kind != reqTools:
+		redo := t.Next
+		t.Redo = &redo
+		return t.lapse(exp)
+	case lapsed:
+		return t.lapse(exp)
+	case t.Next.Kind == reqCommit:
 		return t.committed(in.Err)
-	case reqInfer:
-		if in.Err != nil {
-			return t.failed(in.Err)
-		}
+	case t.Next.Kind == reqForget:
+		t.emit(session.Event{Type: session.EventClosed})
+		return t.between()
+	case t.Next.Kind == reqTake:
+	case in.Err != nil:
+		return t.failed(in.Err)
+	case t.Next.Kind == reqInfer:
 		t.Round = in.Round
 		return t.loop()
-	case reqTools:
-		t.record(in.Calls)
-		if exp, ok := errors.AsType[*credential.Expired](in.Err); ok {
-			return t.lapse(exp)
-		}
-		if in.Err != nil {
-			return t.failed(in.Err)
-		}
+	default:
 		return t.loop()
 	}
 	n := len(t.Mail)
@@ -455,7 +474,7 @@ func (t *stepper) apply(w wake) request {
 		case t.Phase == phaseIdle:
 			t.Trace, start.Link = w.Trace, nil
 			return t.begin(start)
-		case t.Phase == phaseInterrupted || p.Interrupt && t.Phase != phaseRunning:
+		case t.Phase == phaseInterrupted || p.Interrupt && t.Phase != phaseRunning && t.Redo == nil:
 			t.Expired = nil
 			return t.begin(start)
 		}
@@ -470,12 +489,11 @@ func (t *stepper) apply(w wake) request {
 	case wakeClose:
 		running := t.Phase == phaseRunning
 		t.Phase = phaseClosed
-		t.emit(session.Event{Type: session.EventClosed})
 		t.outs = append(t.outs, output{Children: &wake{Kind: wakeClose}})
-		t.Writes = append(t.Writes, brainWrite{Forget: true})
 		if running {
-			return t.endTurn()
+			t.outs = append(t.outs, output{EndTurn: t.outcome(), Err: t.Err})
 		}
+		return request{Kind: reqForget}
 	}
 	switch {
 	case t.Phase == phaseExpired && renews(w, t.Expired):
@@ -511,12 +529,20 @@ func (t *stepper) lapse(exp *credential.Expired) request {
 }
 
 // renew runs the turn on after w renewed what it waited for: a new span
-// of the turn starts, linked to w's request, and the round's calls that
-// may run now run.
+// of the turn starts, linked to w's request, and the step whose harness
+// lapsed runs again, a commit with the host values queued since, or the
+// round's calls that may run now run.
 func (t *stepper) renew(w wake) request {
 	t.Phase, t.Expired = phaseRunning, nil
 	t.outs = append(t.outs, output{Begin: &starting{Kind: w.Kind, Link: w.Trace}})
-	return t.loop()
+	redo := t.Redo
+	switch t.Redo = nil; {
+	case redo == nil:
+		return t.loop()
+	case redo.Kind == reqCommit:
+		return t.commit(redo.Commit, t.For)
+	}
+	return *redo
 }
 
 // renews reports whether w ends a wait for exp: any prompt or resume, and
@@ -526,10 +552,12 @@ func renews(w wake, exp *credential.Expired) bool {
 		w.Kind == wakeRenewed && slices.ContainsFunc(w.Renewed, func(name string) bool { return slices.Contains(exp.Credentials, name) })
 }
 
-// begin starts the turn s: its span begins, and it commits what it
-// brings and runs the turn's loop.
+// begin starts the turn s: its span begins, its first step asks its
+// knowledge scope, and it commits what it brings and runs the turn's
+// loop.
 func (t *stepper) begin(s starting) request {
 	t.outs = append(t.outs, output{Begin: &s})
+	t.AskScope = true
 	t.queueState(s.State)
 	t.Mounts = s.Auth.apply(t.Mounts)
 	t.Terminal, t.Err, t.Result, t.Finished = "", nil, "", false

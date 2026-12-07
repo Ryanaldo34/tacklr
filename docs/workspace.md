@@ -56,7 +56,7 @@ err := sessions.Prompt(ctx, id, engine.Prompt{
 
 `mount.ParamName` is the directory name under `/workspace`. A binding with the same name replaces the earlier one, and `AuthContext.Drop` removes folders by name or provider. A change applies from that prompt on.
 
-The supervisor gets the tokens from your store itself: give it your `credential.Credentials` (see [Sessions in production](session.md#credentials)) in `supervisor.Config.Credentials`. The session runtime sends it only the session's id, the id of its tree's root, and the bindings, so no token travels to the sandbox host, and none reaches the VM. In your supervisor's `Workspace`, mount each folder a user may bind at its name:
+The supervisor holds no credentials. A folder's tree asks the session runtime for its token on the worker's stream, and the engine asks your agent host's `Credentials` (see [Sessions in production](session.md#credentials)) for the root of the session's tree; the session runtime sends the supervisor only the session's id and the bindings. A token reaches the sandbox host only for the folder that uses it, and never the VM. In your supervisor's `Workspace`, mount each folder a user may bind at its name:
 
 ```go
 Workspace: vfs.Tree(
@@ -66,9 +66,9 @@ Workspace: vfs.Tree(
 ),
 ```
 
-A member is bound when a binding's name is the member's name, and a Drive or Graph member refuses a binding of another provider. `vfs.Tree` gives a bound member a `credential.Holder` of the supervisor's credentials for the root session, named by the member's name, so two folders of one provider can be two accounts. A Drive or Graph member with no binding in the turn is not mounted, and one that is bound fails to open when the supervisor has no `Credentials`.
+A member is bound when a binding's name is the member's name, and a Drive or Graph member refuses a binding of another provider. `vfs.Tree` gives a bound member a `credential.Holder` of the credentials the supervisor asks the session runtime for, named by the member's name, so two folders of one provider can be two accounts. A Drive or Graph member with no binding in the turn is not mounted. A tree that cannot open because a folder's credential expired ends the run with a `*credential.Expired` naming it.
 
-The holder gets the token with `Get` on the first request, and refreshes it with `Refresh` a minute before it expires and after the source refuses it, in place: a script that runs on goes on with the new token. Each get and refresh is a span in the trace of the run (see [Telemetry](telemetry.md)).
+The holder gets the token with `Get` on the first request, and refreshes it with `Refresh` a minute before it expires and after the source refuses it, in place: a script that runs on goes on with the new token. Each get and refresh is a `host_hook` span of the engine and a span of the agent host in the trace of the run (see [Telemetry](telemetry.md)).
 
 When a token cannot be refreshed (`Refresh` is `credential.ErrExpired`), or the source refuses the refreshed one too, the source fails with a `*credential.Expired` naming the folder. In the sandbox, the file operation fails with `EKEYEXPIRED`, the supervisor stops the script at the first one, and `run_command` fails with a `*credential.Expired` naming the folders. `run_command` never runs a script again on its own: the session waits for the credentials until you call `Engine.Renewed`, or a `Prompt` or `Resume` comes, and the call runs again. See [Sessions in production](session.md#credentials).
 

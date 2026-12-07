@@ -26,6 +26,7 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/telemetry/credtrace"
 )
 
 // ErrReplaced is the error an agent host's serve loop ends with once a newer
@@ -58,9 +59,11 @@ type Link struct {
 // version, the model profiles its agents run on, its tools, the MCP
 // servers the engine connects for its agents, its agents and specialists,
 // its knowledge, sandbox, Exa client and skills, which turn on the
-// built-ins that need them, and the source of its users' credentials,
-// which its tools read in process (Attempt.Credential). The middleware of
-// its tools runs in the agent host.
+// built-ins that need them, and its host hooks: the source of its users'
+// credentials, which its tools read in process (Attempt.Credential) and
+// the engine asks for the credentials it uses itself, the scope of a
+// session's knowledge, and who may call the engine's host API. The
+// middleware of its tools runs in the agent host.
 //
 // Every agent and specialist has the built-in tools (protocol/builtins.json)
 // unless it disables them: ask_user, the plan tools, list_children and
@@ -87,10 +90,22 @@ type AgentHost struct {
 	// lists each skill's name and description, and read_skill reads one.
 	// Nil: none.
 	Skills skills.Provider
-	// Credentials is the agent host's source of its users' credentials, by the
-	// id of a session tree's root. Nil has none: a side effect that reads
-	// one finds it expired.
+	// Credentials is the agent host's source of its users' credentials, by
+	// the id of a session tree's root: its tools' side effects read them,
+	// and the engine asks it for the ones it uses (an MCP server's
+	// connect, a sandbox folder's open) and never keeps them. Nil has
+	// none: every read finds the credential expired.
 	Credentials credential.Credentials
+	// Scope is the knowledge scope of a session: the engine asks it at
+	// the first step of each of the session's turns and logs it, and the
+	// turn's knowledge tools, its jobs, a replay of them and the close's
+	// forget use it. Its error stops the step, which runs again. Nil is
+	// Knowledge's Namespace and Principals.
+	Scope func(ctx context.Context, s ScopeRequest) (KnowledgeScope, error)
+	// Authorize decides whether a caller of the engine's host API may
+	// take its action; its error is a request the engine cannot decide
+	// now. Nil admits every caller its mTLS verifies.
+	Authorize func(ctx context.Context, a Authorization) (Decision, error)
 }
 
 // ModelProfile is a model the agent host's agents run on, by Name: the
@@ -196,9 +211,10 @@ type SandboxSupervisor struct {
 }
 
 // Serve registers b with the engine at link and runs the calls of b's
-// tools the engine sends, built-ins included, until ctx ends: each in the
-// agent host's process, with its state, side effects, jobs, knowledge and
-// sandbox as the engine's hooks. When the registration hangs up, or cannot
+// tools the engine sends, built-ins included, and its host hooks the
+// engine asks, until ctx ends: each in the agent host's process, a call
+// with its state, side effects, jobs, knowledge and sandbox as the
+// engine's hooks. When the registration hangs up, or cannot
 // be made, it waits link's backoff and registers again. It returns ctx's
 // error when ctx ends, the error of b's Skills when it cannot list them,
 // an error that is ErrInvalid listing every failure for a b the engine
@@ -209,12 +225,16 @@ func Serve(ctx context.Context, link Link, b AgentHost) error {
 	if err != nil {
 		return err
 	}
+	creds := credtrace.Credentials(b.Credentials)
+	hooks := b.hostHooks(creds)
 	return serve(ctx, link, manifest, secrets, func(ctx context.Context, work agenthost.Work, s *hostStream) {
 		switch work.Endpoint {
 		case agenthost.EndpointCall:
-			serveCall(ctx, tools, b.Credentials, s)
+			serveCall(ctx, tools, creds, s)
 		case agenthost.EndpointMiddleware:
 			serveMiddleware(ctx, tools, s)
+		case agenthost.EndpointHost:
+			serveHost(ctx, hooks, s)
 		}
 	})
 }
@@ -226,7 +246,7 @@ func Serve(ctx context.Context, link Link, b AgentHost) error {
 // a tool named as a built-in one of b's agents or specialists turns on
 // included, and a disabled built-in that is none of builtins.json's.
 func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.Secrets, map[string]*Tool, error) {
-	m := agenthost.Manifest{AgentHost: agenthost.Info{Name: b.Name, Version: b.Version}}
+	m := agenthost.Manifest{AgentHost: agenthost.Info{Name: b.Name, Version: b.Version}, HostHooks: implemented(b.hostHooks(b.Credentials))}
 	s := agenthost.Secrets{Providers: map[string]agenthost.Provider{}, MCP: map[string]agenthost.MCPSecrets{}}
 	var catalog []skills.Summary
 	if b.Skills != nil {

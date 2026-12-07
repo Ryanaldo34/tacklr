@@ -9,6 +9,7 @@ import (
 	"slices"
 	"unicode/utf8"
 
+	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -53,7 +54,7 @@ func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, c
 			return st, nil, err
 		}
 		if !collapsed && n > threshold && len(msgs) > prefix {
-			if msgs, keeps, err = a.collapse(ctx, msgs, prefix, len(msgs)); err != nil {
+			if msgs, keeps, err = a.collapse(ctx, st.Scope, msgs, prefix, len(msgs)); err != nil {
 				return st, nil, err
 			}
 			collapsed, count, round = true, TokenCount{}, withoutReasoning(round)
@@ -92,7 +93,7 @@ func (a *Harness) refit(ctx context.Context, st State) (State, []Keep, error) {
 	if end <= keep {
 		return st, nil, fmt.Errorf("%w: the window has nothing to collapse", model.ErrContextLength)
 	}
-	msgs, keeps, err := a.collapse(ctx, st.Window, keep, end)
+	msgs, keeps, err := a.collapse(ctx, st.Scope, st.Window, keep, end)
 	if err != nil {
 		return st, nil, err
 	}
@@ -101,8 +102,8 @@ func (a *Harness) refit(ctx context.Context, st State) (State, []Keep, error) {
 
 // collapse replaces msgs[keep:end], after the protected prefix of keep
 // messages, with one summary of msgs[:end], and gives the brain write that
-// archives what it replaced.
-func (a *Harness) collapse(ctx context.Context, msgs []*message.Message, keep, end int) ([]*message.Message, []Keep, error) {
+// archives what it replaced in the turn's scope.
+func (a *Harness) collapse(ctx context.Context, scope brain.Scope, msgs []*message.Message, keep, end int) ([]*message.Message, []Keep, error) {
 	slog.InfoContext(ctx, "context window over pressure, collapsing it into a summary",
 		"area", telemetry.AreaModelTasks, "max_size", a.profile.Window, "messages", end)
 	text, err := a.summarize(ctx, msgs[:end], keep)
@@ -110,10 +111,10 @@ func (a *Harness) collapse(ctx context.Context, msgs []*message.Message, keep, e
 		return nil, nil, err
 	}
 	content := contextSummaryPrefix + text
-	if a.keepsHistory() {
+	if a.keepsHistory(scope) {
 		content += "\n\n" + searchableHistoryNote
 	}
-	return slices.Concat(msgs[:keep], []*message.Message{{Role: message.RoleDeveloper, Content: content}}, withoutReasoning(msgs[end:])), a.archive(msgs[keep:end]), nil
+	return slices.Concat(msgs[:keep], []*message.Message{{Role: message.RoleDeveloper, Content: content}}, withoutReasoning(msgs[end:])), a.archive(scope, msgs[keep:end]), nil
 }
 
 // withoutReasoning is msgs without their reasoning. A collapse drops the

@@ -46,9 +46,9 @@ type Turn struct {
 	Specialist string
 	// MCP are the session's own MCP servers, besides the agent's.
 	MCP []session.MCPServer
-	// Credentials is the host's source of its users' credentials: side
-	// effects read them (Attempt.Credential), and an MCP server with a
-	// Credential connects with its own. Nil has none.
+	// Credentials is the engine's source of its users' credentials, the
+	// agent host's credentials hook (HostCredentials): an MCP server with
+	// a Credential connects with its own. Nil has none.
 	Credentials credential.Credentials
 }
 
@@ -96,11 +96,6 @@ func (r *Registered) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 	}
 	host := &hosted{reg: r.Registration, brain: r.Brain,
 		info: agenthost.Session{ID: turn.ID, Root: turn.Root, Parent: turn.Parent, Agent: agent.Name, Specialist: turn.Specialist}}
-	var scope *brain.Scope
-	if k := m.Knowledge; k != nil {
-		host.scope = brain.Scope{Namespace: k.Namespace.Clone(), Principals: slices.Clone(k.Principals)}
-		scope = &host.scope
-	}
 	if m.Sandbox {
 		host.sandbox = sandbox.NewWarm(r.Sandbox, turn.ID, turn.Root)
 	}
@@ -111,7 +106,7 @@ func (r *Registered) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 		return nil, err
 	}
 	runner.tools = append(runner.tools, mcpTools...)
-	h := newHarness(runner, profile, agenthost.Join(spec.Prompt), scope)
+	h := newHarness(runner, profile, agenthost.Join(spec.Prompt))
 	h.mcpClose, h.sandbox = mcpClose, host.sandbox
 	return h, nil
 }

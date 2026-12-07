@@ -21,6 +21,7 @@ import (
 	"github.com/ryanaldo34/tacklr/brain/embedder"
 	"github.com/ryanaldo34/tacklr/brain/helixgraph"
 	"github.com/ryanaldo34/tacklr/brain/postgres"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/mcp"
@@ -38,6 +39,7 @@ import (
 // byte-equal.
 type live struct {
 	registry *registry.Server
+	creds    credential.Credentials
 
 	mu   sync.Mutex
 	res  map[string]*resource
@@ -52,8 +54,10 @@ type resource struct {
 	close func()
 }
 
-func newLive(r *registry.Server) *live {
-	return &live{registry: r, res: map[string]*resource{}, held: map[*registry.Registration]map[string]bool{}}
+// newLive is the live resources of r's registrations, whose sandbox
+// clients answer their folders' credential requests from creds.
+func newLive(r *registry.Server, creds credential.Credentials) *live {
+	return &live{registry: r, creds: creds, res: map[string]*resource{}, held: map[*registry.Registration]map[string]bool{}}
 }
 
 // registered is reg with what its sessions run on, built from its
@@ -61,7 +65,7 @@ func newLive(r *registry.Server) *live {
 // build, never its value; the step that asked runs again.
 func (l *live) registered(ctx context.Context, reg *registry.Registration) (*tacklr.Registered, error) {
 	out := &tacklr.Registered{Registration: reg, Models: map[string]model.Model{}, MCP: mcp.Client{}}
-	for _, n := range needs(reg, out) {
+	for _, n := range l.needs(reg, out) {
 		v, err := l.get(ctx, reg, n.key, n.build)
 		if err != nil {
 			return nil, redact(err, reg.Secrets)
@@ -81,7 +85,7 @@ type need struct {
 
 // needs are what reg's sessions run on, which out keeps: a client of each
 // model, the brain of its knowledge, and the client of its sandbox.
-func needs(reg *registry.Registration, out *tacklr.Registered) []need {
+func (l *live) needs(reg *registry.Registration, out *tacklr.Registered) []need {
 	var ns []need
 	for _, m := range reg.Manifest.Models {
 		p := reg.Secrets.Providers[m.Provider]
@@ -102,7 +106,7 @@ func needs(reg *registry.Registration, out *tacklr.Registered) []need {
 		sup := reg.Secrets.Sandbox.Supervisors[0]
 		ns = append(ns, need{
 			key:   key("sandbox", sup),
-			build: func(context.Context) (any, func(), error) { return sandboxOf(sup) },
+			build: func(context.Context) (any, func(), error) { return sandboxOf(sup, l.creds) },
 			set:   func(v any) { out.Sandbox, _ = v.(*sandbox.Client) },
 		})
 	}
@@ -159,7 +163,7 @@ func (l *live) release(reg *registry.Registration) {
 	var shares []string
 	active := l.registry.Active()
 	if active != nil && active.Context().Err() == nil {
-		for _, n := range needs(active, nil) {
+		for _, n := range l.needs(active, nil) {
 			shares = append(shares, n.key)
 		}
 	}
@@ -291,8 +295,9 @@ func relationNames(rels []brain.RelationSpec) []string {
 
 // sandboxOf is the client of supervisor s, which it dials with s's
 // client certificate, verifying it with s's CA and server name (empty:
-// its address's host).
-func sandboxOf(s agenthost.Supervisor) (any, func(), error) {
+// its address's host), and whose workers' folders get their credentials
+// from creds.
+func sandboxOf(s agenthost.Supervisor, creds credential.Credentials) (any, func(), error) {
 	cert, err := tls.X509KeyPair([]byte(s.Cert), []byte(s.Key))
 	if err != nil {
 		return nil, nil, fmt.Errorf("secrets.sandbox.supervisors[0].cert and key: %w", err)
@@ -305,7 +310,7 @@ func sandboxOf(s agenthost.Supervisor) (any, func(), error) {
 	if name == "" {
 		name, _, _ = net.SplitHostPort(s.Address)
 	}
-	return sandbox.NewClient(s.Address, &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: roots, ServerName: name, MinVersion: tls.VersionTLS13}), func() {}, nil
+	return sandbox.NewClient(s.Address, &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: roots, ServerName: name, MinVersion: tls.VersionTLS13}, creds), func() {}, nil
 }
 
 // redact is err with every value of s in its text replaced, so an error a

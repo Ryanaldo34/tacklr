@@ -18,7 +18,10 @@ import (
 // State is a session's committed state: its context window and what its
 // calls committed: user state (each value as JSON), the plan (its todos and
 // document), the user's permission answers by tool and each search tool's
-// ranked rest. It is plain data and a value: a change returns a new State
+// ranked rest; and the knowledge scope of its turn, which the engine asks
+// its agent host for at the turn's first step, the ceiling of its knowledge
+// hooks and where its messages are kept (an empty Namespace: none). It is
+// plain data and a value: a change returns a new State
 // and changes none, so a step reads one without a lock. The engine holds
 // one per session: Commit and Infer return the next, RunCall reads it, and
 // Rows gives the rows a step changed.
@@ -33,6 +36,7 @@ type State struct {
 	Count       TokenCount
 	Permissions map[string]session.PermissionOption
 	Rests       map[string]brain.Rest
+	Scope       brain.Scope
 }
 
 // Keep is a write to the agent's brain that a step asks for and the engine
@@ -64,6 +68,8 @@ const (
 	rowPermission = "permission"
 	// rowRest is one search rest (search, related).
 	rowRest = "rest"
+	// rowScope is the one row of the turn's knowledge scope.
+	rowScope = "scope"
 )
 
 // position is the key of the n-th row of an ordered kind: fixed-width, so
@@ -100,6 +106,8 @@ func LoadState(rows []session.Row) (State, error) {
 			s.Rests[r.Key] = rest
 		case rowState:
 			s.Values[r.Key] = r.Value
+		case rowScope:
+			err = json.Unmarshal(r.Value, &s.Scope)
 		default:
 			err = fmt.Errorf("unknown row kind %q", r.Kind)
 		}
@@ -113,8 +121,9 @@ func LoadState(rows []session.Row) (State, error) {
 // Rows are the row changes that take prev to next, in kind and key order:
 // the window's messages after the ones next shares with prev from the
 // start (the same *message.Message: a step that keeps a message keeps
-// its pointer, and a message is never changed in place), its count, the todos that changed or left, the plan document, and
-// the user-state, permission and rest keys that changed or left.
+// its pointer, and a message is never changed in place), its count, the todos that changed or left, the plan document, the
+// user-state, permission and rest keys that changed or left, and the
+// scope when it changed.
 func Rows(prev, next State) []session.RowChange {
 	var out []session.RowChange
 	put := func(kind, key string, value []byte) {
@@ -158,6 +167,9 @@ func Rows(prev, next State) []session.RowChange {
 	diffRows(rowState, prev.Values, next.Values, func(v json.RawMessage) []byte { return v }, put, del)
 	diffRows(rowPermission, prev.Permissions, next.Permissions, encode, put, del)
 	diffRows(rowRest, prev.Rests, next.Rests, encode, put, del)
+	if scope := encode(next.Scope); !bytes.Equal(scope, encode(prev.Scope)) {
+		put(rowScope, "", scope)
+	}
 	slices.SortFunc(out, func(a, b session.RowChange) int {
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key))
 	})

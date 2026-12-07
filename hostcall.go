@@ -25,14 +25,13 @@ import (
 
 // hosted is what the engine serves the runs of an agent host's tools with,
 // for one session: the registration whose agent host runs them, the
-// session as its calls get it, the brain and the session's scope, the
-// ceiling of its knowledge hooks (nil brain: none), and the session's warm
-// sandbox worker, which its scripts run on (nil: none).
+// session as its calls get it, the brain its knowledge hooks reach (nil:
+// none), and the session's warm sandbox worker, which its scripts run on
+// (nil: none).
 type hosted struct {
 	reg     *registry.Registration
 	info    agenthost.Session
 	brain   *brain.Engine
-	scope   brain.Scope
 	sandbox *sandbox.Warm
 }
 
@@ -142,22 +141,47 @@ func invocation(call ToolInvocation, info agenthost.Session, def agenthost.Tool,
 }
 
 // invoke runs one invocation of the agent host's middleware, typ with body, on
-// a middleware stream of reg's, and decodes the result into out. It fails
-// with the error the agent host's middleware answered, ctx's error once ctx
-// ends, and registry.ErrLost for a stream that cannot open or ends before
-// its answer: the call runs again.
-func invoke(ctx context.Context, reg *registry.Registration, typ string, body agenthost.Invocation, out any) (err error) {
+// a middleware stream of reg's, in its span, and decodes the result into
+// out. It fails as exchange does.
+func invoke(ctx context.Context, reg *registry.Registration, typ string, body agenthost.Invocation, out any) error {
 	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanName(operationMiddleware, typ), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String(telemetry.AttrGenAIToolName, body.Tool)))
-	defer func() {
-		outcome := telemetry.OutcomeOK
-		if err != nil {
-			outcome = telemetry.OutcomeError
-			span.SetStatus(codes.Error, err.Error())
-		}
-		span.SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
-		span.End()
-	}()
-	stream, err := reg.Open(ctx, agenthost.EndpointMiddleware)
+	err := exchange(ctx, reg, agenthost.EndpointMiddleware, typ, body, out)
+	endExchange(span, err)
+	return err
+}
+
+// operationHostHook names the span of one host hook request.
+const operationHostHook = "host_hook"
+
+// hostHook asks reg's agent host the host hook typ with body, on a host
+// stream, in its span, and decodes the result into out. It fails as
+// exchange does.
+func hostHook(ctx context.Context, reg *registry.Registration, typ string, body, out any) error {
+	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanName(operationHostHook, typ), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String(telemetry.AttrHookType, typ)))
+	err := exchange(ctx, reg, agenthost.EndpointHost, typ, body, out)
+	endExchange(span, err)
+	return err
+}
+
+// endExchange ends the span of an exchange that ended with err.
+func endExchange(span trace.Span, err error) {
+	outcome := telemetry.OutcomeOK
+	if err != nil {
+		outcome = telemetry.OutcomeError
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
+	span.End()
+}
+
+// exchange sends one request, typ with body, on a new stream of reg's at
+// endpoint, and decodes the agent host's result into out. It fails with
+// the error the agent host answered, ctx's error once ctx ends, and
+// registry.ErrLost for a stream that cannot open or ends before its
+// answer; an answer that is neither is a protocol violation, which fails
+// with ErrFailed.
+func exchange(ctx context.Context, reg *registry.Registration, endpoint agenthost.Endpoint, typ string, body, out any) error {
+	stream, err := reg.Open(ctx, endpoint)
 	if err != nil {
 		return cmp.Or(ctx.Err(), err)
 	}
@@ -193,7 +217,7 @@ func (h *hosted) call(ctx context.Context, cc *CallContext) (string, error) {
 		return "", cmp.Or(ctx.Err(), err)
 	}
 	r := newRoute()
-	l := &callStream{hosted: h, tool: message.QualifiedName(cc.in.Tool.Namespace, cc.in.Tool.Name), stream: stream, gone: make(chan struct{}), routes: map[string]*route{"": r}}
+	l := &callStream{hosted: h, tool: message.QualifiedName(cc.in.Tool.Namespace, cc.in.Tool.Name), scope: cc.st.Scope, stream: stream, gone: make(chan struct{}), routes: map[string]*route{"": r}}
 	go l.read()
 	info := h.info
 	info.AutoApprove, info.Mounts = cc.in.AutoApprove, cc.Bindings()
@@ -212,13 +236,15 @@ func (h *hosted) call(ctx context.Context, cc *CallContext) (string, error) {
 }
 
 // callStream is the engine's side of a call stream of hosted, for a call
-// of tool, by its qualified name: the agent host's frames,
+// of tool, by its qualified name, in a turn whose knowledge scope is scope,
+// which the call's jobs use too: the agent host's frames,
 // which read routes by the job they belong to (the call's own under ""),
 // until the stream ends (gone, and lost says why), and the id of the
 // call's end, which logged answers.
 type callStream struct {
 	*hosted
 	tool   string
+	scope  brain.Scope
 	stream *registry.Stream
 	gone   chan struct{}
 	lost   error

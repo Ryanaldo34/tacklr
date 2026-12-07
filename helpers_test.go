@@ -100,19 +100,19 @@ func userMsg(content string) *message.Message {
 }
 
 // agent is what a harness of the tests runs: its model profile, its tools,
-// in process, and the brain scope the messages that leave its window are
-// kept in (nil: none).
+// in process, and the scope of its turn, where the messages that leave
+// its window are kept (empty: none).
 type agent struct {
 	profile tacklr.Profile
 	tools   []*tacklr.Tool
-	scope   *brain.Scope
+	scope   brain.Scope
 }
 
 // harness is the harness of turn's session of a, which closes with the
 // test.
 func harness(t *testing.T, a agent, turn tacklr.Turn) *tacklr.Harness {
 	t.Helper()
-	h := tacklr.NewHarness(tacklr.NewToolRunner(turn, "test", a.tools), a.profile, a.scope)
+	h := tacklr.NewHarness(tacklr.NewToolRunner(turn, "test", a.tools), a.profile)
 	t.Cleanup(h.Close)
 	return h
 }

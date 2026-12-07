@@ -13,16 +13,16 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 )
 
-// knowledge is the scope of a knowledge hook that narrows the session's scope,
-// its ceiling, with namespace: namespace adds attributes, and cannot change
-// the ceiling's. It fails with the brain's error for a namespace that
-// would change the ceiling.
-func (h *hosted) knowledge(namespace brain.Namespace) (brain.Scope, error) {
-	bound, err := h.scope.Namespace.Bind(namespace)
+// knowledge is the scope of a knowledge hook that narrows the scope of the
+// call's turn, its ceiling, with namespace: namespace adds attributes, and
+// cannot change the ceiling's. It fails with the brain's error for a
+// namespace that would change the ceiling, and for a turn with no scope.
+func (l *callStream) knowledge(namespace brain.Namespace) (brain.Scope, error) {
+	bound, err := l.scope.Namespace.Bind(namespace)
 	if err != nil {
 		return brain.Scope{}, err
 	}
-	return brain.Scope{Namespace: bound, Principals: h.scope.Principals, SessionID: h.info.ID}, nil
+	return brain.Scope{Namespace: bound, Principals: l.scope.Principals, SessionID: l.info.ID}, nil
 }
 
 // ref is the id of the object ref names in scope, by UUID or a file's vfs

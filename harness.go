@@ -31,9 +31,6 @@ import (
 type Harness struct {
 	*ToolRunner
 	profile Profile
-	// scope is the brain scope the messages that leave the window are
-	// kept in; nil keeps none.
-	scope *brain.Scope
 	// prompt, defs, prefixSize and fingerprint are the system prompt and
 	// the tool definitions every request sends, their encoded size, and a
 	// hash of both.
@@ -51,12 +48,11 @@ type Harness struct {
 }
 
 // newHarness is the harness of runner's session on profile with its
-// system prompt, keeping the messages that leave its window in scope (nil:
-// none). The prompt is the same for every request and every build from the
+// system prompt. The prompt is the same for every request and every build from the
 // same inputs, so a provider's prompt cache holds across requests and
 // rebuilds: it computes the request prefix once.
-func newHarness(runner *ToolRunner, profile Profile, prompt string, scope *brain.Scope) *Harness {
-	h := &Harness{ToolRunner: runner, profile: profile, scope: scope, prompt: prompt}
+func newHarness(runner *ToolRunner, profile Profile, prompt string) *Harness {
+	h := &Harness{ToolRunner: runner, profile: profile, prompt: prompt}
 	sum := sha256.New()
 	_, _ = io.WriteString(sum, h.prompt)
 	h.prefixSize = len(h.prompt)
@@ -120,16 +116,18 @@ func (a *Harness) commitRound(ctx context.Context, st State, round []*message.Me
 }
 
 // keepsHistory reports whether messages that leave the window are saved
-// for search: the session has a brain scope and an id.
-func (a *Harness) keepsHistory() bool {
-	return a.scope != nil && strings.TrimSpace(a.turn.ID) != ""
+// for search in the turn's scope: it has a namespace, and the session an
+// id.
+func (a *Harness) keepsHistory(scope brain.Scope) bool {
+	return len(scope.Namespace) > 0 && strings.TrimSpace(a.turn.ID) != ""
 }
 
 // archive is the brain write that keeps the messages that leave the window
-// (a collapse or a handoff) as this session's messages, so search finds
-// them and open reads one exactly; none when the session keeps none.
-func (a *Harness) archive(window []*message.Message) []Keep {
-	if !a.keepsHistory() || len(window) == 0 {
+// (a collapse or a handoff) as this session's messages in the turn's
+// scope, so search finds them and open reads one exactly; none when the
+// session keeps none.
+func (a *Harness) archive(scope brain.Scope, window []*message.Message) []Keep {
+	if !a.keepsHistory(scope) || len(window) == 0 {
 		return nil
 	}
 	msgs := make([]brain.SessionMessage, 0, len(window))
@@ -142,7 +140,7 @@ func (a *Harness) archive(window []*message.Message) []Keep {
 			SearchText: messageSearchText(m),
 		})
 	}
-	return []Keep{{ID: uuid.New(), Scope: *a.scope, Session: a.turn.ID, Messages: msgs}}
+	return []Keep{{ID: uuid.New(), Scope: scope, Session: a.turn.ID, Messages: msgs}}
 }
 
 func messageSearchText(m *message.Message) string {
