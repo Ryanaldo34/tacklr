@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -89,20 +90,33 @@ type restWrite struct {
 // planWrite is the plan a plan tool's call leaves: its todos and
 // document, and what it does to the window when the call's round commits.
 type planWrite struct {
-	Todos    []Todo       `json:"todos"`
-	Document string       `json:"document,omitempty"`
-	Effect   windowEffect `json:"effect,omitempty"`
+	Todos    []Todo     `json:"todos"`
+	Document string     `json:"document,omitempty"`
+	Effect   PlanEffect `json:"effect,omitempty"`
 }
 
-// windowEffect changes the window when the round of the plan tool call
-// that asked for it commits. The higher wins when a round asks for two.
-type windowEffect int
+// PlanEffect is what a call's plan write (CallContext.SetPlan) does to the
+// context window once the call's round commits.
+type PlanEffect int
 
 const (
-	effectNone windowEffect = iota
-	// effectHandoff rebuilds the window for the next open todos.
-	effectHandoff
-	// effectInstallPlan sets the window to its first user message and the
+	// PlanEffectNone leaves the window as it is.
+	PlanEffectNone PlanEffect = iota
+	// PlanEffectHandoff rebuilds the window for the next open todos.
+	PlanEffectHandoff
+	// PlanEffectInstall sets the window to its first user message and the
 	// plan document.
-	effectInstallPlan
+	PlanEffectInstall
 )
+
+// planEffects are the effects' names on the agent host link.
+var planEffects = [...]string{PlanEffectNone: agenthost.EffectNone, PlanEffectHandoff: agenthost.EffectHandoff, PlanEffectInstall: agenthost.EffectInstall}
+
+// String is the effect's name: none, handoff or install; empty for a
+// value that is none of the effects.
+func (e PlanEffect) String() string {
+	if e < 0 || int(e) >= len(planEffects) {
+		return ""
+	}
+	return planEffects[e]
+}

@@ -86,18 +86,18 @@ func TestCreatePlan_unlocksWriteToolsAndThePlanList(t *testing.T) {
 	}
 }
 
-// TestEditPlan_addsAndDeletesTodos: edit_plan inserts a todo at its order
-// and deletes another, keeping the document.
+// TestEditPlan_addsAndDeletesTodos: edit_plan inserts a todo at its order,
+// pending when it has no status, and deletes another, keeping the document.
 func TestEditPlan_addsAndDeletesTodos(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
 	h, st := planned(t, "edit", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"}, tacklr.Todo{Title: "b", Status: tacklr.TodoStatusCompleted})
-	edited := round(t, h.ToolRunner, st, call("e2", "edit_plan", `{"toAdd":[{"todo":{"title":"c","status":"pending"},"order":1}],"toDelete":["a"]}`))
+	edited := round(t, h.ToolRunner, st, call("e2", "edit_plan", `{"toAdd":[{"todo":{"title":"c"},"order":1}],"toDelete":["a"]}`))
 
 	st, _, err := h.Commit(t.Context(), st, tacklr.CommitIn{Round: edited}, newStream(t).out)
 
-	if err != nil || text(edited.Calls[0].Out) != "Plan edited successfully" || !slices.Equal(titles(st.Todos), []string{"c", "b"}) || st.Document != "ship" {
-		t.Fatalf("edit = %v %q with todos %v, want c added and a deleted", err, text(edited.Calls[0].Out), titles(st.Todos))
+	if err != nil || text(edited.Calls[0].Out) != "Plan edited successfully" || !slices.Equal(titles(st.Todos), []string{"c", "b"}) || st.Todos[0].Status != tacklr.TodoStatusPending || st.Document != "ship" {
+		t.Fatalf("edit = %v %q with todos %v, want c added pending and a deleted", err, text(edited.Calls[0].Out), st.Todos)
 	}
 }
 
@@ -127,5 +127,24 @@ func TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect(t *testing.T) {
 
 	if err != nil || !r.Calls[0].Out.Done() || !strings.Contains(text(r.Calls[0].Out), "complete_todo: cannot run in parallel with other calls") {
 		t.Fatalf("round = %+v %v; want complete_todo corrected", r.Calls, err)
+	}
+}
+
+// TestSetPlan_aStatusOrAnEffectItDoesNotKnowIsTheModelsToCorrect: a plan
+// whose todo has a status none of pending, in_progress and completed, and
+// an effect none of PlanEffect's, fail their call with a correction.
+func TestSetPlan_aStatusOrAnEffectItDoesNotKnowIsTheModelsToCorrect(t *testing.T) {
+	t.Parallel()
+	set := func(name string, status tacklr.TodoStatus, effect tacklr.PlanEffect) *tacklr.Tool {
+		return tacklr.NewTool(tacklr.ToolConfig{Name: name, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+			return "set", cc.SetPlan(tacklr.Plan{Todos: []tacklr.Todo{{Title: "a", Status: status}}}, effect)
+		}})
+	}
+	r := runner(t, set("status", "blocked", tacklr.PlanEffectNone), set("effect", tacklr.TodoStatusPending, tacklr.PlanEffectInstall+1))
+
+	status, effect := result(t, r, tacklr.State{}, call("s1", "status", "{}")), result(t, r, tacklr.State{}, call("e1", "effect", "{}"))
+
+	if !strings.Contains(status, `todo "a" has status "blocked"`) || !strings.Contains(effect, "plan effect 3 is none of none, handoff, install") {
+		t.Fatalf("results %q, %q; want the status and the effect refused", status, effect)
 	}
 }

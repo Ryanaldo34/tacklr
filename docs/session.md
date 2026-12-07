@@ -74,7 +74,7 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 
 ## Live streaming
 
-`Subscribe` reads a session's events after a sequence, then follows the session as it emits: one stream, in the order the session emitted, with the model's text deltas between the logged events. Deltas go only to the subscribers that listen now and are never stored; a subscriber that joins later, or falls far behind, misses them and reads whole messages from the log. It never misses a logged event.
+`Subscribe` reads a session's events after a sequence, then follows the session as it emits: one stream, in the order the session emitted, with the model's text deltas between the logged events. Deltas go only to the subscribers that listen now and are never stored; a subscriber that joins later, or falls far behind, misses them and reads whole messages from the log. It never misses a logged event. Two more events are live only, like deltas: a tool's progress update (`EventToolUpdate`), and `EventRetrying`, sent when a side effect's attempt failed and runs again after a backoff, with the call's id in `MessageID` and the side effect's key, its failed attempts, the backoff and the error's kind in `Event.Retrying`.
 
 ## Prompts, interrupts, and close
 

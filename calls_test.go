@@ -193,3 +193,20 @@ func TestRunCall_aCallTheUserInterruptedFailsInterruptedAndKeepsNoWrites(t *test
 		})
 	}
 }
+
+// TestCallContext_aSecondAskInOneRunFailsTheCall: a call asks its user at
+// most once per run; a second ask fails it, whatever the tool returns.
+func TestCallContext_aSecondAskInOneRunFailsTheCall(t *testing.T) {
+	t.Parallel()
+	twice := tacklr.NewTool(tacklr.ToolConfig{Name: "twice", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		_, _ = cc.Ask(session.QuestionAsk{Text: "First?"})
+		_, _ = cc.Ask(session.QuestionAsk{Text: "Second?"})
+		return "", tacklr.ErrAsking
+	}})
+
+	out := run(t, runner(t, twice), tacklr.State{}, tacklr.CallIn{Tool: call("t1", "twice", "{}")})
+
+	if got := text(out); !strings.Contains(got, "asked its user twice in one run") {
+		t.Fatalf("result %q; want the call failed for its second ask", got)
+	}
+}

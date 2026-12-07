@@ -100,7 +100,7 @@ func (r *ToolRunner) failure(emit func(session.Event), tc message.ToolCall, err 
 // fails with it, without running when it was interrupted before it ran.
 // It fails, and the call has no outcome, with credential.ErrExpired for a
 // tool that ended with the user's credentials lapsed, and with
-// registry.ErrLost for a bundle tool whose bundle was lost: the call runs
+// registry.ErrLost for an agent host tool whose agent host was lost: the call runs
 // again on a new stream.
 func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, effects Effects, emit func(session.Event)) (CallOut, Logged, error) {
 	tc := in.Tool
@@ -158,7 +158,7 @@ func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Bin
 }
 
 // errNoTool is the correction of a call to a tool the agent does not
-// have, or whose bundle refused it.
+// have, or whose agent host refused it.
 var errNoTool = Correctionf(ErrNotFound, "not found. That is not a registered tool. Use a name from the available tools")
 
 // interrupted is ErrInterrupted once the user interrupted ctx, else nil.
@@ -181,13 +181,13 @@ func (r *ToolRunner) callContext(ctx context.Context, in CallIn, st State, bindi
 }
 
 // Replay runs the tool of the call tc again, after a restart or a lost
-// bundle stream stopped jobs it queued (CallContext.Queue), on st with the
+// agent host stream stopped jobs it queued (CallContext.Queue), on st with the
 // turn's bindings and the records of the call's side effects as the
 // session's log holds them: each side effect returns its record, one
 // without a record fails with ErrInvalid without running, and the tool's
 // result, writes and events are dropped. It is the runs of the jobs the
 // tool queued, by id; none for a tool the agent no longer has. It fails
-// with registry.ErrLost when a bundle tool's bundle was lost.
+// with registry.ErrLost when an agent host tool's agent host was lost.
 func (r *ToolRunner) Replay(ctx context.Context, st State, bindings []mount.Binding, tc message.ToolCall, recorded map[string]Effect) (map[string]JobRun, error) {
 	tool := r.findTool(tc)
 	if tool == nil {
@@ -233,15 +233,9 @@ func (r *ToolRunner) runTool(ctx context.Context, tool *Tool, cc *CallContext) (
 			cc.out.Instruction = Ask("")
 		}
 	} else if answer != session.RejectAlways {
-		for _, m := range tool.middleware {
-			if m.Before == nil {
-				continue
-			}
-			got, err := m.Before(ctx, call)
-			if err != nil {
-				return "", false, err
-			}
-			ins = append(ins, got)
+		var err error
+		if ins, err = befores(ctx, tool.middleware, call); err != nil {
+			return "", false, err
 		}
 	}
 	won, err := decide(ins, answer, note)
@@ -255,26 +249,16 @@ func (r *ToolRunner) runTool(ctx context.Context, tool *Tool, cc *CallContext) (
 		cc.out.Ask = &session.Ask{Permission: &session.PermissionAsk{Tool: name, Title: tool.title(tc.Arguments), Reason: won.Reason}}
 		return "", false, nil
 	}
-	output, err := tool.handler(ctx, []byte(tc.Arguments), cc)
-	if fatal := cc.failure(); fatal != nil {
-		return "", false, fatal
-	}
+	output, err := cc.ended(tool.handler(ctx, []byte(tc.Arguments), cc))
 	if err != nil || cc.out.Await != "" || cc.out.Ask != nil {
 		return "", false, err
 	}
 	call.State = cc.view()
-	rewritten := false
-	for _, m := range tool.middleware {
-		if m.After == nil {
-			continue
-		}
-		next, err := m.After(ctx, call, output)
-		if err != nil {
-			return "", false, err
-		}
-		rewritten, output = rewritten || next != output, next
+	rewritten, err := afters(ctx, tool.middleware, call, output)
+	if err != nil {
+		return "", false, err
 	}
-	return output, rewritten, nil
+	return rewritten, rewritten != output, nil
 }
 
 // resources are what a session's tools keep open for the session's life,

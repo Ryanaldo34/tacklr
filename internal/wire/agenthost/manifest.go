@@ -1,8 +1,9 @@
-package bundle
+package agenthost
 
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/ryanaldo34/tacklr/brain"
@@ -10,11 +11,11 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// Manifest is what a bundle serves: its agents, specialists, models, tools,
+// Manifest is what an agent host serves: its agents, specialists, models, tools,
 // MCP servers, knowledge and sandbox use, and the host hooks it implements.
 // It holds no secret.
 type Manifest struct {
-	Bundle      Info         `json:"bundle"`
+	AgentHost   Info         `json:"agent_host"`
 	Models      []Model      `json:"models"`
 	Tools       []Tool       `json:"tools"`
 	MCP         []MCP        `json:"mcp,omitempty"`
@@ -25,7 +26,7 @@ type Manifest struct {
 	HostHooks   HostHooks    `json:"host_hooks"`
 }
 
-// Info names the bundle and its version.
+// Info names the agent host and its version.
 type Info struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
@@ -56,7 +57,7 @@ type Retry struct {
 	FailOn       []string `json:"fail_on,omitzero"`
 }
 
-// Tool is one tool the bundle serves, a built-in or the user's. Builtin
+// Tool is one tool the agent host serves, a built-in or the user's. Builtin
 // names its built-in group, empty for a user tool. Title is the call's
 // title for clients, with {param} filled from the call's arguments.
 type Tool struct {
@@ -83,19 +84,44 @@ func (m Manifest) DefaultAgent() Agent {
 	return m.Agents[max(slices.IndexFunc(m.Agents, func(a Agent) bool { return a.Default }), 0)]
 }
 
-// Middleware says whether the engine asks the bundle to run middleware
+// Session is the agent or specialist of m a session of specialist runs,
+// as a Specialist: m's default agent for none, else m's specialist of that
+// name; false when m has none of that name.
+func (m Manifest) Session(specialist string) (Specialist, bool) {
+	if specialist == "" {
+		a := m.DefaultAgent()
+		return Specialist{Name: a.Name, Model: a.Model, Prompt: a.Prompt, Tools: a.Tools, Specialists: a.Specialists}, true
+	}
+	i := slices.IndexFunc(m.Specialists, func(s Specialist) bool { return s.Name == specialist })
+	if i < 0 {
+		return Specialist{}, false
+	}
+	return m.Specialists[i], true
+}
+
+// Middleware says whether the engine asks the agent host to run middleware
 // before and after a tool's calls.
 type Middleware struct {
 	Before bool `json:"before"`
 	After  bool `json:"after"`
 }
 
-// MCP is one MCP server the engine connects for the bundle's agents, with
-// how its tools' calls run again and whether they have middleware.
+// MCP is one MCP server the engine connects for the agent host's agents, with
+// how its tools' calls run again.
 type MCP struct {
-	Server     MCPServer  `json:"server"`
-	Retry      *Retry     `json:"retry,omitempty"`
-	Middleware Middleware `json:"middleware"`
+	Server MCPServer `json:"server"`
+	Retry  *Retry    `json:"retry,omitempty"`
+}
+
+// Config is the server m configures, with the static headers of its
+// secrets s, by name.
+func (m MCP) Config(s MCPSecrets) session.MCPServer {
+	srv := m.Server
+	config := session.MCPServer{Name: srv.Name, Type: srv.Type, Command: srv.Command, Args: srv.Args, Env: srv.Env, URL: srv.URL, Credential: srv.Credential}
+	for _, name := range slices.Sorted(maps.Keys(s.Headers)) {
+		config.Headers = append(config.Headers, session.MCPHeader{Name: name, Value: s.Headers[name]})
+	}
+	return config
 }
 
 // MCPServer is session.MCPServer without its static headers, which are
@@ -110,7 +136,7 @@ type MCPServer struct {
 	Credential string           `json:"credential,omitempty"`
 }
 
-// Knowledge is the bundle's brain: its store and graph kinds, its embedder,
+// Knowledge is the agent host's brain: its store and graph kinds, its embedder,
 // the default scope (Namespace and Principals), its kind and relation
 // catalogs, and the kinds its agents may save.
 type Knowledge struct {
@@ -175,14 +201,14 @@ type Section struct {
 	Text string `json:"text"`
 }
 
-// HostHooks are the host hooks the bundle implements.
+// HostHooks are the host hooks the agent host implements.
 type HostHooks struct {
 	Credentials bool `json:"credentials,omitempty"`
 	Authorize   bool `json:"authorize,omitempty"`
 	Scope       bool `json:"scope,omitempty"`
 }
 
-// Secrets is everything sensitive the engine needs to run a bundle's
+// Secrets is everything sensitive the engine needs to run an agent host's
 // agents. A value of it never goes into a log, a span, a metric or an
 // error text: errors name a secret by its path.
 type Secrets struct {
@@ -245,14 +271,14 @@ var ProviderKinds = []string{"anthropic", "openai"}
 const RunCommand = "run_command"
 
 // Validate checks the manifest and its secrets against each other and
-// returns every failure, joined: the SDK before it builds a bundle, and the
+// returns every failure, joined: the SDK before it builds an agent host, and the
 // engine on every register. A failure names a secret by its path, never
 // its value.
 func Validate(m Manifest, s Secrets) error {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
-	if m.Bundle.Name == "" {
-		fail("bundle.name is required")
+	if m.AgentHost.Name == "" {
+		fail("agent_host.name is required")
 	}
 
 	models := map[string]bool{}
@@ -280,11 +306,7 @@ func Validate(m Manifest, s Secrets) error {
 
 	servers := map[string]bool{}
 	for i, server := range m.MCP {
-		config := session.MCPServer{Name: server.Server.Name, Type: server.Server.Type, Command: server.Server.Command, Args: server.Server.Args, Env: server.Server.Env, URL: server.Server.URL, Credential: server.Server.Credential}
-		for name, value := range s.MCP[server.Server.Name].Headers {
-			config.Headers = append(config.Headers, session.MCPHeader{Name: name, Value: value})
-		}
-		if err := config.Validate(); err != nil {
+		if err := server.Config(s.MCP[server.Server.Name]).Validate(); err != nil {
 			fail("mcp[%d]: %w", i, err)
 		}
 		if servers[server.Server.Name] {

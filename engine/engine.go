@@ -75,10 +75,10 @@ type Config struct {
 	// doubles after each further failure, up to 30 seconds. Zero waits a
 	// second.
 	Backoff time.Duration
-	// Registry is where bundles register (registry.Server, which the host
+	// Registry is where agent hosts register (registry.Server, which the host
 	// serves): a session of the agent also runs the tools of the active
-	// registration's default agent, each call in the bundle, and its steps
-	// wait for a registration while there is none. Nil: no bundle.
+	// registration's default agent, each call in the agent host, and its steps
+	// wait for a registration while there is none. Nil: no agent host.
 	Registry *registry.Server
 }
 

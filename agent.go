@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/engine/registry"
-	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
@@ -40,10 +41,6 @@ type AgentOptions struct {
 	// Specialists are the agents a session may start with
 	// spawn_specialist, by name.
 	Specialists []*Specialist
-	// MCPMiddleware is the middleware of each of MCPConfigs' servers, by
-	// its name: each tool of the server runs it (see Middleware). A name
-	// that is none of MCPConfigs' fails NewAgent.
-	MCPMiddleware map[string][]Middleware
 	// MCPRetry is how a call of each of MCPConfigs' servers' tools, one
 	// side effect (SideEffect), runs again when it fails, by the server's
 	// name. A server with none runs each call once: its tools' side
@@ -102,10 +99,13 @@ type Turn struct {
 	// effects read them (Attempt.Credential), and an MCP server with a
 	// Credential connects with its own. Nil has none.
 	Credentials credential.Credentials
-	// Bundle is the registration whose bundle serves the tools of its
-	// default agent, which the session runs besides the agent's own; a
-	// specialist's session runs none of them. Nil: no bundle.
-	Bundle *registry.Registration
+	// AgentHost is the registration whose agent host serves tools, specialists and
+	// MCP servers besides the agent's own: a session runs the tools of the
+	// agent host's default agent, or of the agent host's specialist it runs, which
+	// it may spawn the specialists of, and every session of the tree the
+	// MCP servers of the default agent. A specialist of the agent's own
+	// runs none of the agent host's tools. Nil: no agent host.
+	AgentHost *registry.Registration
 }
 
 // Agent is AgentOptions checked and built once, for every session a
@@ -251,29 +251,53 @@ func (a *Agent) Check(specialist string, servers []session.MCPServer, creds cred
 }
 
 // Harness builds the harness of turn's session: a specialist session runs
-// its specialist. It connects the agent's MCP servers and the session's,
-// a server with a Credential with the token the turn's Credentials give
-// for the root session. It fails with the error of a server it cannot
-// connect or whose credential it cannot read, which a retry of the step
-// may clear, so every build of a session has the same tools; with
-// SessionScope's error; and with ErrInvalid for a turn Check refuses.
+// its specialist, the agent's own or else its agent host's, which runs on the
+// agent's options with its own prompt, tools and specialists. It connects
+// the agent's MCP servers, its agent host's and the session's, a server with
+// a Credential with the token the turn's Credentials give for the root
+// session. It fails with the error of a server it cannot connect or whose
+// credential it cannot read, which a retry of the step may clear, so
+// every build of a session has the same tools; with SessionScope's error;
+// and with ErrInvalid for a turn Check refuses.
 func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
-	if err := a.Check(turn.Specialist, turn.MCP, turn.Credentials); err != nil {
+	specialist, servers := turn.Specialist, turn.MCP
+	var spec agenthost.Specialist
+	var hosted bool
+	var info agenthost.Session
+	var retries map[string]Retry
+	if reg := turn.AgentHost; reg != nil {
+		info = agenthost.Session{ID: turn.ID, Root: cmp.Or(turn.Root, turn.ID), Parent: turn.Parent, Agent: reg.Manifest.DefaultAgent().Name, Specialist: turn.Specialist}
+		_, own := a.specialists[specialist]
+		spec, hosted = reg.Manifest.Session(specialist)
+		hosted = hosted && !own
+		if hosted {
+			specialist = ""
+		}
+		var more []session.MCPServer
+		more, retries = hostedServers(reg)
+		servers = slices.Concat(more, servers)
+	}
+	if err := a.Check(specialist, servers, turn.Credentials); err != nil {
 		return nil, err
 	}
-	opts, _ := a.options(turn.Specialist, turn.MCP)
+	opts, _ := a.options(specialist, servers)
+	if hosted && turn.Specialist != "" {
+		opts.SystemPrompt, opts.Tools, opts.Specialists = agenthost.Join(spec.Prompt), nil, nil
+	}
+	opts.MCPRetry = joined(opts.MCPRetry, retries)
 	scope, err := opts.sessionScope(ctx, turn.ID)
 	if err != nil {
 		return nil, err
 	}
 	opts.SearchNamespace, opts.SearchPrincipals = scope.Namespace, scope.Principals
-	names := make([]string, len(opts.Specialists))
-	for i, spec := range opts.Specialists {
-		names[i] = spec.Name
+	names := make([]string, 0, len(opts.Specialists)+len(spec.Specialists))
+	for _, s := range opts.Specialists {
+		names = append(names, s.Name)
 	}
 	label, tools := a.Label(turn.Specialist), a.tools(opts, scope, turn.ID)
-	if turn.Bundle != nil && turn.Specialist == "" {
-		tools = append(tools, bundleTools(turn.Bundle, bundle.Session{ID: turn.ID, Root: cmp.Or(turn.Root, turn.ID), Parent: turn.Parent})...)
+	if hosted {
+		names = append(names, spec.Specialists...)
+		tools = append(tools, hostedTools(turn.AgentHost, spec, info)...)
 	}
 	runner := NewToolRunner(turn, label, tools, names...)
 	mcpTools, mcpClose, err := connectMCP(ctx, opts, runner.turn)
@@ -284,6 +308,14 @@ func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 	h := newHarness(runner, opts, brain.Scope{Namespace: scope.Namespace.Clone(), Principals: slices.Clone(scope.Principals)}, a.skills)
 	h.mcpClose = mcpClose
 	return h, nil
+}
+
+// joined is a copy of m with more's entries.
+func joined[M ~map[string]V, V any](m, more M) M {
+	out := make(M, len(m)+len(more))
+	maps.Copy(out, m)
+	maps.Copy(out, more)
+	return out
 }
 
 // connectMCP connects opts' MCP servers for turn and is their tools, each
@@ -321,7 +353,6 @@ func connectMCP(ctx context.Context, opts AgentOptions, turn Turn) ([]*Tool, fun
 			description: t.Description,
 			namespace:   t.Server,
 			parameters:  t.Schema,
-			middleware:  opts.MCPMiddleware[t.Server],
 			handler: func(_ context.Context, args json.RawMessage, cc *CallContext) (string, error) {
 				return SideEffect(cc, "call", retry, func(ctx context.Context, _ Attempt) (string, error) {
 					return t.Call(ctx, args)
@@ -385,8 +416,7 @@ func (a *Agent) ForgetSession(ctx context.Context, id string) error {
 }
 
 // Validate checks the construction contract: a model, a SearchNamespace
-// with Brain, and MCPMiddleware and MCPRetry only for
-// MCPConfigs' servers. It changes nothing and makes no call. NewAgent
+// with Brain, and MCPRetry only for MCPConfigs' servers. It changes nothing and makes no call. NewAgent
 // checks the MCP servers themselves as Agent.Check does.
 func (opts AgentOptions) Validate() error {
 	if opts.Model == nil {
@@ -397,16 +427,8 @@ func (opts AgentOptions) Validate() error {
 			return fmt.Errorf("tacklr: AgentOptions.SearchNamespace is required with Brain: %w", err)
 		}
 	}
-	known := func(name string) bool {
-		return slices.ContainsFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Name == name })
-	}
-	for name := range opts.MCPMiddleware {
-		if !known(name) {
-			return fmt.Errorf("tacklr: AgentOptions.MCPMiddleware: %q is none of MCPConfigs' servers", name)
-		}
-	}
 	for name := range opts.MCPRetry {
-		if !known(name) {
+		if !slices.ContainsFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Name == name }) {
 			return fmt.Errorf("tacklr: AgentOptions.MCPRetry: %q is none of MCPConfigs' servers", name)
 		}
 	}

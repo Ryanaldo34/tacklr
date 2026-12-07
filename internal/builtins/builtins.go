@@ -6,7 +6,7 @@ package builtins
 import (
 	"strings"
 
-	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/protocol"
 )
@@ -20,7 +20,7 @@ type Data struct {
 }
 
 // Group is a set of built-in tools turned on together, and the prompt
-// sections that come with them. Requires names the bundle config the group
+// sections that come with them. Requires names the agent host config the group
 // needs: manifest fields (knowledge, graph, sandbox, specialists,
 // write_kinds) or SDK-only config (exa, skills); ToolRequires names what
 // one tool of it needs besides. PlanLock is whether the group's tools lock
@@ -69,14 +69,14 @@ func Load() Data {
 // Prompt is the system prompt sections of an agent whose groups on are on,
 // with values for the sections' value slots, in Order. A section of a group
 // that is off is left out.
-func (d Data) Prompt(on map[string]bool, values map[string]string) []bundle.Section {
+func (d Data) Prompt(on map[string]bool, values map[string]string) []agenthost.Section {
 	owner := map[string]string{}
 	for name, g := range d.Groups {
 		for _, s := range g.Sections {
 			owner[s] = name
 		}
 	}
-	var sections []bundle.Section
+	var sections []agenthost.Section
 	for _, name := range d.Order {
 		s := d.Sections[name]
 		if g, ok := owner[name]; ok && !on[g] || s.Value != "" && values[s.Value] == "" {
@@ -92,7 +92,7 @@ func (d Data) Prompt(on map[string]bool, values map[string]string) []bundle.Sect
 		if s.Value != "" {
 			text = strings.ReplaceAll(text, "{"+s.Value+"}", values[s.Value])
 		}
-		sections = append(sections, bundle.Section{Name: name, Text: text})
+		sections = append(sections, agenthost.Section{Name: name, Text: text})
 	}
 	return sections
 }

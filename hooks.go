@@ -9,28 +9,30 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
-// serveCall runs the call the engine opens on stream s with the bundle's
+// serveCall runs the call the engine opens on stream s with the agent host's
 // tools, by qualified name, and its source of credentials: a call of a
-// tool it does not have is refused; else the tool's
-// handler runs with a CallContext whose state, side effects and jobs are
-// hooks on the stream; the call's end goes back to the engine, and once
+// tool it does not have is refused; else the tool's handler runs with a
+// CallContext whose state, plan, side effects, asks, children and jobs are
+// hooks on the stream, and which has the user's answer when the call runs
+// again with it; the call's end goes back to the engine, and once
 // the engine logged it, the jobs the call queued run on the stream. A
 // reset of the stream cancels every run's context, and nothing more is
 // sent; so does the call's deadline, which the engine enforces too.
-func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Credentials, s *bundleStream) {
+func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Credentials, s *hostStream) {
 	first, err := s.Recv()
-	var open bundle.Open
-	if err != nil || first.Type != bundle.TypeOpen || first.Decode(&open) != nil {
+	var open agenthost.Open
+	if err != nil || first.Type != agenthost.TypeOpen || first.Decode(&open) != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(telemetry.Carrier(first.Trace).Context(ctx))
 	defer cancel()
-	h := &hookClient{stream: s, waiting: map[uint64]chan bundle.Envelope{}, queued: map[string]func(context.Context, *JobContext) (string, error){}, cancels: map[string]context.CancelFunc{}}
+	h := &hookClient{stream: s, waiting: map[uint64]chan agenthost.Envelope{}, queued: map[string]func(context.Context, *JobContext) (string, error){}, cancels: map[string]context.CancelFunc{}}
 	read := make(chan struct{})
 	go func() {
 		defer close(read)
@@ -40,10 +42,10 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 	call, info := open.Call, open.Session
 	tool := tools[message.QualifiedName(call.Namespace, call.Tool)]
 	if tool == nil {
-		h.notify(ctx, "", bundle.TypeRefused, bundle.Refused{Reason: bundle.RefusedTool})
+		h.notify(ctx, "", agenthost.TypeRefused, agenthost.Refused{Reason: agenthost.RefusedTool})
 		return
 	}
-	h.notify(ctx, "", bundle.TypeOpened, struct{}{})
+	h.notify(ctx, "", agenthost.TypeOpened, struct{}{})
 
 	runCtx, stop := ctx, context.CancelFunc(func() {})
 	if open.Deadline != nil {
@@ -52,20 +54,23 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 	defer stop()
 	runCtx, span := telemetry.StartToolSpan(runCtx, telemetry.Tool{Name: call.Tool, Namespace: call.Namespace, CallID: call.ID, Type: telemetry.ToolTypeFunction, Session: info.ID, Agent: cmp.Or(info.Specialist, info.Agent)})
 	cc := &CallContext{runContext: runContext{ctx: runCtx, sessionID: info.ID, root: info.Root, creds: creds, bindings: info.Mounts, callID: call.ID, hooks: h}}
-	out, err := cc.result(protect(func() (string, error) { return tool.handler(runCtx, []byte(call.Arguments), cc) }))
+	if a := open.Answer; a != nil {
+		cc.in.Answer = &session.Answer{Choice: a.Choice, Text: a.Text}
+	}
+	out, err := cc.ended(protect(func() (string, error) { return tool.handler(runCtx, []byte(call.Arguments), cc) }))
 	if runCtx.Err() != nil {
 		span.End(telemetry.OutcomeCancelled, nil)
 		return
 	}
-	end := bundle.End{Output: out}
+	end := agenthost.End{Output: out}
 	if err != nil {
 		span.End(telemetry.OutcomeError, err)
-		end = bundle.End{Error: wireError(err)}
+		end = agenthost.End{Error: wireError(err)}
 	} else {
 		span.End(telemetry.OutcomeOK, nil)
 	}
-	var logged bundle.Logged
-	if h.request(ctx, "", bundle.TypeEnd, end, &logged) != nil {
+	var logged agenthost.Logged
+	if h.request(ctx, "", agenthost.TypeEnd, end, &logged) != nil {
 		return
 	}
 	var jobs sync.WaitGroup
@@ -73,6 +78,47 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 		jobs.Go(func() { h.runJob(ctx, cc, key) })
 	}
 	jobs.Wait()
+}
+
+// serveMiddleware runs the invocation the engine sends on stream s with
+// the middleware of the agent host's tool it names, of tools by qualified
+// name: every Before of the tool for before, else each of its Afters in
+// order, and answers with what they gave, or with the error of the first
+// that failed. The engine then ends the stream.
+func serveMiddleware(ctx context.Context, tools map[string]*Tool, s *hostStream) {
+	e, err := s.Recv()
+	var inv agenthost.Invocation
+	if err != nil || e.Decode(&inv) != nil {
+		return
+	}
+	ctx = telemetry.Carrier(e.Trace).Context(ctx)
+	name := message.QualifiedName(inv.Namespace, inv.Tool)
+	var mws []Middleware
+	if t := tools[name]; t != nil {
+		mws = t.middleware
+	}
+	call := ToolInvocation{Tool: name, ID: inv.CallID, Arguments: inv.Arguments, State: State{Values: inv.Values, Todos: todosOf(inv.Todos)}, AutoApprove: inv.AutoApprove}
+	var body any
+	if e.Type == agenthost.TypeBefore {
+		var ins []Instruction
+		ins, err = befores(ctx, mws, call)
+		got := agenthost.Instructions{Instructions: make([]agenthost.Instruction, len(ins))}
+		for i, in := range ins {
+			got.Instructions[i] = agenthost.Instruction{Kind: in.Kind.String(), Reason: in.Reason}
+		}
+		body = got
+	} else {
+		var out string
+		out, err = afters(ctx, mws, call, inv.Output)
+		body = agenthost.Output{Output: out}
+	}
+	reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
+	if err != nil {
+		reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), wireError(err))
+	}
+	reply.Re = e.ID
+	_ = s.Send(reply)
+	_, _ = s.Recv()
 }
 
 // protect is run's result, or a failure for a run that panicked.
@@ -85,15 +131,15 @@ func protect(run func() (string, error)) (out string, err error) {
 	return run()
 }
 
-// hookClient is a bundle's side of one call stream: the requests its runs
+// hookClient is an agent host's side of one call stream: the requests its runs
 // wait answers for, by id, and the jobs the call queued, by key, with the
 // cancels of the ones that run.
 type hookClient struct {
-	stream *bundleStream
+	stream *hostStream
 
 	mu      sync.Mutex
 	sent    uint64
-	waiting map[uint64]chan bundle.Envelope
+	waiting map[uint64]chan agenthost.Envelope
 	queued  map[string]func(context.Context, *JobContext) (string, error)
 	cancels map[string]context.CancelFunc
 }
@@ -113,7 +159,7 @@ func (h *hookClient) read(cancel context.CancelFunc) {
 			answer <- e
 			delete(h.waiting, e.Re)
 		}
-		if stop := h.cancels[e.Job]; e.Type == bundle.TypeJobCancel && stop != nil {
+		if stop := h.cancels[e.Job]; e.Type == agenthost.TypeJobCancel && stop != nil {
 			stop()
 		}
 		h.mu.Unlock()
@@ -122,7 +168,7 @@ func (h *hookClient) read(cancel context.CancelFunc) {
 
 // notify sends a notification of typ for the job (empty: the call).
 func (h *hookClient) notify(ctx context.Context, job, typ string, body any) {
-	e := bundle.New(typ, telemetry.Inject(ctx), body)
+	e := agenthost.New(typ, telemetry.Inject(ctx), body)
 	e.Job = job
 	_ = h.stream.Send(e)
 }
@@ -131,13 +177,13 @@ func (h *hookClient) notify(ctx context.Context, job, typ string, body any) {
 // the engine's result into out. It fails with the error the engine
 // answers, and with ctx's once ctx ends first.
 func (h *hookClient) request(ctx context.Context, job, typ string, body, out any) error {
-	answer := make(chan bundle.Envelope, 1)
+	answer := make(chan agenthost.Envelope, 1)
 	h.mu.Lock()
 	h.sent++
 	id := h.sent
 	h.waiting[id] = answer
 	h.mu.Unlock()
-	e := bundle.New(typ, telemetry.Inject(ctx), body)
+	e := agenthost.New(typ, telemetry.Inject(ctx), body)
 	e.ID, e.Job = id, job
 	_ = h.stream.Send(e)
 	select {
@@ -147,8 +193,8 @@ func (h *hookClient) request(ctx context.Context, job, typ string, body, out any
 		h.mu.Unlock()
 		return ctx.Err()
 	case got := <-answer:
-		var failed bundle.Error
-		if got.Type == bundle.TypeError && got.Decode(&failed) == nil {
+		var failed agenthost.Error
+		if got.Type == agenthost.TypeError && got.Decode(&failed) == nil {
 			return errorOf(&failed)
 		}
 		return got.Decode(out)
@@ -157,8 +203,8 @@ func (h *hookClient) request(ctx context.Context, job, typ string, body, out any
 
 // begin is effect.begin of side effect key of run r under retry.
 func (h *hookClient) begin(r *runContext, key string, retry Retry) (effectStart, error) {
-	var got bundle.EffectStart
-	err := h.request(r.ctx, r.job, bundle.TypeEffectBegin, bundle.EffectBegin{Key: key, Retry: wireRetry(retry)}, &got)
+	var got agenthost.EffectStart
+	err := h.request(r.ctx, r.job, agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: key, Retry: wireRetry(retry)}, &got)
 	switch {
 	case err != nil:
 		return effectStart{}, err
@@ -173,8 +219,8 @@ func (h *hookClient) begin(r *runContext, key string, retry Retry) (effectStart,
 // after the backoff when it runs again.
 func (h *hookClient) fail(r *runContext, key string, err error) (time.Duration, error) {
 	w := wireError(err)
-	var got bundle.Verdict
-	if reqErr := h.request(r.ctx, r.job, bundle.TypeEffectFail, bundle.EffectFail{Key: key, Kind: w.Kind, Text: w.Text, Expired: w.Expired}, &got); reqErr != nil {
+	var got agenthost.Verdict
+	if reqErr := h.request(r.ctx, r.job, agenthost.TypeEffectFail, agenthost.EffectFail{Key: key, Kind: w.Kind, Text: w.Text, Expired: w.Expired}, &got); reqErr != nil {
 		return 0, reqErr
 	}
 	return verdict(slices.Index(verdicts[:], got.Verdict)).then(0, effectErrorOf(got.Error), err)
@@ -183,8 +229,8 @@ func (h *hookClient) fail(r *runContext, key string, err error) (time.Duration, 
 // queue is job.queue of the job key of cc's call, which runs fn once the
 // call's outcome is logged, unless it ended already.
 func (h *hookClient) queue(cc *CallContext, key string, fn func(context.Context, *JobContext) (string, error)) (Job, error) {
-	var got bundle.Queued
-	err := h.request(cc.ctx, "", bundle.TypeJobQueue, bundle.Key{Key: key}, &got)
+	var got agenthost.Queued
+	err := h.request(cc.ctx, "", agenthost.TypeJobQueue, agenthost.Key{Key: key}, &got)
 	if err == nil && !got.Ended {
 		h.mu.Lock()
 		h.queued[key] = fn
@@ -207,9 +253,9 @@ func (h *hookClient) runJob(ctx context.Context, cc *CallContext, key string) {
 	if ctx.Err() != nil {
 		return
 	}
-	end := bundle.End{Output: out}
+	end := agenthost.End{Output: out}
 	if err != nil {
-		end = bundle.End{Error: wireError(err)}
+		end = agenthost.End{Error: wireError(err)}
 	}
-	_ = h.request(ctx, key, bundle.TypeJobEnd, end, new(struct{}))
+	_ = h.request(ctx, key, agenthost.TypeJobEnd, end, new(struct{}))
 }

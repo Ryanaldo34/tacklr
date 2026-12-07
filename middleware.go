@@ -4,13 +4,15 @@ import (
 	"context"
 	"strings"
 
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
 // Middleware tells the harness what to do with a tool's calls; it never
-// calls the tool. A tool runs its own: ToolConfig.Middleware, Tool.With
-// for a tool another package built, and AgentOptions.MCPMiddleware for an
-// MCP server's tools. Either func may be nil. The harness rules come
+// calls the tool. A tool runs its own: ToolConfig.Middleware, or Tool.With
+// for a tool another package built; an MCP server's tools have none. An
+// agent host's middleware runs in the agent host, and sees the session's user state and todos, never
+// its window. Either func may be nil. The harness rules come
 // first: a call to no tool, ask_user, the planning lock, and the user's
 // remembered always-answers.
 //
@@ -59,9 +61,16 @@ const (
 	InstructDeny
 )
 
+// instructionKinds are the kinds' names, in telemetry and on the agent host
+// link.
+var instructionKinds = [...]string{InstructRun: agenthost.InstructRun, InstructAsk: agenthost.InstructAsk, InstructDeny: agenthost.InstructDeny}
+
+// instructionKindOf is the kind of each name of instructionKinds.
+var instructionKindOf = map[string]InstructionKind{agenthost.InstructRun: InstructRun, agenthost.InstructAsk: InstructAsk, agenthost.InstructDeny: InstructDeny}
+
 // String is the kind's name in telemetry: run, ask or deny.
 func (k InstructionKind) String() string {
-	return [...]string{"run", "ask", "deny"}[k]
+	return instructionKinds[k]
 }
 
 // Instruction is what a Before tells the harness to do with a call, and
@@ -104,14 +113,42 @@ func UnlessAutoApprove(m Middleware) Middleware {
 	}
 }
 
-// decide is what the harness does with a call given the instructions its
-// Befores gave, whatever their order, and the user's answer to it (the
-// call's own answer, else the tool's remembered always-answer, with the
-// user's note): the instruction it runs or asks under, or the correction
-// it fails with. A rejection fails it; then the strongest instruction
-// wins, with the reasons of its kind joined; a deny fails it, and an
-// allow-always turns an ask into a run.
-func decide(ins []Instruction, answer session.PermissionOption, note string) (Instruction, error) {
+// befores runs every Before of mws on call, and is the instructions they
+// gave, in order. It fails with the first Before's error.
+func befores(ctx context.Context, mws []Middleware, call ToolInvocation) ([]Instruction, error) {
+	var ins []Instruction
+	for _, m := range mws {
+		if m.Before == nil {
+			continue
+		}
+		in, err := m.Before(ctx, call)
+		if err != nil {
+			return nil, err
+		}
+		ins = append(ins, in)
+	}
+	return ins, nil
+}
+
+// afters runs each After of mws on call, in order, each on the output the
+// previous one left, from the tool's output, and is the output the last
+// one left. It fails with the first After's error.
+func afters(ctx context.Context, mws []Middleware, call ToolInvocation, output string) (string, error) {
+	for _, m := range mws {
+		if m.After == nil {
+			continue
+		}
+		var err error
+		if output, err = m.After(ctx, call, output); err != nil {
+			return "", err
+		}
+	}
+	return output, nil
+}
+
+// strongest is the strongest of ins, whatever their order, with the
+// reasons of the instructions of its kind joined: the run of none.
+func strongest(ins []Instruction) Instruction {
 	var won Instruction
 	for _, in := range ins {
 		switch {
@@ -121,6 +158,18 @@ func decide(ins []Instruction, answer session.PermissionOption, note string) (In
 			won.Reason = strings.TrimPrefix(won.Reason+"; "+in.Reason, "; ")
 		}
 	}
+	return won
+}
+
+// decide is what the harness does with a call given the instructions its
+// Befores gave, whatever their order, and the user's answer to it (the
+// call's own answer, else the tool's remembered always-answer, with the
+// user's note): the instruction it runs or asks under, or the correction
+// it fails with. A rejection fails it; then the strongest instruction
+// wins, with the reasons of its kind joined; a deny fails it, and an
+// allow-always turns an ask into a run.
+func decide(ins []Instruction, answer session.PermissionOption, note string) (Instruction, error) {
+	won := strongest(ins)
 	switch {
 	case answer == session.RejectOnce || answer == session.RejectAlways:
 		msg := "rejected by the user. Do not retry this tool unless the task can proceed another way"

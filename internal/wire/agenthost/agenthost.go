@@ -1,10 +1,10 @@
-// Package bundle is the frames of the bundle link, between a bundle built
+// Package agenthost is the frames of the agent host link, between an agent host built
 // with a tacklr SDK and its engine, written by hand on both sides. Every
 // frame is one Control frame of internal/wire/frame whose body is an
-// Envelope. The bundle opens every stream: one control stream at
+// Envelope. The agent host opens every stream: one control stream at
 // PathRegister, then one stream per unit of work the engine asks for with
 // a work notification, which starts with attach.
-package bundle
+package agenthost
 
 import (
 	"crypto/sha256"
@@ -25,10 +25,10 @@ const MaxBody = 8 << 20
 
 var format = frame.Format{MaxBody: MaxBody, MaxKind: frame.Control}
 
-// PathRegister is where the bundle opens its control stream.
+// PathRegister is where the agent host opens its control stream.
 const PathRegister = "/v1/register"
 
-// Endpoint is a stream the engine asks the bundle to open, with a work
+// Endpoint is a stream the engine asks the agent host to open, with a work
 // notification.
 type Endpoint string
 
@@ -41,7 +41,7 @@ const (
 // Path is the URL path of the endpoint's streams.
 func (e Endpoint) Path() string { return "/v1/" + string(e) }
 
-// The frame types. Register goes from the bundle on the control stream,
+// The frame types. Register goes from the agent host on the control stream,
 // and the engine answers result (Registered) or error (Error, kind
 // invalid). Work and replaced are the engine's notifications on the
 // control stream after that. Attach is the first frame of every other

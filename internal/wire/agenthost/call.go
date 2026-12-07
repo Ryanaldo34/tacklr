@@ -1,4 +1,4 @@
-package bundle
+package agenthost
 
 import (
 	"encoding/json"
@@ -8,28 +8,34 @@ import (
 )
 
 // The frame types of a call stream. The engine sends open, a notification,
-// once the bundle attached; the bundle answers opened, or refused when it
-// does not have the call's tool. Then the bundle sends
+// once the agent host attached; the agent host answers opened, or refused when it
+// does not have the call's tool. Then the agent host sends
 // hook requests, update notifications and end, which the engine answers
 // with a result whose body is Logged once the call's outcome is logged.
 // The jobs the call queued then run on the stream: their frames carry their
 // key, and each ends with job.end. The engine cancels one job with a
 // job.cancel notification, and all of them with a stream reset.
 const (
-	TypeOpen        = "open"
-	TypeOpened      = "opened"
-	TypeRefused     = "refused"
-	TypeEnd         = "end"
-	TypeUpdate      = "update"
-	TypeStateGet    = "state.get"
-	TypeStateSet    = "state.set"
-	TypeStateDelete = "state.delete"
-	TypeEffectBegin = "effect.begin"
-	TypeEffectEnd   = "effect.end"
-	TypeEffectFail  = "effect.fail"
-	TypeJobQueue    = "job.queue"
-	TypeJobEnd      = "job.end"
-	TypeJobCancel   = "job.cancel"
+	TypeOpen           = "open"
+	TypeOpened         = "opened"
+	TypeRefused        = "refused"
+	TypeEnd            = "end"
+	TypeUpdate         = "update"
+	TypeStateGet       = "state.get"
+	TypeStateSet       = "state.set"
+	TypeStateDelete    = "state.delete"
+	TypePlanGet        = "plan.get"
+	TypePlanSet        = "plan.set"
+	TypeAsk            = "ask"
+	TypeChildrenSpawn  = "children.spawn"
+	TypeChildrenList   = "children.list"
+	TypeChildrenCancel = "children.cancel"
+	TypeEffectBegin    = "effect.begin"
+	TypeEffectEnd      = "effect.end"
+	TypeEffectFail     = "effect.fail"
+	TypeJobQueue       = "job.queue"
+	TypeJobEnd         = "job.end"
+	TypeJobCancel      = "job.cancel"
 )
 
 // Mode is how a call stream runs its tool: ModeRun runs a call, and
@@ -43,12 +49,82 @@ const (
 )
 
 // Open is the body of open: the session the stream is bound to, the call,
-// and the deadline of its run when its tool has a timeout.
+// the user's answer to the question the call asked when it runs again with
+// it, and the deadline of its run when its tool has a timeout.
 type Open struct {
 	Mode     Mode       `json:"mode"`
 	Session  Session    `json:"session"`
 	Call     Call       `json:"call"`
+	Answer   *Answer    `json:"answer,omitempty"`
 	Deadline *time.Time `json:"deadline,omitempty"`
+}
+
+// Answer is the user's answer to a question: the index of one of its
+// choices, or text of the user's own.
+type Answer struct {
+	Choice *int   `json:"choice,omitempty"`
+	Text   string `json:"text,omitempty"`
+}
+
+// Question is the body of ask: what the call asks its user, and the
+// answers it offers.
+type Question struct {
+	Text    string   `json:"text"`
+	Choices []string `json:"choices,omitempty"`
+}
+
+// The window effects of plan.set.
+const (
+	EffectNone    = "none"
+	EffectHandoff = "handoff"
+	EffectInstall = "install"
+)
+
+// Plan is the result of plan.get: the session's plan as the call sees it.
+type Plan struct {
+	Todos    []Todo `json:"todos"`
+	Document string `json:"document,omitempty"`
+}
+
+// Todo is one item of a plan.
+type Todo struct {
+	Title       string `json:"title"`
+	Status      string `json:"status"`
+	Description string `json:"description,omitempty"`
+}
+
+// PlanSet is the body of plan.set: the plan the call leaves, and what it
+// does to the window once the call's round commits.
+type PlanSet struct {
+	Plan
+	Effect string `json:"effect"`
+}
+
+// Spawn is the body of children.spawn: the specialist to start on task;
+// with block the call waits for it, and with fork it starts from a copy of
+// the session's window and user state.
+type Spawn struct {
+	Specialist string `json:"specialist"`
+	Task       string `json:"task"`
+	Block      bool   `json:"block,omitempty"`
+	Fork       bool   `json:"fork,omitempty"`
+}
+
+// Child is a running job or specialist of the session: the result of
+// children.spawn, and an item of Children.
+type Child struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// Children is the result of children.list.
+type Children struct {
+	Running []Child `json:"running"`
+}
+
+// ChildID is the body of children.cancel.
+type ChildID struct {
+	ID string `json:"id"`
 }
 
 // Session is the session a call runs in: its id, the root of its tree,
@@ -72,11 +148,11 @@ type Call struct {
 	Arguments string `json:"arguments"`
 }
 
-// RefusedTool is the reason of a refused open whose tool the bundle does
+// RefusedTool is the reason of a refused open whose tool the agent host does
 // not have.
 const RefusedTool = "tool"
 
-// Refused is the body of refused: why the bundle does not run the call.
+// Refused is the body of refused: why the agent host does not run the call.
 type Refused struct {
 	Reason string `json:"reason"`
 }
@@ -130,7 +206,7 @@ type Record struct {
 	Error *Error          `json:"error,omitempty"`
 }
 
-// Go says how the bundle runs a side effect's attempts: StableKey is the
+// Go says how the agent host runs a side effect's attempts: StableKey is the
 // key every rerun gives it, TimeoutMS bounds each attempt, and Refresh says
 // whether an attempt whose credentials expired refreshes them.
 type Go struct {

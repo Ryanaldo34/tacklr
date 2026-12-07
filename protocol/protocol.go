@@ -1,4 +1,4 @@
-// Package protocol holds the language-neutral data of the bundle link, for
+// Package protocol holds the language-neutral data of the agent host link, for
 // every SDK: builtins.json, the definitions of the built-in tools and the
 // system prompt sections.
 package protocol

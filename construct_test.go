@@ -50,7 +50,6 @@ func TestNewAgent_refusesAnInvalidConfiguration(t *testing.T) {
 	}{
 		"no model":                           {tacklr.AgentOptions{}, "Model is required"},
 		"a model that reports no window":     {tacklr.AgentOptions{Model: model}, "context window"},
-		"middleware of no MCP server":        {tacklr.AgentOptions{Model: model, MCPMiddleware: map[string][]tacklr.Middleware{"kb": nil}}, `"kb" is none of MCPConfigs' servers`},
 		"a retry of no MCP server":           {tacklr.AgentOptions{Model: model, MCPRetry: map[string]tacklr.Retry{"kb": {}}}, `MCPRetry: "kb" is none of MCPConfigs' servers`},
 		"a brain without a search namespace": {tacklr.AgentOptions{Model: model, Brain: noNamespace}, "SearchNamespace is required"},
 		"an invalid MCP transport":           {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{{Name: "stdio"}}}, "stdio"},
@@ -148,11 +147,9 @@ func skillPack(t *testing.T, name, description, instructions string) skills.Dir 
 // from the same inputs, as on two workers, send the model the same tools
 // in the same order and the same system prompt, so the provider's prompt
 // cache holds across a rebuild. The tools are the MCP server's in name
-// order,
-// and the prompt carries the skills catalog, the specialists in name order,
-// the knowledge store and the host's instructions. read_skill reads a
-// skill's body, and an MCP tool runs on its server, with its server's
-// middleware.
+// order, and the prompt carries the skills catalog, the specialists in name
+// order, the knowledge store and the host's instructions. read_skill reads
+// a skill's body, and an MCP tool runs on its server.
 func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	t.Parallel()
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "svc", Version: "v0.0.1"}, nil)
@@ -175,9 +172,6 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 		MCPConfigs: []session.MCPServer{
 			{Name: "svc", Type: session.MCPHTTP, URL: hs.URL},
 		},
-		MCPMiddleware: map[string][]tacklr.Middleware{"svc": {{After: func(_ context.Context, _ tacklr.ToolInvocation, output string) (string, error) {
-			return output + " (checked)", nil
-		}}}},
 		Skills: skillPack(t, "research", "Research carefully", "Verify claims."),
 		Brain:  eng, SearchNamespace: storetest.Namespace(t, "org", "acme"),
 		Specialists: []*tacklr.Specialist{{Name: "writer", Description: "Writes.", Model: model}, {Name: "analyst", Model: model}},
@@ -211,8 +205,8 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	if !strings.Contains(skill[0], "Verify claims.") || !strings.Contains(skill[1], `unknown skill "missing"`) {
 		t.Fatalf("read_skill = %q, want the body, then the unknown name", skill[:2])
 	}
-	if !strings.Contains(ran, "alpha ran (checked)") {
-		t.Fatalf("MCP tool = %q, want its server's answer through its middleware", ran)
+	if !strings.Contains(ran, "alpha ran") {
+		t.Fatalf("MCP tool = %q, want its server's answer", ran)
 	}
 }
 

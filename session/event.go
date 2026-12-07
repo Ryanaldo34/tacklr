@@ -1,6 +1,8 @@
 package session
 
 import (
+	"time"
+
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
 )
@@ -19,6 +21,9 @@ const (
 	EventExpired      EventType = "expired"
 	EventToolUpdate   EventType = "tool_update"
 	EventPlanUpdate   EventType = "plan_update"
+	// EventRetrying is a side effect of a call (MessageID) whose attempt
+	// failed and runs again after a backoff (Retrying).
+	EventRetrying EventType = "retrying"
 	// The session's lifecycle, as the engine applies it: a cancel it took,
 	// the user's interrupt that parked its turn, a renewal of the
 	// credentials it or a job waited for, the end of a job or a specialist
@@ -54,12 +59,25 @@ type Event struct {
 	// Job is the id of the job or specialist whose end a delivered event
 	// is.
 	Job string `json:"job,omitempty"`
+	// Retrying is the side effect that runs again, on its retrying event.
+	Retrying *Retrying `json:"retrying,omitempty"`
+}
+
+// Retrying is a side effect whose attempt failed and that runs again: its
+// key in its call, how many of its attempts failed, the backoff before the
+// next one, and the kind of the error the last one failed with.
+type Retrying struct {
+	Key     string        `json:"key"`
+	Attempt int           `json:"attempt"`
+	Wait    time.Duration `json:"wait"`
+	Kind    string        `json:"kind"`
 }
 
 // Live reports whether ev goes only to the subscribers that listen now and
-// is never stored: a delta, or a tool's progress update.
+// is never stored: a delta, a tool's progress update, or a side effect that
+// runs again.
 func (ev Event) Live() bool {
-	return ev.Delta || ev.Type == EventToolUpdate
+	return ev.Delta || ev.Type == EventToolUpdate || ev.Type == EventRetrying
 }
 
 // Failure is why a turn failed, as plain data that a log and a wire keep:

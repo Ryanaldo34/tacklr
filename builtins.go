@@ -59,27 +59,14 @@ func askUserTool() *Tool {
 		Description: "Ask the user a question and wait for the answer, when you need a decision or information only the user has before continuing. Offer choices when the answer is one of a few options; the user may still answer in their own words. Returns the user's choice or answer. Fails if the question is empty or a choice is empty or repeated.",
 		Category:    message.ToolCategoryThink,
 		Handler: func(_ context.Context, args askUserArgs, cc *CallContext) (string, error) {
-			q := &session.QuestionAsk{Text: strings.TrimSpace(args.Question)}
-			if q.Text == "" {
-				return "", Correctionf(ErrInvalid, "question is required. Pass what to ask the user")
-			}
-			for _, c := range args.Choices {
-				if c = strings.TrimSpace(c); c == "" || slices.Contains(q.Choices, c) {
-					return "", Correctionf(ErrInvalid, "choice %q is empty or repeated. Pass distinct, non-empty choices", c)
-				}
-				q.Choices = append(q.Choices, c)
-			}
-			switch ans := cc.in.Answer; {
-			case ans == nil:
-				cc.mu.Lock()
-				cc.out.Ask = &session.Ask{Question: q}
-				cc.mu.Unlock()
-				return "", nil
+			ans, err := cc.Ask(session.QuestionAsk{Text: args.Question, Choices: args.Choices})
+			switch {
+			case err != nil:
+				return "", err
 			case ans.Choice != nil:
-				return fmt.Sprintf("The user chose %q", q.Choices[*ans.Choice]), nil
-			default:
-				return "The user answered: " + ans.Text, nil
+				return fmt.Sprintf("The user chose %q", strings.TrimSpace(args.Choices[*ans.Choice])), nil
 			}
+			return "The user answered: " + ans.Text, nil
 		},
 	})
 }
@@ -104,7 +91,7 @@ func newListPlanTool() *Tool {
 		Description: "Return the active todo list exactly as stored: titles, statuses, and descriptions, in order. Call after a handoff or whenever titles or statuses are unclear so later plan edits match exactly. Returns the numbered list. Fails if no plan exists yet.",
 		Category:    message.ToolCategoryRead,
 		Handler: func(_ context.Context, cc *CallContext) (string, error) {
-			plan := cc.view().Todos
+			plan := cc.Plan().Todos
 			if len(plan) == 0 {
 				return "", fmt.Errorf("no plan exists yet; call create_plan first")
 			}
@@ -155,18 +142,18 @@ func newEditPlanTool() *Tool {
 
 // planChange maps the plan to the new plan, the window effect it asks
 // for, and the tool's output.
-type planChange func(todos []Todo, doc string) ([]Todo, string, windowEffect, string, error)
+type planChange func(todos []Todo, doc string) ([]Todo, string, PlanEffect, string, error)
 
 func createPlanChange(args createTodosArgs) planChange {
-	return func(existing []Todo, _ string) ([]Todo, string, windowEffect, string, error) {
+	return func(existing []Todo, _ string) ([]Todo, string, PlanEffect, string, error) {
 		if strings.TrimSpace(args.Plan) == "" {
-			return nil, "", effectNone, "", fmt.Errorf("plan document text is required")
+			return nil, "", PlanEffectNone, "", fmt.Errorf("plan document text is required")
 		}
 		if len(args.Todos) == 0 {
-			return nil, "", effectNone, "", fmt.Errorf("plan must include at least one todo")
+			return nil, "", PlanEffectNone, "", fmt.Errorf("plan must include at least one todo")
 		}
 		if len(existing) > 0 {
-			return nil, "", effectNone, "", fmt.Errorf("an active plan already exists (%d todos); use edit_plan to modify it or complete_todo to progress — do not call create_plan again", len(existing))
+			return nil, "", PlanEffectNone, "", fmt.Errorf("an active plan already exists (%d todos); use edit_plan to modify it or complete_todo to progress — do not call create_plan again", len(existing))
 		}
 		todos := slices.Clone(args.Todos)
 		started := false
@@ -181,58 +168,61 @@ func createPlanChange(args createTodosArgs) planChange {
 				todos[i].Status = TodoStatusPending
 			}
 		}
-		return todos, args.Plan, effectInstallPlan, "Plan created successfully", nil
+		return todos, args.Plan, PlanEffectInstall, "Plan created successfully", nil
 	}
 }
 
 func completeTodoChange(args completeTodoArgs) planChange {
-	return func(plan []Todo, doc string) ([]Todo, string, windowEffect, string, error) {
+	return func(plan []Todo, doc string) ([]Todo, string, PlanEffect, string, error) {
 		i := slices.IndexFunc(plan, func(t Todo) bool { return t.Title == args.Title })
 		if i < 0 {
-			return nil, "", effectNone, "", fmt.Errorf("todo %q not found in plan; call list_plan and use an exact title", args.Title)
+			return nil, "", PlanEffectNone, "", fmt.Errorf("todo %q not found in plan; call list_plan and use an exact title", args.Title)
 		}
 		if plan[i].Status == TodoStatusCompleted {
-			return nil, "", effectNone, "", fmt.Errorf("todo %q is already completed; call list_plan and pick a pending title", args.Title)
+			return nil, "", PlanEffectNone, "", fmt.Errorf("todo %q is already completed; call list_plan and pick a pending title", args.Title)
 		}
 		plan[i].Status = TodoStatusCompleted
 		for j := i + 1; j < len(plan); j++ {
 			if plan[j].Status != TodoStatusCompleted {
 				plan[j].Status = TodoStatusInProgress
-				return plan, doc, effectHandoff, fmt.Sprintf("Todo completed successfully, now starting %q with description: %q", plan[j].Title, plan[j].Description), nil
+				return plan, doc, PlanEffectHandoff, fmt.Sprintf("Todo completed successfully, now starting %q with description: %q", plan[j].Title, plan[j].Description), nil
 			}
 		}
-		return plan, doc, effectNone, "All todos completed successfully", nil
+		return plan, doc, PlanEffectNone, "All todos completed successfully", nil
 	}
 }
 
 func editPlanChange(args editTodosArgs) planChange {
 	revised := strings.TrimSpace(args.Plan)
-	return func(plan []Todo, doc string) ([]Todo, string, windowEffect, string, error) {
+	return func(plan []Todo, doc string) ([]Todo, string, PlanEffect, string, error) {
 		if plan == nil {
-			return nil, "", effectNone, "", fmt.Errorf("no plan exists yet; call create_plan first")
+			return nil, "", PlanEffectNone, "", fmt.Errorf("no plan exists yet; call create_plan first")
 		}
 		if revised != "" && revised == strings.TrimSpace(doc) {
-			return nil, "", effectNone, "", fmt.Errorf("plan document is unchanged; omit plan or provide a revised full plan")
+			return nil, "", PlanEffectNone, "", fmt.Errorf("plan document is unchanged; omit plan or provide a revised full plan")
 		}
 		for _, todo := range args.ToAdd {
 			if todo.Order < 0 || todo.Order > len(plan) {
-				return nil, "", effectNone, "", fmt.Errorf("order %d is out of bounds (plan has %d items)", todo.Order, len(plan))
+				return nil, "", PlanEffectNone, "", fmt.Errorf("order %d is out of bounds (plan has %d items)", todo.Order, len(plan))
+			}
+			if todo.Todo.Status == "" {
+				todo.Todo.Status = TodoStatusPending
 			}
 			plan = slices.Insert(plan, todo.Order, todo.Todo)
 		}
 		for _, title := range args.ToDelete {
 			i := slices.IndexFunc(plan, func(t Todo) bool { return t.Title == title })
 			if i < 0 {
-				return nil, "", effectNone, "", fmt.Errorf("todo %q not found in plan", title)
+				return nil, "", PlanEffectNone, "", fmt.Errorf("todo %q not found in plan", title)
 			}
 			if plan[i].Status == TodoStatusCompleted {
-				return nil, "", effectNone, "", fmt.Errorf("cannot delete completed todo: %q", title)
+				return nil, "", PlanEffectNone, "", fmt.Errorf("cannot delete completed todo: %q", title)
 			}
 			plan = slices.Delete(plan, i, i+1)
 		}
 		if revised == "" {
-			return plan, doc, effectNone, "Plan edited successfully", nil
+			return plan, doc, PlanEffectNone, "Plan edited successfully", nil
 		}
-		return plan, args.Plan, effectHandoff, "Plan edited successfully", nil
+		return plan, args.Plan, PlanEffectHandoff, "Plan edited successfully", nil
 	}
 }

@@ -9,7 +9,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/internal/builtins"
-	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/skills"
 )
 
@@ -35,7 +35,7 @@ func TestBuiltinsJSONPromptJoinsToTheHarnessSystemPrompt(t *testing.T) {
 				values["skills"] = skills.Catalog(c.catalog)
 			}
 
-			prompt := bundle.Join(data.Prompt(on, values))
+			prompt := agenthost.Join(data.Prompt(on, values))
 
 			require.Equal(t, systemPrompt(c.opts, c.catalog), prompt)
 		})

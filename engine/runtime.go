@@ -291,7 +291,7 @@ func (r *run) emitter(b *buffer) func(session.Event) {
 }
 
 // harness is the session's harness, in the session's tree with the
-// host's Credentials and the active registration's bundle, and the turn's
+// host's Credentials and the active registration's agent host, and the turn's
 // mounts. It waits for a registration while the engine has a Registry and
 // none is active. The session keeps its harness while it is in memory: it
 // is built again only once its MCP servers or the active registration
@@ -310,7 +310,7 @@ func (r *run) harness(ctx context.Context) (*tacklr.Harness, []mount.Binding, er
 	s.mu.Unlock()
 	if s.h == nil || reg != s.reg || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
 		s.closeHarness()
-		h, err := r.e.agent.Harness(ctx, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Specialist: s.state.Specialist, MCP: servers, Credentials: r.e.cfg.Credentials, Bundle: reg})
+		h, err := r.e.agent.Harness(ctx, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Specialist: s.state.Specialist, MCP: servers, Credentials: r.e.cfg.Credentials, AgentHost: reg})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -551,7 +551,7 @@ func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.
 // interrupted result. It fails for a call whose step stopped meanwhile,
 // which reports why, not what its tool returned, and for one whose run
 // failed, which runs again with its step and fails the same way; a call
-// whose bundle was lost stops the step, which runs again from its log.
+// whose agent host was lost stops the step, which runs again from its log.
 func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.Binding, in tacklr.CallIn) error {
 	s := r.s
 	s.mu.Lock()
@@ -562,7 +562,7 @@ func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.B
 	if err := cmp.Or(stopped(ctx), err); err != nil {
 		logged(false)
 		if errors.Is(err, registry.ErrLost) {
-			slog.Warn("the bundle's call stream was lost; the step runs again", "area", telemetry.AreaRuntime, "session", s.id, "call", in.Tool.ID, "error", err)
+			slog.Warn("the agent host's call stream was lost; the step runs again", "area", telemetry.AreaRuntime, "session", s.id, "call", in.Tool.ID, "error", err)
 			s.mu.Lock()
 			s.stepCancel(err)
 			s.mu.Unlock()

@@ -23,7 +23,7 @@ func probe() *tacklr.Tool {
 	return tacklr.NewTool(tacklr.ToolConfig{
 		Name: "probe", Description: "Report the turn.", Access: tacklr.ToolReadAccess,
 		Handler: func(_ context.Context, _ struct{}, cc *tacklr.CallContext) (string, error) {
-			v := turnView{Session: cc.SessionID(), Root: cc.RootID(), Bindings: cc.Bindings(), Plan: cc.Plan()}
+			v := turnView{Session: cc.SessionID(), Root: cc.RootID(), Bindings: cc.Bindings(), Plan: cc.Plan().Todos}
 			raw, _ := json.Marshal(v)
 			for _, b := range v.Bindings {
 				b.Params[mount.ParamName] = "changed"

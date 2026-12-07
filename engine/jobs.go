@@ -54,11 +54,11 @@ func (s *sess) lost() []jobRef {
 	return out
 }
 
-// resume runs again the jobs a restart or a lost bundle stream stopped
+// resume runs again the jobs a restart or a lost agent host stream stopped
 // (lost): the tool of each one's call runs again (tacklr.Harness.Replay)
 // and gives back the job's run, which starts. A job the tool did not queue
 // again, and each one when the session's harness cannot be built, runs to
-// fail with why. It fails with registry.ErrLost when a replay's bundle was
+// fail with why. It fails with registry.ErrLost when a replay's agent host was
 // lost, which stops the run: the next one resumes them.
 func (r *run) resume() error {
 	s := r.s
@@ -82,7 +82,7 @@ func (r *run) resume() error {
 			s.mu.Unlock()
 			replayed, err := h.Replay(ctx, r.st, bindings, call, recorded)
 			if err != nil {
-				slog.Warn("the bundle's stream was lost while its jobs replayed; they replay again", "area", telemetry.AreaRuntime, "session", s.id, "call", id, "error", err)
+				slog.Warn("the agent host's stream was lost while its jobs replayed; they replay again", "area", telemetry.AreaRuntime, "session", s.id, "call", id, "error", err)
 				return err
 			}
 			maps.Copy(runs, replayed)
@@ -133,7 +133,7 @@ func (s *sess) startJob(ref jobRef, run tacklr.JobRun) {
 // ends it with nothing logged. A job whose credentials lapsed (a
 // *credential.Expired naming them) logs its lapse to the session, and
 // waits for them: the session runs it again once they are renewed. A job
-// whose bundle stream was lost runs in no goroutine: the session runs it
+// whose agent host stream was lost runs in no goroutine: the session runs it
 // again (resume). It fails with the ledger's error.
 func (s *sess) runJob(ctx context.Context, ref jobRef, run tacklr.JobRun) error {
 	ctx, stop := context.WithCancelCause(ctx)
@@ -170,7 +170,7 @@ func (s *sess) runJob(ctx context.Context, ref jobRef, run tacklr.JobRun) error 
 		return s.endJob(ctx, ref, out, err)
 	})
 	if errors.Is(err, registry.ErrLost) {
-		slog.Warn("the bundle's job stream was lost; the job runs again", "area", telemetry.AreaRuntime, "session", s.id, "call", ref.Call.ID, "job", ref.ID, "error", err)
+		slog.Warn("the agent host's job stream was lost; the job runs again", "area", telemetry.AreaRuntime, "session", s.id, "call", ref.Call.ID, "job", ref.ID, "error", err)
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeLost))
 		s.mu.Lock()
 		defer s.mu.Unlock()

@@ -1,5 +1,5 @@
-// Package registry is the engine's side of the bundle link's registration:
-// the control stream a bundle registers on, and the streams the engine asks
+// Package registry is the engine's side of the agent host link's registration:
+// the control stream an agent host registers on, and the streams the engine asks
 // it to open for work. Server is an http.Handler; the host serves it over
 // TLS 1.3 and HTTP/2 with verified client certificates, and sets HTTP/2
 // PINGs on the server for liveness.
@@ -30,26 +30,26 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/internal/builtins"
-	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
-// ErrLost is a unit of work the bundle did not take or did not finish: it
+// ErrLost is a unit of work the agent host did not take or did not finish: it
 // did not attach in time, it reset the stream, the connection was lost, or
 // its registration hung up or takes no new work. Every error of Open that
 // does not come from its context, and every error of Recv, is ErrLost; the
 // work runs again on a new stream.
-var ErrLost = errors.New("registry: the bundle is lost")
+var ErrLost = errors.New("registry: the agent host is lost")
 
 // ErrRetired is the error of Open on a registration that takes no new
 // work: a newer one replaced it, or it hung up.
 var ErrRetired = fmt.Errorf("%w: the registration takes no new work", ErrLost)
 
 var (
-	errNoAttach = fmt.Errorf("%w: the bundle did not attach in time", ErrLost)
+	errNoAttach = fmt.Errorf("%w: the agent host did not attach in time", ErrLost)
 	errHungUp   = fmt.Errorf("%w: the registration hung up", ErrLost)
-	errReset    = fmt.Errorf("%w: the bundle reset the stream", ErrLost)
+	errReset    = fmt.Errorf("%w: the agent host reset the stream", ErrLost)
 	errClosed   = errors.New("registry: the stream is closed")
 	errAborted  = errors.New("registry: the engine reset the stream")
 )
@@ -62,12 +62,12 @@ var (
 
 // Config is the server's configuration.
 type Config struct {
-	// AttachTimeout is how long Open waits for the bundle to attach to a
+	// AttachTimeout is how long Open waits for the agent host to attach to a
 	// stream it asked for. Zero is 10 seconds.
 	AttachTimeout time.Duration
 }
 
-// Server serves the bundle link's registration and attach endpoints.
+// Server serves the agent host link's registration and attach endpoints.
 type Server struct {
 	attach   time.Duration
 	builtins builtins.Data
@@ -91,14 +91,14 @@ func New(config Config) *Server {
 		ready:    make(chan struct{}),
 		tickets:  map[string]*pending{},
 	}
-	s.mux.HandleFunc("POST "+bundle.PathRegister, s.register)
-	for _, e := range []bundle.Endpoint{bundle.EndpointCall, bundle.EndpointMiddleware, bundle.EndpointHost} {
+	s.mux.HandleFunc("POST "+agenthost.PathRegister, s.register)
+	for _, e := range []agenthost.Endpoint{agenthost.EndpointCall, agenthost.EndpointMiddleware, agenthost.EndpointHost} {
 		s.mux.HandleFunc("POST "+e.Path(), func(w http.ResponseWriter, r *http.Request) { s.attachStream(w, r, e) })
 	}
 	return s
 }
 
-// ServeHTTP serves the endpoints of the bundle link.
+// ServeHTTP serves the endpoints of the agent host link.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
@@ -121,20 +121,20 @@ func (s *Server) Current(ctx context.Context) (*Registration, error) {
 	}
 }
 
-// Registration is one bundle's registration: its digest, manifest and
-// secrets, as the bundle sent them.
+// Registration is one agent host's registration: its digest, manifest and
+// secrets, as the agent host sent them.
 type Registration struct {
 	Digest   string
-	Manifest bundle.Manifest
-	Secrets  bundle.Secrets
+	Manifest agenthost.Manifest
+	Secrets  agenthost.Secrets
 
 	server *Server
-	// peer is the bundle's client certificate, which every stream it
+	// peer is the agent host's client certificate, which every stream it
 	// attaches must have.
 	peer []byte
 	// outbox is the notifications to send on the control stream, which
 	// its handler alone writes.
-	outbox chan bundle.Envelope
+	outbox chan agenthost.Envelope
 	// done is closed when the registration stops taking new work.
 	done chan struct{}
 	// ctx ends when the registration hangs up, which resets its streams.
@@ -146,21 +146,21 @@ type Registration struct {
 // registration replaced it, or it hung up.
 func (r *Registration) Done() <-chan struct{} { return r.done }
 
-// pending is a stream Open waits for: the bundle attaches to it on
+// pending is a stream Open waits for: the agent host attaches to it on
 // endpoint, and stream is set before attached closes.
 type pending struct {
 	reg      *Registration
-	endpoint bundle.Endpoint
+	endpoint agenthost.Endpoint
 	stream   *Stream
 	attached chan struct{}
 }
 
-// Open asks the bundle for a new stream on endpoint and returns it once
-// the bundle attached to it. ctx's trace goes with the work notification.
+// Open asks the agent host for a new stream on endpoint and returns it once
+// the agent host attached to it. ctx's trace goes with the work notification.
 // Open returns ErrRetired if the registration takes no new work, and an
-// error if the bundle does not attach within the attach timeout, the
+// error if the agent host does not attach within the attach timeout, the
 // registration hangs up first, or ctx ends first (its error).
-func (r *Registration) Open(ctx context.Context, endpoint bundle.Endpoint) (*Stream, error) {
+func (r *Registration) Open(ctx context.Context, endpoint agenthost.Endpoint) (*Stream, error) {
 	s := r.server
 	ticket := rand.Text()
 	p := &pending{reg: r, endpoint: endpoint, attached: make(chan struct{})}
@@ -178,7 +178,7 @@ func (r *Registration) Open(ctx context.Context, endpoint bundle.Endpoint) (*Str
 	defer cancel(nil)
 	defer context.AfterFunc(r.ctx, func() { cancel(context.Cause(r.ctx)) })()
 	select {
-	case r.outbox <- bundle.New(bundle.TypeWork, telemetry.Inject(ctx), bundle.Work{Endpoint: endpoint, Ticket: ticket}):
+	case r.outbox <- agenthost.New(agenthost.TypeWork, telemetry.Inject(ctx), agenthost.Work{Endpoint: endpoint, Ticket: ticket}):
 	case <-wait.Done():
 	}
 	select {
@@ -196,8 +196,8 @@ func (r *Registration) Open(ctx context.Context, endpoint bundle.Endpoint) (*Str
 	return p.stream, nil
 }
 
-// Stream is a stream the bundle attached to. It ends when Close closes
-// it, and is reset when Reset resets it, the bundle resets it or its
+// Stream is a stream the agent host attached to. It ends when Close closes
+// it, and is reset when Reset resets it, the agent host resets it or its
 // registration hangs up.
 type Stream struct {
 	ctx    context.Context
@@ -209,13 +209,13 @@ type Stream struct {
 // sending is one envelope for the stream's handler to write, and where it
 // answers with the write's error.
 type sending struct {
-	envelope bundle.Envelope
+	envelope agenthost.Envelope
 	err      chan error
 }
 
 // Send sends e on the stream. It fails with the write's error, or once the
 // stream has ended.
-func (s *Stream) Send(e bundle.Envelope) error {
+func (s *Stream) Send(e agenthost.Envelope) error {
 	errc := make(chan error, 1)
 	select {
 	case s.out <- sending{envelope: e, err: errc}:
@@ -225,10 +225,10 @@ func (s *Stream) Send(e bundle.Envelope) error {
 	}
 }
 
-// Recv reads the stream's next envelope from the bundle. Its errors are
-// ErrLost, io.EOF among them when the bundle closed its side.
-func (s *Stream) Recv() (bundle.Envelope, error) {
-	e, err := bundle.Read(s.body)
+// Recv reads the stream's next envelope from the agent host. Its errors are
+// ErrLost, io.EOF among them when the agent host closed its side.
+func (s *Stream) Recv() (agenthost.Envelope, error) {
+	e, err := agenthost.Read(s.body)
 	if err != nil {
 		return e, fmt.Errorf("%w: %w", ErrLost, err)
 	}
@@ -238,7 +238,7 @@ func (s *Stream) Recv() (bundle.Envelope, error) {
 // Close ends the stream.
 func (s *Stream) Close() { s.cancel(errClosed) }
 
-// Reset resets the stream: the bundle's side of it ends with an error, and
+// Reset resets the stream: the agent host's side of it ends with an error, and
 // its handler's context with it.
 func (s *Stream) Reset() { s.cancel(errAborted) }
 
@@ -246,37 +246,37 @@ func (s *Stream) Reset() { s.cancel(errAborted) }
 // it, installs the registration and sends its notifications until the
 // stream ends.
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
-	first, err := bundle.Read(r.Body)
-	var req bundle.Register
-	if err == nil && first.Type == bundle.TypeRegister {
+	first, err := agenthost.Read(r.Body)
+	var req agenthost.Register
+	if err == nil && first.Type == agenthost.TypeRegister {
 		err = first.Decode(&req)
 	}
-	if err != nil || first.Type != bundle.TypeRegister {
+	if err != nil || first.Type != agenthost.TypeRegister {
 		violation(w, "the control stream must start with register")
 		return
 	}
 	ctx, span := telemetry.Tracer().Start(telemetry.Carrier(first.Trace).Context(r.Context()), telemetry.SpanRegister, trace.WithSpanKind(trace.SpanKindServer))
-	registrations, _ := telemetry.Meter().Int64Counter(telemetry.MetricBundleRegistrations, metric.WithDescription("Bundle registrations by outcome"))
-	registered, _ := telemetry.Meter().Int64Gauge(telemetry.MetricBundleRegistered, metric.WithDescription("1 while a bundle is registered"))
+	registrations, _ := telemetry.Meter().Int64Counter(telemetry.MetricAgentHostRegistrations, metric.WithDescription("Agent host registrations by outcome"))
+	registered, _ := telemetry.Meter().Int64Gauge(telemetry.MetricAgentHostRegistered, metric.WithDescription("1 while an agent host is registered"))
 	manifest, err := s.check(req)
-	span.SetAttributes(attribute.String(telemetry.AttrBundleName, manifest.Bundle.Name))
+	span.SetAttributes(attribute.String(telemetry.AttrAgentHostName, manifest.AgentHost.Name))
 	if err != nil {
 		span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRefused))
 		span.SetStatus(codes.Error, telemetry.OutcomeRefused)
 		span.End()
 		registrations.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, telemetry.OutcomeRefused)))
 		w.WriteHeader(http.StatusOK)
-		_ = bundle.Write(w, bundle.New(bundle.TypeError, telemetry.Inject(ctx), bundle.Error{Kind: bundle.KindInvalid, Text: err.Error()}))
+		_ = agenthost.Write(w, agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.Error{Kind: agenthost.KindInvalid, Text: err.Error()}))
 		return
 	}
 	regCtx, cancel := context.WithCancelCause(context.WithoutCancel(r.Context()))
 	reg := &Registration{
-		Digest: bundle.Digest(req.Manifest), Manifest: manifest, Secrets: req.Secrets,
-		server: s, peer: peer(r), outbox: make(chan bundle.Envelope), done: make(chan struct{}), ctx: regCtx, cancel: cancel,
+		Digest: agenthost.Digest(req.Manifest), Manifest: manifest, Secrets: req.Secrets,
+		server: s, peer: peer(r), outbox: make(chan agenthost.Envelope), done: make(chan struct{}), ctx: regCtx, cancel: cancel,
 	}
 	w.WriteHeader(http.StatusOK)
 	stream := http.NewResponseController(w)
-	_ = bundle.Write(w, bundle.New(bundle.TypeResult, telemetry.Inject(ctx), bundle.Registered{Digest: reg.Digest}))
+	_ = agenthost.Write(w, agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), agenthost.Registered{Digest: reg.Digest}))
 	_ = stream.Flush()
 	s.install(reg)
 	span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRegistered))
@@ -287,17 +287,17 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	gone := make(chan struct{})
 	go func() {
 		defer close(gone)
-		_, _ = bundle.Read(r.Body)
+		_, _ = agenthost.Read(r.Body)
 	}()
 	done := reg.done
 	for {
 		select {
 		case e := <-reg.outbox:
-			_ = bundle.Write(w, e)
+			_ = agenthost.Write(w, e)
 			_ = stream.Flush()
 		case <-done:
 			done = nil
-			_ = bundle.Write(w, bundle.New(bundle.TypeReplaced, nil, struct{}{}))
+			_ = agenthost.Write(w, agenthost.New(agenthost.TypeReplaced, nil, struct{}{}))
 			_ = stream.Flush()
 			registrations.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, telemetry.OutcomeReplaced)))
 		case <-gone:
@@ -312,16 +312,16 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 
 // check decodes req's manifest and checks it against req's secrets and
 // what the engine supports. It returns every failure, joined.
-func (s *Server) check(req bundle.Register) (bundle.Manifest, error) {
-	var m bundle.Manifest
+func (s *Server) check(req agenthost.Register) (agenthost.Manifest, error) {
+	var m agenthost.Manifest
 	var errs []error
-	if req.Protocol != bundle.Protocol {
-		errs = append(errs, fmt.Errorf("protocol %d is not the engine's %d", req.Protocol, bundle.Protocol))
+	if req.Protocol != agenthost.Protocol {
+		errs = append(errs, fmt.Errorf("protocol %d is not the engine's %d", req.Protocol, agenthost.Protocol))
 	}
 	if err := frame.Decode(req.Manifest, &m); err != nil {
 		return m, errors.Join(append(errs, fmt.Errorf("manifest: %w", err))...)
 	}
-	errs = append(errs, bundle.Validate(m, req.Secrets))
+	errs = append(errs, agenthost.Validate(m, req.Secrets))
 	if k := m.Knowledge; k != nil {
 		if !slices.Contains(storeKinds, k.Store.Kind) {
 			errs = append(errs, fmt.Errorf("knowledge.store.kind %q is none of %v", k.Store.Kind, storeKinds))
@@ -383,17 +383,17 @@ func (s *Server) remove(reg *Registration) bool {
 	return active
 }
 
-// attachStream serves a stream the bundle opened on endpoint: it starts
+// attachStream serves a stream the agent host opened on endpoint: it starts
 // with attach and a ticket of a registration of the same peer, which hands
 // the stream to Open, and it then writes what Send gives it until the
 // stream ends.
-func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint bundle.Endpoint) {
-	first, err := bundle.Read(r.Body)
-	var attach bundle.Attach
-	if err == nil && first.Type == bundle.TypeAttach {
+func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint agenthost.Endpoint) {
+	first, err := agenthost.Read(r.Body)
+	var attach agenthost.Attach
+	if err == nil && first.Type == agenthost.TypeAttach {
 		err = first.Decode(&attach)
 	}
-	if err != nil || first.Type != bundle.TypeAttach {
+	if err != nil || first.Type != agenthost.TypeAttach {
 		violation(w, "the stream must start with attach")
 		return
 	}
@@ -405,7 +405,7 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint b
 	}
 	s.mu.Unlock()
 	if !ok {
-		violation(w, fmt.Sprintf("ticket %q is not one this bundle may attach to %s", attach.Ticket, endpoint))
+		violation(w, fmt.Sprintf("ticket %q is not one this agent host may attach to %s", attach.Ticket, endpoint))
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -418,7 +418,7 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint b
 	for {
 		select {
 		case o := <-p.stream.out:
-			err := bundle.Write(w, o.envelope)
+			err := agenthost.Write(w, o.envelope)
 			o.err <- cmp.Or(err, stream.Flush())
 		case <-ctx.Done():
 			if errors.Is(context.Cause(ctx), errClosed) {
@@ -433,7 +433,7 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint b
 // naming why, and ends it.
 func violation(w http.ResponseWriter, text string) {
 	w.WriteHeader(http.StatusOK)
-	_ = bundle.Write(w, bundle.New(bundle.TypeViolation, nil, bundle.Violation{Text: text}))
+	_ = agenthost.Write(w, agenthost.New(agenthost.TypeViolation, nil, agenthost.Violation{Text: text}))
 }
 
 // peer is the client certificate of r's connection.

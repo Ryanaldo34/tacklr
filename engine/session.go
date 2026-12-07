@@ -61,7 +61,7 @@ type sess struct {
 	// jobs stop the jobs of the session that run in this process, by id.
 	jobs map[session.ID]context.CancelFunc
 	// h is the session's harness, mcp the MCP servers it connected and
-	// reg the registration whose bundle serves its bundle tools. Its run
+	// reg the registration whose agent host serves its agent host tools. Its run
 	// builds and uses it, again when the session's servers or the active
 	// registration change; it closes when the session leaves memory.
 	h   *tacklr.Harness

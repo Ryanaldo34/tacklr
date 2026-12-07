@@ -201,7 +201,6 @@ Where middleware goes:
 |---|---|
 | Your own tool | `ToolConfig.Middleware` |
 | A tool another package builds (`sandbox.RunCommand`, the web tools, ...) | `tool.With(m...)`, which returns a copy with `m` after the tool's own middleware. The tool it copies is unchanged. |
-| An MCP server's tools | `AgentOptions.MCPMiddleware[server]`: every tool of the server runs it. A server name that is none of `AgentOptions.MCPConfigs` fails `NewAgent`. A session's own MCP servers get none. |
 
 Built-in middleware:
 

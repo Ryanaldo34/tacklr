@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
@@ -124,8 +124,8 @@ const (
 	verdictStop
 )
 
-// verdicts are the verdicts' names on the bundle link.
-var verdicts = [...]string{verdictRetry: bundle.VerdictRetry, verdictTerminal: bundle.VerdictTerminal, verdictFatal: bundle.VerdictFatal, verdictStop: bundle.VerdictStop}
+// verdicts are the verdicts' names on the agent host link.
+var verdicts = [...]string{verdictRetry: agenthost.VerdictRetry, verdictTerminal: agenthost.VerdictTerminal, verdictFatal: agenthost.VerdictFatal, verdictStop: agenthost.VerdictStop}
 
 // then is what an attempt loop does after v: wait before the next attempt,
 // end with ended (terminal or fatal), or end with err, the attempt's own

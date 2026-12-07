@@ -93,14 +93,14 @@ func (a *Harness) encodedSize(msgs []*message.Message) int {
 // window effect goes in as it is, and the effect then replaces the window.
 // Any other round is fitted; counted is the provider's count of the
 // request its reply answered. It also gives the brain writes it asks for.
-func (a *Harness) commitRound(ctx context.Context, st State, round []*message.Message, effect windowEffect, counted int) (State, []Keep, error) {
+func (a *Harness) commitRound(ctx context.Context, st State, round []*message.Message, effect PlanEffect, counted int) (State, []Keep, error) {
 	if err := ctx.Err(); err != nil {
 		return st, nil, err
 	}
 	switch effect {
-	case effectNone:
+	case PlanEffectNone:
 		return a.fit(ctx, st, round, counted)
-	case effectHandoff:
+	case PlanEffectHandoff:
 		next, keeps := a.handoff(ctx, st.withWindow(slices.Concat(st.Window, round), st.Count))
 		return next, keeps, nil
 	}
@@ -356,7 +356,7 @@ func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(s
 		if len(bad) > 0 {
 			return st, nil, fmt.Errorf("%w: unsupported content type(s): %s", ErrInvalid, strings.Join(bad, ", "))
 		}
-		if next, more, err = a.commitRound(ctx, next, []*message.Message{user}, effectNone, 0); err != nil {
+		if next, more, err = a.commitRound(ctx, next, []*message.Message{user}, PlanEffectNone, 0); err != nil {
 			return st, nil, err
 		}
 		keeps = append(keeps, more...)
@@ -369,7 +369,7 @@ func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(s
 // interrupted.
 func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit func(session.Event)) (State, []Keep, error) {
 	msgs := slices.Clone(r.Messages)
-	effect := effectNone
+	effect := PlanEffectNone
 	for _, c := range r.Calls {
 		if !c.Out.Done() {
 			msgs = append(msgs, a.failure(func(session.Event) {}, c.In.Tool, ErrInterrupted))

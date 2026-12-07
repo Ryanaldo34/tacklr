@@ -22,25 +22,26 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/faultproxy"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
-	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
+	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// bundled is an engine of model over a memory ledger whose registry a
-// bundle (tacklr.Serve) of b's tools registered with through proxy, a
+// hosted is an engine of model over a memory ledger whose registry an
+// agent host (tacklr.Serve) of b's tools registered with through proxy, a
 // fault proxy in front of the engine's mTLS HTTP/2 registry.
-func bundled(t *testing.T, m model.Model, b tacklr.Bundle) (*engine.Engine, *faultproxy.Proxy) {
+func hosted(t *testing.T, m model.Model, b tacklr.AgentHost) (*engine.Engine, *faultproxy.Proxy) {
 	t.Helper()
-	return bundledOn(t, memory.New(), m, b)
+	return hostedOn(t, memory.New(), m, b)
 }
 
-// bundledOn is bundled over the ledger l.
-func bundledOn(t *testing.T, l ledger.Store, m model.Model, b tacklr.Bundle) (*engine.Engine, *faultproxy.Proxy) {
+// hostedOn is hosted over the ledger l.
+func hostedOn(t *testing.T, l ledger.Store, m model.Model, b tacklr.AgentHost) (*engine.Engine, *faultproxy.Proxy) {
 	t.Helper()
 	ca := testtls.NewAuthority(t)
 	server := ca.ServerConfig(t)
@@ -61,9 +62,11 @@ func bundledOn(t *testing.T, l ledger.Store, m model.Model, b tacklr.Bundle) (*e
 	}
 	proxy := faultproxy.StartTLS(t, u, server, client)
 	b.Name, b.Models = "acme", []tacklr.ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk-test", Model: "gpt"}}
-	b.Agents = []tacklr.BundleAgent{{Name: "support", Default: true, Model: "main"}}
-	for _, tool := range b.Tools {
-		b.Agents[0].Tools = append(b.Agents[0].Tools, tool.Name())
+	if len(b.Agents) == 0 {
+		b.Agents = []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main"}}
+		for _, tool := range b.Tools {
+			b.Agents[0].Tools = append(b.Agents[0].Tools, tool.Name())
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
@@ -74,22 +77,24 @@ func bundledOn(t *testing.T, l ledger.Store, m model.Model, b tacklr.Bundle) (*e
 		cancel()
 		<-served
 	})
-	return start(t, engine.Config{Agent: agent(m), Ledger: l, Addr: "proc", Registry: reg}), proxy
+	a := agent(m)
+	a.MCP = mcp.Client{}
+	return start(t, engine.Config{Agent: a, Ledger: l, Addr: "proc", Registry: reg}), proxy
 }
 
-// calls is a tool of the bundle, named name, whose handler is fn.
+// calls is a tool of the agent host, named name, whose handler is fn.
 func calls(name string, fn func(ctx context.Context, cc *tacklr.CallContext) (string, error)) *tacklr.Tool {
 	return tacklr.NewTool(tacklr.ToolConfig{Name: name, Handler: fn})
 }
 
-// callStreams matches the bundle's call streams.
-func callStreams(r *http.Request) bool { return r.URL.Path == bundle.EndpointCall.Path() }
+// callStreams matches the agent host's call streams.
+func callStreams(r *http.Request) bool { return r.URL.Path == agenthost.EndpointCall.Path() }
 
-// TestBundle_aCallsOutputWritesAndUpdatesReachTheSession: a bundle tool's
+// TestAgentHost_aCallsOutputWritesAndUpdatesReachTheSession: an agent host tool's
 // output reaches the model, its update reaches a live subscriber, and its
 // state writes commit for the next call, which reads them; a failed call's
 // writes are dropped.
-func TestBundle_aCallsOutputWritesAndUpdatesReachTheSession(t *testing.T) {
+func TestAgentHost_aCallsOutputWritesAndUpdatesReachTheSession(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	store := calls("store", func(_ context.Context, cc *tacklr.CallContext) (string, error) {
@@ -121,7 +126,7 @@ func TestBundle_aCallsOutputWritesAndUpdatesReachTheSession(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e, _ := bundled(t, m, tacklr.Bundle{Tools: []*tacklr.Tool{store, doom, read}})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{store, doom, read}})
 	id := create(t, e, engine.CreateSession{})
 
 	// Act
@@ -136,10 +141,10 @@ func TestBundle_aCallsOutputWritesAndUpdatesReachTheSession(t *testing.T) {
 	}
 }
 
-// TestBundle_aSideEffectsRecordReturnsOnTheRerunAfterItsStreamIsLost: a
+// TestAgentHost_aSideEffectsRecordReturnsOnTheRerunAfterItsStreamIsLost: a
 // call whose stream is lost after its side effect ended runs again on a
 // new stream, where the side effect returns its record without running.
-func TestBundle_aSideEffectsRecordReturnsOnTheRerunAfterItsStreamIsLost(t *testing.T) {
+func TestAgentHost_aSideEffectsRecordReturnsOnTheRerunAfterItsStreamIsLost(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	var charged, runs atomic.Int32
@@ -159,7 +164,7 @@ func TestBundle_aSideEffectsRecordReturnsOnTheRerunAfterItsStreamIsLost(t *testi
 		}
 		return openaitest.Text("done")
 	})
-	e, proxy := bundled(t, m, tacklr.Bundle{Tools: []*tacklr.Tool{charge}})
+	e, proxy := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{charge}})
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
@@ -177,12 +182,12 @@ func TestBundle_aSideEffectsRecordReturnsOnTheRerunAfterItsStreamIsLost(t *testi
 	}
 }
 
-// TestBundle_theEngineDecidesWhatFollowsAFailedAttempt: an attempt that
+// TestAgentHost_theEngineDecidesWhatFollowsAFailedAttempt: an attempt that
 // fails with a kind its Retry runs again runs again after the backoff,
 // one of any other kind ends the side effect with its error for the
 // tool, and one of a kind in FailOn fails the call whatever the tool
 // returns.
-func TestBundle_theEngineDecidesWhatFollowsAFailedAttempt(t *testing.T) {
+func TestAgentHost_theEngineDecidesWhatFollowsAFailedAttempt(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	failures := map[string][]error{
@@ -217,7 +222,7 @@ func TestBundle_theEngineDecidesWhatFollowsAFailedAttempt(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e, _ := bundled(t, m, tacklr.Bundle{Tools: []*tacklr.Tool{charge}})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{charge}})
 	id := create(t, e, engine.CreateSession{})
 
 	// Act
@@ -233,11 +238,11 @@ func TestBundle_theEngineDecidesWhatFollowsAFailedAttempt(t *testing.T) {
 	}
 }
 
-// TestBundle_aCallWhoseCredentialsLapsedWaitsForTheirRenewal: a side
+// TestAgentHost_aCallWhoseCredentialsLapsedWaitsForTheirRenewal: a side
 // effect whose credentials expired and cannot refresh stops its call,
 // whose session waits for the credential it names, and runs again once
 // the host renewed it.
-func TestBundle_aCallWhoseCredentialsLapsedWaitsForTheirRenewal(t *testing.T) {
+func TestAgentHost_aCallWhoseCredentialsLapsedWaitsForTheirRenewal(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	creds := testcreds.New(credential.Credential{Name: "crm", Token: "stale"})
@@ -256,7 +261,7 @@ func TestBundle_aCallWhoseCredentialsLapsedWaitsForTheirRenewal(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e, _ := bundled(t, m, tacklr.Bundle{Tools: []*tacklr.Tool{sync}, Credentials: creds})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{sync}, Credentials: creds})
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
@@ -280,25 +285,13 @@ func TestBundle_aCallWhoseCredentialsLapsedWaitsForTheirRenewal(t *testing.T) {
 	}
 }
 
-// TestBundle_anInterruptCancelsTheHandlerAndFailsTheCall: an interrupt
-// while the engine waits the backoff of a side effect's failed attempt
-// cancels the handler, whose side effect runs no further attempt, and the
-// call ends interrupted.
-func TestBundle_anInterruptCancelsTheHandlerAndFailsTheCall(t *testing.T) {
+// TestAgentHost_anInterruptCancelsTheHandlerAndFailsTheCall: an interrupt
+// while the engine waits the backoff of a side effect's failed attempt,
+// which a subscriber sees as it starts, cancels the handler, whose side
+// effect runs no further attempt, and the call ends interrupted.
+func TestAgentHost_anInterruptCancelsTheHandlerAndFailsTheCall(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	store, pool, schema := pgLedger(t)
-	exec(t, pool, "CREATE FUNCTION "+schema+".notify_effect() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "+
-		"PERFORM pg_notify('"+schema+"_effects', NEW.kind); RETURN NEW; END $$")
-	exec(t, pool, "CREATE TRIGGER notify_effect AFTER INSERT ON "+schema+".ledger_entries FOR EACH ROW WHEN (NEW.kind = 'effect') EXECUTE FUNCTION "+schema+".notify_effect()")
-	listener, err := pool.Acquire(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(listener.Release)
-	if _, err := listener.Exec(t.Context(), "LISTEN "+schema+"_effects"); err != nil {
-		t.Fatal(err)
-	}
 	var attempts atomic.Int32
 	cancelled := make(chan error, 1)
 	block := calls("block", func(_ context.Context, cc *tacklr.CallContext) (string, error) {
@@ -315,16 +308,14 @@ func TestBundle_anInterruptCancelsTheHandlerAndFailsTheCall(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e, _ := bundledOn(t, store, m, tacklr.Bundle{Tools: []*tacklr.Tool{block}})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{block}})
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := listener.Conn().WaitForNotification(ctx); err != nil {
-		t.Fatal(err)
-	}
+	retrying := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventRetrying })
 
 	// Act
 	interruptErr := e.Interrupt(ctx, id, engine.Interrupt{})
@@ -336,14 +327,18 @@ func TestBundle_anInterruptCancelsTheHandlerAndFailsTheCall(t *testing.T) {
 	handlerErr := <-cancelled
 
 	// Assert
+	want := session.Retrying{Key: "fetch", Attempt: 1, Wait: 30 * time.Second, Kind: string(tacklr.KindNetwork)}
+	if retrying.MessageID != "b1" || retrying.Retrying == nil || *retrying.Retrying != want {
+		t.Fatalf("retrying %+v of call %q; want %+v of b1", retrying.Retrying, retrying.MessageID, want)
+	}
 	if got := results(evs); interruptErr != nil || !slices.Equal(got, []string{"block: interrupted by the user"}) || handlerErr == nil || attempts.Load() != 1 {
 		t.Fatalf("interrupt %v, results %q, the side effect ended %v after %d attempts; want one attempt, then the call interrupted", interruptErr, got, handlerErr, attempts.Load())
 	}
 }
 
-// TestBundle_aCallPastItsToolsTimeoutIsACorrection: a call that runs past
+// TestAgentHost_aCallPastItsToolsTimeoutIsACorrection: a call that runs past
 // its tool's timeout ends with a correction for the model.
-func TestBundle_aCallPastItsToolsTimeoutIsACorrection(t *testing.T) {
+func TestAgentHost_aCallPastItsToolsTimeoutIsACorrection(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	slow := tacklr.NewTool(tacklr.ToolConfig{Name: "slow", Timeout: time.Second, Handler: func(ctx context.Context) (string, error) {
@@ -356,7 +351,7 @@ func TestBundle_aCallPastItsToolsTimeoutIsACorrection(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e, _ := bundled(t, m, tacklr.Bundle{Tools: []*tacklr.Tool{slow}})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{slow}})
 	id := create(t, e, engine.CreateSession{})
 
 	// Act
@@ -368,7 +363,7 @@ func TestBundle_aCallPastItsToolsTimeoutIsACorrection(t *testing.T) {
 	}
 }
 
-// building is a bundle tool, build, that prepares in a side effect and
+// building is an agent host tool, build, that prepares in a side effect and
 // queues the job ci, which makes in a side effect and ends with "built";
 // it counts each run. The job's first run, with hang set, closes making
 // once it made and waits for its context; its second closes again.
@@ -416,15 +411,15 @@ func waitsForTheJob(t *testing.T) model.Model {
 	})
 }
 
-// TestBundle_aQueuedJobRunsOnItsCallsStreamAndItsEndArrives: a job a
-// bundle tool queued runs on its call's stream once the call is logged,
+// TestAgentHost_aQueuedJobRunsOnItsCallsStreamAndItsEndArrives: a job an
+// agent host tool queued runs on its call's stream once the call is logged,
 // and its end arrives as a message.
-func TestBundle_aQueuedJobRunsOnItsCallsStreamAndItsEndArrives(t *testing.T) {
+func TestAgentHost_aQueuedJobRunsOnItsCallsStreamAndItsEndArrives(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	b := &building{}
 	m := waitsForTheJob(t)
-	e, _ := bundled(t, m, tacklr.Bundle{Tools: []*tacklr.Tool{b.tool()}})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
 	id := create(t, e, engine.CreateSession{})
 
 	// Act
@@ -439,14 +434,14 @@ func TestBundle_aQueuedJobRunsOnItsCallsStreamAndItsEndArrives(t *testing.T) {
 	}
 }
 
-// TestBundle_aJobWhoseStreamIsLostRunsAgainWithItsRecords: a job whose
+// TestAgentHost_aJobWhoseStreamIsLostRunsAgainWithItsRecords: a job whose
 // stream is lost runs again from its call on a new stream, where the
 // call's and the job's side effects return their records.
-func TestBundle_aJobWhoseStreamIsLostRunsAgainWithItsRecords(t *testing.T) {
+func TestAgentHost_aJobWhoseStreamIsLostRunsAgainWithItsRecords(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	b := &building{hang: true, making: make(chan struct{})}
-	e, proxy := bundled(t, waitsForTheJob(t), tacklr.Bundle{Tools: []*tacklr.Tool{b.tool()}})
+	e, proxy := hosted(t, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
@@ -467,10 +462,10 @@ func TestBundle_aJobWhoseStreamIsLostRunsAgainWithItsRecords(t *testing.T) {
 	}
 }
 
-// TestBundle_stoppingTheJobsCancelsEachJobInTheBundle: an interrupt that
+// TestAgentHost_stoppingTheJobsCancelsEachJobInTheAgentHost: an interrupt that
 // stops the session's jobs cancels the context of each job that runs in
-// the bundle.
-func TestBundle_stoppingTheJobsCancelsEachJobInTheBundle(t *testing.T) {
+// the agent host.
+func TestAgentHost_stoppingTheJobsCancelsEachJobInTheAgentHost(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	running, stopped := make(chan struct{}, 2), make(chan string, 2)
@@ -490,7 +485,7 @@ func TestBundle_stoppingTheJobsCancelsEachJobInTheBundle(t *testing.T) {
 		}
 		return "queued", nil
 	})
-	e, _ := bundled(t, waitsForTheJob(t), tacklr.Bundle{Tools: []*tacklr.Tool{build}})
+	e, _ := hosted(t, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{build}})
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
@@ -510,9 +505,9 @@ func TestBundle_stoppingTheJobsCancelsEachJobInTheBundle(t *testing.T) {
 	}
 }
 
-// TestBundle_aSideEffectKeyUsedTwiceFailsTheCall: a call whose run uses a
+// TestAgentHost_aSideEffectKeyUsedTwiceFailsTheCall: a call whose run uses a
 // side effect's key twice fails.
-func TestBundle_aSideEffectKeyUsedTwiceFailsTheCall(t *testing.T) {
+func TestAgentHost_aSideEffectKeyUsedTwiceFailsTheCall(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	twice := calls("twice", func(_ context.Context, cc *tacklr.CallContext) (string, error) {
@@ -529,7 +524,7 @@ func TestBundle_aSideEffectKeyUsedTwiceFailsTheCall(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e, _ := bundled(t, m, tacklr.Bundle{Tools: []*tacklr.Tool{twice}})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{twice}})
 	id := create(t, e, engine.CreateSession{})
 
 	// Act
@@ -541,17 +536,17 @@ func TestBundle_aSideEffectKeyUsedTwiceFailsTheCall(t *testing.T) {
 	}
 }
 
-// TestBundle_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords: a job
+// TestAgentHost_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords: a job
 // whose end the ledger refused runs again from its call, with the call's
 // and the job's side effects returning their records, until its end is
 // logged.
-func TestBundle_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords(t *testing.T) {
+func TestAgentHost_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	store, pool, schema := pgLedger(t)
 	restore := refuse(t, pool, schema, "job_end", "kind = 'wake' AND convert_from(value, 'UTF8') LIKE '%built%'")
 	b := &building{again: make(chan struct{})}
-	e, _ := bundledOn(t, store, waitsForTheJob(t), tacklr.Bundle{Tools: []*tacklr.Tool{b.tool()}})
+	e, _ := hostedOn(t, store, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
@@ -569,5 +564,278 @@ func TestBundle_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords(t *testing.T
 	})
 	if !answered || b.jobs.Load() < 2 || b.prepared.Load() != 1 || b.made.Load() != 1 {
 		t.Fatalf("answered %v after %d job runs, %d prepares, %d makes; want the job run again with its records", answered, b.jobs.Load(), b.prepared.Load(), b.made.Load())
+	}
+}
+
+// TestAgentHost_middlewareInTheAgentHostDecidesWhatACallDoes: a Before in the
+// agent host that denies, from the session's user state, fails its call for
+// the model, one that fails fails its call, one that asks parks its call
+// until the user answers, whose always-answer the engine remembers for the
+// tool's next call, and an After in the agent host rewrites a call's result.
+func TestAgentHost_middlewareInTheAgentHostDecidesWhatACallDoes(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	deploy := tacklr.NewTool(tacklr.ToolConfig{Name: "deploy", Handler: func() (string, error) { return "deployed", nil },
+		Middleware: []tacklr.Middleware{{Before: func(context.Context, tacklr.ToolInvocation) (tacklr.Instruction, error) {
+			return tacklr.Ask("deploys need a human"), nil
+		}, After: func(_ context.Context, _ tacklr.ToolInvocation, output string) (string, error) {
+			return output + " (audited)", nil
+		}}}})
+	drop := tacklr.NewTool(tacklr.ToolConfig{Name: "drop", Handler: func() (string, error) { return "dropped", nil },
+		Middleware: []tacklr.Middleware{{Before: func(_ context.Context, call tacklr.ToolInvocation) (tacklr.Instruction, error) {
+			return tacklr.Deny("drops are off for " + string(call.State.Values["tier"])), nil
+		}}}})
+	wipe := tacklr.NewTool(tacklr.ToolConfig{Name: "wipe", Handler: func() (string, error) { return "wiped", nil },
+		Middleware: []tacklr.Middleware{{Before: func(context.Context, tacklr.ToolInvocation) (tacklr.Instruction, error) {
+			return tacklr.Instruction{}, errors.New("policy store down")
+		}}}})
+	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		switch openaitest.LastMessage(msgs).Content {
+		case "go":
+			return openaitest.Calls(openaitest.Call("d1", "deploy", `{}`), openaitest.Call("x1", "drop", `{}`), openaitest.Call("w1", "wipe", `{}`))
+		case "again":
+			return openaitest.Calls(openaitest.Call("d2", "deploy", `{}`))
+		}
+		return openaitest.Text("done")
+	})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{deploy, drop, wipe}})
+	ctx := t.Context()
+	id := create(t, e, engine.CreateSession{State: map[string]any{"tier": "free"}})
+	asked := prompt(t, e, id, "go")
+
+	// Act
+	answered := turn(t, e, id, func() error {
+		return e.Resume(ctx, id, engine.Resume{CallID: "d1", Answer: session.Answer{Option: session.AllowAlways}})
+	})
+	again := prompt(t, e, id, "again")
+
+	// Assert
+	got := results(asked)
+	slices.Sort(got)
+	want := []string{`drop: denied: drops are off for "free". Do not retry this tool unless the task can proceed another way`, "wipe: policy store down"}
+	if ask := last(asked).Ask; ask == nil || ask.Permission == nil || ask.Permission.Reason != "deploys need a human" || !slices.Equal(got, want) {
+		t.Fatalf("results %q, then %+v; want %q and the deploy asked", got, last(asked), want)
+	}
+	for _, evs := range [][]session.Event{answered, again} {
+		if !slices.Equal(results(evs), []string{"deployed (audited)"}) || last(evs).Type != session.EventComplete {
+			t.Fatalf("results %q, ended %+v; want the deploy run and audited, as the user allowed always", results(evs), last(evs))
+		}
+	}
+}
+
+// TestAgentHost_anAgentConnectsTheAgentHostsMCPServersWithTheirSecretHeaders: a
+// session of an agent host's agent calls the tools of the MCP servers it lists,
+// which the engine connects with the agent host's secret headers.
+func TestAgentHost_anAgentConnectsTheAgentHostsMCPServersWithTheirSecretHeaders(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	tenants := make(chan string, 1)
+	kb := tacklr.HostedMCP{
+		Server: session.MCPServer{Type: session.MCPHTTP, Name: "kb", URL: mcpServer(t, func(r *http.Request, _ []byte) {
+			select {
+			case tenants <- r.Header.Get("X-Tenant"):
+			default:
+			}
+		}),
+			Headers: []session.MCPHeader{{Name: "X-Tenant", Value: "acme"}}},
+		Retry: &tacklr.Retry{Attempts: 2},
+	}
+	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		if openaitest.LastMessage(msgs).Content == "go" {
+			return openaitest.Calls(message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: `{}`})
+		}
+		return openaitest.Text("done")
+	})
+	agents := []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", MCP: []string{"kb"}}}
+	e, _ := hosted(t, m, tacklr.AgentHost{MCP: []tacklr.HostedMCP{kb}, Agents: agents})
+	id := create(t, e, engine.CreateSession{})
+
+	// Act
+	evs := prompt(t, e, id, "go")
+
+	// Assert
+	if !slices.Equal(results(evs), []string{"found"}) || last(evs).Type != session.EventComplete {
+		t.Fatalf("results %q, ended %+v; want the MCP server's answer", results(evs), last(evs))
+	}
+	if tenant := <-tenants; tenant != "acme" {
+		t.Fatalf("the MCP server got tenant %q; want the agent host's header", tenant)
+	}
+}
+
+// TestAgentHost_anAskParksTheCallWhichRunsAgainWithTheAnswer: an agent host tool
+// that asks its user parks its call, and the user's answer runs it again
+// from the top, where its side effect returns its record and Ask the
+// answer.
+func TestAgentHost_anAskParksTheCallWhichRunsAgainWithTheAnswer(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	var looked, runs atomic.Int32
+	pick := calls("pick", func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		runs.Add(1)
+		n, err := tacklr.SideEffect(cc, "look", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return looked.Add(1), nil })
+		if err != nil {
+			return "", err
+		}
+		choices := []string{"Ops", "Sales"}
+		ans, err := cc.Ask(session.QuestionAsk{Text: "Which account?", Choices: choices})
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("picked %s after look %d", choices[*ans.Choice], n), nil
+	})
+	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		if openaitest.LastMessage(msgs).Content == "go" {
+			return openaitest.Calls(openaitest.Call("p1", "pick", `{}`))
+		}
+		return openaitest.Text("done")
+	})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{pick}})
+	id := create(t, e, engine.CreateSession{})
+	asked := prompt(t, e, id, "go")
+
+	// Act
+	evs := turn(t, e, id, func() error {
+		return e.Resume(t.Context(), id, engine.Resume{CallID: "p1", Answer: session.Answer{Choice: new(1)}})
+	})
+
+	// Assert
+	if ask := last(asked).Ask; ask == nil || ask.Question == nil || ask.Question.Text != "Which account?" || !slices.Equal(ask.Question.Choices, []string{"Ops", "Sales"}) {
+		t.Fatalf("the turn ended %+v; want the question asked", last(asked))
+	}
+	if got := results(evs); !slices.Equal(got, []string{"picked Sales after look 1"}) || runs.Load() != 2 || looked.Load() != 1 {
+		t.Fatalf("results %q after %d runs, %d looks; want the call run again with the answer and the look's record", got, runs.Load(), looked.Load())
+	}
+}
+
+// TestAgentHost_anAgentHostToolSetsThePlanWhoseEffectsApplyToTheWindow: an agent host
+// tool's plan installs the plan in the window, and the next call reads it
+// and completes a todo with a handoff, which rebuilds the window for the
+// next open todo.
+func TestAgentHost_anAgentHostToolSetsThePlanWhoseEffectsApplyToTheWindow(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	plan := calls("plan", func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		todos := []tacklr.Todo{{Title: "a", Status: tacklr.TodoStatusInProgress}, {Title: "b", Status: tacklr.TodoStatusPending}}
+		return "planned", cc.SetPlan(tacklr.Plan{Todos: todos, Document: "the plan"}, tacklr.PlanEffectInstall)
+	})
+	advance := calls("advance", func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		p := cc.Plan()
+		p.Todos[0].Status, p.Todos[1].Status = tacklr.TodoStatusCompleted, tacklr.TodoStatusInProgress
+		return fmt.Sprintf("advanced %q", p.Document), cc.SetPlan(p, tacklr.PlanEffectHandoff)
+	})
+	var windows [][]string
+	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		last := openaitest.LastMessage(msgs)
+		var window []string
+		for _, msg := range msgs[1:] {
+			window = append(window, msg.Content)
+		}
+		switch {
+		case last.Content == "go":
+			return openaitest.Calls(openaitest.Call("p1", "plan", `{}`))
+		case strings.Contains(last.Content, "produce a handoff"):
+			return openaitest.Text("the handoff")
+		case strings.HasSuffix(last.Content, "the plan"):
+			windows = append(windows, window)
+			return openaitest.Calls(openaitest.Call("a1", "advance", `{}`))
+		}
+		windows = append(windows, window)
+		return openaitest.Text("done")
+	})
+	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{plan, advance}})
+	id := create(t, e, engine.CreateSession{})
+
+	// Act
+	evs := prompt(t, e, id, "go")
+
+	// Assert
+	var plans []string
+	for _, ev := range evs {
+		if ev.Type == session.EventPlanUpdate {
+			plans = append(plans, string(ev.Data))
+		}
+	}
+	wantPlans := []string{
+		`[{"title":"a","status":"in_progress","description":""},{"title":"b","status":"pending","description":""}]`,
+		`[{"title":"a","status":"completed","description":""},{"title":"b","status":"in_progress","description":""}]`,
+	}
+	if got := results(evs); !slices.Equal(got, []string{"planned", `advanced "the plan"`}) || !slices.Equal(plans, wantPlans) || last(evs).Type != session.EventComplete {
+		t.Fatalf("results %q, plans %q; want the plan set, read and advanced", got, plans)
+	}
+	if len(windows) != 2 || len(windows[0]) != 2 || windows[0][0] != "go" || !slices.Contains(windows[1], "the handoff") {
+		t.Fatalf("windows %q; want the plan installed after the goal, then the handoff", windows)
+	}
+}
+
+// TestAgentHost_anAgentHostToolSpawnsSpecialistsThatRunTheAgentHostsTools: an agent host
+// tool that spawns a specialist and blocks gets the specialist's output,
+// which the specialist's session made with the agent host's tools; one that
+// does not block returns at once, and the next call lists the running
+// specialist and cancels it.
+func TestAgentHost_anAgentHostToolSpawnsSpecialistsThatRunTheAgentHostsTools(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	hanging, stopped := make(chan struct{}), make(chan struct{})
+	delegate := tacklr.NewTool(tacklr.ToolConfig{Name: "delegate", Handler: func(args struct {
+		Task  string `json:"task"`
+		Block bool   `json:"block"`
+	}, cc *tacklr.CallContext) (string, error) {
+		job, err := cc.Spawn(tacklr.Spawn{Specialist: "researcher", Task: args.Task, Block: args.Block})
+		return "started " + job.Name, err
+	}})
+	kids := calls("kids", func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		var names []string
+		for _, j := range cc.Children() {
+			if err := cc.CancelChild(j.ID); err != nil {
+				return "", err
+			}
+			names = append(names, j.Name)
+		}
+		return fmt.Sprintf("cancelled %v", names), nil
+	})
+	dig := calls("dig", func(context.Context, *tacklr.CallContext) (string, error) { return "dug", nil })
+	hang := calls("hang", func(ctx context.Context, _ *tacklr.CallContext) (string, error) {
+		close(hanging)
+		<-ctx.Done()
+		close(stopped)
+		return "", ctx.Err()
+	})
+	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+		switch openaitest.LastMessage(msgs).Content {
+		case "go":
+			return openaitest.Calls(openaitest.Call("g1", "delegate", `{"task":"dig deep","block":true}`))
+		case "dig deep":
+			return openaitest.Calls(openaitest.Call("d1", "dig", `{}`))
+		case "dug":
+			return openaitest.Text("found it")
+		case "async":
+			return openaitest.Calls(openaitest.Call("g2", "delegate", `{"task":"wait","block":false}`))
+		case "wait":
+			return openaitest.Calls(openaitest.Call("h1", "hang", `{}`))
+		case "started researcher":
+			<-hanging
+			return openaitest.Calls(openaitest.Call("k1", "kids", `{}`))
+		}
+		return openaitest.Text("done")
+	})
+	b := tacklr.AgentHost{
+		Tools:       []*tacklr.Tool{delegate, kids, dig, hang},
+		Agents:      []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", Tools: []string{"delegate", "kids"}, Specialists: []string{"researcher"}}},
+		Specialists: []tacklr.HostedSpecialist{{Name: "researcher", Model: "main", Instructions: "Research.", Tools: []string{"dig", "hang"}}},
+	}
+	e, _ := hosted(t, m, b)
+	id := create(t, e, engine.CreateSession{})
+
+	// Act
+	blocking := prompt(t, e, id, "go")
+	async := prompt(t, e, id, "async")
+	<-stopped
+
+	// Assert
+	if got := results(blocking); !slices.Equal(got, []string{"found it"}) || last(blocking).Type != session.EventComplete {
+		t.Fatalf("results %q, ended %+v; want the specialist's output", got, last(blocking))
+	}
+	if got := results(async); !slices.Equal(got, []string{"started researcher", "cancelled [researcher]"}) || last(async).Type != session.EventComplete {
+		t.Fatalf("results %q, ended %+v; want the specialist started, listed and cancelled", got, last(async))
 	}
 }

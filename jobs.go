@@ -82,7 +82,7 @@ func spawnTool() *Tool {
 		Category:    message.ToolCategoryExecute,
 		Handler: func(_ context.Context, args spawnSpecialistArgs, cc *CallContext) (string, error) {
 			wait := args.Block == nil || *args.Block
-			job, err := cc.spawn(args.Specialist, args.TaskDescriptionAndContext, wait, args.Fork)
+			job, err := cc.Spawn(Spawn{Specialist: args.Specialist, Task: args.TaskDescriptionAndContext, Block: wait, Fork: args.Fork})
 			if err != nil || wait {
 				return "", err
 			}
@@ -98,12 +98,13 @@ func listChildrenTool() *Tool {
 		Description: "Return the running jobs and specialists (id, name) without waiting: the specialists spawn_specialist started without blocking, and the jobs tools queued. A specialist waiting for user input still runs. Returns \"No jobs.\" when none run, otherwise a list. Finished results arrive as later messages; this call does not return those bodies.",
 		Category:    message.ToolCategoryExecute,
 		Handler: func(_ context.Context, cc *CallContext) (string, error) {
-			if len(cc.in.Running) == 0 {
+			running := cc.Children()
+			if len(running) == 0 {
 				return "No jobs.", nil
 			}
 			var b strings.Builder
 			b.WriteString("Running jobs:\n")
-			for _, j := range cc.in.Running {
+			for _, j := range running {
 				fmt.Fprintf(&b, "- id=%s name=%s\n", j.ID, j.Name)
 			}
 			b.WriteString("Results arrive as later messages. Use cancel_child to stop a job.")
@@ -121,7 +122,7 @@ func cancelChildTool() *Tool {
 		Handler: func(_ context.Context, args struct {
 			ChildID string `json:"child_id" desc:"Id of a running job or specialist, from list_children"`
 		}, cc *CallContext) (string, error) {
-			if err := cc.cancelChild(args.ChildID); err != nil {
+			if err := cc.CancelChild(args.ChildID); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("Job %s cancelled and removed.", args.ChildID), nil

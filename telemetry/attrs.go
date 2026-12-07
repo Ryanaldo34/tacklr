@@ -60,11 +60,11 @@ const (
 	AttrOutcome       = "tacklr.outcome"
 	// AttrErrorCode is the provider's error code.
 	AttrErrorCode = "tacklr.error.code"
-	// AttrBundleName is the name of a bundle a registration serves.
-	AttrBundleName = "tacklr.bundle.name"
+	// AttrAgentHostName is the name of an agent host a registration serves.
+	AttrAgentHostName = "tacklr.agent_host.name"
 )
 
-// SpanRegister is the span of a bundle's registration with its engine, on
+// SpanRegister is the span of an agent host's registration with its engine, on
 // both sides.
 const SpanRegister = "register"
 
@@ -113,7 +113,7 @@ const (
 	AreaRuntime    = "runtime"
 	AreaHarness    = "harness"
 	AreaModelTasks = "model_tasks"
-	AreaBundle     = "bundle"
+	AreaAgentHost  = "agent_host"
 )
 
 // Outcome values for AttrOutcome.
@@ -126,11 +126,11 @@ const (
 	// OutcomeInterrupted is a turn the user interrupted, which waits for a
 	// prompt to resume it.
 	OutcomeInterrupted = "interrupted"
-	// OutcomeLost is a tool call whose bundle was lost before it ended:
+	// OutcomeLost is a tool call whose agent host was lost before it ended:
 	// it runs again on a new stream.
 	OutcomeLost = "lost"
 	// OutcomeRegistered, OutcomeRefused, OutcomeReplaced and OutcomeHangup
-	// are how a bundle registration went: installed, refused as invalid,
+	// are how an agent host registration went: installed, refused as invalid,
 	// replaced by a newer one, or ended by its control stream ending.
 	OutcomeRegistered = "registered"
 	OutcomeRefused    = "refused"
@@ -145,10 +145,10 @@ const (
 	MetricToolDuration  = "tacklr.tool.duration"
 	MetricModelDuration = "gen_ai.client.operation.duration"
 	MetricTokenUsage    = "gen_ai.client.token.usage"
-	// MetricBundleRegistrations counts bundle registrations by outcome.
-	MetricBundleRegistrations = "tacklr.bundle.registration.total"
-	// MetricBundleRegistered is 1 while a bundle is registered, else 0.
-	MetricBundleRegistered = "tacklr.bundle.registered"
+	// MetricAgentHostRegistrations counts agent host registrations by outcome.
+	MetricAgentHostRegistrations = "tacklr.agent_host.registration.total"
+	// MetricAgentHostRegistered is 1 while an agent host is registered, else 0.
+	MetricAgentHostRegistered = "tacklr.agent_host.registered"
 )
 
 // Metric label keys: closed enums and configuration ids only, never free

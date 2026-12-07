@@ -12,7 +12,8 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/session"
 )
 
 // Effect is the record of one side effect of a call, by its key: the
@@ -238,7 +239,7 @@ type effectStart struct {
 }
 
 // begin starts side effect key of the run under retry: through its
-// bundle's engine for a run in a bundle (effect.begin), else startEffect.
+// agent host's engine for a run in an agent host (effect.begin), else startEffect.
 func (r *runContext) begin(key string, retry Retry) (effectStart, error) {
 	if r.hooks != nil {
 		return r.hooks.begin(r, key, retry)
@@ -249,7 +250,7 @@ func (r *runContext) begin(key string, retry Retry) (effectStart, error) {
 // failed is what follows the failed-th failed attempt of side effect key
 // under retry, which failed with err: the wait before the next attempt, or
 // the error that ends the side effect (then). Its engine decides it for a
-// run in a bundle (effect.fail), and failEffect for any other.
+// run in an agent host (effect.fail), and failEffect for any other.
 func (r *runContext) failed(key string, retry Retry, failed int, err error) (time.Duration, error) {
 	if r.hooks != nil {
 		return r.hooks.fail(r, key, err)
@@ -262,10 +263,10 @@ func (r *runContext) failed(key string, retry Retry, failed int, err error) (tim
 }
 
 // ended logs raw as the value side effect key ended with: through its
-// bundle's engine for a run in a bundle (effect.end), else with Record.
+// agent host's engine for a run in an agent host (effect.end), else with Record.
 func (r *runContext) ended(key string, raw json.RawMessage) error {
 	if r.hooks != nil {
-		return r.hooks.request(r.ctx, r.job, bundle.TypeEffectEnd, bundle.EffectEnd{Key: key, Value: raw}, new(struct{}))
+		return r.hooks.request(r.ctx, r.job, agenthost.TypeEffectEnd, agenthost.EffectEnd{Key: key, Value: raw}, new(struct{}))
 	}
 	return r.effects.Record(r.ctx, Effect{Key: key, Value: raw})
 }
@@ -317,7 +318,9 @@ func (r *runContext) beginEffect(key string) (Effect, error) {
 // ends the side effect when it runs no more (terminal or fatal). It logs
 // the attempt's record, with Failed for one that runs again and the error
 // for one that ends; a stop (a cancel, credentials that lapsed) logs
-// nothing. A fatal one fails the run. It fails with Record's error.
+// nothing. One that runs again is a live EventRetrying for the
+// subscribers that listen now, and a fatal one fails the run. It fails
+// with Record's error.
 func (r *runContext) failEffect(ctx context.Context, key string, retry Retry, failed int, kind ErrorKind, text string) (verdict, time.Duration, *EffectError, error) {
 	v, wait := retry.next(failed, kind)
 	rec := Effect{Key: key}
@@ -332,7 +335,10 @@ func (r *runContext) failEffect(ctx context.Context, key string, retry Retry, fa
 	if err := r.effects.Record(ctx, rec); err != nil {
 		return v, 0, nil, err
 	}
-	if v == verdictFatal {
+	switch v {
+	case verdictRetry:
+		r.emit(session.Event{Type: session.EventRetrying, MessageID: r.callID, Retrying: &session.Retrying{Key: key, Attempt: failed, Wait: wait, Kind: string(kind)}})
+	case verdictFatal:
 		_ = r.fail(rec.Err)
 	}
 	return v, wait, rec.Err, nil

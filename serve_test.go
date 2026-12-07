@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/faultproxy"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
-	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -51,24 +52,24 @@ func startEngine(t *testing.T, config registry.Config) link {
 }
 
 // proxy is a fault proxy in front of l's engine, which dials it as l's
-// bundle does.
+// agent host does.
 func (l link) proxy(t *testing.T) *faultproxy.Proxy {
 	t.Helper()
 	return faultproxy.StartTLS(t, l.url, l.server, l.client)
 }
 
-// running is a bundle that serves until its test ends: streams gets each
+// running is an agent host that serves until its test ends: streams gets each
 // stream it attached, which it echoes, and served gets serve's error.
 type running struct {
-	streams chan *bundleStream
+	streams chan *hostStream
 	served  chan error
 }
 
-func startBundle(t *testing.T, address string, config *tls.Config, manifest bundle.Manifest, secrets bundle.Secrets) running {
+func startAgentHost(t *testing.T, address string, config *tls.Config, manifest agenthost.Manifest, secrets agenthost.Secrets) running {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	b := running{streams: make(chan *bundleStream, 8), served: make(chan error, 1)}
-	echo := func(_ context.Context, _ bundle.Work, s *bundleStream) {
+	b := running{streams: make(chan *hostStream, 8), served: make(chan error, 1)}
+	echo := func(_ context.Context, _ agenthost.Work, s *hostStream) {
 		b.streams <- s
 		for {
 			e, err := s.Recv()
@@ -89,20 +90,20 @@ func startBundle(t *testing.T, address string, config *tls.Config, manifest bund
 	return b
 }
 
-func testManifest(version string) (bundle.Manifest, bundle.Secrets) {
+func testManifest(version string) (agenthost.Manifest, agenthost.Secrets) {
 	schema := map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false, "required": []any{}}
-	return bundle.Manifest{
-		Bundle: bundle.Info{Name: "acme-agents", Version: version},
-		Models: []bundle.Model{{Name: "main", Provider: "claude", Model: "claude-opus-5-5"}},
-		Tools:  []bundle.Tool{{Name: "lookup", Description: "Look up a customer", Access: []string{"read"}, Parallel: true, Strict: true, Schema: schema}},
-		Agents: []bundle.Agent{{Name: "support", Default: true, Model: "main", Prompt: []bundle.Section{{Name: "role", Text: "<role>support</role>"}}, Tools: []string{"lookup"}}},
-	}, bundle.Secrets{
-		Providers: map[string]bundle.Provider{"claude": {Kind: "anthropic", APIKey: "sk-test"}},
+	return agenthost.Manifest{
+		AgentHost: agenthost.Info{Name: "acme-agents", Version: version},
+		Models:    []agenthost.Model{{Name: "main", Provider: "claude", Model: "claude-opus-5-5"}},
+		Tools:     []agenthost.Tool{{Name: "lookup", Description: "Look up a customer", Access: []string{"read"}, Parallel: true, Strict: true, Schema: schema}},
+		Agents:    []agenthost.Agent{{Name: "support", Default: true, Model: "main", Prompt: []agenthost.Section{{Name: "role", Text: "<role>support</role>"}}, Tools: []string{"lookup"}}},
+	}, agenthost.Secrets{
+		Providers: map[string]agenthost.Provider{"claude": {Kind: "anthropic", APIKey: "sk-test"}},
 	}
 }
 
-// echoed sends e on s and returns what the bundle echoed.
-func echoed(t *testing.T, s *registry.Stream, e bundle.Envelope) bundle.Envelope {
+// echoed sends e on s and returns what the agent host echoed.
+func echoed(t *testing.T, s *registry.Stream, e agenthost.Envelope) agenthost.Envelope {
 	t.Helper()
 	require.NoError(t, s.Send(e))
 	got, err := s.Recv()
@@ -112,19 +113,19 @@ func echoed(t *testing.T, s *registry.Stream, e bundle.Envelope) bundle.Envelope
 
 // attachDirectly attaches to l's engine on endpoint with ticket as a peer
 // with config, and returns the engine's first answer.
-func attachDirectly(t *testing.T, l link, config *tls.Config, ticket string) bundle.Envelope {
+func attachDirectly(t *testing.T, l link, config *tls.Config, ticket string) agenthost.Envelope {
 	t.Helper()
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: config, Protocols: protocols}}
 	var body bytes.Buffer
-	require.NoError(t, bundle.Write(&body, bundle.New(bundle.TypeAttach, nil, bundle.Attach{Ticket: ticket})))
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, l.url.String()+bundle.EndpointCall.Path(), &body)
+	require.NoError(t, agenthost.Write(&body, agenthost.New(agenthost.TypeAttach, nil, agenthost.Attach{Ticket: ticket})))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, l.url.String()+agenthost.EndpointCall.Path(), &body)
 	require.NoError(t, err)
 	res, err := client.Do(req)
 	require.NoError(t, err)
 	defer res.Body.Close()
-	answer, err := bundle.Read(res.Body)
+	answer, err := agenthost.Read(res.Body)
 	require.NoError(t, err)
 	return answer
 }
@@ -136,11 +137,11 @@ func holdAttaches(p *faultproxy.Proxy) (tickets <-chan string, refuse chan<- boo
 	held, decide := make(chan string, 8), make(chan bool, 8)
 	p.Set(faultproxy.Rule{
 		Match: func(r *http.Request) bool {
-			if r.URL.Path != bundle.EndpointCall.Path() {
+			if r.URL.Path != agenthost.EndpointCall.Path() {
 				return false
 			}
-			e, _ := bundle.Read(r.Body)
-			var a bundle.Attach
+			e, _ := agenthost.Read(r.Body)
+			var a agenthost.Attach
 			_ = e.Decode(&a)
 			held <- a.Ticket
 			return <-decide
@@ -150,30 +151,30 @@ func holdAttaches(p *faultproxy.Proxy) (tickets <-chan string, refuse chan<- boo
 	return held, decide
 }
 
-func TestABundleRegistersItsManifestAndSecrets(t *testing.T) {
+func TestAnAgentHostRegistersItsManifestAndSecrets(t *testing.T) {
 	l := startEngine(t, registry.Config{})
 	manifest, secrets := testManifest("1")
 	raw, err := json.Marshal(manifest)
 	require.NoError(t, err)
 
-	startBundle(t, l.url.String(), l.client, manifest, secrets)
+	startAgentHost(t, l.url.String(), l.client, manifest, secrets)
 	reg, err := l.registry.Current(t.Context())
 
 	require.NoError(t, err)
-	require.Equal(t, bundle.Digest(raw), reg.Digest)
+	require.Equal(t, agenthost.Digest(raw), reg.Digest)
 	require.Equal(t, manifest, reg.Manifest)
 	require.Equal(t, secrets, reg.Secrets)
 }
 
-func TestTheBundleAttachesToEachStreamTheEngineOpens(t *testing.T) {
+func TestTheAgentHostAttachesToEachStreamTheEngineOpens(t *testing.T) {
 	l := startEngine(t, registry.Config{})
 	manifest, secrets := testManifest("1")
-	startBundle(t, l.url.String(), l.client, manifest, secrets)
+	startAgentHost(t, l.url.String(), l.client, manifest, secrets)
 	reg, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
-	hello := bundle.New("hello", map[string]string{}, map[string]int{"n": 1})
+	hello := agenthost.New("hello", map[string]string{}, map[string]int{"n": 1})
 
-	stream, err := reg.Open(t.Context(), bundle.EndpointCall)
+	stream, err := reg.Open(t.Context(), agenthost.EndpointCall)
 	require.NoError(t, err)
 	got := echoed(t, stream, hello)
 
@@ -183,14 +184,14 @@ func TestTheBundleAttachesToEachStreamTheEngineOpens(t *testing.T) {
 func TestTheEngineRefusesAnInvalidManifestWithEveryFailure(t *testing.T) {
 	l := startEngine(t, registry.Config{})
 	manifest, secrets := testManifest("1")
-	manifest.Bundle.Name = ""
+	manifest.AgentHost.Name = ""
 	manifest.Agents[0].Model = "unknown"
-	manifest.Tools = append(manifest.Tools, bundle.Tool{Name: "search", Schema: manifest.Tools[0].Schema, Builtin: "knowledge"})
+	manifest.Tools = append(manifest.Tools, agenthost.Tool{Name: "search", Schema: manifest.Tools[0].Schema, Builtin: "knowledge"})
 
-	err := <-startBundle(t, l.url.String(), l.client, manifest, secrets).served
+	err := <-startAgentHost(t, l.url.String(), l.client, manifest, secrets).served
 
 	require.ErrorIs(t, err, ErrInvalid)
-	require.ErrorContains(t, err, "bundle.name is required")
+	require.ErrorContains(t, err, "agent_host.name is required")
 	require.ErrorContains(t, err, `agents[0]: model "unknown" is none of models`)
 	require.ErrorContains(t, err, "tools[1]: built-in search needs knowledge")
 }
@@ -199,19 +200,19 @@ func TestALaterRegistrationReplacesTheActiveOneWhichDrains(t *testing.T) {
 	l := startEngine(t, registry.Config{})
 	first, secrets := testManifest("1")
 	second, _ := testManifest("2")
-	a := startBundle(t, l.url.String(), l.client, first, secrets)
+	a := startAgentHost(t, l.url.String(), l.client, first, secrets)
 	old, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
-	draining, err := old.Open(t.Context(), bundle.EndpointCall)
+	draining, err := old.Open(t.Context(), agenthost.EndpointCall)
 	require.NoError(t, err)
 	<-a.streams
-	b := startBundle(t, l.url.String(), l.client, second, secrets)
-	hello := bundle.New("hello", map[string]string{}, struct{}{})
+	b := startAgentHost(t, l.url.String(), l.client, second, secrets)
+	hello := agenthost.New("hello", map[string]string{}, struct{}{})
 
 	<-old.Done()
 	latest, latestErr := l.registry.Current(t.Context())
-	_, retiredErr := old.Open(t.Context(), bundle.EndpointCall)
-	_, openErr := latest.Open(t.Context(), bundle.EndpointCall)
+	_, retiredErr := old.Open(t.Context(), agenthost.EndpointCall)
+	_, openErr := latest.Open(t.Context(), agenthost.EndpointCall)
 	drained := echoed(t, draining, hello)
 	draining.Close()
 	replacedErr := <-a.served
@@ -225,23 +226,23 @@ func TestALaterRegistrationReplacesTheActiveOneWhichDrains(t *testing.T) {
 	require.ErrorIs(t, replacedErr, ErrReplaced)
 }
 
-func TestAHungUpRegistrationIsRemovedAndTheBundleRegistersAgain(t *testing.T) {
+func TestAHungUpRegistrationIsRemovedAndTheAgentHostRegistersAgain(t *testing.T) {
 	l := startEngine(t, registry.Config{})
 	p := l.proxy(t)
 	manifest, secrets := testManifest("1")
-	b := startBundle(t, p.URL(), l.client, manifest, secrets)
+	b := startAgentHost(t, p.URL(), l.client, manifest, secrets)
 	old, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
-	lost, err := old.Open(t.Context(), bundle.EndpointCall)
+	lost, err := old.Open(t.Context(), agenthost.EndpointCall)
 	require.NoError(t, err)
 	<-b.streams
 
-	p.Cut(func(r *http.Request) bool { return r.URL.Path == bundle.PathRegister })
+	p.Cut(func(r *http.Request) bool { return r.URL.Path == agenthost.PathRegister })
 	<-old.Done()
 	_, lostErr := lost.Recv()
-	sendErr := lost.Send(bundle.New("hello", nil, struct{}{}))
+	sendErr := lost.Send(agenthost.New("hello", nil, struct{}{}))
 	again, againErr := l.registry.Current(t.Context())
-	_, openErr := again.Open(t.Context(), bundle.EndpointCall)
+	_, openErr := again.Open(t.Context(), agenthost.EndpointCall)
 
 	require.Error(t, lostErr)
 	require.Error(t, sendErr)
@@ -257,28 +258,28 @@ func TestATicketAttachesOnce(t *testing.T) {
 	tickets, refuse := holdAttaches(p)
 	refuse <- false
 	manifest, secrets := testManifest("1")
-	startBundle(t, p.URL(), l.client, manifest, secrets)
+	startAgentHost(t, p.URL(), l.client, manifest, secrets)
 	reg, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
-	_, err = reg.Open(t.Context(), bundle.EndpointCall)
+	_, err = reg.Open(t.Context(), agenthost.EndpointCall)
 	require.NoError(t, err)
 
 	answer := attachDirectly(t, l, l.client, <-tickets)
 
-	require.Equal(t, bundle.TypeViolation, answer.Type)
+	require.Equal(t, agenthost.TypeViolation, answer.Type)
 }
 
-func TestATicketAttachesOnlyFromItsOwnBundle(t *testing.T) {
+func TestATicketAttachesOnlyFromItsOwnAgentHost(t *testing.T) {
 	l := startEngine(t, registry.Config{})
 	p := l.proxy(t)
 	tickets, refuse := holdAttaches(p)
 	manifest, secrets := testManifest("1")
-	startBundle(t, p.URL(), l.client, manifest, secrets)
+	startAgentHost(t, p.URL(), l.client, manifest, secrets)
 	reg, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
 	opened := make(chan error, 1)
 	go func() {
-		_, err := reg.Open(t.Context(), bundle.EndpointCall)
+		_, err := reg.Open(t.Context(), agenthost.EndpointCall)
 		opened <- err
 	}()
 
@@ -286,7 +287,7 @@ func TestATicketAttachesOnlyFromItsOwnBundle(t *testing.T) {
 	refuse <- false
 	openErr := <-opened
 
-	require.Equal(t, bundle.TypeViolation, foreign.Type)
+	require.Equal(t, agenthost.TypeViolation, foreign.Type)
 	require.NoError(t, openErr)
 }
 
@@ -296,21 +297,21 @@ func TestATicketDoesNotAttachAfterTheAttachTimeout(t *testing.T) {
 	tickets, refuse := holdAttaches(p)
 	refuse <- true
 	manifest, secrets := testManifest("1")
-	startBundle(t, p.URL(), l.client, manifest, secrets)
+	startAgentHost(t, p.URL(), l.client, manifest, secrets)
 	reg, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
 
-	_, openErr := reg.Open(t.Context(), bundle.EndpointCall)
+	_, openErr := reg.Open(t.Context(), agenthost.EndpointCall)
 	expired := attachDirectly(t, l, l.client, <-tickets)
 
 	require.ErrorContains(t, openErr, "did not attach in time")
-	require.Equal(t, bundle.TypeViolation, expired.Type)
+	require.Equal(t, agenthost.TypeViolation, expired.Type)
 }
 
-func TestServeRefusesABundleTheEngineWouldRefuseWithEveryFailure(t *testing.T) {
+func TestServeRefusesAnAgentHostTheEngineWouldRefuseWithEveryFailure(t *testing.T) {
 	// Arrange
 	save := NewTool(ToolConfig{Name: "save", Handler: func() (string, error) { return "", nil }})
-	b := Bundle{Name: "acme", Tools: []*Tool{save}, Agents: []BundleAgent{{Name: "support", Model: "main", Tools: []string{"save"}}}}
+	b := AgentHost{Name: "acme", Tools: []*Tool{save}, Agents: []HostedAgent{{Name: "support", Model: "main", Tools: []string{"save"}}}}
 
 	// Act
 	err := Serve(t.Context(), Link{}, b)
@@ -321,8 +322,8 @@ func TestServeRefusesABundleTheEngineWouldRefuseWithEveryFailure(t *testing.T) {
 	require.ErrorContains(t, err, `agents[0]: model "main" is none of models`)
 }
 
-// peer registers testManifest's bundle with an engine and runs handle on
-// each stream the engine opens, and is a runner of the bundle's tools for
+// peer registers testManifest's agent host with an engine and runs handle on
+// each stream the engine opens, and is a runner of the agent host's tools for
 // session s1, as its agent's harness has them.
 func peer(t *testing.T, handle workHandler) *ToolRunner {
 	t.Helper()
@@ -330,7 +331,7 @@ func peer(t *testing.T, handle workHandler) *ToolRunner {
 	return peerVia(t, l, l.url.String(), handle)
 }
 
-// peerVia is peer with l's engine, which the bundle reaches at url.
+// peerVia is peer with l's engine, which the agent host reaches at url.
 func peerVia(t *testing.T, l link, url string, handle workHandler) *ToolRunner {
 	t.Helper()
 	manifest, secrets := testManifest("1")
@@ -345,10 +346,11 @@ func peerVia(t *testing.T, l link, url string, handle workHandler) *ToolRunner {
 	})
 	reg, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
-	return NewToolRunner(Turn{ID: "s1"}, "support", bundleTools(reg, bundle.Session{ID: "s1", Root: "s1"}))
+	spec, _ := reg.Manifest.Session("")
+	return NewToolRunner(Turn{ID: "s1"}, "support", hostedTools(reg, spec, agenthost.Session{ID: "s1", Root: "s1"}))
 }
 
-// lookup runs a call of the bundle's lookup tool with r, and is its
+// lookup runs a call of the agent host's lookup tool with r, and is its
 // outcome and Logged.
 func lookup(t *testing.T, r *ToolRunner) (CallOut, Logged) {
 	t.Helper()
@@ -358,9 +360,9 @@ func lookup(t *testing.T, r *ToolRunner) (CallOut, Logged) {
 	return out, logged
 }
 
-func TestACallOfAToolTheBundleDoesNotHaveIsTheUnknownToolCorrection(t *testing.T) {
+func TestACallOfAToolTheAgentHostDoesNotHaveIsTheUnknownToolCorrection(t *testing.T) {
 	// Arrange
-	r := peer(t, func(ctx context.Context, _ bundle.Work, s *bundleStream) { serveCall(ctx, nil, nil, s) })
+	r := peer(t, func(ctx context.Context, _ agenthost.Work, s *hostStream) { serveCall(ctx, nil, nil, s) })
 
 	// Act
 	out, _ := lookup(t, r)
@@ -369,20 +371,20 @@ func TestACallOfAToolTheBundleDoesNotHaveIsTheUnknownToolCorrection(t *testing.T
 	require.Equal(t, "lookup: "+errNoTool.Error(), out.Result.Content)
 }
 
-func TestABundleThatBreaksTheCallProtocolFailsTheCall(t *testing.T) {
+func TestAnAgentHostThatBreaksTheCallProtocolFailsTheCall(t *testing.T) {
 	// Arrange
-	answers := make(chan bundle.Envelope, 2)
-	r := peer(t, func(_ context.Context, _ bundle.Work, s *bundleStream) {
+	answers := make(chan agenthost.Envelope, 2)
+	r := peer(t, func(_ context.Context, _ agenthost.Work, s *hostStream) {
 		if _, err := s.Recv(); err != nil {
 			return
 		}
-		bad := bundle.New(bundle.TypeStateGet, nil, "not a key")
+		bad := agenthost.New(agenthost.TypeStateGet, nil, "not a key")
 		bad.ID = 1
 		_ = s.Send(bad)
 		if e, err := s.Recv(); err == nil {
 			answers <- e
 		}
-		_ = s.Send(bundle.New("teleport", nil, struct{}{}))
+		_ = s.Send(agenthost.New("teleport", nil, struct{}{}))
 		if e, err := s.Recv(); err == nil {
 			answers <- e
 		}
@@ -393,16 +395,16 @@ func TestABundleThatBreaksTheCallProtocolFailsTheCall(t *testing.T) {
 
 	// Assert
 	require.Contains(t, out.Result.Content, `protocol violation: a call cannot send "teleport"`)
-	require.Equal(t, bundle.TypeError, (<-answers).Type)
-	require.Equal(t, bundle.TypeViolation, (<-answers).Type)
+	require.Equal(t, agenthost.TypeError, (<-answers).Type)
+	require.Equal(t, agenthost.TypeViolation, (<-answers).Type)
 }
 
-func TestABundleThatBreaksTheProtocolInAJobFailsTheJob(t *testing.T) {
+func TestAnAgentHostThatBreaksTheProtocolInAJobFailsTheJob(t *testing.T) {
 	// Arrange
-	violation := make(chan bundle.Envelope, 1)
-	r := peer(t, func(_ context.Context, _ bundle.Work, s *bundleStream) {
+	violation := make(chan agenthost.Envelope, 1)
+	r := peer(t, func(_ context.Context, _ agenthost.Work, s *hostStream) {
 		request := func(typ string, body any, id uint64) {
-			e := bundle.New(typ, nil, body)
+			e := agenthost.New(typ, nil, body)
 			e.ID = id
 			_ = s.Send(e)
 			_, _ = s.Recv()
@@ -410,9 +412,9 @@ func TestABundleThatBreaksTheProtocolInAJobFailsTheJob(t *testing.T) {
 		if _, err := s.Recv(); err != nil {
 			return
 		}
-		request(bundle.TypeJobQueue, bundle.Key{Key: "ci"}, 1)
-		request(bundle.TypeEnd, bundle.End{Output: "queued"}, 2)
-		bad := bundle.New("teleport", nil, struct{}{})
+		request(agenthost.TypeJobQueue, agenthost.Key{Key: "ci"}, 1)
+		request(agenthost.TypeEnd, agenthost.End{Output: "queued"}, 2)
+		bad := agenthost.New("teleport", nil, struct{}{})
 		bad.Job = "ci"
 		_ = s.Send(bad)
 		if e, err := s.Recv(); err == nil {
@@ -432,15 +434,15 @@ func TestABundleThatBreaksTheProtocolInAJobFailsTheJob(t *testing.T) {
 	// Assert
 	require.NoError(t, err)
 	require.ErrorContains(t, ended, `protocol violation: job ci cannot send "teleport"`)
-	require.Equal(t, bundle.TypeViolation, (<-violation).Type)
+	require.Equal(t, agenthost.TypeViolation, (<-violation).Type)
 }
 
-func TestACallWhoseBundleDoesNotAttachIsLost(t *testing.T) {
+func TestACallWhoseAgentHostDoesNotAttachIsLost(t *testing.T) {
 	// Arrange
 	l := startEngine(t, registry.Config{AttachTimeout: 50 * time.Millisecond})
 	p := l.proxy(t)
-	p.Set(faultproxy.Rule{Match: func(r *http.Request) bool { return r.URL.Path == bundle.EndpointCall.Path() }, Fault: faultproxy.Answer(http.StatusServiceUnavailable, "attach refused")})
-	r := peerVia(t, l, p.URL(), func(context.Context, bundle.Work, *bundleStream) {})
+	p.Set(faultproxy.Rule{Match: func(r *http.Request) bool { return r.URL.Path == agenthost.EndpointCall.Path() }, Fault: faultproxy.Answer(http.StatusServiceUnavailable, "attach refused")})
+	r := peerVia(t, l, p.URL(), func(context.Context, agenthost.Work, *hostStream) {})
 	effects := Effects{Record: func(context.Context, Effect) error { return nil }}
 
 	// Act
@@ -449,4 +451,41 @@ func TestACallWhoseBundleDoesNotAttachIsLost(t *testing.T) {
 	// Assert
 	require.ErrorIs(t, err, registry.ErrLost)
 	require.Empty(t, logged(false))
+}
+
+func TestAnAgentHostThatBreaksTheMiddlewareProtocolFailsTheCall(t *testing.T) {
+	// Arrange
+	answers := []agenthost.Envelope{
+		agenthost.New(agenthost.TypeResult, nil, agenthost.Instructions{Instructions: []agenthost.Instruction{{Kind: "maybe"}}}),
+		agenthost.New("teleport", nil, struct{}{}),
+	}
+	var served atomic.Int32
+	l := startEngine(t, registry.Config{})
+	peerVia(t, l, l.url.String(), func(_ context.Context, _ agenthost.Work, s *hostStream) {
+		e, err := s.Recv()
+		if i := int(served.Add(1)) - 1; err == nil && i < len(answers) {
+			answer := answers[i]
+			answer.Re = e.ID
+			_ = s.Send(answer)
+			_, _ = s.Recv()
+		}
+	})
+	reg, err := l.registry.Current(t.Context())
+	require.NoError(t, err)
+	m := hostedMiddleware(reg, agenthost.Session{ID: "s1", Root: "s1"}, agenthost.Tool{Name: "lookup", Middleware: agenthost.Middleware{Before: true, After: true}})[0]
+	call := ToolInvocation{Tool: "lookup", ID: "c1", Arguments: "{}"}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	// Act
+	_, unknownKind := m.Before(t.Context(), call)
+	_, wrongAnswer := m.After(t.Context(), call, "out")
+	_, hungUp := m.After(t.Context(), call, "out")
+	_, cancelled := m.Before(ended, call)
+
+	// Assert
+	require.ErrorContains(t, unknownKind, `protocol violation: the agent host's middleware gave instruction "maybe"`)
+	require.ErrorContains(t, wrongAnswer, `protocol violation: the agent host answered after with "teleport"`)
+	require.ErrorIs(t, hungUp, registry.ErrLost)
+	require.ErrorIs(t, cancelled, context.Canceled)
 }

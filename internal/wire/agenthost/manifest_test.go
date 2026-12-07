@@ -1,4 +1,4 @@
-package bundle
+package agenthost
 
 import (
 	"testing"
@@ -13,8 +13,8 @@ import (
 func full() (Manifest, Secrets) {
 	schema := map[string]any{"type": "object"}
 	return Manifest{
-		Bundle: Info{Name: "acme-agents", Version: "1"},
-		Models: []Model{{Name: "main", Provider: "claude", Model: "claude-opus-5-5"}},
+		AgentHost: Info{Name: "acme-agents", Version: "1"},
+		Models:    []Model{{Name: "main", Provider: "claude", Model: "claude-opus-5-5"}},
 		Tools: []Tool{
 			{Name: "lookup", Schema: schema},
 			{Name: "lookup", Namespace: "crm2", Schema: schema},
@@ -54,7 +54,7 @@ func TestValidateRefusesEachBrokenRuleNamingNoSecret(t *testing.T) {
 		breaks func(*Manifest, *Secrets)
 		err    string
 	}{
-		{"a bundle without a name", func(m *Manifest, _ *Secrets) { m.Bundle.Name = "" }, "bundle.name is required"},
+		{"an agent host without a name", func(m *Manifest, _ *Secrets) { m.AgentHost.Name = "" }, "agent_host.name is required"},
 		{"two models of one name", func(m *Manifest, _ *Secrets) { m.Models = append(m.Models, m.Models[0]) }, `models[1]: name "main" is empty or another model's`},
 		{"a model without a model id", func(m *Manifest, _ *Secrets) { m.Models[0].Model = "" }, "models[0]: model is required"},
 		{"a model whose provider has no secrets", func(_ *Manifest, s *Secrets) { s.Providers = nil }, `models[0]: provider "claude" has no secrets.providers.claude`},
@@ -109,4 +109,18 @@ func TestValidateRefusesEachBrokenRuleNamingNoSecret(t *testing.T) {
 			require.NotContains(t, err.Error(), "sk-secret")
 		})
 	}
+}
+
+func TestSessionIsTheDefaultAgentForNoneElseTheNamedSpecialist(t *testing.T) {
+	m, _ := full()
+
+	agent, agentFound := m.Session("")
+	researcher, researcherFound := m.Session("researcher")
+	_, ghostFound := m.Session("ghost")
+
+	require.True(t, agentFound)
+	require.Equal(t, Specialist{Name: "support", Model: "main", Tools: []string{"lookup", RunCommand}, Specialists: []string{"researcher"}}, agent)
+	require.True(t, researcherFound)
+	require.Equal(t, m.Specialists[0], researcher)
+	require.False(t, ghostFound)
 }
