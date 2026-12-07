@@ -15,6 +15,7 @@ import (
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
+	"github.com/ryanaldo34/tacklr/internal/testtls"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
@@ -29,8 +30,8 @@ func TestMain(m *testing.M) { sandboxtest.Main(m) }
 // newClient is a client of a supervisor of config.
 func newClient(t *testing.T, config supervisor.Config) *Client {
 	t.Helper()
-	ca := sandboxtest.NewAuthority(t)
-	return NewClient(sandboxtest.Start(t, ca, config), sandboxtest.ClientConfig(t, ca, ca))
+	ca := testtls.NewAuthority(t)
+	return NewClient(sandboxtest.Start(t, ca, config), testtls.ClientConfig(t, ca, ca))
 }
 
 // start starts a worker on a supervisor of config.

@@ -32,6 +32,7 @@ exclude:
     - internal/helixtest
     - internal/pgtest
     - internal/faultproxy
+    - internal/testtls
     - internal/s3test
     - internal/azuritetest
     # The sandbox supervisor and worker for tests.

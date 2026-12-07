@@ -1,22 +1,18 @@
-// Package wire is the frame format and the messages of the sandbox's two
+// Package wire is the messages of the sandbox's two
 // links: the client link, from the session runtime to the supervisor (one
 // HTTP/2 stream per worker, ClientMessage), and the guest link, from the
 // supervisor to the worker in its VM (a vsock connection, GuestMessage).
 // The worker's files do not travel in frames: the guest mounts /workspace
 // over 9P2000.L on a vsock connection of its own.
 //
-// A frame is a 5-byte header and a body. The header is the body length as a
-// big-endian uint32, then one kind byte: control (a JSON body with a "type"
+// Frames are internal/wire/frame's: control (a JSON body with a "type"
 // field), or the stdout or stderr bytes of a run.
 package wire
 
 import (
-	"bytes"
-	"encoding/binary"
-	"encoding/json"
-	"fmt"
 	"io"
 
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -40,14 +36,15 @@ const (
 // MaxBody is the largest frame body.
 const MaxBody = 1 << 20
 
-const headerSize = 5
-
 // The frame kinds.
 const (
-	KindControl byte = 1
+	KindControl      = frame.Control
 	KindStdout  byte = 2
 	KindStderr  byte = 3
 )
+
+// format is the frames of both links: control, stdout and stderr.
+var format = frame.Format{MaxBody: MaxBody, MaxKind: KindStderr}
 
 // The message types. On the client link, open and run come from the
 // client, and ready, done and exit from the supervisor. On the
@@ -116,8 +113,7 @@ type Exit struct {
 
 // Write writes m as one control frame, in one write.
 func Write[M Message](w io.Writer, m M) error {
-	body, _ := json.Marshal(m)
-	return write(w, KindControl, body)
+	return format.WriteJSON(w, m)
 }
 
 // WriteFrame writes f as its kind, in one write.
@@ -125,49 +121,20 @@ func WriteFrame[M Message](w io.Writer, f Frame[M]) error {
 	if f.Kind == KindControl {
 		return Write(w, f.Message)
 	}
-	return write(w, f.Kind, f.Data)
-}
-
-// write refuses a body larger than MaxBody, as Read does.
-func write(w io.Writer, kind byte, body []byte) error {
-	length := len(body)
-	if length > MaxBody {
-		return fmt.Errorf("wire: frame body of %d bytes is larger than %d", length, MaxBody)
-	}
-	var header [headerSize]byte
-	binary.BigEndian.PutUint32(header[:4], uint32(length)) //nolint:gosec // at most MaxBody
-	header[4] = kind
-	_, err := w.Write(append(header[:], body...))
-	return err
+	return format.Write(w, f.Kind, f.Data)
 }
 
 // Read reads one frame, and decodes it if it is a control frame: a field
 // that M does not have is an error. It returns io.EOF when the stream ends
 // before a frame starts.
 func Read[M Message](r io.Reader) (Frame[M], error) {
-	var header [headerSize]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return Frame[M]{}, err
+	kind, body, err := format.Read(r)
+	if err != nil || kind != KindControl {
+		return Frame[M]{Kind: kind, Data: body}, err
 	}
-	length, kind := binary.BigEndian.Uint32(header[:4]), header[4]
-	if length > MaxBody {
-		return Frame[M]{}, fmt.Errorf("wire: frame body of %d bytes is larger than %d", length, MaxBody)
-	}
-	if kind < KindControl || kind > KindStderr {
-		return Frame[M]{}, fmt.Errorf("wire: frame kind %d is not known", kind)
-	}
-	body := make([]byte, length)
-	if _, err := io.ReadFull(r, body); err != nil {
-		return Frame[M]{}, fmt.Errorf("wire: frame body ends early: %w", err)
-	}
-	if kind != KindControl {
-		return Frame[M]{Kind: kind, Data: body}, nil
-	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
 	var m M
-	if err := decoder.Decode(&m); err != nil {
-		return Frame[M]{}, fmt.Errorf("wire: frame body: %w", err)
+	if err := frame.Decode(body, &m); err != nil {
+		return Frame[M]{}, err
 	}
 	return Frame[M]{Kind: kind, Message: m}, nil
 }

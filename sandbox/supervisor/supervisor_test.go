@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ryanaldo34/tacklr/internal/testtls"
 	"github.com/ryanaldo34/tacklr/sandbox"
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
@@ -35,8 +36,8 @@ func TestMain(m *testing.M) { sandboxtest.Main(m) }
 // start starts a worker on a supervisor of config.
 func start(t *testing.T, config supervisor.Config) (*sandbox.Worker, error) {
 	t.Helper()
-	ca := sandboxtest.NewAuthority(t)
-	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, config), sandboxtest.ClientConfig(t, ca, ca)).Start(t.Context(), "s", "root")
+	ca := testtls.NewAuthority(t)
+	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, config), testtls.ClientConfig(t, ca, ca)).Start(t.Context(), "s", "root")
 	if err == nil {
 		t.Cleanup(worker.Close)
 	}
@@ -70,14 +71,14 @@ func TestAWorkersBootRunsAndTreeOpensAreSpansOfTheCallersTrace(t *testing.T) {
 	recorded := tracetest.NewSpanRecorder()
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
 	opens := make(chan []mount.Binding, 4)
-	ca := sandboxtest.NewAuthority(t)
+	ca := testtls.NewAuthority(t)
 	client := sandbox.NewClient(sandboxtest.Start(t, ca, supervisor.Config{Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
 		opens <- req.Bindings
 		if req.Bindings[0].Provider == "broken" {
 			return nil, errors.New("no folder")
 		}
 		return vfs.Tree()(ctx, session, req)
-	}}), sandboxtest.ClientConfig(t, ca, ca))
+	}}), testtls.ClientConfig(t, ca, ca))
 	callerTrace := trace.TraceID{1}
 	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: callerTrace, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled}))
 	worker, err := client.Start(ctx, "s", "root")
@@ -135,20 +136,20 @@ func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
 }
 
 func TestSupervisorRefusesAClientCertificateFromAnotherAuthority(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
+	ca := testtls.NewAuthority(t)
 	address := sandboxtest.Start(t, ca, supervisor.Config{})
 
-	_, err := sandbox.NewClient(address, sandboxtest.ClientConfig(t, ca, sandboxtest.NewAuthority(t))).Start(t.Context(), "s", "s")
+	_, err := sandbox.NewClient(address, testtls.ClientConfig(t, ca, testtls.NewAuthority(t))).Start(t.Context(), "s", "s")
 
 	require.ErrorContains(t, err, "sandbox: start a worker:")
 }
 
 func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
+	ca := testtls.NewAuthority(t)
 	address := sandboxtest.Start(t, ca, supervisor.Config{})
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: sandboxtest.ClientConfig(t, ca, ca), Protocols: protocols}}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: testtls.ClientConfig(t, ca, ca), Protocols: protocols}}
 
 	response, err := client.Post("https://"+address+wire.StreamPath, "", http.NoBody)
 
@@ -158,7 +159,7 @@ func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
 }
 
 func TestServeFailsWithoutAServerCertificate(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
+	ca := testtls.NewAuthority(t)
 	sup, err := supervisor.New(supervisor.Config{
 		Firecracker: "/usr/bin/firecracker",
 		Kernel:      "/dev/null",
@@ -175,7 +176,7 @@ func TestServeFailsWithoutAServerCertificate(t *testing.T) {
 }
 
 func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
+	ca := testtls.NewAuthority(t)
 	valid := func() supervisor.Config {
 		return supervisor.Config{Firecracker: "/usr/bin/firecracker", Kernel: "/dev/null", Rootfs: "/dev/null", TLS: ca.ServerConfig(t)}
 	}

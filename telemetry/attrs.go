@@ -60,7 +60,13 @@ const (
 	AttrOutcome       = "tacklr.outcome"
 	// AttrErrorCode is the provider's error code.
 	AttrErrorCode = "tacklr.error.code"
+	// AttrBundleName is the name of a bundle a registration serves.
+	AttrBundleName = "tacklr.bundle.name"
 )
+
+// SpanRegister is the span of a bundle's registration with its engine, on
+// both sides.
+const SpanRegister = "register"
 
 // GenAI provider values (closed enum).
 const (
@@ -107,6 +113,7 @@ const (
 	AreaRuntime    = "runtime"
 	AreaHarness    = "harness"
 	AreaModelTasks = "model_tasks"
+	AreaBundle     = "bundle"
 )
 
 // Outcome values for AttrOutcome.
@@ -119,6 +126,13 @@ const (
 	// OutcomeInterrupted is a turn the user interrupted, which waits for a
 	// prompt to resume it.
 	OutcomeInterrupted = "interrupted"
+	// OutcomeRegistered, OutcomeRefused, OutcomeReplaced and OutcomeHangup
+	// are how a bundle registration went: installed, refused as invalid,
+	// replaced by a newer one, or ended by its control stream ending.
+	OutcomeRegistered = "registered"
+	OutcomeRefused    = "refused"
+	OutcomeReplaced   = "replaced"
+	OutcomeHangup     = "hangup"
 )
 
 // Metric names. The model's are the semantic conventions'
@@ -128,6 +142,10 @@ const (
 	MetricToolDuration  = "tacklr.tool.duration"
 	MetricModelDuration = "gen_ai.client.operation.duration"
 	MetricTokenUsage    = "gen_ai.client.token.usage"
+	// MetricBundleRegistrations counts bundle registrations by outcome.
+	MetricBundleRegistrations = "tacklr.bundle.registration.total"
+	// MetricBundleRegistered is 1 while a bundle is registered, else 0.
+	MetricBundleRegistered = "tacklr.bundle.registered"
 )
 
 // Metric label keys: closed enums and configuration ids only, never free
