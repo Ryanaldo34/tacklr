@@ -267,11 +267,11 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials(t 
 		}
 		return openaitest.Calls(openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":true}`))
 	})
-	a := agent(model)
-	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{whoami}}}
 	creds := testcreds.New(credential.Credential{Name: "crm", Token: "tok"})
 	L := memory.New()
-	e := start(t, engine.Config{Agent: a, Ledger: L, Credentials: creds, Addr: "proc"})
+	b := researching(nil, []string{"whoami"}, whoami)
+	b.Credentials = creds
+	e, _ := hostedWith(t, engine.Config{Agent: agent(model), Ledger: L}, b)
 	id := create(t, e, engine.CreateSession{})
 	auth := engine.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
 

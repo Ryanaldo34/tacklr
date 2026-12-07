@@ -1,4 +1,4 @@
-package web
+package tacklr
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -26,12 +26,12 @@ func exaAt(t *testing.T, handler http.HandlerFunc) *Exa {
 	return client
 }
 
-// run runs a call of the web tool name with args on client, and returns
+// runWeb runs a call of the web tool name with args on client, and returns
 // its result's text.
-func run(t *testing.T, client *Exa, name, args string) string {
+func runWeb(t *testing.T, client *Exa, name, args string) string {
 	t.Helper()
-	r := tacklr.NewToolRunner(tacklr.Turn{ID: "s", Specialist: "web"}, "", []*tacklr.Tool{WebSearch(client), WebFetch(client)})
-	out, _, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: message.ToolCall{ID: "c", Name: name, Arguments: args}}, tacklr.Effects{Record: func(context.Context, tacklr.Effect) error { return nil }}, func(session.Event) {})
+	r := NewToolRunner(Turn{ID: "s", Specialist: "web"}, "", []*Tool{webSearchTool(builtins.Load(), client), webFetchTool(builtins.Load(), client)})
+	out, _, err := r.RunCall(t.Context(), State{}, nil, CallIn{Tool: message.ToolCall{ID: "c", Name: name, Arguments: args}}, Effects{Record: func(context.Context, Effect) error { return nil }}, func(session.Event) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,27 +43,27 @@ func run(t *testing.T, client *Exa, name, args string) string {
 // and cap.
 func TestSearchRequest_movesSiteOperatorsAndBoundsTheCount(t *testing.T) {
 	t.Parallel()
-	highlights := &ContentsOptions{Highlights: true}
+	highlights := &exaContentsOptions{Highlights: true}
 	for name, tc := range map[string]struct {
-		args  searchArgs
-		want  SearchRequest
+		args  webSearchArgs
+		want  exaSearchRequest
 		notes int
 	}{
-		"only a query": {searchArgs{Query: " q "}, SearchRequest{Query: "q", Type: "auto", NumResults: searchDefaultResults, Contents: highlights}, 0},
+		"only a query": {webSearchArgs{Query: " q "}, exaSearchRequest{Query: "q", Type: "auto", NumResults: webDefaultResults, Contents: highlights}, 0},
 		"a count above the cap": {
-			searchArgs{Query: "q", NumResults: 20, IncludeDomains: []string{"bls.gov"}},
-			SearchRequest{Query: "q", Type: "auto", NumResults: searchMaxResults, IncludeDomains: []string{"bls.gov"}, Contents: highlights}, 0,
+			webSearchArgs{Query: "q", NumResults: 20, IncludeDomains: []string{"bls.gov"}},
+			exaSearchRequest{Query: "q", Type: "auto", NumResults: webMaxResults, IncludeDomains: []string{"bls.gov"}, Contents: highlights}, 0,
 		},
 		"a site: operator": {
-			searchArgs{Query: "site:https://census.gov/ ACS 5-year API"},
-			SearchRequest{Query: "ACS 5-year API", Type: "auto", NumResults: searchDefaultResults, IncludeDomains: []string{"census.gov"}, Contents: highlights}, 1,
+			webSearchArgs{Query: "site:https://census.gov/ ACS 5-year API"},
+			exaSearchRequest{Query: "ACS 5-year API", Type: "auto", NumResults: webDefaultResults, IncludeDomains: []string{"census.gov"}, Contents: highlights}, 1,
 		},
 		"only a site: operator": {
-			searchArgs{Query: "site:census.gov"},
-			SearchRequest{Query: "census.gov", Type: "auto", NumResults: searchDefaultResults, IncludeDomains: []string{"census.gov"}, Contents: highlights}, 1,
+			webSearchArgs{Query: "site:census.gov"},
+			exaSearchRequest{Query: "census.gov", Type: "auto", NumResults: webDefaultResults, IncludeDomains: []string{"census.gov"}, Contents: highlights}, 1,
 		},
 	} {
-		got, notes, err := searchRequest(tc.args)
+		got, notes, err := webSearchRequest(tc.args)
 
 		if err != nil || !reflect.DeepEqual(got, tc.want) || len(notes) != tc.notes {
 			t.Errorf("%s = %+v notes %q %v, want %+v and %d notes", name, got, notes, err, tc.want, tc.notes)
@@ -92,7 +92,7 @@ func TestSearch_formatsWhatExaFinds(t *testing.T) {
 	} {
 		client := exaAt(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(tc.answer)) })
 
-		got := run(t, client, "web_search", `{"query":"capital of France"}`)
+		got := runWeb(t, client, "web_search", `{"query":"capital of France"}`)
 
 		for _, want := range tc.want {
 			if !strings.Contains(got, want) {
@@ -117,7 +117,7 @@ func TestSearch_retriesOnTheOpenWebWhenTheDomainFilterFails(t *testing.T) {
 		"a retry that fails too": {func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"results":[]}`)) }, http.StatusUnauthorized, []string{"web_search: ", "HTTP 401"}},
 	} {
 		client := exaAt(t, func(w http.ResponseWriter, r *http.Request) {
-			var req SearchRequest
+			var req exaSearchRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			switch {
 			case len(req.IncludeDomains) > 0:
@@ -129,7 +129,7 @@ func TestSearch_retriesOnTheOpenWebWhenTheDomainFilterFails(t *testing.T) {
 			}
 		})
 
-		got := run(t, client, "web_search", `{"query":"paper","include_domains":["arxiv.org"]}`)
+		got := runWeb(t, client, "web_search", `{"query":"paper","include_domains":["arxiv.org"]}`)
 
 		for _, want := range tc.want {
 			if !strings.Contains(got, want) {
@@ -159,13 +159,13 @@ func TestExa_mapsProviderFailuresToToolErrors(t *testing.T) {
 		is     error
 		want   string
 	}{
-		"a request exa rejects":           {answering(http.StatusBadRequest, `{"error":"bad query"}`), tacklr.ErrCorrection, "Simplify the query"},
-		"a refused key":                   {answering(http.StatusUnauthorized, "no"), tacklr.ErrFailed, "HTTP 401: no"},
-		"a provider that does not answer": {down, tacklr.ErrNetwork, "connection refused"},
-		"a response that is not json":     {answering(http.StatusOK, "not-json"), tacklr.ErrFailed, "search provider failed"},
-		"a failure with no body":          {answering(http.StatusInternalServerError, ""), tacklr.ErrNetwork, "HTTP 500: Internal Server Error"},
+		"a request exa rejects":           {answering(http.StatusBadRequest, `{"error":"bad query"}`), ErrCorrection, "Simplify the query"},
+		"a refused key":                   {answering(http.StatusUnauthorized, "no"), ErrFailed, "HTTP 401: no"},
+		"a provider that does not answer": {down, ErrNetwork, "connection refused"},
+		"a response that is not json":     {answering(http.StatusOK, "not-json"), ErrFailed, "search provider failed"},
+		"a failure with no body":          {answering(http.StatusInternalServerError, ""), ErrNetwork, "HTTP 500: Internal Server Error"},
 	} {
-		_, err := tc.client.Search(t.Context(), SearchRequest{Query: "census ACS"})
+		_, err := tc.client.search(t.Context(), exaSearchRequest{Query: "census ACS"})
 
 		if !errors.Is(err, tc.is) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s = %v, want %v naming %q", name, err, tc.is, tc.want)
@@ -179,9 +179,9 @@ func TestExa_mapsProviderFailuresToToolErrors(t *testing.T) {
 // it could not read.
 func TestFetch_readsEachURLOnceAndReportsOnesExaCouldNotRead(t *testing.T) {
 	t.Parallel()
-	var sent ContentsRequest
+	var sent exaContentsRequest
 	client := exaAt(t, func(w http.ResponseWriter, r *http.Request) {
-		var req ContentsRequest
+		var req exaContentsRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		sent = req
 		if req.URLs[0] == "https://example.gov/missing" {
@@ -191,11 +191,11 @@ func TestFetch_readsEachURLOnceAndReportsOnesExaCouldNotRead(t *testing.T) {
 		_, _ = w.Write([]byte(`{"results":[{"title":"City Code","url":"https://example.gov/code","text":"Section 1.2 setbacks"}]}`))
 	})
 
-	page := run(t, client, "web_fetch", `{"urls":["  ","ftp://x","example.gov/code","https://example.gov/code","not a host"],"highlight_query":" setbacks "}`)
+	page := runWeb(t, client, "web_fetch", `{"urls":["  ","ftp://x","example.gov/code","https://example.gov/code","not a host"],"highlight_query":" setbacks "}`)
 	pageReq := sent
-	missing := run(t, client, "web_fetch", `{"urls":["https://example.gov/missing"]}`)
+	missing := runWeb(t, client, "web_fetch", `{"urls":["https://example.gov/missing"]}`)
 
-	want := ContentsRequest{URLs: []string{"https://example.gov/code"}, Text: TextOptions{MaxCharacters: fetchTextCap, Verbosity: "compact"}, Highlights: &HighlightsOptions{Query: "setbacks"}}
+	want := exaContentsRequest{URLs: []string{"https://example.gov/code"}, Text: exaTextOptions{MaxCharacters: webTextCap, Verbosity: "compact"}, Highlights: &exaHighlights{Query: "setbacks"}}
 	if !strings.Contains(page, "Section 1.2 setbacks") || !reflect.DeepEqual(pageReq, want) {
 		t.Errorf("fetch = %q on %+v, want the page on %+v", page, pageReq, want)
 	}
@@ -218,7 +218,7 @@ func TestWebTools_failOnArgumentsTheyCannotSendAndOnProviderErrors(t *testing.T)
 		"too many urls":    {"web_fetch", `{"urls":["https://a","https://b","https://c","https://d","https://e","https://f"]}`, "web_fetch: at most 5"},
 		"a provider error": {"web_fetch", `{"urls":["https://example.gov/code"]}`, "HTTP 401"},
 	} {
-		got := run(t, refused, tc.tool, tc.args)
+		got := runWeb(t, refused, tc.tool, tc.args)
 
 		if !strings.Contains(got, tc.want) {
 			t.Errorf("%s = %q, want %q", name, got, tc.want)

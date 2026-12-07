@@ -1,6 +1,7 @@
 package agenthost
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -91,7 +92,7 @@ func TestValidateRefusesEachBrokenRuleNamingNoSecret(t *testing.T) {
 		{"an agent of an unknown specialist", func(m *Manifest, _ *Secrets) { m.Agents[0].Specialists = []string{"coder"} }, `agents[0]: specialist "coder" is none of specialists`},
 		{"two specialists of one name", func(m *Manifest, _ *Secrets) { m.Specialists = append(m.Specialists, m.Specialists[0]) }, `specialists[1]: name "researcher" is empty or another specialist's`},
 		{"a specialist of an unknown tool", func(m *Manifest, _ *Secrets) { m.Specialists[0].Tools = []string{"lookup2"} }, `specialists[0]: tool "lookup2" is none of tools`},
-		{"run_command without sandbox", func(m *Manifest, s *Secrets) { m.Sandbox = false; s.Sandbox = nil }, "sandbox is false, but run_command is in an agent's or specialist's tools: true"},
+		{"run_command without sandbox", func(m *Manifest, s *Secrets) { m.Sandbox = false; s.Sandbox = nil }, "sandbox is false, but the run_command built-in is in an agent's or specialist's tools: true"},
 		{"sandbox without supervisors", func(_ *Manifest, s *Secrets) { s.Sandbox = nil }, "sandbox has no secrets.sandbox.supervisors"},
 		{"sandbox secrets without sandbox", func(m *Manifest, _ *Secrets) {
 			m.Agents[0].Tools = []string{"lookup"}
@@ -123,4 +124,17 @@ func TestSessionIsTheDefaultAgentForNoneElseTheNamedSpecialist(t *testing.T) {
 	require.True(t, researcherFound)
 	require.Equal(t, m.Specialists[0], researcher)
 	require.False(t, ghostFound)
+}
+
+func TestValidateLetsAUserToolNamedRunCommandRunWithoutASandbox(t *testing.T) {
+	// Arrange
+	m, s := full()
+	m.Tools[slices.IndexFunc(m.Tools, func(tool Tool) bool { return tool.Name == RunCommand })].Builtin = ""
+	m.Sandbox, s.Sandbox = false, nil
+
+	// Act
+	err := Validate(m, s)
+
+	// Assert
+	require.NoError(t, err)
 }

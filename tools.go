@@ -55,6 +55,9 @@ type Tool struct {
 	// strict is whether parameters is a strict schema (schemaOf), which a
 	// provider may enforce.
 	strict bool
+	// builtin is the built-in group of a built-in tool; empty for any
+	// other.
+	builtin string
 }
 
 // Name is the tool's name, without its namespace.

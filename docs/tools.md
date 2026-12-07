@@ -156,7 +156,7 @@ build := tacklr.NewTool(tacklr.ToolConfig{
 - **End.** The job's output, or its error, is logged as a side effect of its call, and arrives in the session as a message: `Job {id} ({key}) completed:` and the output, or `failed:` and the error. The turn does not complete while jobs run.
 - **Keys.** A job's key names it in its call, by the same rule as a side effect's: a key used twice fails the call. Each job gets a `*tacklr.JobContext` of its own, `jc`, whose side effects are the job's: their keys never clash with the handler's.
 - **Restarts.** A restart that stopped a job runs its call's handler again from its logged arguments: its side effects return their records, and its result is dropped, since the call's result is logged already. Its `Queue` of the same key gives the job back, which goes on: its finished side effects return their records, and it runs from the first unfinished one. A job that ended just returns its id. So a handler must queue each of its jobs, with the same key, on every run, by the same rule as its side effects: a job whose key the rerun does not queue fails, naming why, and so does each job whose tool the agent no longer has.
-- **What a job can do.** `jc` runs side effects, keeps resources (`tacklr.Resource`) and reads the session's id, root and mounts; it has no state, plan or `Queue`, and cannot ask the user: only a call asks, before it runs. `jc.EmitUpdate` sends progress to the clients that listen.
+- **What a job can do.** `jc` runs side effects and reads the session's id, root and mounts; it has no state, plan or `Queue`, and cannot ask the user: only a call asks, before it runs. `jc.EmitUpdate` sends progress to the clients that listen.
 - **Credentials.** A job's side effects refresh credentials as a call's do. A job whose credentials cannot refresh does not end: it waits, `Status.Expired` names them, and the job runs again once the host renews them (`Engine.Renewed`) or a prompt or resume comes, while the turn goes on.
 - **Stop.** `list_children` lists the session's jobs and `cancel_child` stops one; `Close`, and `Interrupt` or a `Prompt` with `StopJobs`, stop them all. A stopped job logs nothing more.
 
@@ -200,7 +200,7 @@ Where middleware goes:
 | Tool | Attach with |
 |---|---|
 | Your own tool | `ToolConfig.Middleware` |
-| A tool another package builds (`sandbox.RunCommand`, the web tools, ...) | `tool.With(m...)`, which returns a copy with `m` after the tool's own middleware. The tool it copies is unchanged. |
+| A tool another package builds | `tool.With(m...)`, which returns a copy with `m` after the tool's own middleware. The tool it copies is unchanged. |
 
 Built-in middleware:
 
@@ -208,12 +208,6 @@ Built-in middleware:
 |---|---|
 | `tacklr.AskPermission` | Ask the user before each call. |
 | `tacklr.UnlessAutoApprove(m)` | `m`'s instruction, unless the session's auto-approve is on: then the call runs. |
-
-```go
-agent.Tools = append(agent.Tools,
-	sandbox.RunCommand(client).With(tacklr.UnlessAutoApprove(tacklr.AskPermission)),
-)
-```
 
 For an ask with a reason, or a rule of your own, write a `Before`:
 
@@ -232,25 +226,19 @@ The harness's own rules come before middleware: a call to a tool that does not e
 
 ## Built-in tools
 
-The harness adds tools for the features you turn on:
+Every agent and specialist of an agent host (`tacklr.AgentHost`) has the built-in tools of the features the agent host turns on. They run in the agent host, and their definitions and system prompt sections come from `protocol/builtins.json`:
 
-| You set | Tools |
+| The agent host sets | Tools |
 |---|---|
 | Always | `create_plan`, `edit_plan`, `list_plan`, `complete_todo`, `ask_user` |
 | Always | `list_children`, `cancel_child`, for the session's jobs and specialists |
-| `AgentOptions.Specialists` | `spawn_specialist` |
-| `AgentOptions.Brain` | `search`, `open`, `related`; `save` with `BrainWriteKinds`; `link` when the store has a graph |
-| `sandbox.RunCommand(client)` among `AgentOptions.Tools` | `run_command` |
-| `AgentOptions.Skills` | `read_skill` |
+| `Specialists` the session may spawn | `spawn_specialist` |
+| `Knowledge` | `search`, `open`, `related`; `save` with `WriteKinds`; `link` with a `Graph` |
+| `Sandbox` | `run_command` |
+| `Exa` (`tacklr.NewExa(key)`) | `web_search`, `web_fetch` on [Exa](https://exa.ai); the key stays in the agent host |
+| `Skills` | `read_skill` |
 
-## Web tools
-
-Package `web` has `web_search` and `web_fetch` on [Exa](https://exa.ai):
-
-```go
-exa := web.NewExa(os.Getenv("EXA_API_KEY"))
-agent.Tools = append(agent.Tools, web.WebSearch(exa), web.WebFetch(exa))
-```
+`BuiltinsDisabled` on an agent or specialist turns off built-in tools or whole groups (`plan`, `ask`, `children`, `specialists`, `knowledge`, `sandbox`, `web`, `skills`). A tool of the agent host named as a built-in a session has is refused when the agent host starts.
 
 ## MCP servers
 
@@ -271,7 +259,7 @@ A server's config holds no secret. Name its token's place in `Credential`: an `E
 
 A skill is a directory with a `SKILL.md` file of instructions for one task. The model sees each skill's name and description, and reads the full instructions with `read_skill` when it needs them.
 
-Set `AgentOptions.Skills` to a `skills.Provider`: `skills.Dir{Root: dir}` reads skills from a local directory, or implement `List` and `Read` for your own store. The system prompt lists only each skill's name and description; `read_skill` reads the instructions through the provider when the agent asks.
+Set `tacklr.AgentHost.Skills` to a `skills.Provider`: `skills.Dir{Root: dir}` reads skills from a local directory, or implement `List` and `Read` for your own store. The system prompt lists only each skill's name and description; `read_skill` reads the instructions through the provider when the agent asks.
 
 ## Test a tool
 

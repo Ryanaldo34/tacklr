@@ -22,6 +22,16 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
+// researching is an agent host of tools whose agent calls own and may
+// spawn the researcher specialist, which calls its.
+func researching(own, its []string, tools ...*tacklr.Tool) tacklr.AgentHost {
+	return tacklr.AgentHost{
+		Tools:       tools,
+		Agents:      []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", Tools: own, Specialists: []string{"researcher"}}},
+		Specialists: []tacklr.HostedSpecialist{{Name: "researcher", Model: "main", Tools: its}},
+	}
+}
+
 // queue is a tool that queues the job key, which runs fn, and returns
 // "queued" and the job's id.
 func queue(tool, key string, fn func(ctx context.Context, jc *tacklr.JobContext) (string, error)) *tacklr.Tool {
@@ -72,13 +82,12 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 			ch <- openaitest.Text("waiting")
 		}
 	})
-	a := agent(model, queue("start", "ci", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
+	starter := queue("start", "ci", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
 		jc.EmitUpdate("compiling")
 		wait()
 		return "built", nil
-	}))
-	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}}
-	e := engineOf(t, a)
+	})
+	e, _ := hosted(t, model, researching([]string{"start"}, nil, starter))
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
@@ -269,9 +278,7 @@ func TestEngine_cancelChildStopsAJobAndASpecialist(t *testing.T) {
 			ch <- openaitest.Text("done")
 		}
 	})
-	a := agent(model, watch)
-	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}}
-	e := engineOf(t, a)
+	e, _ := hosted(t, model, researching([]string{"watch"}, nil, watch))
 	id := create(t, e, engine.CreateSession{})
 
 	// Act
@@ -330,10 +337,8 @@ func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T
 		}
 		return openaitest.Text("done")
 	})
-	a := agent(model)
-	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}}
 	L := memory.New()
-	e := start(t, engine.Config{Agent: a, Ledger: L, Addr: "proc"})
+	e, _ := hostedWith(t, engine.Config{Agent: agent(model), Ledger: L}, researching(nil, nil))
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{State: map[string]any{"tier": "pro"}})
 
@@ -428,11 +433,11 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 		}
 		return openaitest.Text("done")
 	})
-	a := agent(model, starter)
-	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{lookup}}}
 	L := memory.New()
 	creds := testcreds.New(credential.Credential{Name: "crm", Token: "stale"})
-	e := start(t, engine.Config{Agent: a, Ledger: L, Credentials: creds, Addr: "proc"})
+	b := researching([]string{"start"}, []string{"lookup"}, starter, lookup)
+	b.Credentials = creds
+	e, _ := hostedWith(t, engine.Config{Agent: agent(model), Ledger: L}, b)
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)

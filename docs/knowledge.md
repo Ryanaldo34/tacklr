@@ -19,8 +19,9 @@ ns, err := brain.ParseNamespace("org", "acme")
 
 agent.Brain = eng
 agent.SearchNamespace = ns
-agent.BrainWriteKinds = []string{"Note"}
 ```
+
+The tools are your agent host's: set `tacklr.AgentHost.Knowledge`, with the kinds its agents may save in `WriteKinds`. The engine binds each call to the session's scope.
 
 In production, use Postgres (`brain/postgres`) and, for links between records, an optional Helix graph (`brain/helixgraph`):
 
@@ -90,7 +91,7 @@ Every record belongs to a **namespace**: an ordered list of named values, such a
 | `search` | Find records, file records, links, and earlier messages. |
 | `open` | Read a whole record by its id or a file record's path, with its kind's fields. |
 | `related` | List a record's parts, its parent, and the records linked to it. |
-| `save` | Write a record of a kind in `BrainWriteKinds`. Its description lists each of those kinds with its registered description and fields. Registered only when that list is not empty. |
+| `save` | Write a record of a kind in `Knowledge.WriteKinds`. Its description lists each of those kinds with its registered description and fields. Registered only when that list is not empty. |
 | `link` | Add or remove a link between two records, with a note and a role. With `brain.WithRelations` on the engine, it offers only those relations and describes each and the kinds at its ends, and the engine refuses a link between other kinds. Registered only with a graph. |
 
 The agent usually works in this order: `search` to find candidates, `search` with a kind and filters to narrow, `open` or `related` to read and walk, then `run_command` on a file's path to see its current content.

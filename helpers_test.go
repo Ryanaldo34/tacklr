@@ -143,13 +143,10 @@ func round(t *testing.T, r *tacklr.ToolRunner, st tacklr.State, tcs ...message.T
 	return out
 }
 
-// runner is the ToolRunner of session "s" with tools, outside the
-// planning lock: a specialist's session.
+// runner is the ToolRunner of session "s" with tools.
 func runner(t *testing.T, tools ...*tacklr.Tool) *tacklr.ToolRunner {
 	t.Helper()
-	r := tacklr.NewToolRunner(tacklr.Turn{ID: "s", Specialist: "test"}, "test", tools)
-	t.Cleanup(r.Close)
-	return r
+	return tacklr.NewToolRunner(tacklr.Turn{ID: "s", Specialist: "test"}, "test", tools)
 }
 
 // effectLog is the side effects a session's log keeps, by key: Record

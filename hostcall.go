@@ -14,22 +14,37 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/sandbox"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
-// hostedTools are the user tools of reg's agent host that spec, the agent or
-// specialist a session runs, calls, for the session info: each run in the
-// agent host (newHostedTool).
-func hostedTools(reg *registry.Registration, spec agenthost.Specialist, info agenthost.Session) []*Tool {
+// hosted is what the engine serves the runs of an agent host's tools with,
+// for one session: the registration whose agent host runs them, the
+// session as its calls get it, the brain and the session's scope, the
+// ceiling of its knowledge hooks (nil brain: none), and the session's warm
+// sandbox worker, which its scripts run on (nil: none).
+type hosted struct {
+	reg     *registry.Registration
+	info    agenthost.Session
+	brain   *brain.Engine
+	scope   brain.Scope
+	sandbox *sandbox.Warm
+}
+
+// tools are the tools of the agent host that spec, the agent or specialist
+// the session runs, calls, built-ins included: each runs in the agent host
+// (tool).
+func (h *hosted) tools(spec agenthost.Specialist) []*Tool {
 	var tools []*Tool
 	for _, name := range spec.Tools {
-		i := slices.IndexFunc(reg.Manifest.Tools, func(t agenthost.Tool) bool { return t.QualifiedName() == name && t.Builtin == "" })
+		i := slices.IndexFunc(h.reg.Manifest.Tools, func(t agenthost.Tool) bool { return t.QualifiedName() == name })
 		if i >= 0 {
-			tools = append(tools, newHostedTool(reg.Manifest.Tools[i], reg, info))
+			tools = append(tools, h.tool(h.reg.Manifest.Tools[i]))
 		}
 	}
 	return tools
@@ -52,12 +67,12 @@ func hostedServers(reg *registry.Registration) ([]session.MCPServer, map[string]
 	return servers, retries
 }
 
-// newHostedTool is the tool def of reg's agent host, run for the session info:
-// each run of a call opens a call stream to the agent host, which runs the
-// tool's handler and reaches the call's state, plan, side effects, asks,
-// children and jobs through its hooks (callAgentHost); its middleware runs in
-// the agent host too (hostedMiddleware).
-func newHostedTool(def agenthost.Tool, reg *registry.Registration, info agenthost.Session) *Tool {
+// tool is the agent host's tool def: each run of a call opens a call
+// stream to the agent host, which runs the tool's handler and reaches the
+// call's state, plan, side effects, asks, children, jobs, knowledge and
+// sandbox through its hooks (call); its middleware runs in the
+// agent host too (middleware).
+func (h *hosted) tool(def agenthost.Tool) *Tool {
 	t := &Tool{
 		name:        def.Name,
 		namespace:   def.Namespace,
@@ -67,12 +82,12 @@ func newHostedTool(def agenthost.Tool, reg *registry.Registration, info agenthos
 		access:      accessOf(def.Access),
 		timeout:     time.Duration(def.TimeoutMS) * time.Millisecond,
 		alone:       !def.Parallel,
-		middleware:  hostedMiddleware(reg, info, def),
+		middleware:  h.middleware(def),
 		parameters:  def.Schema,
 		strict:      def.Strict,
 	}
 	t.handler = func(ctx context.Context, _ json.RawMessage, cc *CallContext) (string, error) {
-		return callAgentHost(ctx, reg, info, cc)
+		return h.call(ctx, cc)
 	}
 	return t
 }
@@ -80,17 +95,16 @@ func newHostedTool(def agenthost.Tool, reg *registry.Registration, info agenthos
 // operationMiddleware names the span of one middleware invocation.
 const operationMiddleware = "middleware"
 
-// hostedMiddleware is the middleware of reg's agent host tool def, whose
-// Befores, Afters or both run in the agent host, for the session info: none
-// when neither does. Each invocation runs on a middleware stream of its own: the
+// middleware is the middleware of the agent host's tool def, whose
+// Befores, Afters or both run in the agent host: none when neither does. Each invocation runs on a middleware stream of its own: the
 // Befores give the agent host's instructions, the strongest of which is the
 // one Before's (strongest), and the Afters the output the agent host's left.
-func hostedMiddleware(reg *registry.Registration, info agenthost.Session, def agenthost.Tool) []Middleware {
+func (h *hosted) middleware(def agenthost.Tool) []Middleware {
 	var m Middleware
 	if def.Middleware.Before {
 		m.Before = func(ctx context.Context, call ToolInvocation) (Instruction, error) {
 			var got agenthost.Instructions
-			if err := invoke(ctx, reg, agenthost.TypeBefore, invocation(call, info, def, ""), &got); err != nil {
+			if err := invoke(ctx, h.reg, agenthost.TypeBefore, invocation(call, h.info, def, ""), &got); err != nil {
 				return Instruction{}, err
 			}
 			ins := make([]Instruction, len(got.Instructions))
@@ -107,7 +121,7 @@ func hostedMiddleware(reg *registry.Registration, info agenthost.Session, def ag
 	if def.Middleware.After {
 		m.After = func(ctx context.Context, call ToolInvocation, output string) (string, error) {
 			var got agenthost.Output
-			err := invoke(ctx, reg, agenthost.TypeAfter, invocation(call, info, def, output), &got)
+			err := invoke(ctx, h.reg, agenthost.TypeAfter, invocation(call, h.info, def, output), &got)
 			return got.Output, err
 		}
 	}
@@ -166,21 +180,22 @@ func invoke(ctx context.Context, reg *registry.Registration, typ string, body ag
 	return nil
 }
 
-// callAgentHost runs cc's call in reg's agent host: it opens a call stream, sends
+// call runs cc's call in the agent host: it opens a call stream, sends
 // the call, serves the hooks of its run until the agent host ends it (a call
 // of a tool the agent host refused is the unknown-tool correction), and
 // returns how it ended; the stream then waits for the call's outcome to be
 // logged (CallContext.logged). A ctx that ends resets the stream and
 // returns ctx's error; a stream that ends before the call does fails with
 // registry.ErrLost.
-func callAgentHost(ctx context.Context, reg *registry.Registration, info agenthost.Session, cc *CallContext) (string, error) {
-	stream, err := reg.Open(ctx, agenthost.EndpointCall)
+func (h *hosted) call(ctx context.Context, cc *CallContext) (string, error) {
+	stream, err := h.reg.Open(ctx, agenthost.EndpointCall)
 	if err != nil {
 		return "", cmp.Or(ctx.Err(), err)
 	}
 	r := newRoute()
-	l := &callStream{stream: stream, gone: make(chan struct{}), routes: map[string]*route{"": r}}
+	l := &callStream{hosted: h, tool: message.QualifiedName(cc.in.Tool.Namespace, cc.in.Tool.Name), stream: stream, gone: make(chan struct{}), routes: map[string]*route{"": r}}
 	go l.read()
+	info := h.info
 	info.AutoApprove, info.Mounts = cc.in.AutoApprove, cc.Bindings()
 	open := agenthost.Open{Mode: agenthost.ModeRun, Session: info, Call: agenthost.Call{ID: cc.in.Tool.ID, Tool: cc.in.Tool.Name, Namespace: cc.in.Tool.Namespace, Arguments: cc.in.Tool.Arguments}}
 	if a := cc.in.Answer; a != nil && a.Option == "" {
@@ -196,11 +211,14 @@ func callAgentHost(ctx context.Context, reg *registry.Registration, info agentho
 	return l.call(ctx, cc, r)
 }
 
-// callStream is the engine's side of a call stream: the agent host's frames,
+// callStream is the engine's side of a call stream of hosted, for a call
+// of tool, by its qualified name: the agent host's frames,
 // which read routes by the job they belong to (the call's own under ""),
 // until the stream ends (gone, and lost says why), and the id of the
 // call's end, which logged answers.
 type callStream struct {
+	*hosted
+	tool   string
 	stream *registry.Stream
 	gone   chan struct{}
 	lost   error
@@ -407,14 +425,24 @@ func (l *callStream) leave(key string, r *route, cancelled bool) {
 	}
 }
 
-// The hooks a run may use, and the ones only a call may.
+// The hooks a run may use, the ones only a call may, and the ones the
+// agent host's knowledge and sandbox turn on.
 var (
 	runHooks  = []string{agenthost.TypeEffectBegin, agenthost.TypeEffectEnd, agenthost.TypeEffectFail}
 	callHooks = []string{
 		agenthost.TypeStateGet, agenthost.TypeStateSet, agenthost.TypeStateDelete, agenthost.TypePlanGet, agenthost.TypePlanSet,
 		agenthost.TypeAsk, agenthost.TypeChildrenSpawn, agenthost.TypeChildrenList, agenthost.TypeChildrenCancel, agenthost.TypeJobQueue,
 	}
+	knowledgeHooks = []string{agenthost.TypeKnowledgeSearch, agenthost.TypeKnowledgeOpen, agenthost.TypeKnowledgeRelated, agenthost.TypeKnowledgeSave, agenthost.TypeKnowledgeLink}
 )
+
+// allows reports whether the agent host's configuration turns on the hook
+// typ: the knowledge hooks with knowledge, and sandbox.run with the
+// sandbox.
+func (h *hosted) allows(typ string) bool {
+	m := h.reg.Manifest
+	return m.Knowledge != nil && slices.Contains(knowledgeHooks, typ) || m.Sandbox && typ == agenthost.TypeSandboxRun
+}
 
 // take takes frame e of run rc, which is cc's call or, with a nil cc, a
 // job of it: an update goes to the subscribers, and a hook runs in the
@@ -425,7 +453,7 @@ func (l *callStream) take(ctx context.Context, rc *runContext, cc *CallContext, 
 	switch {
 	case e.Type == agenthost.TypeUpdate && e.Decode(&update) == nil:
 		rc.EmitUpdate(update.Message)
-	case e.ID != 0 && (slices.Contains(runHooks, e.Type) || cc != nil && slices.Contains(callHooks, e.Type)):
+	case e.ID != 0 && (slices.Contains(runHooks, e.Type) || l.allows(e.Type) || cc != nil && slices.Contains(callHooks, e.Type)):
 		r.hooks.Go(func() {
 			body, err := l.hook(ctx, rc, cc, r, e)
 			reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
@@ -444,9 +472,10 @@ func (l *callStream) take(ctx context.Context, rc *runContext, cc *CallContext, 
 // hook runs hook request e of run rc (cc's call, or a job of it) and is
 // its result. The engine owns each rule: the call's writes and its view of
 // the session's state and plan, its ask, the children it starts and stops,
-// the side effects' records, verdicts and backoffs, and the jobs' queue. A
-// backoff that ctx ends answers ctx's error, so the side effect runs no
-// further attempt.
+// the side effects' records, verdicts and backoffs, the jobs' queue, the
+// knowledge scope and its rests, and the session's sandbox. A backoff
+// that ctx ends answers ctx's error, so the side effect runs no further
+// attempt.
 func (l *callStream) hook(ctx context.Context, rc *runContext, cc *CallContext, r *route, e agenthost.Envelope) (any, error) {
 	switch e.Type {
 	case agenthost.TypeStateGet:
@@ -512,6 +541,18 @@ func (l *callStream) hook(ctx context.Context, rc *runContext, cc *CallContext, 
 			r.mu.Unlock()
 			return agenthost.EffectStart{Go: &agenthost.Go{StableKey: start.Stable, TimeoutMS: ms(start.Timeout), Refresh: start.Refresh}}, nil
 		})
+	case agenthost.TypeKnowledgeSearch:
+		return scoped(l, e, func(scope brain.Scope, b agenthost.Search) (any, error) { return l.search(ctx, cc, scope, b) })
+	case agenthost.TypeKnowledgeOpen:
+		return scoped(l, e, func(scope brain.Scope, b agenthost.Ref) (any, error) { return l.open(ctx, scope, b) })
+	case agenthost.TypeKnowledgeRelated:
+		return scoped(l, e, func(scope brain.Scope, b agenthost.Related) (any, error) { return l.related(ctx, cc, scope, b) })
+	case agenthost.TypeKnowledgeSave:
+		return scoped(l, e, func(scope brain.Scope, b agenthost.Save) (any, error) { return l.save(ctx, scope, b) })
+	case agenthost.TypeKnowledgeLink:
+		return scoped(l, e, func(scope brain.Scope, b agenthost.Link) (any, error) { return l.link(ctx, scope, b) })
+	case agenthost.TypeSandboxRun:
+		return hookOf(e, func(b agenthost.Script) (any, error) { return l.run(ctx, rc, b) })
 	case agenthost.TypeEffectFail:
 		return hookOf(e, func(b agenthost.EffectFail) (any, error) {
 			r.mu.Lock()
@@ -531,6 +572,18 @@ func (l *callStream) hook(ctx context.Context, rc *runContext, cc *CallContext, 
 	}
 	return hookOf(e, func(b agenthost.EffectEnd) (any, error) {
 		return struct{}{}, rc.effects.Record(ctx, Effect{Key: b.Key, Value: b.Value})
+	})
+}
+
+// scoped is fn's result on the knowledge request of e, a T, in the
+// session's scope that the request narrows.
+func scoped[T interface{ Narrowing() brain.Namespace }](l *callStream, e agenthost.Envelope, fn func(brain.Scope, T) (any, error)) (any, error) {
+	return hookOf(e, func(b T) (any, error) {
+		scope, err := l.knowledge(b.Narrowing())
+		if err != nil {
+			return nil, err
+		}
+		return fn(scope, b)
 	})
 }
 

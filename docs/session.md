@@ -88,14 +88,14 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 
 ## Specialists and jobs
 
-A specialist is a **child session** that runs one of the agent's `Specialists`, with its own model, instructions and tools, and a log of its own at `{parent}/j/{specialist}/{unique}`, an id made once when it starts and logged with it. The model starts one with `spawn_specialist`.
+A specialist is a **child session** that runs one of the agent host's specialists the agent may spawn, with its own model, instructions and tools, and a log of its own at `{parent}/j/{specialist}/{unique}`, an id made once when it starts and logged with it. The model starts one with `spawn_specialist`.
 
 - **Blocking** (`block`, the default): the call waits for the child, and the child's output is the call's result. The result is delivered to the parent, and logged for durability.
 - **Not blocking**: the call returns at once. When the child ends, its result enters the parent's window as a new message.
 - **Fork** (`fork`): the child starts from a copy of the parent's context window and user state as of the spawning step, created in the same write as the step, so the parent's log alone gives the child's start. It does not get the parent's plan or the user's permission answers. Without `fork` it starts from its task alone.
 - **A child that fails** does not fail the parent. The parent gets the failure as the child's result.
 - **An ask in a child** parks the child, not the parent. Resume it on the child's id.
-- A specialist uses its root session's credentials, and its own workspace on its own session id. It does not share the parent's tools: list them on `Specialist.Tools`.
+- A specialist uses its root session's credentials, and its own workspace on its own session id. It does not share the parent's tools: list them on `HostedSpecialist.Tools`.
 
 A job is a long-running side effect a tool queues (see [Jobs](tools.md#jobs)). It runs in a goroutine of the session's, not as a child session: its side effects and its end are records of its call, in the session's log, which keeps the call's records until its last job ended. A restart runs the call's tool again to get each unfinished job back, and the job goes on from its first unfinished side effect.
 
@@ -117,4 +117,4 @@ A step can run more than once before its entry is appended, for example when the
 | Attempts of a model request that fails on the network, by default | 3 |
 | Wait between attempts, by default, and before a stopped run or job loads its log again (`Config.Backoff`) | 1 second, doubling up to 30 seconds |
 
-A tool's `Timeout` bounds each of its calls. Give the agent its workspace and shell with `sandbox.RunCommand` among its tools; see [Workspace](workspace.md).
+A tool's `Timeout` bounds each of its calls. An agent host with a `Sandbox` gives its agents their workspace and shell with `run_command`; see [Workspace](workspace.md).

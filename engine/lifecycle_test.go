@@ -66,9 +66,11 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 		}
 		return openaitest.Fail(http.StatusBadRequest, "model down")
 	})
-	agent := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{startBuild}}
-	agent.Specialists = []*tacklr.Specialist{{Name: "quick", Model: model}}
-	e := start(t, engine.Config{Agent: agent, Ledger: memory.New(), Addr: "proc"})
+	e, _ := hosted(t, model, tacklr.AgentHost{
+		Tools:       []*tacklr.Tool{startBuild},
+		Agents:      []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", Tools: []string{"start"}, Specialists: []string{"quick"}}},
+		Specialists: []tacklr.HostedSpecialist{{Name: "quick", Model: "main"}},
+	})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {

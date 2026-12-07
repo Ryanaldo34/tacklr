@@ -4,276 +4,77 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"slices"
 	"strings"
-	"time"
-
-	"github.com/ryanaldo34/tacklr/message"
-
-	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/builtins"
 )
 
-// brainTools closes over the engine and the host's scope (the namespace
-// ceiling and the principals). Each tool's ranked rest for more is the
-// call's committed state.
-type brainTools struct {
-	engine    *brain.Engine
-	host      brain.Scope
-	sessionID string
-}
-
-type namespaceArg struct {
-	Namespace []brain.Attr `json:"namespace,omitempty" desc:"Isolation attributes for this call. Extra attrs narrow the host SearchNamespace; host values cannot be changed."`
-}
-
-func (b brainTools) scope(call []brain.Attr) (brain.Scope, error) {
-	ns, err := b.host.Namespace.Bind(call)
-	if err != nil {
-		return brain.Scope{}, err
-	}
-	return brain.Scope{Namespace: ns, Principals: b.host.Principals, SessionID: b.sessionID}, nil
-}
-
-// ref names the argument field's object by UUID or by a file's
-// vfs_path.
-func (b brainTools) ref(ctx context.Context, scope brain.Scope, ref, field string) (uuid.UUID, error) {
-	id, err := b.engine.Resolve(ctx, scope, ref)
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("%s: %w", field, err)
-	}
-	return id, nil
-}
-
-// page returns the next page of the tool's previous call when more is set,
-// else runs call, and keeps the page's rest for the next more.
-func (b brainTools) page(ctx context.Context, cc *CallContext, tool string, scope brain.Scope, more bool, limit int, call func() (brain.Page, brain.Rest, error)) (string, error) {
-	var page brain.Page
-	var rest brain.Rest
-	var err error
-	if more {
-		prev := cc.rest(tool)
-		if prev.Empty() {
-			return "", fmt.Errorf("no more results; call %s again without more", tool)
-		}
-		page, rest, err = b.engine.Next(ctx, scope, prev, limit)
-	} else {
-		page, rest, err = call()
-	}
-	if err != nil {
-		return "", err
-	}
-	cc.setRest(tool, rest)
-	return formatBrainJSON(page), nil
-}
-
-type searchArgs struct {
-	namespaceArg
-	Query   string         `json:"query,omitempty" desc:"What to find, in plain words. Put text in double quotes to match it exactly; a UUID returns that object. Omit it, with a kind or filters, to list those records newest first."`
-	Kind    string         `json:"kind,omitempty" desc:"Optional kind of record to find."`
-	Within  string         `json:"within,omitempty" desc:"Optional: UUID or file vfs_path of one record (or one of its parts). Searches only that record's parts, for where in it the query matches."`
-	Filters map[string]any `json:"filters,omitempty" desc:"Optional filters on the records: title, created_after, created_before, updated_after, updated_before, or a kind's fields. The facets of a result and open show the fields and values that exist."`
-	Near    *nearArg       `json:"near,omitempty" desc:"Optional: search only the records linked to one record, up to depth links away."`
-	Limit   int            `json:"limit,omitempty" desc:"Max results (default 10, max 50)."`
-	More    bool           `json:"more,omitempty" desc:"Return the next page of the previous search instead of searching again."`
-}
-
-type nearArg struct {
-	Ref       string   `json:"ref" desc:"UUID or file vfs_path of the record to search around."`
-	Relations []string `json:"relations,omitempty" desc:"Optional: follow only these relations. Omit for every relation."`
-	Depth     int      `json:"depth,omitempty" desc:"Links to follow (default 1)."`
-}
-
-func (b brainTools) newSearchTool() *Tool {
-	t := NewTool(ToolConfig{
-		Name:        "search",
-		DisplayName: "Search knowledge: {query}",
-		Description: `Search saved records, files, links between records, and earlier messages of this session. Call when you need facts for the task.
-
-Returns one ranked list. Each result is an object (with evidence snippets when its parts matched, and vfs_path for a file) or a link whose note matched (with both ends). With within, each result is a part of that record with the snippet that matched. With near, the results are only records linked to that record: use it instead of a broad search to ask what a record's neighborhood says about something. Without a query, a kind or filters list the matching records, newest first. facets count the kinds and field values among the results: narrow a second search with them. more is true when another page exists. Fails on an unknown kind or filter, with the valid choices.`,
-		Category: message.ToolCategorySearch,
-		Access:   ToolReadAccess,
-		Timeout:  30 * time.Second,
-		Handler: func(ctx context.Context, args searchArgs, cc *CallContext) (string, error) {
-			cc.EmitUpdate("Searching knowledge…")
-			scope, err := b.scope(args.Namespace)
-			if err != nil {
-				return "", err
-			}
-			filters, err := brain.DecodeFilter(args.Filters)
-			if err != nil {
-				return "", err
-			}
-			return b.page(ctx, cc, "search", scope, args.More, args.Limit, func() (brain.Page, brain.Rest, error) {
-				req := brain.SearchRequest{Query: args.Query, Kind: args.Kind, Filters: filters, Limit: args.Limit}
-				if strings.TrimSpace(args.Within) != "" {
-					if req.Within, err = b.ref(ctx, scope, args.Within, "within"); err != nil {
-						return brain.Page{}, brain.Rest{}, err
-					}
-				}
-				if args.Near != nil {
-					id, err := b.ref(ctx, scope, args.Near.Ref, "near.ref")
-					if err != nil {
-						return brain.Page{}, brain.Rest{}, err
-					}
-					req.Near = &brain.Near{ID: id, Relations: args.Near.Relations, Depth: args.Near.Depth}
-				}
-				return b.engine.Search(ctx, scope, req)
-			})
-		},
+// searchTool is search over the knowledge hooks, its kind one of k's
+// record kinds.
+func searchTool(d builtins.Data, k *Knowledge) *Tool {
+	t := builtin(d, "search", func(ctx context.Context, args KnowledgeSearch, cc *CallContext) (string, error) {
+		cc.EmitUpdate("Searching knowledge…")
+		page, err := cc.SearchKnowledge(ctx, args)
+		return indented(page), err
 	})
-	setEnum(t, "kind", b.engine.Kinds().RecordKinds())
+	setEnum(t, "kind", k.Kinds.RecordKinds())
 	return t
 }
 
-type openArgs struct {
-	namespaceArg
-	Ref string `json:"ref" desc:"UUID of a record, part or earlier message, or the vfs_path of a file."`
-}
-
-func (b brainTools) newOpenTool() *Tool {
-	return NewTool(ToolConfig{
-		Name:        "open",
-		DisplayName: "Open {ref}",
-		Description: `Open one record, part, file or earlier message of this session in full. Call when a search or related result needs its whole content, or to learn its kind's fields before filtering.
-
-Returns the object with its content, its kind (with the fields a search can filter on), and its first children. Fails if ref is not visible in this session.`,
-		Category: message.ToolCategoryRead,
-		Access:   ToolReadAccess,
-		Timeout:  30 * time.Second,
-		Handler: func(ctx context.Context, args openArgs, cc *CallContext) (string, error) {
-			cc.EmitUpdate("Opening knowledge…")
-			scope, err := b.scope(args.Namespace)
-			if err != nil {
-				return "", err
-			}
-			id, err := b.ref(ctx, scope, args.Ref, "ref")
-			if err != nil {
-				return "", err
-			}
-			opened, err := b.engine.Open(ctx, scope, id)
-			if err != nil {
-				return "", fmt.Errorf("%s: %w", id, err)
-			}
-			return formatBrainJSON(opened), nil
-		},
+// openTool is open over the knowledge hooks.
+func openTool(d builtins.Data) *Tool {
+	return builtin(d, "open", func(ctx context.Context, args KnowledgeOpen, cc *CallContext) (string, error) {
+		cc.EmitUpdate("Opening knowledge…")
+		opened, err := cc.OpenKnowledge(ctx, args)
+		return indented(opened), err
 	})
 }
 
-type relatedArgs struct {
-	namespaceArg
-	Ref       string   `json:"ref" desc:"UUID of a record or part, or the vfs_path of a file."`
-	Relations []string `json:"relations,omitempty" desc:"Optional: only these relations (\"contains\" for children). Omit for children and every relation."`
-	Direction string   `json:"direction,omitempty" desc:"Optional: out for links from this record, in for links to it. Omit for both." enum:"out,in,both"`
-	Depth     int      `json:"depth,omitempty" desc:"Relation hops to follow (default 1)."`
-	Kind      string   `json:"kind,omitempty" desc:"Optional: only records of this kind."`
-	Status    string   `json:"status,omitempty" desc:"Optional: follow only links with this status, e.g. active."`
-	Limit     int      `json:"limit,omitempty" desc:"Max results (default 10, max 50)."`
-	More      bool     `json:"more,omitempty" desc:"Return the next page of the previous related call."`
-}
-
-func (b brainTools) newRelatedTool() *Tool {
-	t := NewTool(ToolConfig{
-		Name:        "related",
-		DisplayName: "Related to {ref}",
-		Description: `List what is related to one record: its children (or a part's parent and nearby parts) and the records its links reach. Call when you have a record and need its context.
-
-Returns one list, newest links first within each depth; each result's relation says how it is related (child, parent, sibling, or a link's relation, direction, depth and note). counts give the total and the number per relation, so you know how much a page leaves out; more is true when another page exists, and more pages reach every result. truncated means a hop reached too many records to follow them all: narrow with relations, kind or status. Fails if ref is not visible in this session.`,
-		Category: message.ToolCategoryFetch,
-		Access:   ToolReadAccess,
-		Timeout:  30 * time.Second,
-		Handler: func(ctx context.Context, args relatedArgs, cc *CallContext) (string, error) {
-			cc.EmitUpdate("Listing related knowledge…")
-			scope, err := b.scope(args.Namespace)
-			if err != nil {
-				return "", err
-			}
-			return b.page(ctx, cc, "related", scope, args.More, args.Limit, func() (brain.Page, brain.Rest, error) {
-				id, err := b.ref(ctx, scope, args.Ref, "ref")
-				if err != nil {
-					return brain.Page{}, brain.Rest{}, err
-				}
-				req := brain.RelatedRequest{
-					ID: id, Relations: args.Relations, Direction: args.Direction, Depth: args.Depth,
-					Edges: brain.EdgeFilter{Status: strings.TrimSpace(args.Status)}, Limit: args.Limit, Count: true,
-				}
-				if kind := strings.TrimSpace(args.Kind); kind != "" {
-					req.Filters.Kind = brain.StringMatch{Eq: kind}
-				}
-				return b.engine.Related(ctx, scope, req)
-			})
-		},
+// relatedTool is related over the knowledge hooks, its kind one of k's
+// record kinds.
+func relatedTool(d builtins.Data, k *Knowledge) *Tool {
+	t := builtin(d, "related", func(ctx context.Context, args KnowledgeRelated, cc *CallContext) (string, error) {
+		cc.EmitUpdate("Listing related knowledge…")
+		page, err := cc.RelatedKnowledge(ctx, args)
+		return indented(page), err
 	})
-	setEnum(t, "kind", b.engine.Kinds().RecordKinds())
+	setEnum(t, "kind", k.Kinds.RecordKinds())
 	return t
 }
 
 type saveArgs struct {
-	namespaceArg
-	Kind       string         `json:"kind" desc:"Kind of record to save."`
-	Title      string         `json:"title" desc:"Short title; search matches it."`
-	Summary    string         `json:"summary,omitempty" desc:"Optional one-line abstract; search matches it."`
-	Content    string         `json:"content,omitempty" desc:"Optional full body."`
-	Properties map[string]any `json:"properties,omitempty" desc:"Optional fields of the kind (open a record of the kind to see them)."`
-	ID         string         `json:"id,omitempty" desc:"UUID of a record to update; omit to create one."`
+	Namespace  brain.Namespace `json:"namespace"`
+	Kind       string          `json:"kind"`
+	Title      string          `json:"title"`
+	Summary    string          `json:"summary"`
+	Content    string          `json:"content"`
+	Properties map[string]any  `json:"properties"`
+	ID         string          `json:"id"`
 }
 
-func (b brainTools) newSaveTool(kinds []string) *Tool {
-	t := NewTool(ToolConfig{
-		Name:        "save",
-		DisplayName: "Save {kind}: {title}",
-		Description: `Save a record that later steps and sessions can search. Call when something you learned should survive this step. Pass id to update a record you saved before.
-
-Returns the saved record. Fails if title is empty, kind is not one of the kinds you may save, or a field is invalid (the error names the valid choices).` + kindGuide(b.engine.Kinds(), kinds),
-		Category: message.ToolCategoryEdit,
-		Access:   ToolWriteAccess,
-		Timeout:  30 * time.Second,
-		Handler: func(ctx context.Context, args saveArgs, cc *CallContext) (string, error) {
-			cc.EmitUpdate("Saving knowledge…")
-			kind := strings.TrimSpace(args.Kind)
-			if !slices.Contains(kinds, kind) {
-				return "", fmt.Errorf("kind %q cannot be saved; kinds: %s", kind, strings.Join(kinds, ", "))
-			}
-			if strings.TrimSpace(args.Title) == "" {
-				return "", errors.New("title is required")
-			}
-			scope, err := b.scope(args.Namespace)
-			if err != nil {
-				return "", err
-			}
-			obj := brain.Object{
-				Kind:       kind,
-				Title:      strings.TrimSpace(args.Title),
-				Summary:    strings.TrimSpace(args.Summary),
-				Content:    args.Content,
-				Properties: args.Properties,
-			}
-			if s := strings.TrimSpace(args.ID); s != "" {
-				if obj.ID, err = uuid.Parse(s); err != nil {
-					return "", fmt.Errorf("id must be a UUID: %w", err)
-				}
-			}
-			saved, err := b.engine.Save(ctx, scope, obj)
-			if err != nil {
-				return "", err
-			}
-			return formatBrainJSON(saved.Rich(true)), nil
-		},
+// saveTool is save over the knowledge hooks, one side effect, so a call
+// that runs again after a crash does not save twice; its kind one of k's
+// write kinds, which its description guides.
+func saveTool(d builtins.Data, k *Knowledge) *Tool {
+	t := builtin(d, "save", func(ctx context.Context, args saveArgs, cc *CallContext) (string, error) {
+		cc.EmitUpdate("Saving knowledge…")
+		title := strings.TrimSpace(args.Title)
+		if title == "" {
+			return "", errors.New("title is required")
+		}
+		save := KnowledgeSave{Namespace: args.Namespace, Object: KnowledgeObject{
+			ID: strings.TrimSpace(args.ID), Kind: strings.TrimSpace(args.Kind), Title: title,
+			Summary: strings.TrimSpace(args.Summary), Content: args.Content, Properties: args.Properties,
+		}}
+		saved, err := SideEffect(cc, "save", Retry{}, func(ctx context.Context, _ Attempt) (brain.RichObject, error) {
+			return cc.SaveKnowledge(ctx, save)
+		})
+		return indented(saved), err
 	})
-	setEnum(t, "kind", kinds)
+	t.description += kindGuide(k.Kinds, k.WriteKinds)
+	setEnum(t, "kind", k.WriteKinds)
 	return t
-}
-
-type linkArgs struct {
-	namespaceArg
-	From     string `json:"from" desc:"UUID or file vfs_path of the source record."`
-	To       string `json:"to" desc:"UUID or file vfs_path of the target record."`
-	Relation string `json:"relation" desc:"Relation label, e.g. references, about."`
-	Note     string `json:"note,omitempty" desc:"Why they are related; search finds links by this note."`
-	Role     string `json:"role,omitempty" desc:"Optional: the part the target plays on this link, e.g. champion or cc."`
-	Remove   bool   `json:"remove,omitempty" desc:"Remove the link instead of creating it."`
 }
 
 // linkResult is the link tool's payload.
@@ -286,59 +87,36 @@ type linkResult struct {
 	Role     string `json:"role,omitempty"`
 }
 
-func (b brainTools) newLinkTool() *Tool {
-	relations := b.engine.Relations()
-	t := NewTool(ToolConfig{
-		Name:        "link",
-		DisplayName: "Link {from} → {to}",
-		Description: `Create, update or remove a relationship between two records. Call to record how they relate, so related and search can follow it.
-
-Linking the same pair again updates the note and role. Removing a link that is absent succeeds. Fails if an end is missing or is a part rather than a record, or if the relation does not join records of those kinds.` + relationGuide(relations),
-		Category: message.ToolCategoryEdit,
-		Access:   ToolWriteAccess,
-		Timeout:  30 * time.Second,
-		Handler: func(ctx context.Context, args linkArgs, cc *CallContext) (string, error) {
-			cc.EmitUpdate("Linking knowledge…")
-			scope, err := b.scope(args.Namespace)
-			if err != nil {
-				return "", err
-			}
-			from, err := b.ref(ctx, scope, args.From, "from")
-			if err != nil {
-				return "", err
-			}
-			to, err := b.ref(ctx, scope, args.To, "to")
-			if err != nil {
-				return "", err
-			}
-			relation := strings.TrimSpace(args.Relation)
-			meta := brain.EdgeMeta{Note: strings.TrimSpace(args.Note), Role: strings.TrimSpace(args.Role)}
-			req := brain.LinkRequest{From: from, To: to, Relation: relation, Meta: meta, Remove: args.Remove}
-			if err := b.engine.Link(ctx, scope, req); err != nil {
-				return "", err
-			}
-			return formatBrainJSON(linkResult{From: from.String(), To: to.String(), Relation: relation, Linked: !args.Remove, Note: meta.Note, Role: meta.Role}), nil
-		},
+// linkTool is link over the knowledge hooks, one side effect, so a call
+// that runs again after a crash does not link twice; its relation one of
+// k's, which its description guides.
+func linkTool(d builtins.Data, k *Knowledge) *Tool {
+	t := builtin(d, "link", func(ctx context.Context, args KnowledgeLink, cc *CallContext) (string, error) {
+		cc.EmitUpdate("Linking knowledge…")
+		args.Relation, args.Note, args.Role = strings.TrimSpace(args.Relation), strings.TrimSpace(args.Note), strings.TrimSpace(args.Role)
+		linked, err := SideEffect(cc, "link", Retry{}, func(ctx context.Context, _ Attempt) (linkResult, error) {
+			from, to, err := cc.LinkKnowledge(ctx, args)
+			return linkResult{From: from, To: to, Relation: args.Relation, Linked: !args.Remove, Note: args.Note, Role: args.Role}, err
+		})
+		return indented(linked), err
 	})
-	names := make([]string, 0, len(relations))
-	for _, r := range relations {
+	names := make([]string, 0, len(k.Relations))
+	for _, r := range k.Relations {
 		names = append(names, r.Relation)
 	}
+	t.description += relationGuide(k.Relations)
 	setEnum(t, "relation", names)
 	return t
 }
 
-// kindGuide describes each kind the save tool writes: what a record of it
-// holds and its fields. A kind the catalog does not have is listed by name.
+// kindGuide describes each kind the save tool writes, each one of
+// catalog's: what a record of it holds and its fields.
 func kindGuide(catalog brain.KindCatalog, kinds []string) string {
 	var sb strings.Builder
 	sb.WriteString("\n\nKinds you may save:")
 	for _, kind := range kinds {
 		sb.WriteString("\n- " + kind)
-		spec, ok := catalog[kind]
-		if !ok {
-			continue
-		}
+		spec := catalog[kind]
 		if d := strings.TrimSpace(spec.Description); d != "" {
 			sb.WriteString(": " + d)
 		}
@@ -399,29 +177,8 @@ func setEnum(t *Tool, prop string, values []string) {
 	enum(schema, values)
 }
 
-// formatBrainJSON is v, brain data or a plain struct, as indented JSON.
-func formatBrainJSON(v any) string {
+// indented is v as indented JSON.
+func indented(v any) string {
 	b, _ := json.MarshalIndent(v, "", "  ")
 	return string(b)
-}
-
-// newBrainTools builds the knowledge tools: search, open and related; save
-// when writeKinds is not empty; link, over the engine's relations, when the
-// engine has a graph. Caller must pass a non-nil engine.
-func newBrainTools(engine *brain.Engine, host brain.Scope, sessionID string, writeKinds []string) []*Tool {
-	b := brainTools{engine: engine, host: host, sessionID: sessionID}
-	tools := []*Tool{b.newSearchTool(), b.newOpenTool(), b.newRelatedTool()}
-	var kinds []string
-	for _, k := range writeKinds {
-		if k = strings.TrimSpace(k); k != "" && !slices.Contains(kinds, k) {
-			kinds = append(kinds, k)
-		}
-	}
-	if len(kinds) > 0 {
-		tools = append(tools, b.newSaveTool(kinds))
-	}
-	if engine.HasGraph() {
-		tools = append(tools, b.newLinkTool())
-	}
-	return tools
 }

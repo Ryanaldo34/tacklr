@@ -320,13 +320,13 @@ func Validate(m Manifest, s Secrets) error {
 		}
 	}
 
-	tools := map[string]bool{}
+	tools, sandboxed := map[string]bool{}, map[string]bool{}
 	for i, tool := range m.Tools {
 		name := tool.QualifiedName()
 		if tool.Name == "" || tools[name] {
 			fail("tools[%d]: name %q is empty or another tool's", i, name)
 		}
-		tools[name] = true
+		tools[name], sandboxed[name] = true, tool.Builtin == "sandbox"
 		if tool.Schema["type"] != "object" {
 			fail("tools[%d]: %s's schema is not a JSON Schema object", i, name)
 		}
@@ -392,7 +392,7 @@ func Validate(m Manifest, s Secrets) error {
 				fail("%s: MCP server %q is none of mcp", path, name)
 			}
 		}
-		commands = commands || slices.Contains(a.Tools, RunCommand)
+		commands = commands || slices.ContainsFunc(a.Tools, func(name string) bool { return sandboxed[name] })
 	}
 	if defaults > 1 {
 		fail("agents: %d agents are the default; at most one may be", defaults)
@@ -405,12 +405,12 @@ func Validate(m Manifest, s Secrets) error {
 		}
 		specialists[sp.Name] = true
 		refs(path, sp.Model, sp.Tools, sp.Specialists)
-		commands = commands || slices.Contains(sp.Tools, RunCommand)
+		commands = commands || slices.ContainsFunc(sp.Tools, func(name string) bool { return sandboxed[name] })
 	}
 
 	switch {
 	case m.Sandbox != commands:
-		fail("sandbox is %v, but %s is in an agent's or specialist's tools: %v", m.Sandbox, RunCommand, commands)
+		fail("sandbox is %v, but the %s built-in is in an agent's or specialist's tools: %v", m.Sandbox, RunCommand, commands)
 	case m.Sandbox && (s.Sandbox == nil || len(s.Sandbox.Supervisors) == 0):
 		fail("sandbox has no secrets.sandbox.supervisors")
 	case !m.Sandbox && s.Sandbox != nil:

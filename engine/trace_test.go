@@ -17,9 +17,9 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/engine"
-	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
@@ -32,7 +32,7 @@ var recorded = tracetest.NewSpanRecorder()
 func TestMain(m *testing.M) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
-	m.Run()
+	sandboxtest.Main(m)
 }
 
 // TestEngine_aTurnIsOneTraceThroughEverySystemItTouches: one prompt is one
@@ -74,13 +74,9 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 			say(ch, "all done")
 		}
 	})
-	agent := tacklr.AgentOptions{
-		Name: "releases", Model: model, MaxWindowSize: 8192, SystemPrompt: "test prompt", MCP: mcp.Client{},
-		Tools:       []*tacklr.Tool{deploy},
-		Specialists: []*tacklr.Specialist{{Name: "researcher", Description: "Looks things up.", Instructions: "You look up.", Model: model, Tools: []*tacklr.Tool{lookup}}},
-	}
+	agent := tacklr.AgentOptions{Name: "releases", Model: model, MaxWindowSize: 8192}
 	ledger, _, _ := pgLedger(t)
-	sessions := start(t, engine.Config{Agent: agent, Ledger: ledger, Addr: "proc"})
+	sessions, _ := hostedWith(t, engine.Config{Agent: agent, Ledger: ledger}, researching([]string{"deploy"}, []string{"lookup"}, deploy, lookup))
 	ctx := t.Context()
 	mcpTraces := make(chan trace.TraceID, 64)
 	mcpURL := mcpServer(t, func(r *http.Request, _ []byte) {

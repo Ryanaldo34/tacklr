@@ -22,8 +22,8 @@ import (
 
 // RunContext is what a run of a tool's call (*CallContext) and a run of
 // a job it queued (*JobContext) share: their side effects (SideEffect),
-// the resources the session keeps open (Resource), the session, the
-// turn's mounts and progress updates.
+// the session, the turn's mounts, progress updates, and in an agent host
+// the session's knowledge and sandbox.
 type RunContext interface {
 	run() *runContext
 }
@@ -50,7 +50,6 @@ type runContext struct {
 	callID    string
 	emit      func(session.Event)
 	scope     string
-	resources *resources
 	effects   Effects
 	replay    bool
 	hooks     *hookClient
@@ -317,17 +316,6 @@ func (cc *CallContext) setRest(tool string, rest brain.Rest) {
 	cc.out.Writes.Rests = append(cc.out.Writes.Rests, restWrite{Key: tool, Rest: rest})
 }
 
-// changePlan applies a plan tool's change to the plan the call sees, and
-// leaves the plan it makes, with the window effect it asks for (SetPlan).
-func (cc *CallContext) changePlan(change planChange) (string, error) {
-	p := cc.Plan()
-	todos, doc, effect, out, err := change(slices.Clone(p.Todos), p.Document)
-	if err == nil {
-		err = cc.SetPlan(Plan{Todos: todos, Document: doc}, effect)
-	}
-	return out, err
-}
-
 // Spawn is a specialist a call starts as a child session of its session
 // (CallContext.Spawn): the specialist's name and its task. With Block the
 // call waits for it, and its output is the call's result; with Fork it
@@ -470,7 +458,7 @@ func (cc *CallContext) Queue(key string, fn func(ctx context.Context, jc *JobCon
 	base := &cc.runContext
 	j, _, err := cc.queue(key, func(id string) JobRun {
 		return func(ctx context.Context, effects Effects, emit func(session.Event), end func(string, error) error) error {
-			jc := &JobContext{runContext{ctx: ctx, sessionID: base.sessionID, root: base.root, creds: base.creds, bindings: base.bindings, callID: base.callID, emit: emit, scope: id, resources: base.resources, effects: effects}}
+			jc := &JobContext{runContext{ctx: ctx, sessionID: base.sessionID, root: base.root, creds: base.creds, bindings: base.bindings, callID: base.callID, emit: emit, scope: id, effects: effects}}
 			return end(jc.result(fn(ctx, jc)))
 		}
 	})

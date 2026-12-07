@@ -5,8 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -16,14 +14,12 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/brain/storetest"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/skills"
 )
 
 // TestNewAgent_refusesAnInvalidConfiguration: each broken option fails
@@ -35,10 +31,6 @@ func TestNewAgent_refusesAnInvalidConfiguration(t *testing.T) {
 	model := openai.New(nil).WithModel("gpt-4o")
 	noNamespace, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
-		t.Fatal(err)
-	}
-	broken := t.TempDir()
-	if err := os.Mkdir(filepath.Join(broken, "empty"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	remote := func(name, url string) session.MCPServer {
@@ -57,14 +49,6 @@ func TestNewAgent_refusesAnInvalidConfiguration(t *testing.T) {
 		"a duplicate MCP server": {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{
 			remote("remote", "https://example.test/a"), remote("remote", "https://example.test/b"),
 		}}, "duplicate MCP server"},
-		"a specialist without a name":  {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Model: model}}}, "Name is required"},
-		"a specialist without a model": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w"}}}, "specialist w: tacklr: AgentOptions.Model is required"},
-		"a duplicate specialist":       {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model}, {Name: "w", Model: model}}}, "duplicate Specialist"},
-		"a nested specialist named as another": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{
-			{Name: "w", Model: model}, {Name: "lead", Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model}}},
-		}}, "duplicate Specialist name w"},
-		"a specialist on a model that reports no window": {tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3"), Specialists: []*tacklr.Specialist{{Name: "w", Model: model}}}, "specialist w: tacklr: resolve model context window"},
-		"a skill directory without SKILL.md":             {tacklr.AgentOptions{Model: model, Skills: skills.Dir{Root: broken}}, "initialize skills"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -89,67 +73,11 @@ func TestNewAgent_refusesAnInvalidConfiguration(t *testing.T) {
 	}
 }
 
-// closer is a resource that counts its closes and fails them with err.
-type closer struct {
-	closes *int
-	err    error
-}
-
-func (c closer) Close() error {
-	*c.closes++
-	return c.err
-}
-
-// TestResource_aSessionKeepsWhatItsToolsOpenUntilItsRunnerCloses: a
-// resource a tool opens is open for the session's later calls and closes
-// once with the runner, also when its close fails; one whose open failed
-// is opened again.
-func TestResource_aSessionKeepsWhatItsToolsOpenUntilItsRunnerCloses(t *testing.T) {
-	t.Parallel()
-	opens, closes := 0, 0
-	conn := tacklr.NewTool(tacklr.ToolConfig{Name: "conn", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		_, err := tacklr.Resource(cc, "db", func() (closer, error) {
-			if opens++; opens == 1 {
-				return closer{}, errors.New("db down")
-			}
-			return closer{closes: &closes, err: errors.New("already gone")}, nil
-		})
-		return "connected", err
-	}})
-	r := tacklr.NewToolRunner(tacklr.Turn{ID: "res"}, "", []*tacklr.Tool{conn})
-	in := tacklr.CallIn{Tool: call("c", "conn", "{}")}
-
-	down := text(run(t, r, tacklr.State{}, in))
-	run(t, r, tacklr.State{}, in)
-	run(t, r, tacklr.State{}, in)
-	r.Close()
-
-	if !strings.Contains(down, "db down") || opens != 2 || closes != 1 {
-		t.Fatalf("first call %q, %d opens, %d closes; want the open's failure, then one open kept and closed once", down, opens, closes)
-	}
-}
-
-// skillPack is a local skills directory with one skill.
-func skillPack(t *testing.T, name, description, instructions string) skills.Dir {
-	t.Helper()
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, name), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	body := "---\nname: " + name + "\ndescription: " + description + "\n---\n\n" + instructions + "\n"
-	if err := os.WriteFile(filepath.Join(root, name, "SKILL.md"), []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return skills.Dir{Root: root}
-}
-
 // TestHarness_twoBuildsSendTheSameRequestPrefix: two harnesses built
 // from the same inputs, as on two workers, send the model the same tools
 // in the same order and the same system prompt, so the provider's prompt
 // cache holds across a rebuild. The tools are the MCP server's in name
-// order, and the prompt carries the skills catalog, the specialists in name
-// order, the knowledge store and the host's instructions. read_skill reads
-// a skill's body, and an MCP tool runs on its server.
+// order, and the prompt is the agent's. An MCP tool runs on its server.
 func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	t.Parallel()
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "svc", Version: "v0.0.1"}, nil)
@@ -161,10 +89,6 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	}
 	hs := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil))
 	t.Cleanup(hs.Close)
-	eng, err := brain.NewEngine(brain.NewMemoryStore())
-	if err != nil {
-		t.Fatal(err)
-	}
 	model, provider := scripted(t)
 	opts := tacklr.AgentOptions{
 		Model: model, MaxWindowSize: 8192, SystemPrompt: "be brief",
@@ -172,11 +96,7 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 		MCPConfigs: []session.MCPServer{
 			{Name: "svc", Type: session.MCPHTTP, URL: hs.URL},
 		},
-		Skills: skillPack(t, "research", "Research carefully", "Verify claims."),
-		Brain:  eng, SearchNamespace: storetest.Namespace(t, "org", "acme"),
-		Specialists: []*tacklr.Specialist{{Name: "writer", Description: "Writes.", Model: model}, {Name: "analyst", Model: model}},
 	}
-	var skill []string
 	var ran string
 	for range 2 {
 		h := harness(t, opts, tacklr.Turn{ID: "prefix"})
@@ -184,7 +104,6 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 		if _, _, _, err := h.Infer(t.Context(), st, newStream(t).out); err != nil {
 			t.Fatal(err)
 		}
-		skill = append(skill, result(t, h.ToolRunner, st, call("s1", "read_skill", `{"name":"research"}`)), result(t, h.ToolRunner, st, call("s2", "read_skill", `{"name":"missing"}`)))
 		ran = result(t, h.ToolRunner, st, message.ToolCall{ID: "m1", Name: "alpha", Namespace: "svc", Arguments: "{}"})
 	}
 
@@ -197,13 +116,8 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	if !slices.Equal(mcpTools, []string{"svc__alpha", "svc__zeta"}) {
 		t.Fatalf("MCP tools = %v, want the reachable server's tools in name order", mcpTools)
 	}
-	system := one.msgs[0].Content
-	analyst, writer := strings.Index(system, " - analyst\n"), strings.Index(system, " - writer: Writes.\n")
-	if !containsAll(system, "- research: Research carefully", "search the knowledge store", "be brief") || analyst < 0 || writer < analyst {
-		t.Fatalf("system prompt = %s, want the skills, the specialists in name order, the knowledge store and the host's instructions", system)
-	}
-	if !strings.Contains(skill[0], "Verify claims.") || !strings.Contains(skill[1], `unknown skill "missing"`) {
-		t.Fatalf("read_skill = %q, want the body, then the unknown name", skill[:2])
+	if system := one.msgs[0].Content; system != "be brief" {
+		t.Fatalf("system prompt = %q, want the agent's", system)
 	}
 	if !strings.Contains(ran, "alpha ran") {
 		t.Fatalf("MCP tool = %q, want its server's answer", ran)

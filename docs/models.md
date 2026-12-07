@@ -7,7 +7,7 @@ An agent's model is a `model.Model` (package `github.com/ryanaldo34/tacklr/model
 | `anthropic` | Claude models on any Anthropic Messages API: the Claude API, Microsoft Foundry, and gateways |
 | `openai` | OpenAI, and any endpoint that serves the OpenAI Responses API: Azure OpenAI, OpenRouter, xAI, local servers |
 
-Both are plain `net/http` clients. Each request carries its own prompt, so one model value is safe to share across sessions. A specialist can use a different model from the main agent (`Specialist.Model`).
+Both are plain `net/http` clients. Each request carries its own prompt, so one model value is safe to share across sessions. A specialist can use a different model from the main agent (`HostedSpecialist.Model`).
 
 ## Claude
 

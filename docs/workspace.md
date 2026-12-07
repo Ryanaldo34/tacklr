@@ -21,7 +21,7 @@ sup, err := supervisor.New(supervisor.Config{
 })
 ```
 
-Then give the agent `run_command` with a client of the supervisor: `sandbox.RunCommand(sandbox.NewClient(addr, clientTLS))` among `AgentOptions.Tools`. The session's first `run_command` starts its worker with the session ID. Each call sends its own bindings, and the supervisor opens the tree with them on the first call and again whenever they change. A call whose worker ends fails, and the next call starts a new worker. Each run is one side effect of its call, which never runs again on its own: its script may have written to the workspace. A call that runs again after a crash gets the run's recorded output back.
+Then give the engine a client of the supervisor, `AgentOptions.Sandbox = sandbox.NewClient(addr, clientTLS)`, and list the supervisor in your agent host's `Sandbox`: its agents and specialists get `run_command`, unless they disable it. The session's first `run_command` starts its worker with the session ID. Each call sends its own bindings, and the supervisor opens the tree with them on the first call and again whenever they change. A call whose worker ends fails, and the next call starts a new worker. Each run is one side effect of its call, which never runs again on its own: its script may have written to the workspace. A call that runs again after a crash gets the run's recorded output back.
 
 A member's option: `.ReadOnly()` refuses writes. A member with a binding in the turn takes writes only when its binding is `Writable`. The root, `/workspace` and each member's own directory hold the members: a change to them is `ErrPermission`.
 
@@ -87,7 +87,7 @@ The agent has one tool for files, `run_command`. A session's first call boots it
 - Every other file (text, code, images, any other type) reads and writes as its bytes, with the size the source reports. Reads go to the source at each offset, so a file of any size reads; a write holds the whole file, up to 32 MiB.
 - A write goes to the source when the script closes the file, and only the workspace is sure to last from one call to the next. While the supervisor has the tree open, it keeps the size of each document's text for its `Version`, and a Drive member keeps the IDs of the folders it walked.
 
-`run_command` asks no permission on its own. To have the user allow each script, attach the middleware: `sandbox.RunCommand(client).With(tacklr.AskPermission)` (see [Tools](tools.md#middleware)). Without a sandbox client, the agent has no file access. To add the tool yourself, add `sandbox.RunCommand(client)` to `AgentOptions.Tools`.
+`run_command` asks no permission on its own. To have the user allow each script, disable it (`BuiltinsDisabled: []string{"run_command"}`) and write your own tool over `CallContext.RunScript` with the middleware you want (see [Tools](tools.md#middleware)). Without a sandbox, the agent has no file access.
 
 ## Use the workspace from Go
 

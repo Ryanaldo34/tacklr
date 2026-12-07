@@ -11,16 +11,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
-	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
-	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -72,11 +69,11 @@ func TestRunEndsWithItsContext(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-func TestWarmWorkerKeepsItsWorkerUntilItEnds(t *testing.T) {
+func TestWarmKeepsItsWorkerUntilItEnds(t *testing.T) {
 	api := testdrive.Tree()
 	api.Fail(testdrive.Fault{Call: "files.list", Status: http.StatusUnauthorized})
 	tree := vfs.Tree(vfs.At("drive", testdrive.Open(t, api)))
-	warm := &warmWorker{client: newClient(t, supervisor.Config{
+	warm := NewWarm(newClient(t, supervisor.Config{
 		Credentials: testcreds.New(credential.Credential{Name: "drive", Token: "t"}),
 		Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
 			if len(req.Bindings) > 0 && req.Bindings[0].Provider == "broken" {
@@ -84,71 +81,51 @@ func TestWarmWorkerKeepsItsWorkerUntilItEnds(t *testing.T) {
 			}
 			return tree(ctx, session, req)
 		},
-	}), session: "s", root: "root"}
+	}), "s", "root")
 	defer warm.Close()
 	broken := []mount.Binding{{Provider: "broken"}}
 	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}
 
-	_, keptErr := warm.run(t.Context(), "touch kept", nil)
-	_, failErr := warm.run(t.Context(), "true", broken)
-	_, lapsedErr := warm.run(t.Context(), "echo drive/a > ../walk; sleep 30", drive)
-	kept, _ := warm.run(t.Context(), "ls", nil)
-	_, endErr := warm.run(t.Context(), "kill 1; sleep 30", nil)
-	next, _ := warm.run(t.Context(), "ls", nil)
+	_, keptErr := warm.Run(t.Context(), "touch kept", nil)
+	_, failErr := warm.Run(t.Context(), "true", broken)
+	_, lapsedErr := warm.Run(t.Context(), "echo drive/a > ../walk; sleep 30", drive)
+	kept, _ := warm.Run(t.Context(), "ls", nil)
+	_, endErr := warm.Run(t.Context(), "kill 1; sleep 30", nil)
+	next, _ := warm.Run(t.Context(), "ls", nil)
 
 	require.NoError(t, keptErr)
 	require.Equal(t, &RunError{Message: "the workspace could not open: no folder"}, failErr)
 	require.Equal(t, &credential.Expired{Credentials: []string{"drive"}}, lapsedErr)
-	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\nkept\n--- stderr ---\n", kept)
+	require.Equal(t, Output{Stdout: "kept\n"}, kept)
 	require.ErrorIs(t, endErr, ErrExited)
-	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\n--- stderr ---\n", next)
+	require.Equal(t, Output{}, next)
 }
 
-func TestWarmWorkerReportsAWorkerThatCannotStart(t *testing.T) {
-	warm := &warmWorker{client: newClient(t, supervisor.Config{Authorize: func(*x509.Certificate) error { return errors.New("no") }}), session: "s", root: "root"}
+func TestWarmReportsAWorkerThatCannotStart(t *testing.T) {
+	warm := NewWarm(newClient(t, supervisor.Config{Authorize: func(*x509.Certificate) error { return errors.New("no") }}), "s", "root")
 
-	_, err := warm.run(t.Context(), "true", nil)
+	_, err := warm.Run(t.Context(), "true", nil)
 
 	require.Equal(t, &RefusedError{StatusCode: http.StatusForbidden, Message: "no"}, err)
 }
 
-func TestWarmWorkerResultIsTheExitAndTheOutputWithinTheCap(t *testing.T) {
+func TestWarmOutputIsTheExitAndTheValidOutputWithinTheCap(t *testing.T) {
 	cases := []struct {
 		name   string
 		script string
-		result string
+		output Output
 	}{
-		{"output without a last newline", "printf done; echo warn >&2; exit 3", "exit=3 truncated=false\n--- stdout ---\ndone\n--- stderr ---\nwarn\n"},
-		{"output over the cap", "head -c 1048577 /dev/zero | tr '\\0' x", "exit=0 truncated=true\n--- stdout ---\n" + strings.Repeat("x", outputCap) + "\n--- stderr ---\n"},
+		{"output and an exit", "printf done; printf '\\377' >&2; exit 3", Output{Exit: 3, Stdout: "done", Stderr: "\uFFFD"}},
+		{"output over the cap", "head -c 1048577 /dev/zero | tr '\\0' x", Output{Truncated: true, Stdout: strings.Repeat("x", OutputCap)}},
 	}
-	warm := &warmWorker{client: newClient(t, supervisor.Config{}), session: "s", root: "root"}
+	warm := NewWarm(newClient(t, supervisor.Config{}), "s", "root")
 	defer warm.Close()
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			result, err := warm.run(t.Context(), c.script, nil)
+			output, err := warm.Run(t.Context(), c.script, nil)
 
 			require.NoError(t, err)
-			require.Equal(t, c.result, result)
+			require.Equal(t, c.output, output)
 		})
 	}
-}
-
-func TestRunCommandRunsTheModelsScriptOnTheSessionsWorker(t *testing.T) {
-	tool := RunCommand(newClient(t, supervisor.Config{}))
-	runner := tacklr.NewToolRunner(tacklr.Turn{ID: "s"}, "agent", []*tacklr.Tool{tool})
-	defer runner.Close()
-	call := func(arguments string) (string, error) {
-		out, _, err := runner.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: message.ToolCall{ID: "c1", Name: tool.Name(), Arguments: arguments}}, tacklr.Effects{Record: func(context.Context, tacklr.Effect) error { return nil }}, func(session.Event) {})
-		if err != nil {
-			return "", err
-		}
-		return out.Result.Content, nil
-	}
-
-	note, noteErr := call(`{"command":"echo note\n"}`)
-	empty, emptyErr := call(`{"command":" "}`)
-
-	require.NoError(t, errors.Join(noteErr, emptyErr))
-	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\nnote\n--- stderr ---\n", note)
-	require.Contains(t, empty, "command is required")
 }

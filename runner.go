@@ -4,11 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"io"
-	"log/slog"
-	"reflect"
 	"slices"
-	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -24,17 +20,17 @@ import (
 
 // ToolRunner runs one session's tool calls: its tools with their
 // middleware, the turn they run for (the session, its root and the host's
-// Credentials) and the resources its tools keep open for the session. It
-// holds no State and no model: each RunCall takes the session's State.
-// A Harness is a ToolRunner with the session's model; NewToolRunner
-// builds one alone.
+// Credentials), and whether its agent locks write tools until the session
+// has a plan. It holds no State and no model: each RunCall takes the
+// session's State. A Harness is a ToolRunner with the session's model;
+// NewToolRunner builds one alone.
 type ToolRunner struct {
 	turn Turn
 	// label names the session's agent in telemetry.
 	label       string
 	tools       []*Tool
 	specialists []string
-	resources   *resources
+	planLock    bool
 }
 
 // NewToolRunner is the runner of turn's session with tools, whose
@@ -42,12 +38,7 @@ type ToolRunner struct {
 // session's agent in telemetry. Root defaults to the session.
 func NewToolRunner(turn Turn, label string, tools []*Tool, specialists ...string) *ToolRunner {
 	turn.Root, turn.Credentials = cmp.Or(turn.Root, turn.ID), credtrace.Credentials(turn.Credentials)
-	return &ToolRunner{turn: turn, label: label, tools: tools, specialists: specialists, resources: &resources{}}
-}
-
-// Close closes the resources the session's tools keep open.
-func (r *ToolRunner) Close() {
-	r.resources.close()
+	return &ToolRunner{turn: turn, label: label, tools: tools, specialists: specialists}
 }
 
 func (r *ToolRunner) findTool(tc message.ToolCall) *Tool {
@@ -173,7 +164,7 @@ func interrupted(ctx context.Context) error {
 // with the turn's bindings and the call's side effects.
 func (r *ToolRunner) callContext(ctx context.Context, in CallIn, st State, bindings []mount.Binding, effects Effects, emit func(session.Event)) *CallContext {
 	return &CallContext{
-		runContext:  runContext{ctx: ctx, sessionID: r.turn.ID, root: r.turn.Root, creds: r.turn.Credentials, bindings: bindings, callID: in.Tool.ID, emit: emit, scope: r.turn.ID + "/" + in.Tool.ID, resources: r.resources, effects: effects},
+		runContext:  runContext{ctx: ctx, sessionID: r.turn.ID, root: r.turn.Root, creds: r.turn.Credentials, bindings: bindings, callID: in.Tool.ID, emit: emit, scope: r.turn.ID + "/" + in.Tool.ID, effects: effects},
 		in:          in,
 		st:          st,
 		specialists: r.specialists,
@@ -204,7 +195,7 @@ func (r *ToolRunner) Replay(ctx context.Context, st State, bindings []mount.Bind
 // runTool runs cc's call of tool once the harness's rules and the tool's
 // middleware let it, and is its output and whether an After rewrote it.
 // A call to no tool, and a write before the session has a plan (the
-// planning lock, which specialist sessions skip), fail for the model to
+// planning lock of an agent host's agent with create_plan), fail for the model to
 // correct. A call its user answered skips the Befores, and an
 // always-answer is remembered with the call's writes; any other call runs
 // each Before, and decide gives what the harness does with it. A call
@@ -217,7 +208,7 @@ func (r *ToolRunner) runTool(ctx context.Context, tool *Tool, cc *CallContext) (
 	switch {
 	case tool == nil:
 		return "", false, errNoTool
-	case r.turn.Specialist == "" && tool.access.Allows(WritePermission) && len(cc.st.Todos) == 0:
+	case r.planLock && tool.access.Allows(WritePermission) && len(cc.st.Todos) == 0:
 		return "", false, Correctionf(ErrInvalid, "write tools are locked until create_plan establishes a todo list")
 	}
 	name := tool.qualifiedName()
@@ -259,53 +250,4 @@ func (r *ToolRunner) runTool(ctx context.Context, tool *Tool, cc *CallContext) (
 		return "", false, err
 	}
 	return rewritten, rewritten != output, nil
-}
-
-// resources are what a session's tools keep open for the session's life,
-// by key and type; the runner closes them when it closes. The sandbox
-// tools' warm sandbox is the first.
-type resources struct {
-	mu   sync.Mutex
-	open map[resourceKey]io.Closer
-}
-
-// resourceKey names a resource: its key and its type.
-type resourceKey struct {
-	name string
-	typ  reflect.Type
-}
-
-// Resource is what the session's tools keep open as a T under key: the one
-// open already, else the one open makes, which stays open until the
-// session's runner closes. It fails with open's error, and keeps nothing
-// then.
-func Resource[T io.Closer](rc RunContext, key string, open func() (T, error)) (T, error) {
-	r := rc.run().resources
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	k := resourceKey{name: key, typ: reflect.TypeFor[T]()}
-	if c, ok := r.open[k].(T); ok {
-		return c, nil
-	}
-	c, err := open()
-	if err != nil {
-		return c, err
-	}
-	if r.open == nil {
-		r.open = map[resourceKey]io.Closer{}
-	}
-	r.open[k] = c
-	return c, nil
-}
-
-// close closes every resource, and forgets them.
-func (r *resources) close() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for key, c := range r.open {
-		if err := c.Close(); err != nil {
-			slog.Warn("session resource close failed", "area", telemetry.AreaHarness, "resource", key.name, "error", err)
-		}
-	}
-	r.open = nil
 }

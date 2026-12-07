@@ -23,7 +23,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
@@ -37,11 +36,12 @@ import (
 // fault proxy in front of the engine's mTLS HTTP/2 registry.
 func hosted(t *testing.T, m model.Model, b tacklr.AgentHost) (*engine.Engine, *faultproxy.Proxy) {
 	t.Helper()
-	return hostedOn(t, memory.New(), m, b)
+	return hostedWith(t, engine.Config{Agent: agent(m)}, b)
 }
 
-// hostedOn is hosted over the ledger l.
-func hostedOn(t *testing.T, l ledger.Store, m model.Model, b tacklr.AgentHost) (*engine.Engine, *faultproxy.Proxy) {
+// hostedWith is hosted with cfg's agent, over cfg's ledger or a memory
+// one.
+func hostedWith(t *testing.T, cfg engine.Config, b tacklr.AgentHost) (*engine.Engine, *faultproxy.Proxy) {
 	t.Helper()
 	ca := testtls.NewAuthority(t)
 	server := ca.ServerConfig(t)
@@ -77,9 +77,11 @@ func hostedOn(t *testing.T, l ledger.Store, m model.Model, b tacklr.AgentHost) (
 		cancel()
 		<-served
 	})
-	a := agent(m)
-	a.MCP = mcp.Client{}
-	return start(t, engine.Config{Agent: a, Ledger: l, Addr: "proc", Registry: reg}), proxy
+	if cfg.Ledger == nil {
+		cfg.Ledger = memory.New()
+	}
+	cfg.Agent.MCP, cfg.Addr, cfg.Registry = mcp.Client{}, "proc", reg
+	return start(t, cfg), proxy
 }
 
 // calls is a tool of the agent host, named name, whose handler is fn.
@@ -546,7 +548,7 @@ func TestAgentHost_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords(t *testin
 	store, pool, schema := pgLedger(t)
 	restore := refuse(t, pool, schema, "job_end", "kind = 'wake' AND convert_from(value, 'UTF8') LIKE '%built%'")
 	b := &building{again: make(chan struct{})}
-	e, _ := hostedOn(t, store, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
+	e, _ := hostedWith(t, engine.Config{Agent: agent(waitsForTheJob(t)), Ledger: store}, tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {

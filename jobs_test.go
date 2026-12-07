@@ -9,15 +9,12 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/openai"
 )
 
-// jobs is the runner of session "jobs" of an agent with the researcher
-// specialist.
-func jobs(t *testing.T) *tacklr.ToolRunner {
-	t.Helper()
-	o3 := openai.New(nil).WithModel("o3")
-	return harness(t, tacklr.AgentOptions{Model: o3, Specialists: []*tacklr.Specialist{{Name: "researcher", Model: o3}}}, tacklr.Turn{ID: "jobs"}).ToolRunner
+// jobs is the runner of session "jobs" with the children built-ins, which
+// may start the researcher specialist.
+func jobs() *tacklr.ToolRunner {
+	return tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", tacklr.ChildTools(), "researcher")
 }
 
 // runJobCall runs in on r with the session's running jobs.
@@ -42,7 +39,7 @@ func spawn(more string) tacklr.CallIn {
 // id, forked when it asks, and is done at once.
 func TestSpawnSpecialist_withoutBlockStartsASpecialistWhoseResultArrivesLater(t *testing.T) {
 	t.Parallel()
-	h := jobs(t)
+	h := jobs()
 
 	got := runJobCall(t, h, spawn(`,"block":false,"fork":true`))
 
@@ -56,7 +53,7 @@ func TestSpawnSpecialist_withoutBlockStartsASpecialistWhoseResultArrivesLater(t 
 // blocks waits on the specialist it starts.
 func TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist(t *testing.T) {
 	t.Parallel()
-	h := jobs(t)
+	h := jobs()
 
 	waits := runJobCall(t, h, spawn(""))
 
@@ -70,7 +67,7 @@ func TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist(t *testing.T) {
 // ended.
 func TestRunCall_aWaitingCallEndsWithItsSpecialist(t *testing.T) {
 	t.Parallel()
-	h := jobs(t)
+	h := jobs()
 	ended := func(output string, failed bool) tacklr.CallIn {
 		c := spawn("")
 		c.JobEnd = &tacklr.JobEnd{Job: tacklr.Job{ID: researcher, Name: "researcher"}, Output: output, Failed: failed}
@@ -90,7 +87,7 @@ func TestRunCall_aWaitingCallEndsWithItsSpecialist(t *testing.T) {
 // are none, or lists each running one.
 func TestListChildren_listsTheSessionsRunningJobs(t *testing.T) {
 	t.Parallel()
-	h := harness(t, tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")}, tacklr.Turn{ID: "jobs"}).ToolRunner
+	h := tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", tacklr.ChildTools())
 
 	none := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l1", "list_children", "{}")}))
 	listed := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l2", "list_children", "{}")}, "jobs/c1/compile"))
@@ -103,7 +100,7 @@ func TestListChildren_listsTheSessionsRunningJobs(t *testing.T) {
 // TestCancelChild_stopsARunningJob: cancel_child stops the job it names.
 func TestCancelChild_stopsARunningJob(t *testing.T) {
 	t.Parallel()
-	h := jobs(t)
+	h := jobs()
 
 	got := runJobCall(t, h, tacklr.CallIn{Tool: call("x1", "cancel_child", `{"child_id":"`+researcher+`"}`)}, researcher)
 
@@ -117,7 +114,7 @@ func TestCancelChild_stopsARunningJob(t *testing.T) {
 // wrong.
 func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
-	h := jobs(t)
+	h := jobs()
 	for want, tc := range map[string]message.ToolCall{
 		"a task is required":                      call("s", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":" "}`),
 		`"nobody" is not a registered specialist`: call("s", "spawn_specialist", `{"specialist":"nobody","task_description_and_context":"x"}`),

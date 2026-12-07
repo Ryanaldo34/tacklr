@@ -68,7 +68,7 @@ The user can allow or reject the call, once or always. A tool with write access 
 
 ## Add a workspace
 
-A workspace gives the agent files under `/workspace`, which it works on with `run_command`: bash scripts in a Firecracker microVM on a sandbox host. Run a sandbox supervisor with your tree, and give the agent `run_command` with a client of it:
+A workspace gives the agent files under `/workspace`, which it works on with `run_command`: bash scripts in a Firecracker microVM on a sandbox host. Run a sandbox supervisor with your tree, give the engine a client of it, and list the supervisor on your agent host: its agents then have `run_command`.
 
 ```go
 // On the sandbox host:
@@ -81,9 +81,11 @@ sup, err := supervisor.New(supervisor.Config{
 	),
 })
 
-// In the runtime:
-client := sandbox.NewClient("sandbox-host:7443", clientTLS)
-agent.Tools = append(agent.Tools, sandbox.RunCommand(client))
+// In the engine:
+agent.Sandbox = sandbox.NewClient("sandbox-host:7443", clientTLS)
+
+// In the agent host:
+host.Sandbox = &tacklr.Sandbox{Supervisors: []tacklr.SandboxSupervisor{{Address: "sandbox-host:7443"}}}
 ```
 
 See [Workspace](workspace.md) for S3, Azure Blob, Google Drive, and Microsoft 365.
@@ -104,22 +106,20 @@ func knowledge() (*brain.Engine, brain.Namespace, error) {
 }
 ```
 
-Then set `Brain: eng`, `SearchNamespace: ns`, and `BrainWriteKinds: []string{"Note"}` on the agent. The agent gets `search`, `open`, `related`, and `save`, and it can read and write only inside the namespace. In production, use `brain/postgres`. See [Knowledge](knowledge.md).
+Then set `Brain: eng` and `SearchNamespace: ns` on the agent, and `Knowledge` on your agent host with `WriteKinds: []string{"Note"}`. The agent host's agents get `search`, `open`, `related`, and `save`, and they can read and write only inside the namespace. In production, use `brain/postgres`. See [Knowledge](knowledge.md).
 
 ## Add a specialist
 
-A specialist is a second agent with its own instructions, model, and tools. The main agent gives it a task with the built-in `spawn_specialist` tool, and gets back only the specialist's answer. The specialist's work never enters the main agent's context window.
+A specialist is a second agent with its own instructions, model, and tools. The main agent gives it a task with the built-in `spawn_specialist` tool, and gets back only the specialist's answer. The specialist's work never enters the main agent's context window. Specialists are your agent host's: list them, and name the ones an agent may spawn.
 
 ```go
-func withReviewer(agent tacklr.AgentOptions) tacklr.AgentOptions {
-	agent.Specialists = []*tacklr.Specialist{{
-		Name:         "reviewer",
-		Description:  "Reviews a change and reports problems.",
-		Instructions: "Review the change. Report only real problems.",
-		Model:        agent.Model,
-	}}
-	return agent
-}
+host.Specialists = []tacklr.HostedSpecialist{{
+	Name:         "reviewer",
+	Description:  "Reviews a change and reports problems.",
+	Instructions: "Review the change. Report only real problems.",
+	Model:        "main",
+}}
+host.Agents[0].Specialists = []string{"reviewer"}
 ```
 
 Each specialist runs as its own child session. See [Sessions in production](session.md#specialists-and-jobs).

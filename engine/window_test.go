@@ -40,9 +40,9 @@ func TestEngine_whatAStepKeepsIsSavedOnceItIsLogged(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	a := agent(model, lookup)
+	a := agent(model)
 	a.Brain, a.SearchNamespace = knowledge, ns
-	e := engineOf(t, a)
+	e, _ := hostedWith(t, engine.Config{Agent: a}, tacklr.AgentHost{Tools: []*tacklr.Tool{lookup}})
 	id := create(t, e, engine.CreateSession{})
 
 	// Act

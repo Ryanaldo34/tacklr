@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -14,8 +13,8 @@ import (
 	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/model"
+	"github.com/ryanaldo34/tacklr/sandbox"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/skills"
 )
 
 // AgentOptions is the one agent: NewAgent checks and builds it.
@@ -23,51 +22,38 @@ type AgentOptions struct {
 	// MaxWindowSize is the context window in tokens. Zero uses the model's
 	// reported window.
 	MaxWindowSize uint
-	SystemPrompt  string
-	Model         model.Model
+	// SystemPrompt is the system prompt of a session that runs no agent
+	// host's agent; an agent host's agent's is the agent host's.
+	SystemPrompt string
+	Model        model.Model
 	// ModelRetry is how a model request, and a count of its tokens, runs
 	// again when it fails (see Retry). Zero Attempts is 3.
 	ModelRetry Retry
 	// Name is the label used in logs. It does not select behavior.
 	Name string
-	// Tools are host tools, such as web's and sandbox's. Give each tool its clients by closing over them in the
-	// constructor (see NewTool). The plan, brain and specialist tools inject
-	// from the fields below.
+	// Tools are tools the engine runs in process. Give each tool its
+	// clients by closing over them in the constructor (see NewTool).
 	Tools []*Tool
 	// MCP connects the harness to MCPConfigs, and to the session's own MCP
 	// servers (package mcp). It is required when there are MCP servers.
 	MCP        session.MCPClient
 	MCPConfigs []session.MCPServer
-	// Specialists are the agents a session may start with
-	// spawn_specialist, by name.
-	Specialists []*Specialist
 	// MCPRetry is how a call of each of MCPConfigs' servers' tools, one
 	// side effect (SideEffect), runs again when it fails, by the server's
 	// name. A server with none runs each call once: its tools' side
 	// effects are unknown. A name that is none of MCPConfigs' fails
 	// NewAgent.
 	MCPRetry map[string]Retry
-	// Skills is where the agent's skills come from (skills.Dir for a local
-	// directory, or the host's own Provider). The system prompt lists each
-	// skill's name and description; read_skill reads one through it. Nil:
-	// no skills.
-	Skills skills.Provider
-	// Brain enables the knowledge tools (search, open, related, save, and
-	// link when the engine has a graph) when non-nil. Specialists use the
-	// same engine. The host builds the store, and the graph with
-	// brain.WithGraph, each with its own embedding, and passes the engine
-	// to NewAgent. The harness does not construct backends.
+	// Brain is the brain the knowledge hooks of an agent host that
+	// configures knowledge reach, and that keeps the messages leaving a
+	// session's window for search. The host builds the store, and the
+	// graph with brain.WithGraph, each with its own embedding, and passes
+	// the engine to NewAgent. The harness does not construct backends.
 	Brain *brain.Engine
-	// BrainWriteKinds are the kinds the save tool may write; it lists them
-	// as its kind choices, each with its registered description and fields.
-	// Empty: no save tool. Register them with brain.WithKinds.
-	// Ignored when Brain is nil.
-	BrainWriteKinds []string
-	// SearchNamespace is the host ceiling for brain tools: the widest
-	// namespace a session may read or write. Each tool call may add attrs
-	// to narrow it; it cannot change ceiling values. Required when Brain is
-	// set, unless SessionScope gives each session its own. Specialists get
-	// a copy.
+	// SearchNamespace is the host ceiling of the knowledge hooks: the
+	// widest namespace a session may read or write. Each hook may add
+	// attrs to narrow it; it cannot change ceiling values. Required when
+	// Brain is set, unless SessionScope gives each session its own.
 	SearchNamespace brain.Namespace
 	// SearchPrincipals are the caller's identities (user and group ids) checked
 	// against object Readers, so search only returns source files the caller can
@@ -82,6 +68,10 @@ type AgentOptions struct {
 	// host can give a specialist its parent's scope. An error fails the step
 	// that asked.
 	SessionScope func(ctx context.Context, sessionID string) (brain.Scope, error)
+	// Sandbox is the sandbox the sandbox hook of an agent host that turns
+	// on run_command runs scripts on: each session's on a worker of its
+	// own, which its first script starts and its harness closes.
+	Sandbox *sandbox.Client
 }
 
 // Turn is the session a harness runs the agent for.
@@ -90,8 +80,8 @@ type Turn struct {
 	// the session whose credentials it uses (empty: ID); Parent is the
 	// session that started it, if any.
 	ID, Root, Parent string
-	// Specialist is the specialist the session runs, by name; empty runs
-	// the agent itself.
+	// Specialist is the agent host's specialist the session runs, by
+	// name; empty runs the agent.
 	Specialist string
 	// MCP are the session's own MCP servers, besides the agent's.
 	MCP []session.MCPServer
@@ -99,53 +89,39 @@ type Turn struct {
 	// effects read them (Attempt.Credential), and an MCP server with a
 	// Credential connects with its own. Nil has none.
 	Credentials credential.Credentials
-	// AgentHost is the registration whose agent host serves tools, specialists and
-	// MCP servers besides the agent's own: a session runs the tools of the
-	// agent host's default agent, or of the agent host's specialist it runs, which
-	// it may spawn the specialists of, and every session of the tree the
-	// MCP servers of the default agent. A specialist of the agent's own
-	// runs none of the agent host's tools. Nil: no agent host.
+	// AgentHost is the registration whose agent host serves the session's
+	// agent: a session runs the agent host's default agent, or its
+	// specialist the session runs, with the agent or specialist's system
+	// prompt, its tools, built-ins included, which run in the agent host,
+	// and the specialists it may spawn, and every session of the tree the
+	// MCP servers of the default agent. Nil: no agent host; the session
+	// runs the options' own prompt and tools.
 	AgentHost *registry.Registration
 }
 
 // Agent is AgentOptions checked and built once, for every session a
-// process runs: the options, the skills' catalog, and every specialist of
-// its tree with the options its sessions run with. Harness builds one
-// session's harness from it.
+// process runs. Harness builds one session's harness from it.
 type Agent struct {
-	opts   AgentOptions
-	skills []skills.Summary
-	// specialists are the options of every specialist of the agent's tree,
-	// by its name, which is unique in the tree.
-	specialists map[string]AgentOptions
+	opts AgentOptions
 }
 
 // NewAgent checks opts and builds the agent: MaxWindowSize from the model
-// when it is zero, the skills' catalog, and each specialist of the tree.
-// It fails naming the option that is wrong, for a specialist that is not
-// valid or whose name another specialist of the tree has, and with the
-// skills provider's error. A server that names a Credential needs the
-// host's Credentials, which Check and Harness are given.
-func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
+// when it is zero. It fails naming the option that is wrong. A server that
+// names a Credential needs the host's Credentials, which Check and Harness
+// are given.
+func NewAgent(_ context.Context, opts AgentOptions) (*Agent, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	a := &Agent{specialists: map[string]AgentOptions{}}
-	if opts.Skills != nil {
-		listed, err := opts.Skills.List(ctx)
+	if opts.MaxWindowSize == 0 {
+		size, err := opts.Model.MaxContextWindow()
 		if err != nil {
-			return nil, fmt.Errorf("initialize skills: %w", err)
+			return nil, fmt.Errorf("tacklr: resolve model context window: %w", err)
 		}
-		a.skills = listed
+		opts.MaxWindowSize = uint(size)
 	}
-	var err error
-	if a.opts, err = sized(opts); err != nil {
-		return nil, err
-	}
-	if err := a.add(opts, opts.Specialists); err != nil {
-		return nil, err
-	}
-	if _, err := a.options("", nil); err != nil {
+	a := &Agent{opts: opts}
+	if _, err := a.options(nil); err != nil {
 		return nil, err
 	}
 	return a, nil
@@ -158,68 +134,17 @@ func (opts AgentOptions) modelRetry() Retry {
 	return r
 }
 
-// sized is opts with MaxWindowSize from its model when it is zero. It
-// fails with the model's error.
-func sized(opts AgentOptions) (AgentOptions, error) {
-	if opts.MaxWindowSize > 0 {
-		return opts, nil
-	}
-	size, err := opts.Model.MaxContextWindow()
-	if err != nil {
-		return opts, fmt.Errorf("tacklr: resolve model context window: %w", err)
-	}
-	opts.MaxWindowSize = uint(size)
-	return opts, nil
-}
-
-// add checks specs and the specialists nested in them and adds each to the
-// agent's, with the options its sessions run with on base, the agent's
-// options as the host gave them: a specialist's own are its model, its
-// instructions and its tools, which Validate checks.
-func (a *Agent) add(base AgentOptions, specs []*Specialist) error {
-	for _, spec := range specs {
-		if spec.Name == "" {
-			return errors.New("tacklr: Specialist.Name is required")
-		}
-		if _, ok := a.specialists[spec.Name]; ok {
-			return fmt.Errorf("tacklr: duplicate Specialist name %s", spec.Name)
-		}
-		so := base
-		so.SystemPrompt, so.Model, so.Tools, so.Specialists = spec.Instructions, spec.Model, slices.Clone(spec.Tools), spec.Specialists
-		if err := so.Validate(); err != nil {
-			return fmt.Errorf("specialist %s: %w", spec.Name, err)
-		}
-		so, err := sized(so)
-		if err != nil {
-			return fmt.Errorf("specialist %s: %w", spec.Name, err)
-		}
-		a.specialists[spec.Name] = so
-		if err := a.add(base, spec.Specialists); err != nil {
-			return fmt.Errorf("specialist %s: %w", spec.Name, err)
-		}
-	}
-	return nil
-}
-
 // Label names a session of specialist in telemetry: the specialist's name,
 // else the agent's.
 func (a *Agent) Label(specialist string) string {
 	return cmp.Or(specialist, a.opts.Name)
 }
 
-// options are the options of a session of specialist with its own MCP
-// servers: the specialist's, else the agent's when it is empty. It fails
-// with ErrInvalid for a specialist that is not one of the agent's, and
-// for MCP servers that are not valid, share a name, or have no client to
-// connect them.
-func (a *Agent) options(specialist string, servers []session.MCPServer) (AgentOptions, error) {
-	opts, ok := a.opts, true
-	if specialist != "" {
-		opts, ok = a.specialists[specialist]
-	}
-	if !ok {
-		return opts, fmt.Errorf("%w: specialist %q is not one of the agent's", ErrInvalid, specialist)
-	}
+// options are the agent's options with a session's own MCP servers. It
+// fails with ErrInvalid for MCP servers that are not valid, share a name,
+// or have no client to connect them.
+func (a *Agent) options(servers []session.MCPServer) (AgentOptions, error) {
+	opts := a.opts
 	opts.MCPConfigs = slices.Concat(opts.MCPConfigs, servers)
 	if len(opts.MCPConfigs) > 0 && opts.MCP == nil {
 		return opts, fmt.Errorf("%w: AgentOptions.MCP is required with MCP servers", ErrInvalid)
@@ -238,75 +163,89 @@ func (a *Agent) options(specialist string, servers []session.MCPServer) (AgentOp
 }
 
 // Check checks a session's request before it reaches the session, run
-// with the host's creds: the specialist it runs, which must be one of the
-// agent's (empty runs the agent), and its own MCP servers, each valid and
-// named apart from each other and from the agent's; a server that names a
-// Credential needs creds. It fails with ErrInvalid.
+// with the host's creds: the specialist it runs, which must be empty (an
+// agent host's specialists are started by their parents), and its own MCP
+// servers, each valid and named apart from each other and from the
+// agent's; a server that names a Credential needs creds. It fails with
+// ErrInvalid.
 func (a *Agent) Check(specialist string, servers []session.MCPServer, creds credential.Credentials) error {
-	opts, err := a.options(specialist, servers)
+	if specialist != "" {
+		return fmt.Errorf("%w: specialist %q is not one of the agent's", ErrInvalid, specialist)
+	}
+	opts, err := a.options(servers)
 	if i := slices.IndexFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Credential != "" }); err == nil && i >= 0 && creds == nil {
 		return fmt.Errorf("%w: MCP server %q names a Credential, but the host gave no Credentials to read it from", ErrInvalid, opts.MCPConfigs[i].Name)
 	}
 	return err
 }
 
-// Harness builds the harness of turn's session: a specialist session runs
-// its specialist, the agent's own or else its agent host's, which runs on the
-// agent's options with its own prompt, tools and specialists. It connects
-// the agent's MCP servers, its agent host's and the session's, a server with
-// a Credential with the token the turn's Credentials give for the root
-// session. It fails with the error of a server it cannot connect or whose
-// credential it cannot read, which a retry of the step may clear, so
-// every build of a session has the same tools; with SessionScope's error;
-// and with ErrInvalid for a turn Check refuses.
+// Harness builds the harness of turn's session. A session of an agent
+// host runs its agent or specialist (Turn.AgentHost) on the agent's
+// options, with the agent host's MCP servers besides; any other runs the
+// options' own prompt and tools. It connects the agent's MCP servers, its
+// agent host's and the session's, a server with a Credential with the
+// token the turn's Credentials give for the root session. It fails with
+// the error of a server it cannot connect or whose credential it cannot
+// read, which a retry of the step may clear, so every build of a session
+// has the same tools; with SessionScope's error; and with ErrInvalid for a
+// specialist the agent host does not have, for an agent host with
+// knowledge or run_command whose options have no Brain or Sandbox, and for
+// MCP servers Check refuses.
 func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
-	specialist, servers := turn.Specialist, turn.MCP
-	var spec agenthost.Specialist
-	var hosted bool
-	var info agenthost.Session
+	turn.Root = cmp.Or(turn.Root, turn.ID)
+	servers, specialist := turn.MCP, turn.Specialist
 	var retries map[string]Retry
 	if reg := turn.AgentHost; reg != nil {
-		info = agenthost.Session{ID: turn.ID, Root: cmp.Or(turn.Root, turn.ID), Parent: turn.Parent, Agent: reg.Manifest.DefaultAgent().Name, Specialist: turn.Specialist}
-		_, own := a.specialists[specialist]
-		spec, hosted = reg.Manifest.Session(specialist)
-		hosted = hosted && !own
-		if hosted {
-			specialist = ""
-		}
 		var more []session.MCPServer
 		more, retries = hostedServers(reg)
-		servers = slices.Concat(more, servers)
+		servers, specialist = slices.Concat(more, servers), ""
 	}
 	if err := a.Check(specialist, servers, turn.Credentials); err != nil {
 		return nil, err
 	}
-	opts, _ := a.options(specialist, servers)
-	if hosted && turn.Specialist != "" {
-		opts.SystemPrompt, opts.Tools, opts.Specialists = agenthost.Join(spec.Prompt), nil, nil
-	}
+	opts, _ := a.options(servers)
 	opts.MCPRetry = joined(opts.MCPRetry, retries)
 	scope, err := opts.sessionScope(ctx, turn.ID)
 	if err != nil {
 		return nil, err
 	}
-	opts.SearchNamespace, opts.SearchPrincipals = scope.Namespace, scope.Principals
-	names := make([]string, 0, len(opts.Specialists)+len(spec.Specialists))
-	for _, s := range opts.Specialists {
-		names = append(names, s.Name)
+	prompt, tools, lock := opts.SystemPrompt, opts.Tools, false
+	var specialists []string
+	var host *hosted
+	if reg := turn.AgentHost; reg != nil {
+		spec, ok := reg.Manifest.Session(turn.Specialist)
+		if !ok {
+			return nil, fmt.Errorf("%w: specialist %q is not one of the agent host's", ErrInvalid, turn.Specialist)
+		}
+		switch {
+		case reg.Manifest.Knowledge != nil && opts.Brain == nil:
+			return nil, fmt.Errorf("%w: the agent host has knowledge, and AgentOptions.Brain is nil", ErrInvalid)
+		case reg.Manifest.Sandbox && opts.Sandbox == nil:
+			return nil, fmt.Errorf("%w: the agent host has run_command, and AgentOptions.Sandbox is nil", ErrInvalid)
+		}
+		host = &hosted{reg: reg, brain: opts.Brain, scope: scope,
+			info: agenthost.Session{ID: turn.ID, Root: turn.Root, Parent: turn.Parent, Agent: reg.Manifest.DefaultAgent().Name, Specialist: turn.Specialist}}
+		if reg.Manifest.Sandbox {
+			host.sandbox = sandbox.NewWarm(opts.Sandbox, turn.ID, turn.Root)
+		}
+		prompt, specialists = agenthost.Join(spec.Prompt), spec.Specialists
+		tools = host.tools(spec)
+		if turn.Specialist == "" {
+			tools, lock = slices.Concat(opts.Tools, tools), reg.Manifest.DefaultAgent().PlanLock
+		}
 	}
-	label, tools := a.Label(turn.Specialist), a.tools(opts, scope, turn.ID)
-	if hosted {
-		names = append(names, spec.Specialists...)
-		tools = append(tools, hostedTools(turn.AgentHost, spec, info)...)
-	}
-	runner := NewToolRunner(turn, label, tools, names...)
+	runner := NewToolRunner(turn, a.Label(turn.Specialist), tools, specialists...)
+	runner.planLock = lock
 	mcpTools, mcpClose, err := connectMCP(ctx, opts, runner.turn)
 	if err != nil {
 		return nil, err
 	}
 	runner.tools = append(runner.tools, mcpTools...)
-	h := newHarness(runner, opts, brain.Scope{Namespace: scope.Namespace.Clone(), Principals: slices.Clone(scope.Principals)}, a.skills)
+	h := newHarness(runner, opts, brain.Scope{Namespace: scope.Namespace.Clone(), Principals: slices.Clone(scope.Principals)}, prompt)
 	h.mcpClose = mcpClose
+	if host != nil {
+		h.sandbox = host.sandbox
+	}
 	return h, nil
 }
 
@@ -363,25 +302,6 @@ func connectMCP(ctx context.Context, opts AgentOptions, turn Turn) ([]*Tool, fun
 	return tools, func() { _ = closeAll() }, nil
 }
 
-// tools are the tools of a harness of opts for session id with scope: the
-// host's, read_skill when the agent has skills, the plan tools, the brain
-// tools when it has a brain, spawn_specialist when it has specialists,
-// and list_children and cancel_child, for its jobs and specialists.
-func (a *Agent) tools(opts AgentOptions, scope brain.Scope, id string) []*Tool {
-	tools := slices.Clone(opts.Tools)
-	if len(a.skills) > 0 {
-		tools = append(tools, skillTool(opts.Skills))
-	}
-	tools = append(tools, newCreatePlanTool(), newEditPlanTool(), newCompleteTodoTool(), newListPlanTool(), askUserTool())
-	if opts.Brain != nil {
-		tools = append(tools, newBrainTools(opts.Brain, scope, id, opts.BrainWriteKinds)...)
-	}
-	if len(opts.Specialists) > 0 {
-		tools = append(tools, spawnTool())
-	}
-	return append(tools, listChildrenTool(), cancelChildTool())
-}
-
 // sessionScope is the brain scope of session id: the one SessionScope
 // gives it, else SearchNamespace and SearchPrincipals.
 func (opts AgentOptions) sessionScope(ctx context.Context, id string) (brain.Scope, error) {
@@ -433,21 +353,4 @@ func (opts AgentOptions) Validate() error {
 		}
 	}
 	return nil
-}
-
-// skillTool is read_skill, which reads a skill of the catalog from p.
-func skillTool(p skills.Provider) *Tool {
-	return NewTool(ToolConfig{
-		Name:        "read_skill",
-		Description: "Load the full instructions for a skill listed in the skills catalog. Call when that method should shape the current work. Returns the skill body. Fails if the name is not in the catalog.",
-		Handler: func(ctx context.Context, args struct {
-			Name string `json:"name" desc:"Skill name from the available skills catalog"`
-		}) (string, error) {
-			skill, err := p.Read(ctx, args.Name)
-			if err != nil {
-				return "", err
-			}
-			return skill.Instructions, nil
-		},
-	})
 }

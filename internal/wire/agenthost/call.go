@@ -38,6 +38,17 @@ const (
 	TypeJobCancel      = "job.cancel"
 )
 
+// The hooks of a run that the agent host's configuration turns on: the
+// knowledge hooks with knowledge, and sandbox.run with the sandbox.
+const (
+	TypeKnowledgeSearch  = "knowledge.search"
+	TypeKnowledgeOpen    = "knowledge.open"
+	TypeKnowledgeRelated = "knowledge.related"
+	TypeKnowledgeSave    = "knowledge.save"
+	TypeKnowledgeLink    = "knowledge.link"
+	TypeSandboxRun       = "sandbox.run"
+)
+
 // Mode is how a call stream runs its tool: ModeRun runs a call, and
 // ModeReplay runs a call whose outcome is logged again, to get back the
 // jobs it queued that a restart or a lost stream stopped.

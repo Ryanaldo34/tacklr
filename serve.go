@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,10 +19,12 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/skills"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -51,12 +54,21 @@ type Link struct {
 	Backoff time.Duration
 }
 
-// AgentHost is what an agent host serves its engine (Serve): its name and version,
-// the model profiles its agents run on, its tools, the MCP servers the
-// engine connects for its agents, its agents and specialists, and the
-// source of its users' credentials, which its tools read in process
-// (Attempt.Credential). The middleware of its tools and MCP servers runs
-// in the agent host.
+// AgentHost is what an agent host serves its engine (Serve): its name and
+// version, the model profiles its agents run on, its tools, the MCP
+// servers the engine connects for its agents, its agents and specialists,
+// its knowledge, sandbox, Exa client and skills, which turn on the
+// built-ins that need them, and the source of its users' credentials,
+// which its tools read in process (Attempt.Credential). The middleware of
+// its tools runs in the agent host.
+//
+// Every agent and specialist has the built-in tools (protocol/builtins.json)
+// unless it disables them: ask_user, the plan tools, list_children and
+// cancel_child; spawn_specialist when it may spawn specialists; the
+// knowledge tools with Knowledge (save with its write kinds, link with its
+// graph); run_command with Sandbox; web_search and web_fetch with Exa; and
+// read_skill with skills. Its system prompt is the built-ins' sections,
+// with its instructions.
 type AgentHost struct {
 	Name, Version string
 	Models        []ModelProfile
@@ -64,6 +76,17 @@ type AgentHost struct {
 	MCP           []HostedMCP
 	Agents        []HostedAgent
 	Specialists   []HostedSpecialist
+	// Knowledge is the agent host's brain; nil: none.
+	Knowledge *Knowledge
+	// Sandbox is the sandbox supervisors run_command's scripts run on; nil:
+	// none.
+	Sandbox *Sandbox
+	// Exa is the client web_search and web_fetch call; nil: no web tools.
+	Exa *Exa
+	// Skills is where the agents' skills come from: the system prompt
+	// lists each skill's name and description, and read_skill reads one.
+	// Nil: none.
+	Skills skills.Provider
 	// Credentials is the agent host's source of its users' credentials, by the
 	// id of a session tree's root. Nil has none: a side effect that reads
 	// one finds it expired.
@@ -88,45 +111,85 @@ type HostedMCP struct {
 	Retry  *Retry
 }
 
-// HostedAgent is an agent of an agent host: the model profile it runs on, the
-// qualified names of the agent host's tools it calls, the names of the MCP
-// servers it connects and of the specialists it may spawn, and whether it
-// is the agent a session runs when it names none.
+// HostedAgent is an agent of an agent host: the model profile it runs on,
+// its instructions, the qualified names of the agent host's tools it calls,
+// the names of the MCP servers it connects and of the specialists it may
+// spawn, the built-in tools and groups it turns off, and whether it is
+// the agent a session runs when it names none.
 type HostedAgent struct {
-	Name        string
-	Default     bool
-	Model       string
-	Tools       []string
-	MCP         []string
-	Specialists []string
+	Name             string
+	Default          bool
+	Model            string
+	Instructions     string
+	Tools            []string
+	MCP              []string
+	Specialists      []string
+	BuiltinsDisabled []string
 }
 
 // HostedSpecialist is a specialist of an agent host, which an agent or another
 // specialist spawns as a child session: what it does, for the model that
 // spawns it, the model profile it runs on, its instructions, the qualified
-// names of the agent host's tools it calls, and the names of the specialists
-// it may spawn in turn.
+// names of the agent host's tools it calls, the names of the specialists
+// it may spawn in turn, and the built-in tools and groups it turns off.
 type HostedSpecialist struct {
 	Name, Description, Model, Instructions string
-	Tools, Specialists                     []string
+	Tools, Specialists, BuiltinsDisabled   []string
+}
+
+// Knowledge is an agent host's brain: its store and graph (nil: none),
+// by kind (postgres; helixgraph) and DSN, its embedder, the scope of its
+// sessions (Namespace and Principals), its kind and relation catalogs, and
+// the kinds its agents may save (none: no save).
+type Knowledge struct {
+	Store      KnowledgeBackend
+	Graph      *KnowledgeBackend
+	Embedder   *KnowledgeEmbedder
+	Namespace  brain.Namespace
+	Principals []string
+	Kinds      brain.KindCatalog
+	Relations  []brain.RelationSpec
+	WriteKinds []string
+}
+
+// KnowledgeBackend is a store or graph by its kind and its DSN.
+type KnowledgeBackend struct {
+	Kind, DSN string
+}
+
+// KnowledgeEmbedder is the embedding model, its vector size, and the
+// OpenAI-compatible embeddings endpoint and key that serve it.
+type KnowledgeEmbedder struct {
+	Model            string
+	Dimensions       int
+	Endpoint, APIKey string
+}
+
+// Sandbox is the sandbox supervisors an agent host's scripts run on.
+type Sandbox struct {
+	Supervisors []SandboxSupervisor
+}
+
+// SandboxSupervisor is one sandbox supervisor: its address, the server
+// name and CA that verify it, and the client certificate and key the
+// engine dials it with, in PEM.
+type SandboxSupervisor struct {
+	Address, ServerName, CA, Cert, Key string
 }
 
 // Serve registers b with the engine at link and runs the calls of b's
-// tools the engine sends, until ctx ends: each in the agent host's process,
-// with its state, side effects and jobs as the engine's hooks. When the
-// registration hangs up, or cannot be made, it waits link's backoff and
-// registers again. It returns ctx's error when ctx ends, an error that is
-// ErrInvalid listing every failure for a b the engine would refuse, or
-// that it refused, and ErrReplaced once a newer registration replaced this
-// one and its calls ended.
+// tools the engine sends, built-ins included, until ctx ends: each in the
+// agent host's process, with its state, side effects, jobs, knowledge and
+// sandbox as the engine's hooks. When the registration hangs up, or cannot
+// be made, it waits link's backoff and registers again. It returns ctx's
+// error when ctx ends, the error of b's Skills when it cannot list them,
+// an error that is ErrInvalid listing every failure for a b the engine
+// would refuse, or that it refused, and ErrReplaced once a newer
+// registration replaced this one and its calls ended.
 func Serve(ctx context.Context, link Link, b AgentHost) error {
-	manifest, secrets, err := b.manifest()
+	manifest, secrets, tools, err := b.manifest(ctx)
 	if err != nil {
 		return err
-	}
-	tools := map[string]*Tool{}
-	for _, t := range b.Tools {
-		tools[t.qualifiedName()] = t
 	}
 	return serve(ctx, link, manifest, secrets, func(ctx context.Context, work agenthost.Work, s *hostStream) {
 		switch work.Endpoint {
@@ -138,27 +201,68 @@ func Serve(ctx context.Context, link Link, b AgentHost) error {
 	})
 }
 
-// manifest is b's manifest and secrets. It fails with ErrInvalid listing
-// every failure the engine would refuse b for, and a tool named as a
-// built-in.
-func (b AgentHost) manifest() (agenthost.Manifest, agenthost.Secrets, error) {
+// manifest is b's manifest and secrets, and the tools it serves by
+// qualified name, its own and the built-ins its agents and specialists
+// turn on. It fails with the error of b's Skills when it cannot list them,
+// and with ErrInvalid listing every failure the engine would refuse b for,
+// a tool named as a built-in one of b's agents or specialists turns on
+// included, and a disabled built-in that is none of builtins.json's.
+func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.Secrets, map[string]*Tool, error) {
 	m := agenthost.Manifest{AgentHost: agenthost.Info{Name: b.Name, Version: b.Version}}
 	s := agenthost.Secrets{Providers: map[string]agenthost.Provider{}, MCP: map[string]agenthost.MCPSecrets{}}
+	var catalog []skills.Summary
+	if b.Skills != nil {
+		var err error
+		if catalog, err = b.Skills.List(ctx); err != nil {
+			return m, s, nil, fmt.Errorf("tacklr: list the agent host's skills: %w", err)
+		}
+	}
 	for _, p := range b.Models {
 		m.Models = append(m.Models, agenthost.Model{Name: p.Name, Provider: p.Name, Model: p.Model, Window: p.Window})
 		s.Providers[p.Name] = agenthost.Provider{Kind: p.Kind, Endpoint: p.Endpoint, APIKey: p.APIKey}
 	}
-	builtin := builtins.Load().Tools
-	var errs []error
-	for _, t := range b.Tools {
-		if _, ok := builtin[t.qualifiedName()]; ok {
-			errs = append(errs, fmt.Errorf("tool %s has a built-in's name: disable the built-in and name yours apart", t.qualifiedName()))
+	tools := map[string]*Tool{}
+	add := func(t *Tool) {
+		if tools[t.qualifiedName()] == t {
+			return
 		}
+		tools[t.qualifiedName()] = t
 		m.Tools = append(m.Tools, agenthost.Tool{
 			Name: t.name, Namespace: t.namespace, Title: t.displayName, Description: t.description,
 			Category: string(t.category), Access: accessNames(t.access), TimeoutMS: ms(t.timeout),
-			Parallel: !t.alone, Strict: t.strict, Schema: t.parameters, Middleware: wireMiddleware(t.middleware),
+			Parallel: !t.alone, Strict: t.strict, Schema: t.parameters, Middleware: wireMiddleware(t.middleware), Builtin: t.builtin,
 		})
+	}
+	for _, t := range b.Tools {
+		add(t)
+	}
+	data := builtins.Load()
+	builtin := b.builtinTools(data, catalog)
+	var errs []error
+	sessionOf := func(path, instructions string, own, specialists, disabled []string) ([]agenthost.Section, []string, bool) {
+		for _, name := range disabled {
+			if _, ok := data.Groups[name]; !ok && data.Tools[name].Schema == nil {
+				errs = append(errs, fmt.Errorf("%s: disabled built-in %q is no built-in tool or group", path, name))
+			}
+		}
+		names, on := sessionBuiltins(data, builtin, specialists, disabled)
+		for _, name := range names {
+			add(builtin[name])
+		}
+		spawns := slices.DeleteFunc(slices.Clone(b.Specialists), func(sp HostedSpecialist) bool { return !slices.Contains(specialists, sp.Name) })
+		values := map[string]string{"instructions": instructions, "specialists": specialistList(spawns), "skills": skills.Catalog(catalog)}
+		return data.Prompt(on, values), slices.Concat(own, names), slices.Contains(names, "create_plan")
+	}
+	for i, a := range b.Agents {
+		prompt, names, lock := sessionOf(fmt.Sprintf("agents[%d]", i), a.Instructions, a.Tools, a.Specialists, a.BuiltinsDisabled)
+		m.Agents = append(m.Agents, agenthost.Agent{
+			Name: a.Name, Default: a.Default, Model: a.Model, Prompt: prompt, Tools: names, MCP: a.MCP,
+			Specialists: a.Specialists, PlanLock: lock, BuiltinsDisabled: a.BuiltinsDisabled,
+		})
+	}
+	for i, sp := range b.Specialists {
+		prompt, names, _ := sessionOf(fmt.Sprintf("specialists[%d]", i), sp.Instructions, sp.Tools, sp.Specialists, sp.BuiltinsDisabled)
+		m.Specialists = append(m.Specialists, agenthost.Specialist{Name: sp.Name, Description: sp.Description, Model: sp.Model, Prompt: prompt, Tools: names, Specialists: sp.Specialists})
 	}
 	for _, server := range b.MCP {
 		srv := server.Server
@@ -176,17 +280,35 @@ func (b AgentHost) manifest() (agenthost.Manifest, agenthost.Secrets, error) {
 			s.MCP[srv.Name] = agenthost.MCPSecrets{Headers: headers}
 		}
 	}
-	for _, a := range b.Agents {
-		m.Agents = append(m.Agents, agenthost.Agent{Name: a.Name, Default: a.Default, Model: a.Model, Tools: a.Tools, MCP: a.MCP, Specialists: a.Specialists})
+	if k := b.Knowledge; k != nil {
+		m.Knowledge, s.Brain = k.wire()
 	}
-	for _, sp := range b.Specialists {
-		prompt := []agenthost.Section{{Name: "role", Text: sp.Instructions}}
-		m.Specialists = append(m.Specialists, agenthost.Specialist{Name: sp.Name, Description: sp.Description, Model: sp.Model, Prompt: prompt, Tools: sp.Tools, Specialists: sp.Specialists})
+	if m.Sandbox = slices.ContainsFunc(m.Tools, func(t agenthost.Tool) bool { return t.Builtin == "sandbox" }); m.Sandbox {
+		s.Sandbox = &agenthost.SandboxSecrets{}
+		for _, sup := range b.Sandbox.Supervisors {
+			s.Sandbox.Supervisors = append(s.Sandbox.Supervisors, agenthost.Supervisor(sup))
+		}
 	}
 	if err := errors.Join(append(errs, agenthost.Validate(m, s))...); err != nil {
-		return m, s, fmt.Errorf("%w: %w", ErrInvalid, err)
+		return m, s, nil, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	return m, s, nil
+	return m, s, tools, nil
+}
+
+// wire is k as the manifest and the secrets carry it.
+func (k *Knowledge) wire() (*agenthost.Knowledge, *agenthost.BrainSecrets) {
+	m := &agenthost.Knowledge{Store: agenthost.Backend{Kind: k.Store.Kind}, Namespace: k.Namespace, Principals: k.Principals, Kinds: k.Kinds, WriteKinds: k.WriteKinds}
+	s := &agenthost.BrainSecrets{Store: agenthost.DSN{DSN: k.Store.DSN}}
+	if g := k.Graph; g != nil {
+		m.Graph, s.Graph = &agenthost.Backend{Kind: g.Kind}, &agenthost.DSN{DSN: g.DSN}
+	}
+	if e := k.Embedder; e != nil {
+		m.Embedder, s.Embedder = &agenthost.Embedder{Model: e.Model, Dimensions: e.Dimensions}, &agenthost.EmbedderSecrets{Endpoint: e.Endpoint, APIKey: e.APIKey}
+	}
+	for _, r := range k.Relations {
+		m.Relations = append(m.Relations, agenthost.Relation(r))
+	}
+	return m, s
 }
 
 // workHandler runs a stream the engine asked for with work, once the

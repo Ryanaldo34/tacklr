@@ -12,10 +12,12 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// planned is the harness of session id of opts and its State: a goal and
-// its plan of todos, committed as the model's create_plan.
+// planned is the harness of session id of opts, with the plan tools, and
+// its State: a goal and its plan of todos, committed as the model's
+// create_plan.
 func planned(t *testing.T, id string, opts tacklr.AgentOptions, todos ...tacklr.Todo) (*tacklr.Harness, tacklr.State) {
 	t.Helper()
+	opts.Tools = append(opts.Tools, tacklr.PlanTools()...)
 	h := harness(t, opts, tacklr.Turn{ID: id})
 	st := prompt(t, h, tacklr.State{}, "goal")
 	args, _ := json.Marshal(map[string]any{"plan": "ship", "todos": todos})
@@ -37,7 +39,7 @@ func titles(todos []tacklr.Todo) []string {
 func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
-	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Turn{ID: "create"})
+	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tacklr.PlanTools()}, tacklr.Turn{ID: "create"})
 	st := prompt(t, h, tacklr.State{}, "goal")
 	out := newStream(t)
 	r := round(t, h.ToolRunner, st, call("p2", "create_plan", `{"plan":"CoS: ship it","todos":[{"title":"done","status":"completed"},{"title":"next"},{"title":"later"}]}`))
@@ -61,28 +63,6 @@ func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *test
 	}
 	if !slices.Equal(streamed, todos) {
 		t.Fatalf("plan update = %+v, want the committed todos", streamed)
-	}
-}
-
-// TestCreatePlan_unlocksWriteToolsAndThePlanList: before a plan, write
-// tools are locked and list_plan has nothing to list; after it, both run,
-// and a second create_plan is the model's to correct.
-func TestCreatePlan_unlocksWriteToolsAndThePlanList(t *testing.T) {
-	t.Parallel()
-	model, _ := scripted(t)
-	mutate := tacklr.NewTool(tacklr.ToolConfig{Name: "mutate", Access: tacklr.ToolWriteAccess, Handler: func(context.Context) (string, error) { return "mutated", nil }})
-	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{mutate}}, tacklr.Turn{ID: "unlock"})
-	goal := prompt(t, h, tacklr.State{}, "goal")
-	locked, unlisted := result(t, h.ToolRunner, goal, call("w0", "mutate", "{}")), result(t, h.ToolRunner, goal, call("l0", "list_plan", "{}"))
-
-	st, _ := commit(t, h, goal, tacklr.CommitIn{Round: round(t, h.ToolRunner, goal, call("p", "create_plan", `{"plan":"doc","todos":[{"title":"a"}]}`))})
-
-	if !strings.Contains(locked, "write tools are locked until create_plan") || !strings.Contains(unlisted, "no plan exists") {
-		t.Fatalf("before a plan = %q, %q; want the lock and nothing to list", locked, unlisted)
-	}
-	again := result(t, h.ToolRunner, st, call("p2", "create_plan", `{"plan":"doc","todos":[{"title":"b"}]}`))
-	if listed := result(t, h.ToolRunner, st, call("l1", "list_plan", "{}")); result(t, h.ToolRunner, st, call("w1", "mutate", "{}")) != "mutated" || !strings.HasPrefix(listed, "Active plan (1 todos):") || !strings.Contains(again, "active plan already exists") {
-		t.Fatalf("after the plan: list %q, again %q; want write tools unlocked, the plan listed and a second plan refused", listed, again)
 	}
 }
 

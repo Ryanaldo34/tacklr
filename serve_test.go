@@ -8,18 +8,22 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/faultproxy"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/skills"
 )
 
 // link is an engine's registry served over TLS 1.3 and HTTP/2 with
@@ -310,15 +314,16 @@ func TestATicketDoesNotAttachAfterTheAttachTimeout(t *testing.T) {
 
 func TestServeRefusesAnAgentHostTheEngineWouldRefuseWithEveryFailure(t *testing.T) {
 	// Arrange
-	save := NewTool(ToolConfig{Name: "save", Handler: func() (string, error) { return "", nil }})
-	b := AgentHost{Name: "acme", Tools: []*Tool{save}, Agents: []HostedAgent{{Name: "support", Model: "main", Tools: []string{"save"}}}}
+	ask := NewTool(ToolConfig{Name: "ask_user", Handler: func() (string, error) { return "", nil }})
+	b := AgentHost{Name: "acme", Tools: []*Tool{ask}, Agents: []HostedAgent{{Name: "support", Model: "main", BuiltinsDisabled: []string{"teleport"}}}}
 
 	// Act
 	err := Serve(t.Context(), Link{}, b)
 
 	// Assert
 	require.ErrorIs(t, err, ErrInvalid)
-	require.ErrorContains(t, err, "tool save has a built-in's name")
+	require.ErrorContains(t, err, `name "ask_user" is empty or another tool's`)
+	require.ErrorContains(t, err, `agents[0]: disabled built-in "teleport" is no built-in tool or group`)
 	require.ErrorContains(t, err, `agents[0]: model "main" is none of models`)
 }
 
@@ -347,7 +352,7 @@ func peerVia(t *testing.T, l link, url string, handle workHandler) *ToolRunner {
 	reg, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
 	spec, _ := reg.Manifest.Session("")
-	return NewToolRunner(Turn{ID: "s1"}, "support", hostedTools(reg, spec, agenthost.Session{ID: "s1", Root: "s1"}))
+	return NewToolRunner(Turn{ID: "s1"}, "support", (&hosted{reg: reg, info: agenthost.Session{ID: "s1", Root: "s1"}}).tools(spec))
 }
 
 // lookup runs a call of the agent host's lookup tool with r, and is its
@@ -472,7 +477,7 @@ func TestAnAgentHostThatBreaksTheMiddlewareProtocolFailsTheCall(t *testing.T) {
 	})
 	reg, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
-	m := hostedMiddleware(reg, agenthost.Session{ID: "s1", Root: "s1"}, agenthost.Tool{Name: "lookup", Middleware: agenthost.Middleware{Before: true, After: true}})[0]
+	m := (&hosted{reg: reg, info: agenthost.Session{ID: "s1", Root: "s1"}}).middleware(agenthost.Tool{Name: "lookup", Middleware: agenthost.Middleware{Before: true, After: true}})[0]
 	call := ToolInvocation{Tool: "lookup", ID: "c1", Arguments: "{}"}
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -488,4 +493,81 @@ func TestAnAgentHostThatBreaksTheMiddlewareProtocolFailsTheCall(t *testing.T) {
 	require.ErrorContains(t, wrongAnswer, `protocol violation: the agent host answered after with "teleport"`)
 	require.ErrorIs(t, hungUp, registry.ErrLost)
 	require.ErrorIs(t, cancelled, context.Canceled)
+}
+
+// manifestOf is b's manifest and secrets, with the main model, and the
+// tools b serves.
+func manifestOf(t *testing.T, b AgentHost) (agenthost.Manifest, agenthost.Secrets, map[string]*Tool) {
+	t.Helper()
+	b.Name, b.Models = "acme", []ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk", Model: "gpt"}}
+	m, s, tools, err := b.manifest(t.Context())
+	require.NoError(t, err)
+	return m, s, tools
+}
+
+func TestManifestGivesEachSessionTheBuiltinsItsAgentHostConfiguresAndItDoesNotDisable(t *testing.T) {
+	// Arrange
+	skill := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(skill, "research"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(skill, "research", "SKILL.md"), []byte("---\nname: research\ndescription: Research carefully\n---\n\nVerify claims.\n"), 0o644))
+	b := AgentHost{
+		Knowledge: &Knowledge{
+			Store: KnowledgeBackend{Kind: "postgres", DSN: "postgres://brain"}, Graph: &KnowledgeBackend{Kind: "helixgraph", DSN: "http://graph"},
+			Embedder:  &KnowledgeEmbedder{Model: "embed", Dimensions: 8, Endpoint: "http://embed", APIKey: "ek"},
+			Namespace: brain.Namespace{{Name: "org", Value: "acme"}},
+			Kinds: brain.KindCatalog{"note": {Kind: "note", Description: "A note.", Fields: []brain.FieldSpec{
+				{Name: "tone", Type: brain.FieldTypeString, Required: true, Enum: []string{"dry", "warm"}, Description: "How it reads."}, {Name: "draft", Type: brain.FieldTypeBoolean},
+			}}},
+			Relations:  []brain.RelationSpec{{Relation: "about", Description: "What a note is about.", From: []string{"note"}}},
+			WriteKinds: []string{"note"},
+		},
+		Sandbox: &Sandbox{Supervisors: []SandboxSupervisor{{Address: "supervisor:7443"}}},
+		Exa:     NewExa("k"),
+		Skills:  skills.Dir{Root: skill},
+		Agents: []HostedAgent{
+			{Name: "support", Default: true, Model: "main", Instructions: "Be brief.", Specialists: []string{"researcher", "auditor"}},
+			{Name: "quiet", Model: "main", BuiltinsDisabled: []string{"knowledge", "run_command", "plan"}},
+		},
+		Specialists: []HostedSpecialist{{Name: "researcher", Description: "Digs.", Model: "main"}, {Name: "auditor", Model: "main"}},
+	}
+
+	// Act
+	m, s, tools := manifestOf(t, b)
+	b.Agents, b.Specialists = b.Agents[1:], nil
+	b.Agents[0].Default = true
+	off, offSecrets, _ := manifestOf(t, b)
+
+	// Assert
+	require.Equal(t, []string{
+		"ask_user", "list_children", "cancel_child", "search", "open", "related", "save", "link",
+		"create_plan", "edit_plan", "complete_todo", "list_plan", "run_command", "read_skill", "spawn_specialist", "web_search", "web_fetch",
+	}, m.Agents[0].Tools)
+	require.Equal(t, []string{"ask_user", "list_children", "cancel_child", "read_skill", "web_search", "web_fetch"}, m.Agents[1].Tools)
+	require.True(t, m.Agents[0].PlanLock)
+	require.False(t, m.Agents[1].PlanLock)
+	prompt := agenthost.Join(m.Agents[0].Prompt)
+	require.Contains(t, prompt, "Be brief.")
+	require.Contains(t, prompt, " - auditor\n - researcher: Digs.\n")
+	require.Contains(t, prompt, "research: Research carefully")
+	require.Contains(t, tools["save"].description, "- note: A note. Fields: tone (string, required, one of dry|warm) How it reads.; draft (boolean).")
+	require.Contains(t, tools["link"].description, "- about (note → any): What a note is about.")
+	require.Equal(t, &agenthost.EmbedderSecrets{Endpoint: "http://embed", APIKey: "ek"}, s.Brain.Embedder)
+	require.Equal(t, []any{"note"}, tools["save"].parameters["properties"].(map[string]any)["kind"].(map[string]any)["enum"])
+	require.True(t, m.Sandbox)
+	require.Equal(t, []agenthost.Supervisor{{Address: "supervisor:7443"}}, s.Sandbox.Supervisors)
+	require.False(t, off.Sandbox)
+	require.Nil(t, offSecrets.Sandbox)
+}
+
+func TestServeFailsWithTheErrorOfSkillsItCannotList(t *testing.T) {
+	// Arrange
+	broken := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(broken, "empty"), 0o755))
+	b := AgentHost{Name: "acme", Skills: skills.Dir{Root: broken}, Agents: []HostedAgent{{Name: "support", Model: "main"}}}
+
+	// Act
+	err := Serve(t.Context(), Link{}, b)
+
+	// Assert
+	require.ErrorContains(t, err, "tacklr: list the agent host's skills: ")
 }
