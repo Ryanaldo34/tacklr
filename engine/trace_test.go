@@ -3,9 +3,13 @@ package engine_test
 import (
 	"context"
 	"crypto/rand"
+	"io"
+	"log/slog"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"go.opentelemetry.io/otel"
@@ -29,7 +33,59 @@ import (
 // before they run.
 var recorded = tracetest.NewSpanRecorder()
 
+// logs holds every record the tests log through the default logger, which
+// TestMain sets once, as text.
+var logs = &logbook{}
+
+// logbook is a log's text, and the waits for a line that holds a text.
+type logbook struct {
+	mu    sync.Mutex
+	text  strings.Builder
+	waits map[string]chan struct{}
+}
+
+// Write adds a record's line, and ends the waits for a text it holds.
+func (l *logbook) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.text.Write(p)
+	for text, seen := range l.waits {
+		if strings.Contains(string(p), text) {
+			close(seen)
+			delete(l.waits, text)
+		}
+	}
+	return len(p), nil
+}
+
+// logged is closed once a line that holds text is logged.
+func (l *logbook) logged(text string) <-chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	seen := make(chan struct{})
+	if strings.Contains(l.text.String(), text) {
+		close(seen)
+		return seen
+	}
+	if l.waits == nil {
+		l.waits = map[string]chan struct{}{}
+	}
+	if w, ok := l.waits[text]; ok {
+		return w
+	}
+	l.waits[text] = seen
+	return seen
+}
+
+// String is everything logged.
+func (l *logbook) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.String()
+}
+
 func TestMain(m *testing.M) {
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), nil)))
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
 	sandboxtest.Main(m)
@@ -57,7 +113,7 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	say := func(ch chan<- openaitest.Chunk, text string) {
 		ch <- openaitest.Text(text)
 	}
-	model := openaitest.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+	model := openaitest.URL(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		last := msgs[len(msgs)-1]
 		switch {
 		case last.Role == message.RoleUser && strings.Contains(last.Content, "look it up"):
@@ -74,9 +130,10 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 			say(ch, "all done")
 		}
 	})
-	agent := tacklr.AgentOptions{Name: "releases", Model: model, MaxWindowSize: 8192}
 	ledger, _, _ := pgLedger(t)
-	sessions, _ := hostedWith(t, engine.Config{Agent: agent, Ledger: ledger}, researching([]string{"deploy"}, []string{"lookup"}, deploy, lookup))
+	host := researching([]string{"deploy"}, []string{"lookup"}, deploy, lookup)
+	host.Agents[0].Name = "releases"
+	sessions, _ := hostedWith(t, engine.Config{Ledger: ledger}, model, host)
 	ctx := t.Context()
 	mcpTraces := make(chan trace.TraceID, 64)
 	mcpURL := mcpServer(t, func(r *http.Request, _ []byte) {

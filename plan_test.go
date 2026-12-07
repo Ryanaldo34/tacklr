@@ -12,13 +12,13 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// planned is the harness of session id of opts, with the plan tools, and
+// planned is the harness of session id of a, with the plan tools, and
 // its State: a goal and its plan of todos, committed as the model's
 // create_plan.
-func planned(t *testing.T, id string, opts tacklr.AgentOptions, todos ...tacklr.Todo) (*tacklr.Harness, tacklr.State) {
+func planned(t *testing.T, id string, a agent, todos ...tacklr.Todo) (*tacklr.Harness, tacklr.State) {
 	t.Helper()
-	opts.Tools = append(opts.Tools, tacklr.PlanTools()...)
-	h := harness(t, opts, tacklr.Turn{ID: id})
+	a.tools = append(a.tools, tacklr.PlanTools()...)
+	h := harness(t, a, tacklr.Turn{ID: id})
 	st := prompt(t, h, tacklr.State{}, "goal")
 	args, _ := json.Marshal(map[string]any{"plan": "ship", "todos": todos})
 	st, _ = commit(t, h, st, tacklr.CommitIn{Round: round(t, h.ToolRunner, st, call("plan", "create_plan", string(args)))})
@@ -39,7 +39,7 @@ func titles(todos []tacklr.Todo) []string {
 func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
-	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: tacklr.PlanTools()}, tacklr.Turn{ID: "create"})
+	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 8192}, tools: tacklr.PlanTools()}, tacklr.Turn{ID: "create"})
 	st := prompt(t, h, tacklr.State{}, "goal")
 	out := newStream(t)
 	r := round(t, h.ToolRunner, st, call("p2", "create_plan", `{"plan":"CoS: ship it","todos":[{"title":"done","status":"completed"},{"title":"next"},{"title":"later"}]}`))
@@ -71,7 +71,7 @@ func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *test
 func TestEditPlan_addsAndDeletesTodos(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
-	h, st := planned(t, "edit", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"}, tacklr.Todo{Title: "b", Status: tacklr.TodoStatusCompleted})
+	h, st := planned(t, "edit", agent{profile: tacklr.Profile{Model: model, Window: 8192}}, tacklr.Todo{Title: "a"}, tacklr.Todo{Title: "b", Status: tacklr.TodoStatusCompleted})
 	edited := round(t, h.ToolRunner, st, call("e2", "edit_plan", `{"toAdd":[{"todo":{"title":"c"},"order":1}],"toDelete":["a"]}`))
 
 	st, _, err := h.Commit(t.Context(), st, tacklr.CommitIn{Round: edited}, newStream(t).out)
@@ -86,7 +86,7 @@ func TestEditPlan_addsAndDeletesTodos(t *testing.T) {
 func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Text("the handoff")})
-	h, st := planned(t, "revise", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"})
+	h, st := planned(t, "revise", agent{profile: tacklr.Profile{Model: model, Window: 8192}}, tacklr.Todo{Title: "a"})
 	revised := round(t, h.ToolRunner, st, call("e3", "edit_plan", `{"plan":"new full plan"}`))
 
 	st, _, err := h.Commit(t.Context(), st, tacklr.CommitIn{Round: revised}, newStream(t).out)
@@ -101,7 +101,7 @@ func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 func TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Calls(call("c1", "complete_todo", `{"title":"a"}`), call("l1", "list_plan", "{}"))})
-	h, st := planned(t, "plan-alone", tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Todo{Title: "a"})
+	h, st := planned(t, "plan-alone", agent{profile: tacklr.Profile{Model: model, Window: 8192}}, tacklr.Todo{Title: "a"})
 
 	r, _, _, err := h.Infer(t.Context(), st, newStream(t).out)
 

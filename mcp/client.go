@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"os/exec"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -44,19 +42,11 @@ type client struct {
 }
 
 // connect connects to the server over its transport, which the agent
-// validated (session.MCPServer.Validate): HTTP, SSE, or a stdio command
-// with env as its environment.
-func (c *client) connect(ctx context.Context, env []string) error {
-	var transport mcpsdk.Transport
-	switch c.config.Type {
-	case session.MCPHTTP:
-		transport = &mcpsdk.StreamableClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
-	case session.MCPSSE:
+// validated (session.MCPServer.Validate): SSE, else streamable HTTP.
+func (c *client) connect(ctx context.Context) error {
+	var transport mcpsdk.Transport = &mcpsdk.StreamableClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
+	if c.config.Type == session.MCPSSE {
 		transport = &mcpsdk.SSEClientTransport{Endpoint: c.config.URL, HTTPClient: buildHTTPClient(c.config)}
-	default:
-		cmd := exec.Command(c.config.Command, c.config.Args...)
-		cmd.Env = env
-		transport = &mcpsdk.CommandTransport{Command: cmd}
 	}
 	return c.traced(ctx, "initialize", "", func(ctx context.Context) error {
 		s, err := mcpsdk.NewClient(implementation, nil).Connect(ctx, transport, nil)
@@ -83,31 +73,6 @@ func (c *client) traced(ctx context.Context, method, target string, fn func(ctx 
 		span.SetStatus(codes.Error, telemetry.ErrorClassOther)
 	}
 	return err
-}
-
-// defaultMCPHostEnvironment are the host variables every stdio server gets.
-var defaultMCPHostEnvironment = []string{"HOME", "LANG", "LC_ALL", "PATH", "TMPDIR"}
-
-// environment is the sorted environment of a stdio server's command, from
-// host (KEY=value entries): every host variable when m inherits the
-// host's, else only the default ones and those m names, then the server's
-// own variables over them.
-func (m Client) environment(host []string, config session.MCPServer) []string {
-	allowed := append(slices.Clone(defaultMCPHostEnvironment), m.HostEnv...)
-	values := map[string]string{}
-	for _, entry := range host {
-		if name, value, _ := strings.Cut(entry, "="); m.InheritHostEnv || slices.Contains(allowed, name) {
-			values[name] = value
-		}
-	}
-	for _, env := range config.Env {
-		values[env.Name] = env.Value
-	}
-	out := make([]string, 0, len(values))
-	for _, name := range slices.Sorted(maps.Keys(values)) {
-		out = append(out, name+"="+values[name])
-	}
-	return out
 }
 
 // callTool calls tool name with raw, a JSON object, and returns its text,

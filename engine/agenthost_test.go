@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,24 +26,42 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/testtls"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
-	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// hosted is an engine of model over a memory ledger whose registry an
-// agent host (tacklr.Serve) of b's tools registered with through proxy, a
-// fault proxy in front of the engine's mTLS HTTP/2 registry.
-func hosted(t *testing.T, m model.Model, b tacklr.AgentHost) (*engine.Engine, *faultproxy.Proxy) {
+// hosted is an engine over a memory ledger whose registry an agent host
+// (tacklr.Serve) of b registered with (serve), its model on the provider
+// at the URL provider.
+func hosted(t *testing.T, provider string, b tacklr.AgentHost) (*engine.Engine, linked) {
 	t.Helper()
-	return hostedWith(t, engine.Config{Agent: agent(m)}, b)
+	return hostedWith(t, engine.Config{}, provider, b)
 }
 
-// hostedWith is hosted with cfg's agent, over cfg's ledger or a memory
-// one.
-func hostedWith(t *testing.T, cfg engine.Config, b tacklr.AgentHost) (*engine.Engine, *faultproxy.Proxy) {
+// hostedWith is hosted over cfg's ledger or a memory one, at cfg's
+// address or proc.
+func hostedWith(t *testing.T, cfg engine.Config, provider string, b tacklr.AgentHost) (*engine.Engine, linked) {
+	t.Helper()
+	l := link(t)
+	l.serve(t, provider, b)
+	if cfg.Ledger == nil {
+		cfg.Ledger = memory.New()
+	}
+	cfg.Addr, cfg.Registry = cmp.Or(cfg.Addr, "proc"), l.registry
+	return start(t, cfg), l
+}
+
+// linked is an engine's registry, served over mTLS HTTP/2 behind proxy,
+// a fault proxy, and the client TLS an agent host dials it with.
+type linked struct {
+	registry *registry.Server
+	proxy    *faultproxy.Proxy
+	tls      *tls.Config
+}
+
+// link is a registry served until the test ends.
+func link(t *testing.T) linked {
 	t.Helper()
 	ca := testtls.NewAuthority(t)
 	server := ca.ServerConfig(t)
@@ -60,28 +80,45 @@ func hostedWith(t *testing.T, cfg engine.Config, b tacklr.AgentHost) (*engine.En
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := faultproxy.StartTLS(t, u, server, client)
-	b.Name, b.Models = "acme", []tacklr.ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk-test", Model: "gpt"}}
+	return linked{registry: reg, proxy: faultproxy.StartTLS(t, u, server, client), tls: client}
+}
+
+// serve runs an agent host of b, named acme, registered through l until
+// the test ends or stop hangs it up: its model, unless b has its own, a
+// profile main of gpt-4o with an 8192-token window on the provider at the
+// URL provider,
+// and its agent, unless b has its own, support on main with b's tools. It
+// returns once the registration is the active one.
+func (l linked) serve(t *testing.T, provider string, b tacklr.AgentHost) (stop func()) {
+	t.Helper()
+	b.Name = cmp.Or(b.Name, "acme")
+	if len(b.Models) == 0 {
+		b.Models = []tacklr.ModelProfile{{Name: "main", Kind: "openai", Endpoint: provider, APIKey: "sk-test", Model: "gpt-4o", Window: 8192}}
+	}
 	if len(b.Agents) == 0 {
 		b.Agents = []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main"}}
 		for _, tool := range b.Tools {
 			b.Agents[0].Tools = append(b.Agents[0].Tools, tool.Name())
 		}
 	}
+	before := l.registry.Active()
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() {
-		served <- tacklr.Serve(ctx, tacklr.Link{URL: proxy.URL(), TLS: client, Backoff: time.Millisecond}, b)
+		served <- tacklr.Serve(ctx, tacklr.Link{URL: l.proxy.URL(), TLS: l.tls, Backoff: time.Millisecond}, b)
 	}()
-	t.Cleanup(func() {
+	stop = sync.OnceFunc(func() {
 		cancel()
 		<-served
 	})
-	if cfg.Ledger == nil {
-		cfg.Ledger = memory.New()
+	t.Cleanup(stop)
+	if before != nil {
+		<-before.Done()
 	}
-	cfg.Agent.MCP, cfg.Addr, cfg.Registry = mcp.Client{}, "proc", reg
-	return start(t, cfg), proxy
+	if _, err := l.registry.Current(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return stop
 }
 
 // calls is a tool of the agent host, named name, whose handler is fn.
@@ -117,7 +154,7 @@ func TestAgentHost_aCallsOutputWritesAndUpdatesReachTheSession(t *testing.T) {
 		_, tier := cc.StateGet("tier")
 		return fmt.Sprintf("plan %v, tier set %v", plan, tier), nil
 	})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch openaitest.LastMessage(msgs).Content {
 		case "go":
 			return openaitest.Calls(openaitest.Call("s1", "store", `{}`))
@@ -160,13 +197,13 @@ func TestAgentHost_aSideEffectsRecordReturnsOnTheRerunAfterItsStreamIsLost(t *te
 		<-ctx.Done()
 		return "", ctx.Err()
 	})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			return openaitest.Calls(openaitest.Call("c1", "charge", `{}`))
 		}
 		return openaitest.Text("done")
 	})
-	e, proxy := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{charge}})
+	e, l := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{charge}})
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
@@ -175,7 +212,7 @@ func TestAgentHost_aSideEffectsRecordReturnsOnTheRerunAfterItsStreamIsLost(t *te
 	<-recorded
 
 	// Act
-	proxy.Cut(callStreams)
+	l.proxy.Cut(callStreams)
 	evs := untilEnd(t, sub)
 
 	// Assert
@@ -214,7 +251,7 @@ func TestAgentHost_theEngineDecidesWhatFollowsAFailedAttempt(t *testing.T) {
 		}
 		return "charged " + args.Card, nil
 	}})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			return openaitest.Calls(
 				openaitest.Call("c1", "charge", `{"card":"flaky"}`),
@@ -257,7 +294,7 @@ func TestAgentHost_aCallWhoseCredentialsLapsedWaitsForTheirRenewal(t *testing.T)
 			return "synced with " + c.Token, err
 		})
 	})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			return openaitest.Calls(openaitest.Call("s1", "sync", `{}`))
 		}
@@ -304,7 +341,7 @@ func TestAgentHost_anInterruptCancelsTheHandlerAndFailsTheCall(t *testing.T) {
 		cancelled <- err
 		return "", err
 	})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			return openaitest.Calls(openaitest.Call("b1", "block", `{}`))
 		}
@@ -347,7 +384,7 @@ func TestAgentHost_aCallPastItsToolsTimeoutIsACorrection(t *testing.T) {
 		<-ctx.Done()
 		return "", ctx.Err()
 	}})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			return openaitest.Calls(openaitest.Call("s1", "slow", `{}`))
 		}
@@ -401,8 +438,8 @@ func (b *building) tool() *tacklr.Tool {
 
 // waitsForTheJob is a model that calls build on "go", and answers once
 // the job's end arrived.
-func waitsForTheJob(t *testing.T) model.Model {
-	return openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+func waitsForTheJob(t *testing.T) string {
+	return openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch content := openaitest.LastMessage(msgs).Content; {
 		case content == "go":
 			return openaitest.Calls(openaitest.Call("b1", "build", `{}`))
@@ -443,7 +480,7 @@ func TestAgentHost_aJobWhoseStreamIsLostRunsAgainWithItsRecords(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	b := &building{hang: true, making: make(chan struct{})}
-	e, proxy := hosted(t, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
+	e, l := hosted(t, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
@@ -452,7 +489,7 @@ func TestAgentHost_aJobWhoseStreamIsLostRunsAgainWithItsRecords(t *testing.T) {
 	<-b.making
 
 	// Act
-	proxy.Cut(callStreams)
+	l.proxy.Cut(callStreams)
 	evs := untilEnd(t, sub)
 
 	// Assert
@@ -520,7 +557,7 @@ func TestAgentHost_aSideEffectKeyUsedTwiceFailsTheCall(t *testing.T) {
 		}
 		return "sent twice", nil
 	})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			return openaitest.Calls(openaitest.Call("t1", "twice", `{}`))
 		}
@@ -548,7 +585,7 @@ func TestAgentHost_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords(t *testin
 	store, pool, schema := pgLedger(t)
 	restore := refuse(t, pool, schema, "job_end", "kind = 'wake' AND convert_from(value, 'UTF8') LIKE '%built%'")
 	b := &building{again: make(chan struct{})}
-	e, _ := hostedWith(t, engine.Config{Agent: agent(waitsForTheJob(t)), Ledger: store}, tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
+	e, _ := hostedWith(t, engine.Config{Ledger: store}, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
@@ -591,7 +628,7 @@ func TestAgentHost_middlewareInTheAgentHostDecidesWhatACallDoes(t *testing.T) {
 		Middleware: []tacklr.Middleware{{Before: func(context.Context, tacklr.ToolInvocation) (tacklr.Instruction, error) {
 			return tacklr.Instruction{}, errors.New("policy store down")
 		}}}})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch openaitest.LastMessage(msgs).Content {
 		case "go":
 			return openaitest.Calls(openaitest.Call("d1", "deploy", `{}`), openaitest.Call("x1", "drop", `{}`), openaitest.Call("w1", "wipe", `{}`))
@@ -642,7 +679,7 @@ func TestAgentHost_anAgentConnectsTheAgentHostsMCPServersWithTheirSecretHeaders(
 			Headers: []session.MCPHeader{{Name: "X-Tenant", Value: "acme"}}},
 		Retry: &tacklr.Retry{Attempts: 2},
 	}
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			return openaitest.Calls(message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: `{}`})
 		}
@@ -685,7 +722,7 @@ func TestAgentHost_anAskParksTheCallWhichRunsAgainWithTheAnswer(t *testing.T) {
 		}
 		return fmt.Sprintf("picked %s after look %d", choices[*ans.Choice], n), nil
 	})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			return openaitest.Calls(openaitest.Call("p1", "pick", `{}`))
 		}
@@ -726,7 +763,7 @@ func TestAgentHost_anAgentHostToolSetsThePlanWhoseEffectsApplyToTheWindow(t *tes
 		return fmt.Sprintf("advanced %q", p.Document), cc.SetPlan(p, tacklr.PlanEffectHandoff)
 	})
 	var windows [][]string
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		last := openaitest.LastMessage(msgs)
 		var window []string
 		for _, msg := range msgs[1:] {
@@ -802,7 +839,7 @@ func TestAgentHost_anAgentHostToolSpawnsSpecialistsThatRunTheAgentHostsTools(t *
 		close(stopped)
 		return "", ctx.Err()
 	})
-	m := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch openaitest.LastMessage(msgs).Content {
 		case "go":
 			return openaitest.Calls(openaitest.Call("g1", "delegate", `{"task":"dig deep","block":true}`))

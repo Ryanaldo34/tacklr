@@ -351,7 +351,7 @@ func peerVia(t *testing.T, l link, url string, handle workHandler) *ToolRunner {
 	})
 	reg, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
-	spec, _ := reg.Manifest.Session("")
+	_, spec, _ := reg.Manifest.Session("", "")
 	return NewToolRunner(Turn{ID: "s1"}, "support", (&hosted{reg: reg, info: agenthost.Session{ID: "s1", Root: "s1"}}).tools(spec))
 }
 

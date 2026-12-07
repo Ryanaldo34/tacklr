@@ -62,7 +62,7 @@ func TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer(t *testing.T) {
 		return "", errors.New("broke")
 	}})
 	model, _ := scripted(t)
-	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{edit, doomed}}, tacklr.Turn{ID: "s"})
+	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{edit, doomed}}, tacklr.Turn{ID: "s"})
 	st := prompt(t, h, tacklr.State{Values: map[string]json.RawMessage{"old": json.RawMessage(`1`)}}, "go")
 	edits, doom := tacklr.CallIn{Tool: call("e", "edit", "{}")}, answered(tacklr.CallIn{Tool: call("d", "doomed", "{}")}, session.Answer{Option: session.AllowAlways})
 

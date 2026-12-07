@@ -34,13 +34,30 @@ type Info struct {
 
 // Model is a model profile: the provider profile of Secrets.Providers it
 // runs on, the provider's model id, its context window in tokens (zero:
-// the model's reported one) and how a request runs again when it fails.
+// the model's reported one), the settings of its requests and how a
+// request runs again when it fails.
 type Model struct {
-	Name     string `json:"name"`
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Window   int    `json:"window,omitempty"`
-	Retry    *Retry `json:"retry,omitempty"`
+	Name     string   `json:"name"`
+	Provider string   `json:"provider"`
+	Model    string   `json:"model"`
+	Window   int      `json:"window,omitempty"`
+	Settings Settings `json:"settings,omitzero"`
+	Retry    *Retry   `json:"retry,omitempty"`
+}
+
+// Settings are the settings of a model's requests; empty is the
+// provider's default. MaxTokens (each response's limit) and Effort
+// (output_config.effort: low, medium, high, xhigh or max) are an
+// anthropic model's; ReasoningLevel (reasoning.effort: low, medium or
+// high), ReasoningSummary (reasoning.summary: auto, concise or detailed;
+// auto when a level is set) and ProviderOnly (the OpenRouter provider
+// slugs routing is pinned to) are an openai model's.
+type Settings struct {
+	MaxTokens        int      `json:"max_tokens,omitempty"`
+	Effort           string   `json:"effort,omitempty"`
+	ReasoningLevel   string   `json:"reasoning_level,omitempty"`
+	ReasoningSummary string   `json:"reasoning_summary,omitempty"`
+	ProviderOnly     []string `json:"provider_only,omitempty"`
 }
 
 // Retry is how a failed operation runs again: at most Attempts times,
@@ -84,19 +101,27 @@ func (m Manifest) DefaultAgent() Agent {
 	return m.Agents[max(slices.IndexFunc(m.Agents, func(a Agent) bool { return a.Default }), 0)]
 }
 
-// Session is the agent or specialist of m a session of specialist runs,
-// as a Specialist: m's default agent for none, else m's specialist of that
-// name; false when m has none of that name.
-func (m Manifest) Session(specialist string) (Specialist, bool) {
+// Session is what a session of m's agent of that name runs (m's default
+// agent for an empty name): the agent, and the agent as a Specialist, or
+// m's specialist of that name when specialist is set. It fails naming the
+// agent host when m has no such agent or specialist.
+func (m Manifest) Session(agent, specialist string) (Agent, Specialist, error) {
+	a := m.DefaultAgent()
+	if agent != "" {
+		i := slices.IndexFunc(m.Agents, func(a Agent) bool { return a.Name == agent })
+		if i < 0 {
+			return Agent{}, Specialist{}, fmt.Errorf("agent %s is not in agent host %s %s", agent, m.AgentHost.Name, m.AgentHost.Version)
+		}
+		a = m.Agents[i]
+	}
 	if specialist == "" {
-		a := m.DefaultAgent()
-		return Specialist{Name: a.Name, Model: a.Model, Prompt: a.Prompt, Tools: a.Tools, Specialists: a.Specialists}, true
+		return a, Specialist{Name: a.Name, Model: a.Model, Prompt: a.Prompt, Tools: a.Tools, Specialists: a.Specialists}, nil
 	}
 	i := slices.IndexFunc(m.Specialists, func(s Specialist) bool { return s.Name == specialist })
 	if i < 0 {
-		return Specialist{}, false
+		return Agent{}, Specialist{}, fmt.Errorf("specialist %s is not in agent host %s %s", specialist, m.AgentHost.Name, m.AgentHost.Version)
 	}
-	return m.Specialists[i], true
+	return a, m.Specialists[i], nil
 }
 
 // Middleware says whether the engine asks the agent host to run middleware
@@ -117,7 +142,7 @@ type MCP struct {
 // secrets s, by name.
 func (m MCP) Config(s MCPSecrets) session.MCPServer {
 	srv := m.Server
-	config := session.MCPServer{Name: srv.Name, Type: srv.Type, Command: srv.Command, Args: srv.Args, Env: srv.Env, URL: srv.URL, Credential: srv.Credential}
+	config := session.MCPServer{Name: srv.Name, Type: srv.Type, URL: srv.URL, Credential: srv.Credential}
 	for _, name := range slices.Sorted(maps.Keys(s.Headers)) {
 		config.Headers = append(config.Headers, session.MCPHeader{Name: name, Value: s.Headers[name]})
 	}
@@ -127,13 +152,10 @@ func (m MCP) Config(s MCPSecrets) session.MCPServer {
 // MCPServer is session.MCPServer without its static headers, which are
 // secrets (Secrets.MCP).
 type MCPServer struct {
-	Name       string           `json:"name"`
-	Type       string           `json:"type,omitempty"`
-	Command    string           `json:"command,omitempty"`
-	Args       []string         `json:"args,omitempty"`
-	Env        []session.MCPEnv `json:"env,omitempty"`
-	URL        string           `json:"url,omitempty"`
-	Credential string           `json:"credential,omitempty"`
+	Name       string `json:"name"`
+	Type       string `json:"type,omitempty"`
+	URL        string `json:"url,omitempty"`
+	Credential string `json:"credential,omitempty"`
 }
 
 // Knowledge is the agent host's brain: its store and graph kinds, its embedder,
@@ -267,6 +289,13 @@ type MCPSecrets struct {
 // ProviderKinds are the model provider kinds the engine has clients for.
 var ProviderKinds = []string{"anthropic", "openai"}
 
+// The values a model's Settings take.
+var (
+	efforts            = []string{"low", "medium", "high", "xhigh", "max"}
+	reasoningLevels    = []string{"low", "medium", "high"}
+	reasoningSummaries = []string{"auto", "concise", "detailed"}
+)
+
 // RunCommand is the name of the sandbox's built-in tool.
 const RunCommand = "run_command"
 
@@ -291,11 +320,27 @@ func Validate(m Manifest, s Secrets) error {
 			fail("models[%d]: model is required", i)
 		}
 		p, ok := s.Providers[model.Provider]
+		st := model.Settings
 		switch {
 		case !ok:
 			fail("models[%d]: provider %q has no secrets.providers.%s", i, model.Provider, model.Provider)
 		case !slices.Contains(ProviderKinds, p.Kind):
 			fail("secrets.providers.%s.kind %q is none of %v", model.Provider, p.Kind, ProviderKinds)
+		case p.Kind == "anthropic" && (st.ReasoningLevel != "" || st.ReasoningSummary != "" || len(st.ProviderOnly) > 0):
+			fail("models[%d]: reasoning_level, reasoning_summary and provider_only are openai settings", i)
+		case p.Kind == "openai" && (st.MaxTokens != 0 || st.Effort != ""):
+			fail("models[%d]: max_tokens and effort are anthropic settings", i)
+		}
+		if st.MaxTokens < 0 {
+			fail("models[%d]: max_tokens %d is negative", i, st.MaxTokens)
+		}
+		for _, set := range []struct {
+			name, value string
+			values      []string
+		}{{"effort", st.Effort, efforts}, {"reasoning_level", st.ReasoningLevel, reasoningLevels}, {"reasoning_summary", st.ReasoningSummary, reasoningSummaries}} {
+			if set.value != "" && !slices.Contains(set.values, set.value) {
+				fail("models[%d]: %s %q is none of %v", i, set.name, set.value, set.values)
+			}
 		}
 	}
 	for name := range s.Providers {

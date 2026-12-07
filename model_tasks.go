@@ -47,8 +47,8 @@ func (a *Harness) call(ctx context.Context, phase string, req model.Request, emi
 	}
 	req.ToolChoiceNone = phase != phaseTurn
 	var reply model.Reply
-	id := a.opts.Model.Identity()
-	err := a.opts.modelRetry().Run(ctx, func(ctx context.Context) error {
+	id := a.profile.Model.Identity()
+	err := a.profile.retry().Run(ctx, func(ctx context.Context) error {
 		ctx, span := telemetry.StartModelSpan(ctx, telemetry.ModelCall{Provider: id.Provider, Model: id.Model, Phase: phase, Session: a.turn.ID, Agent: a.label})
 		telemetry.EmitEvent(ctx, "gen_ai.request",
 			attribute.Int("context.messages", len(msgs)),
@@ -56,7 +56,7 @@ func (a *Harness) call(ctx context.Context, phase string, req model.Request, emi
 			attribute.Bool("after_tools", phase == phaseTurn && len(msgs) > 0 && msgs[len(msgs)-1].Role == message.RoleTool),
 		)
 		var err error
-		reply, err = a.opts.Model.Invoke(ctx, req, emit)
+		reply, err = a.profile.Model.Invoke(ctx, req, emit)
 		span.End(err, reply.Usage)
 		return err
 	})

@@ -63,8 +63,10 @@ func (w wake) stopsJobs() bool {
 // identity is who a session is and what it mounts. Its mounts hold no
 // credentials: the host's Credentials gives them.
 type identity struct {
-	// Specialist is the agent's specialist the session runs; empty runs
-	// the agent.
+	// Agent is the agent host's agent the session's tree runs, by name.
+	Agent string `json:"agent,omitempty"`
+	// Specialist is the agent host's specialist the session runs; empty
+	// runs the agent.
 	Specialist string `json:"specialist,omitempty"`
 	// Parent is the session the session is a child of: it closes with it.
 	Parent session.ID `json:"parent,omitempty"`
@@ -87,7 +89,10 @@ type CreateSession struct {
 	// belongs to the parent's tree, which Close and Delete act on. It is
 	// not one of the parent's children that list_children lists.
 	Parent session.ID
-	// Specialist selects one of the agent's specialists, which the
+	// Agent selects the agent host's agent the session runs; empty is its
+	// default agent. The session's specialists run it too.
+	Agent string
+	// Specialist selects one of the agent host's specialists, which the
 	// session runs.
 	Specialist string
 	// State is host values for the session's user state

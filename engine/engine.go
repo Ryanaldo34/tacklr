@@ -53,34 +53,39 @@ import (
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
-// Config is what every session of the process runs with.
+// Config is what every session of the process runs with. It is
+// infrastructure only: what sessions run comes from the agent host
+// registered with Registry.
 type Config struct {
-	// Agent is what every session runs; a specialist session runs its
-	// specialist on it. New checks and builds it.
-	Agent tacklr.AgentOptions
 	// Ledger keeps the sessions' logs. It is required.
 	Ledger ledger.Store
+	// Registry is where agent hosts register (registry.Server, which the
+	// host serves). Every session runs an agent of the active
+	// registration, on the models, brain, sandbox and MCP servers its
+	// manifest and secrets configure, and its tools in its agent host;
+	// its steps wait for a registration while there is none. It is
+	// required.
+	Registry *registry.Server
 	// Credentials is the host's source of its users' credentials, by the
 	// id of a session tree's root: side effects read them
 	// (tacklr.Attempt.Credential), and refresh them when they expire. Nil
-	// has none: a call that needs one waits for it, and an MCP server
-	// that names a Credential is refused.
+	// has none: a call that needs one waits for it, and a session's own
+	// MCP server that names a Credential is refused.
 	Credentials credential.Credentials
 	// Addr is this process's stable address: the owner the ledger records
 	// for the sessions it creates, which Recover takes back after a
 	// restart. It is required.
 	Addr string
-	// Backoff is how long a session's run, or a job, the ledger or a
-	// brain write stopped waits before it runs again from its log; it
-	// doubles after each further failure, up to 30 seconds. Zero waits a
-	// second.
+	// Backoff is how long a session's run, or a job, the ledger, a brain
+	// write or its agent host stopped waits before it runs again from its
+	// log; it doubles after each further failure, up to 30 seconds. Zero
+	// waits a second.
 	Backoff time.Duration
-	// Registry is where agent hosts register (registry.Server, which the host
-	// serves): a session of the agent also runs the tools of the active
-	// registration's default agent, each call in the agent host, and its steps
-	// wait for a registration while there is none. Nil: no agent host.
-	Registry *registry.Server
 }
+
+// ErrUnavailable is a request the engine cannot take while no agent host
+// is registered.
+var ErrUnavailable = errors.New("engine: no agent host is registered")
 
 // maxToolCalls bounds how many tool calls of one reply run at once.
 const maxToolCalls = 32
@@ -100,37 +105,30 @@ func (e *OwnerError) Error() string {
 // sessions, delivers them work (Prompt, Resume, Interrupt, Close) and reads
 // them (Status, Jobs, Head, Subscribe).
 type Engine struct {
-	cfg   Config
-	agent *tacklr.Agent
-	ctx   context.Context
-	stop  context.CancelFunc
-	wg    sync.WaitGroup
+	cfg  Config
+	live *live
+	ctx  context.Context
+	stop context.CancelFunc
+	wg   sync.WaitGroup
 
 	mu       sync.Mutex
 	sessions map[session.ID]*sess
 }
 
-// New returns an engine for cfg, with its agent checked and built
-// (tacklr.NewAgent), and its MCP servers checked with cfg.Credentials
-// (tacklr.Agent.Check). It fails without cfg.Ledger or cfg.Addr, and with
-// the agent's error. Call Recover once it can serve, and Shutdown when the
+// New returns an engine for cfg. It fails without cfg.Ledger, cfg.Registry
+// or cfg.Addr. Call Recover once it can serve, and Shutdown when the
 // process stops.
-func New(ctx context.Context, cfg Config) (*Engine, error) {
+func New(cfg Config) (*Engine, error) {
 	switch {
 	case cfg.Ledger == nil:
 		return nil, errors.New("engine: Config.Ledger is required")
+	case cfg.Registry == nil:
+		return nil, errors.New("engine: Config.Registry is required")
 	case cfg.Addr == "":
 		return nil, errors.New("engine: Config.Addr is required")
 	}
-	agent, err := tacklr.NewAgent(ctx, cfg.Agent)
-	if err == nil {
-		err = agent.Check("", nil, cfg.Credentials)
-	}
-	if err != nil {
-		return nil, err
-	}
 	run, stop := context.WithCancel(context.Background())
-	return &Engine{cfg: cfg, agent: agent, ctx: run, stop: stop, sessions: map[session.ID]*sess{}}, nil
+	return &Engine{cfg: cfg, live: newLive(cfg.Registry), ctx: run, stop: stop, sessions: map[session.ID]*sess{}}, nil
 }
 
 // Recover takes back the sessions the ledger records this process as the
@@ -317,10 +315,9 @@ func (e *Engine) newSession(id session.ID, rec ledger.Session, st *sessionState,
 }
 
 // check fails with tacklr.ErrInvalid for a request a session cannot run:
-// host state JSON cannot hold, an MCP server that is not valid or names a
-// Credential with no Config.Credentials, or a specialist the agent does
-// not have.
-func (e *Engine) check(specialist string, servers []session.MCPServer, state map[string]any) error {
+// host state JSON cannot hold, or an MCP server that is not valid, shares
+// a name, or names a Credential with no Config.Credentials.
+func (e *Engine) check(servers []session.MCPServer, state map[string]any) error {
 	for key, value := range state {
 		if key == "" {
 			return fmt.Errorf("%w: session state key must not be empty", tacklr.ErrInvalid)
@@ -329,16 +326,34 @@ func (e *Engine) check(specialist string, servers []session.MCPServer, state map
 			return fmt.Errorf("%w: session state %q: %w", tacklr.ErrInvalid, key, err)
 		}
 	}
-	return e.agent.Check(specialist, servers, e.cfg.Credentials)
+	if err := tacklr.CheckMCP(servers); err != nil {
+		return err
+	}
+	if i := slices.IndexFunc(servers, func(c session.MCPServer) bool { return c.Credential != "" }); i >= 0 && e.cfg.Credentials == nil {
+		return fmt.Errorf("%w: MCP server %q names a Credential, but the host gave no Credentials to read it from", tacklr.ErrInvalid, servers[i].Name)
+	}
+	return nil
 }
 
-// CreateSession creates a session: a child of req.Parent when it is set,
-// which must run in this process. It fails with tacklr.ErrInvalid for a
-// request it cannot run (check), with session.ErrExists for an id that
-// is taken, and with an *OwnerError for a parent another process owns.
+// CreateSession creates a session of req.Agent, of the active
+// registration's agent host (its default agent when empty), running
+// req.Specialist when it is set: a child of req.Parent when it is set,
+// which must run in this process. It fails with ErrUnavailable while no
+// agent host is registered, with tacklr.ErrNotFound for an agent or a
+// specialist its agent host does not have, with tacklr.ErrInvalid for a
+// request it cannot run (check), with session.ErrExists for an id that is
+// taken, and with an *OwnerError for a parent another process owns.
 func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.ID, error) {
-	if err := e.check(req.Specialist, req.MCPServers, req.State); err != nil {
+	if err := e.check(req.MCPServers, req.State); err != nil {
 		return "", err
+	}
+	reg := e.cfg.Registry.Active()
+	if reg == nil {
+		return "", ErrUnavailable
+	}
+	agent, _, err := reg.Manifest.Session(req.Agent, req.Specialist)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", tacklr.ErrNotFound, err)
 	}
 	id := cmp.Or(req.SessionID, session.ID(uuid.NewString()))
 	rec := ledger.Session{Root: id, Parent: req.Parent}
@@ -351,7 +366,7 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 		parent.evict()
 		parent.mu.Unlock()
 	}
-	ident := identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: AuthContext{Bindings: req.Mounts}.apply(nil)}
+	ident := identity{Agent: agent.Name, Specialist: req.Specialist, Parent: req.Parent, Mounts: AuthContext{Bindings: req.Mounts}.apply(nil)}
 	st := newState(id, ident, req.State)
 	st.AutoApprove, st.MCP = req.AutoApprove, req.MCPServers
 	if _, err := e.cfg.Ledger.Append(ctx, e.newSession(id, rec, st, nil)); err != nil {
@@ -368,7 +383,7 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 // session's next step. A session that waits for credentials and takes it
 // queued runs the step that lapsed again.
 func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
-	if err := e.check("", p.MCPServers, p.State); err != nil {
+	if err := e.check(p.MCPServers, p.State); err != nil {
 		return err
 	}
 	return e.send(ctx, id, wake{Kind: wakePrompt, Prompt: p})
@@ -380,7 +395,7 @@ func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
 // answer to no call that waits on its user, or one that does not answer
 // its ask (tacklr.Round.Asked).
 func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
-	if err := e.check("", nil, r.State); err != nil {
+	if err := e.check(nil, r.State); err != nil {
 		return err
 	}
 	return e.send(ctx, id, wake{Kind: wakeResume, Resume: r})

@@ -87,9 +87,10 @@ type Failure struct {
 	Kind FailKind `json:"kind,omitempty"`
 }
 
-// FailKind names a turn failure a client acts on: a cancel, or the class
-// of the model's stop (model.StopClass): a refusal, the token limit, a
-// request over the context window. Empty is any other failure.
+// FailKind names a turn failure a client acts on: a cancel, an agent or
+// specialist the session runs that its agent host no longer has, or the
+// class of the model's stop (model.StopClass): a refusal, the token limit,
+// a request over the context window. Empty is any other failure.
 type FailKind string
 
 const (
@@ -97,4 +98,5 @@ const (
 	FailMaxTokens     FailKind = "max_tokens"
 	FailContextLength FailKind = "context_length"
 	FailCancelled     FailKind = "cancelled"
+	FailNotFound      FailKind = "not_found"
 )

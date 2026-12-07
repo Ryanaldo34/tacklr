@@ -4,18 +4,18 @@
 //
 // # Public surface
 //
-// Hosts build one Engine (NewEngine) over a Store, add a Graph with
-// WithGraph, and register kinds with WithKinds. The agent-facing
-// operations are the five tools' methods: Search (and Next for more),
-// Open, Related, Save and Link. Hosts also use PutTree, SoftDelete,
-// PurgeDeleted, Erase, Get, Resolve and SaveSessionMessages. WithRelations
+// The Tacklr engine builds one Engine (NewEngine) over a Store, adds a
+// Graph with WithGraph, and registers kinds with WithKinds. The
+// agent-facing operations are the five tools' methods: Search (and Next
+// for more), Open, Related, Save and Link. The engine also uses PutTree,
+// SoftDelete, PurgeDeleted, Erase, Get, Resolve and SaveSessionMessages. WithRelations
 // names the relations Link may write and the kinds at their ends.
-// MemoryStore is an in-process store for tests and offline hosts. Durable
+// MemoryStore is an in-process store for tests and development. Durable
 // backends are injected: brain/postgres.Store and brain/helixgraph.Graph (or
-// any backend that passes brain/storetest). The harness
-// registers the tools when AgentOptions.Brain is set: search, open and
-// related always, save for AgentOptions.BrainWriteKinds, and link when the
-// engine has a graph.
+// any backend that passes brain/storetest). An engine builds one for an
+// agent host whose registration configures knowledge, and its agents get
+// the knowledge tools: search, open and related always, save for its write
+// kinds, and link when it has a graph.
 //
 // The engine brokers between the store and the graph. A missing graph is a
 // missing source, not an error: Search and Related return the store's
@@ -71,12 +71,12 @@
 // # Explicit writes (no handoff side effects)
 //
 // Durable product objects are written via Engine.Save / PutTree / SoftDelete
-// (host SDK) or the save tool. A plan handoff saves the exact live window
+// or the save tool. A plan handoff saves the exact live window
 // with Engine.SaveSessionMessages: a KindSessionWindow record whose parts
 // are the messages, under the host namespace plus the session id at the tail
 // (Namespace.ForSession). They are not the harness checkpoint. Only a scope
 // whose SessionID names the session reads them, and its searches rank them
-// next to host-namespace knowledge. PutTree is how a host attaches corpus chunks under a parent. It
+// next to host-namespace knowledge. PutTree attaches corpus chunks under a parent. It
 // streams the parts, embeds only those whose content changed (part ids come
 // from content), stages them in batches, and swaps them in with one atomic
 // commit.

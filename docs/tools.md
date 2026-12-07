@@ -20,7 +20,7 @@ func searchRecordsTool(store RecordStore) *tacklr.Tool {
 }
 ```
 
-Put the tool on `AgentOptions.Tools`. The closure is the tool's client for every session that runs the agent. To change the client, build the tool again.
+Put the tool on `tacklr.AgentHost.Tools`, and name it in the `Tools` of each agent or specialist that calls it. Its calls run in the agent host's process, and the closure is the tool's client for every session. To change the client, build the tool again and register a new version.
 
 | `ToolConfig` field | Effect |
 |---|---|
@@ -242,18 +242,19 @@ Every agent and specialist of an agent host (`tacklr.AgentHost`) has the built-i
 
 ## MCP servers
 
-Set `AgentOptions.MCP` to `mcp.Client{}` and list servers in `AgentOptions.MCPConfigs`:
+List servers on your agent host's `MCP`, and name them in the `MCP` of each agent that connects them:
 
 ```go
-agent.MCP = mcp.Client{}
-agent.MCPConfigs = []session.MCPServer{
-	{Name: "github", Type: session.MCPHTTP, URL: "https://mcp.example.com/github"},
-}
+host.MCP = []tacklr.HostedMCP{{
+	Server: session.MCPServer{Name: "github", Type: session.MCPHTTP, URL: "https://mcp.example.com/github"},
+	Retry:  &tacklr.Retry{Attempts: 3},
+}}
+host.Agents[0].MCP = []string{"github"}
 ```
 
-Each server's tools are namespaced by its name (`github__create_issue`). A server connects when the session's harness is built. Your backend can also name servers for a session, in `CreateSession.MCPServers` or `Prompt.MCPServers`.
+The engine connects them, not the agent host. Each server's tools are namespaced by its name (`github__create_issue`), and each call is one side effect that runs again as `Retry` says (nil: once). A server connects when the session's harness is built. Your backend can also name servers for a session, in `CreateSession.MCPServers` or `Prompt.MCPServers`.
 
-A server's config holds no secret. Name its token's place in `Credential`: an `Env` variable for a stdio server, or a header for an HTTP or SSE one (`Authorization` gets `Bearer <token>`). When the harness connects, it reads the credential `mcp:<server>` (`session.MCPCredential`) from the host's `credential.Credentials` for the root of the session's tree, and puts its token there; a server whose credential cannot be read is not connected, and one the user does not have makes the session wait for `mcp:<server>`. A server with a `Credential` and no host `Credentials` is refused with `tacklr.ErrInvalid`, by `engine.New` for the agent's servers and by the request for a session's. The session's log holds the servers as they are, and the harness keeps the connection for the session's life, and connects again when a prompt changes the servers. A server that is not valid fails the request with `tacklr.ErrInvalid`. A stdio server gets only the host variables `HOME`, `LANG`, `LC_ALL`, `PATH` and `TMPDIR`, plus those you name in `mcp.Client.HostEnv`, or all of them with `mcp.Client.InheritHostEnv`.
+A session's server holds no secret; an agent host's server's static `Headers` are secrets, which stay in the registration. Name the header that gets a user token in `Credential` (`Authorization` gets `Bearer <token>`). When the harness connects, it reads the credential `mcp:<server>` (`session.MCPCredential`) from the host's `credential.Credentials` for the root of the session's tree, and puts its token there; a server whose credential cannot be read is not connected, and one the user does not have makes the session wait for `mcp:<server>`. A session's server with a `Credential` and no engine `Credentials` is refused with `tacklr.ErrInvalid` by the request; an agent host's server makes the session wait for its credential. The session's log holds the servers as they are, and the harness keeps the connection for the session's life, and connects again when a prompt changes the servers. A server that is not valid fails the request with `tacklr.ErrInvalid`. Servers are remote only: each has an http(s) `URL`, over streamable HTTP (`session.MCPHTTP`, the default) or SSE (`session.MCPSSE`).
 
 ## Skills
 

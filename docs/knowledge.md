@@ -10,46 +10,39 @@ It holds three things:
 
 ## Set it up
 
-For tests and development, use the in-memory store:
+The brain is your agent host's: set `tacklr.AgentHost.Knowledge`, and the engine opens the store, the graph and the embedder from it when the agent host registers. For tests and development, use the in-memory store:
 
 ```go
-note := brain.KindSpec{Kind: "Note", Description: "A fact worth keeping", IsParent: true}
-eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(note))
 ns, err := brain.ParseNamespace("org", "acme")
-
-agent.Brain = eng
-agent.SearchNamespace = ns
+host.Knowledge = &tacklr.Knowledge{
+	Store:      tacklr.KnowledgeBackend{Kind: "memory"},
+	Namespace:  ns,
+	Kinds:      brain.KindCatalog{"Note": {Description: "A fact worth keeping", IsParent: true}},
+	WriteKinds: []string{"Note"},
+}
 ```
 
-The tools are your agent host's: set `tacklr.AgentHost.Knowledge`, with the kinds its agents may save in `WriteKinds`. The engine binds each call to the session's scope.
+Its agents get the knowledge tools, `save` with the kinds in `WriteKinds`. The engine binds each call to the session's scope.
 
-In production, use Postgres (`brain/postgres`) and, for links between records, an optional Helix graph (`brain/helixgraph`):
+In production, use Postgres and, for links between records, an optional Helix graph:
 
 ```go
-emb := brain.Embedding{Embedder: myEmbedder} // your embedding client: Embed(ctx, texts) and Model()
-
-opts := postgres.Options{EmbeddingDim: 1536, Embedding: emb}
-cfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
-err = postgres.Configure(cfg, opts) // sets what each connection needs
-pool, err := pgxpool.NewWithConfig(ctx, cfg)
-store, err := postgres.Open(pool, opts)
-err = store.Setup(ctx, kinds...) // creates what is missing; run on each deploy
-
-client, err := helix.NewClient(helixURL)
-graph, err := helixgraph.Open(ctx, client, helixgraph.Options{
-	Dimension:     1536,
-	EdgeRelations: []string{"about", "has_contact"}, // relations whose notes search can rank
-	Embedding:     emb,
-})
-
-kinds, err = store.ListKinds(ctx) // what Setup stored
-eng, err := brain.NewEngine(store, brain.WithGraph(graph), brain.WithKinds(kinds...))
+host.Knowledge = &tacklr.Knowledge{
+	Store:    tacklr.KnowledgeBackend{Kind: "postgres", DSN: os.Getenv("DATABASE_URL")},
+	Graph:    &tacklr.KnowledgeBackend{Kind: "helixgraph", DSN: helixURL},
+	Embedder: &tacklr.KnowledgeEmbedder{Model: "text-embedding-3-small", Dimensions: 1536, Endpoint: "https://api.openai.com/v1", APIKey: key},
+	Namespace: ns,
+	Kinds:     kinds,
+	Relations: []brain.RelationSpec{{Relation: "about"}, {Relation: "has_contact"}},
+}
 ```
 
-- Tacklr has no embedding client. Without an `Embedder`, search ranks by words only.
-- `EmbeddingDim` and `Dimension` must match your embedder. `Setup` fails when the existing vector column has another size.
-- The store and the graph can share one `Embedder`. Each stores the model name with every vector and compares only vectors of the same model.
-- The pool is yours, and `ledger/postgres` can share it. A transaction-mode pooler must support prepared statements; otherwise use a direct connection.
+- Store kinds are `memory` and `postgres`; graph kinds are `memory` and `helixgraph`. A Postgres store creates what is missing for the kinds when the engine opens it.
+- The embedder is an OpenAI-compatible `/embeddings` endpoint, which the engine calls. Without an `Embedder`, search ranks by words only. The store and the graph share it; each stores the model name with every vector and compares only vectors of the same model.
+- `Dimensions` must match the model. Opening the store fails when the existing vector column has another size.
+- DSNs and the embedder's key are secrets: they stay in the registration, in memory, and never in a log or an error.
+- The engine keeps the brain open across registrations whose knowledge config is byte-equal, and opens it again when it changes.
+- A transaction-mode pooler must support prepared statements; otherwise use a direct connection.
 
 ## Kinds
 
@@ -70,19 +63,18 @@ deal := brain.KindSpec{
 - With no kinds registered, the store accepts any kind and any properties.
 - With kinds registered, an unknown kind, an unknown property, or a missing required property fails the write.
 - A parent kind (`IsParent`) is a record. A part kind (`IsPart`) is a piece of a record, such as a chunk of a file.
-- Register kinds with `brain.WithKinds`. An engine's kinds are fixed once `NewEngine` returns; build a new engine to change them.
-- `brain.PersistKinds` (and `postgres.Store.Setup`) keeps kinds in the store; `Store.ListKinds` reads them back.
+- List kinds in `Knowledge.Kinds`, by name. The engine registers them when it opens the brain; a registration with other kinds opens it again.
+- A Postgres store keeps the kinds (`postgres.Store.Setup`); `Store.ListKinds` reads them back.
 - `open` shows an object's kind with its fields when the kind is registered.
 
 ## Namespaces and access
 
 Every record belongs to a **namespace**: an ordered list of named values, such as `org=acme, team=west`.
 
-- `AgentOptions.SearchNamespace` is the widest namespace the session can read or write. It is required with `Brain`, unless `SessionScope` is set. A tool call can narrow it, but cannot widen it.
-- `AgentOptions.SessionScope` gives each session its own namespace and principals, for an agent that serves many tenants or users. The runtime calls it with the session's id when it builds the session's harness and when it deletes the session's messages. A child session's id starts with its parent's id, so the host can give a child its parent's scope.
+- `Knowledge.Namespace` is the widest namespace a session can read or write. It is required. A tool call can narrow it, but cannot widen it.
 - The first value is the **tenant**. A search reaches only records with the same tenant. Every store enforces the tenant with an index, so one tenant's data never ranks in another's search.
 - A record from another namespace looks like a record that does not exist.
-- A record with `Readers` is visible only to callers whose `AgentOptions.SearchPrincipals` (the user's and groups' ids, or the principals `SessionScope` gives) include one of them.
+- A record with `Readers` is visible only to callers whose principals (`Knowledge.Principals`: the user's and groups' ids) include one of them.
 
 ## The agent's tools
 
@@ -92,7 +84,7 @@ Every record belongs to a **namespace**: an ordered list of named values, such a
 | `open` | Read a whole record by its id or a file record's path, with its kind's fields. |
 | `related` | List a record's parts, its parent, and the records linked to it. |
 | `save` | Write a record of a kind in `Knowledge.WriteKinds`. Its description lists each of those kinds with its registered description and fields. Registered only when that list is not empty. |
-| `link` | Add or remove a link between two records, with a note and a role. With `brain.WithRelations` on the engine, it offers only those relations and describes each and the kinds at its ends, and the engine refuses a link between other kinds. Registered only with a graph. |
+| `link` | Add or remove a link between two records, with a note and a role. With `Knowledge.Relations`, it offers only those relations and describes each and the kinds at its ends, and the engine refuses a link between other kinds. Registered only with a graph. |
 
 The agent usually works in this order: `search` to find candidates, `search` with a kind and filters to narrow, `open` or `related` to read and walk, then `run_command` on a file's path to see its current content.
 
@@ -131,13 +123,13 @@ One hop follows at most `EngineConfig.FrontierK` records (default 1,000) to the 
 
 Hosts call `Engine.Related` with the same options and more: `Edges` filters links by status, role, confidence, and update time, and `Filters` takes every search filter.
 
-`link` needs both records to exist in the namespace. It cannot link parts, and a file can be linked by path only once your code has written its record. A link's note is indexed, so `search` finds the link by what the note says. With Helix, list the relation in `EdgeRelations` for its notes to rank.
+`link` needs both records to exist in the namespace. It cannot link parts, and a file can be linked by path only once your code has written its record. A link's note is indexed, so `search` finds the link by what the note says. With a graph, list the relation in `Knowledge.Relations` for its notes to rank.
 
 Without a graph, `related` returns containment only, and the agent has no `link` tool.
 
 ## File records
 
-A tool argument that takes a record id also takes an absolute workspace path: the engine resolves it to the record whose `vfs_path` property (`brain.PropVFSPath`) holds that path. Your code writes such a record with `Engine.PutTree`, as a record of your own kind with the file's text in parts, and sets `vfs_path` on it. Any kind may carry `vfs_path` without declaring it, and it stays out of the record's index text. A path no record holds fails with `ErrNotFound`.
+A tool argument that takes a record id also takes an absolute workspace path: the engine resolves it to the record whose `vfs_path` property (`brain.PropVFSPath`) holds that path. Ingesting such records from your agent host arrives with the host API. Any kind may carry `vfs_path` without declaring it, and it stays out of the record's index text. A path no record holds fails with `ErrNotFound`.
 
 Do not also write the same content as another record: search would return it twice.
 
@@ -157,7 +149,7 @@ When a session's window collapses or hands off, the messages that leave it are s
 | A tree write fails part-way | The previous parts stay until a new set commits. |
 | The embedding model changes | Old vectors drop out of vector search, and the next write of a tree embeds its parts again. |
 
-To delete data, `SoftDelete` hides a record, `PurgeDeleted` deletes hidden data and old session windows, and `Erase` deletes everything under a scope from the graph first, then the store. `brain.WithAudit` records every read and write.
+To delete data, the brain's `SoftDelete` hides a record, `PurgeDeleted` deletes hidden data and old session windows, and `Erase` deletes everything under a scope from the graph first, then the store. `brain.WithAudit` records every read and write.
 
 ## Write a backend
 

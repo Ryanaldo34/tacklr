@@ -149,6 +149,10 @@ const (
 	MetricAgentHostRegistrations = "tacklr.agent_host.registration.total"
 	// MetricAgentHostRegistered is 1 while an agent host is registered, else 0.
 	MetricAgentHostRegistered = "tacklr.agent_host.registered"
+	// MetricAgentHostFailures counts the steps the agent host failed,
+	// which run again, by reason: its stream was lost, or what its
+	// registration configures could not be built.
+	MetricAgentHostFailures = "tacklr.agent_host.failure.total"
 )
 
 // Metric label keys: closed enums and configuration ids only, never free
@@ -156,6 +160,7 @@ const (
 const (
 	LabelAgent      = AttrGenAIAgentName
 	LabelOutcome    = "outcome"
+	LabelReason     = "reason"
 	LabelTool       = AttrGenAIToolName
 	LabelToolNS     = AttrToolNS
 	LabelStatus     = "status"

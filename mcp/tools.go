@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -21,16 +20,9 @@ import (
 )
 
 // Client is the session.MCPClient that connects with the official MCP Go
-// SDK, over stdio, streamable HTTP or SSE. Set AgentOptions.MCP to Client{}.
-// It is the host's: its fields are trusted, and no session sets them.
-type Client struct {
-	// HostEnv names the host environment variables each stdio server
-	// inherits, beside HOME, LANG, LC_ALL, PATH and TMPDIR.
-	HostEnv []string
-	// InheritHostEnv gives each stdio server the host's whole
-	// environment.
-	InheritHostEnv bool
-}
+// SDK, over streamable HTTP or SSE: the engine connects MCP servers with
+// Client{}.
+type Client struct{}
 
 // Connect implements session.MCPClient: it connects to the servers at
 // once and returns their tools, sorted by name per server, in the
@@ -43,7 +35,7 @@ func (m Client) Connect(ctx context.Context, servers []session.MCPServer) ([]ses
 	for i, cfg := range servers {
 		wg.Go(func() {
 			c := &client{config: cfg}
-			if errs[i] = c.connect(ctx, m.environment(os.Environ(), cfg)); errs[i] != nil {
+			if errs[i] = c.connect(ctx); errs[i] != nil {
 				return
 			}
 			clients[i] = c

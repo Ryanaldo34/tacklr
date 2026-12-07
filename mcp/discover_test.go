@@ -26,8 +26,8 @@ func pingServer() *mcpsdk.Server {
 	return srv
 }
 
-// TestConnect_failsNamingEachServerThatDoesNotAnswer: a command that does
-// not start, and a server that connects but cannot list its tools, each
+// TestConnect_failsNamingEachServerThatDoesNotAnswer: a server that is
+// not there, and a server that connects but cannot list its tools, each
 // fail the connect, which names them; the streamable HTTP and SSE servers
 // that answer give their tools.
 func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
@@ -48,6 +48,8 @@ func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
 		mcpHandler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(noList.Close)
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
 
 	answering := []session.MCPServer{
 		{Type: session.MCPHTTP, Name: "good", URL: good.URL},
@@ -55,12 +57,12 @@ func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
 	}
 
 	_, _, failed := Client{}.Connect(t.Context(), append([]session.MCPServer{
-		{Name: "missing command", Command: "/nonexistent/mcp-server"},
+		{Type: session.MCPHTTP, Name: "gone", URL: gone.URL},
 		{Type: session.MCPHTTP, Name: "nolist", URL: noList.URL},
 	}, answering...))
 	tools, closeAll, err := Client{}.Connect(t.Context(), answering)
 
-	for _, name := range []string{"missing command", `"nolist": list tools`} {
+	for _, name := range []string{`"gone": connect`, `"nolist": list tools`} {
 		if failed == nil || !strings.Contains(failed.Error(), name) {
 			t.Errorf("connect = %v, want it to name %s", failed, name)
 		}

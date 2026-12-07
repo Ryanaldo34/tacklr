@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -18,9 +19,9 @@ import (
 )
 
 // TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain: while the
-// ledger refuses appends, a call's end, a job's side effect and a job's end
-// are not logged, so the session and the jobs stop and run again from the
-// log, and a prompt and a create fail. Once the ledger takes appends, the
+// ledger refuses appends, a call's end is not logged, so the session stops
+// and its agent host's jobs, whose streams end with its run, are lost, and
+// a prompt and a create fail; the jobs run again from the log. Once the ledger takes appends, the
 // jobs' outputs arrive and the turn ends, and a create of the same id
 // completes the one that failed. A reply whose step the ledger refuses is
 // asked for again.
@@ -49,7 +50,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
 	answers := 0
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, m := range msgs {
@@ -63,7 +64,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e := start(t, engine.Config{Agent: agent(model, w.tool, mark, note), Ledger: L, Addr: "proc"})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, tacklr.AgentHost{Tools: []*tacklr.Tool{w.tool, mark, note}})
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	sub, err := e.Subscribe(ctx, id, 0)
@@ -88,11 +89,13 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	close(w.release)
 	close(jobsGo)
 	<-w.thrice
-	<-marked
-	<-noted
+	<-logs.logged(fmt.Sprintf("job=%s/m1/mark", id))
+	<-logs.logged(fmt.Sprintf("job=%s/n1/note", id))
 	steer := e.Prompt(ctx, id, engine.Prompt{Text: "steer"})
 	_, refused := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
 	restore()
+	<-marked
+	<-noted
 	end := last(untilEnd(t, sub))
 	st, stErr := e.Status(ctx, id)
 	late, lateErr := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
@@ -125,7 +128,7 @@ func TestEngine_aLedgerThatFailsFailsItsReadsAndWrites(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	L, pool, schema := pgLedger(t)
-	e := start(t, engine.Config{Agent: agent(openaitest.ScriptedModel(t, nil)), Ledger: L, Addr: "proc"})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, nil), tacklr.AgentHost{})
 	ctx := t.Context()
 	stopped, watched, idle := create(t, e, engine.CreateSession{SessionID: "stopped"}), create(t, e, engine.CreateSession{}), create(t, e, engine.CreateSession{})
 	stoppedSub := subscribe(t, e, stopped)
@@ -178,17 +181,14 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	var requests atomic.Int32
-	cfg := engine.Config{
-		Agent:  tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192},
-		Ledger: memory.New(), Addr: "proc-a",
-	}
-	first := start(t, cfg)
+	cfg := engine.Config{Ledger: memory.New(), Addr: "proc-a"}
+	first, l := hostedWith(t, cfg, caller(t, "none", &requests), tacklr.AgentHost{})
 	ctx := t.Context()
 	id, err := first.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Addr = "proc-b"
+	cfg.Addr, cfg.Registry = "proc-b", l.registry
 	second := start(t, cfg)
 
 	// Act

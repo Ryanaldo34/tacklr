@@ -6,37 +6,29 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine"
+	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
-	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// TestNew_refusesAConfigWithoutALedgerAnAddressOrAnAgentItCanRun: an
-// engine needs a ledger, its own address, and an agent that passes its
-// checks at boot: an MCP server that names a credential needs the host's
-// Credentials.
-func TestNew_refusesAConfigWithoutALedgerAnAddressOrAnAgentItCanRun(t *testing.T) {
+// TestNew_refusesAConfigWithoutALedgerARegistryOrAnAddress: an engine
+// needs a ledger, a registry for its agent hosts, and its own address.
+func TestNew_refusesAConfigWithoutALedgerARegistryOrAnAddress(t *testing.T) {
 	t.Parallel()
-	agent := tacklr.AgentOptions{Model: openaitest.ScriptedModel(t, nil), MaxWindowSize: 8192}
-	full := engine.Config{Agent: agent, Ledger: memory.New(), Addr: "proc"}
-	credentialed := agent
-	credentialed.MCP, credentialed.MCPConfigs = mcp.Client{}, []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: "http://127.0.0.1:1/mcp", Credential: "Authorization"}}
+	full := engine.Config{Ledger: memory.New(), Registry: registry.New(registry.Config{}), Addr: "proc"}
 	for name, cfg := range map[string]engine.Config{
-		"no ledger":  {Agent: agent, Addr: full.Addr},
-		"no address": {Agent: agent, Ledger: full.Ledger},
-		"no model":   {Ledger: full.Ledger, Addr: full.Addr},
-		"an MCP server's credential and no Credentials": {Agent: credentialed, Ledger: full.Ledger, Addr: full.Addr},
+		"no ledger":   {Registry: full.Registry, Addr: full.Addr},
+		"no registry": {Ledger: full.Ledger, Addr: full.Addr},
+		"no address":  {Ledger: full.Ledger, Registry: full.Registry},
 	} {
-		if _, err := engine.New(t.Context(), cfg); err == nil {
+		if _, err := engine.New(cfg); err == nil {
 			t.Errorf("an engine with %s was made", name)
 		}
 	}
@@ -55,7 +47,7 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 		close(buildStopped)
 		return "", ctx.Err()
 	})
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch openaitest.LastMessage(msgs).Content {
 		case "quick":
 			return openaitest.Text("quick-done")
@@ -111,35 +103,14 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 
 // TestEngine_deleteErasesAClosedTree: a closed session is not found, by its
 // engine and by another one that reads its log, takes no prompt, and
-// closes again without an error; a close that cannot forget the session's
-// messages at first forgets them once it can. Deleting its tree erases it
-// and the sessions created under it, and ends its subscriber. An unknown
-// session, or parent, is not found.
+// closes again without an error. Deleting its tree erases it and the
+// sessions created under it, and ends its subscriber. An unknown session,
+// or parent, is not found.
 func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	knowledge, err := brain.NewEngine(brain.NewMemoryStore())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ns := brain.Namespace{{Name: "org", Value: "acme"}}
-	var mu sync.Mutex
-	forgets := map[string]int{}
-	forgot := make(chan string, 2)
-	flaky := func(_ context.Context, id string) (brain.Scope, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if forgets[id]++; forgets[id] <= 2 {
-			return brain.Scope{}, errors.New("no scope yet")
-		}
-		forgot <- id
-		return brain.Scope{Namespace: ns}, nil
-	}
-	cfg := engine.Config{
-		Agent:  tacklr.AgentOptions{Model: openaitest.ScriptedModel(t, func([]*message.Message) openaitest.Chunk { return openaitest.Text("hi") }), MaxWindowSize: 8192, Brain: knowledge, SearchNamespace: ns, SessionScope: flaky},
-		Ledger: memory.New(), Addr: "proc-a",
-	}
-	e := start(t, cfg)
+	cfg := engine.Config{Ledger: memory.New(), Addr: "proc-a"}
+	e, l := hostedWith(t, cfg, openaitest.ScriptedURL(t, func([]*message.Message) openaitest.Chunk { return openaitest.Text("hi") }), tacklr.AgentHost{})
 	ctx := t.Context()
 	root, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {
@@ -153,16 +124,14 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	if err := e.Close(ctx, child); err != nil {
 		t.Fatal(err)
 	}
-	<-forgot
 	if err := e.Close(ctx, root); err != nil {
 		t.Fatal(err)
 	}
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
-	<-forgot
 	_, closed := e.Status(ctx, root)
 	promptErr := e.Prompt(ctx, root, engine.Prompt{Text: "more"})
 	again := e.Close(ctx, root)
-	cfg.Addr = "proc-b"
+	cfg.Addr, cfg.Registry = "proc-b", l.registry
 	other := start(t, cfg)
 	_, read := other.Status(ctx, root)
 
@@ -222,7 +191,7 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: openaitest.ScriptedModel(t, nil), MaxWindowSize: 8192}, Ledger: L, Addr: "proc"})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, nil), tacklr.AgentHost{})
 
 	// Act
 	recoverErr := e.Recover(ctx)
@@ -269,10 +238,7 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsContextEnds(t *testing.T) {
 		<-hold
 		return "", nil
 	}})
-	e := start(t, engine.Config{
-		Agent:  tacklr.AgentOptions{Model: openaitest.ScriptedModel(t, openaitest.CallThenAnswer("stuck", `{}`)), MaxWindowSize: 8192, Tools: []*tacklr.Tool{stuck}},
-		Ledger: memory.New(), Addr: "proc",
-	})
+	e, _ := hosted(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("stuck", `{}`)), tacklr.AgentHost{Tools: []*tacklr.Tool{stuck}})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
 	if err != nil {

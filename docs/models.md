@@ -7,7 +7,35 @@ An agent's model is a `model.Model` (package `github.com/ryanaldo34/tacklr/model
 | `anthropic` | Claude models on any Anthropic Messages API: the Claude API, Microsoft Foundry, and gateways |
 | `openai` | OpenAI, and any endpoint that serves the OpenAI Responses API: Azure OpenAI, OpenRouter, xAI, local servers |
 
-Both are plain `net/http` clients. Each request carries its own prompt, so one model value is safe to share across sessions. A specialist can use a different model from the main agent (`HostedSpecialist.Model`).
+Both are plain `net/http` clients. Each request carries its own prompt, so one model value is safe to share across sessions.
+
+## Model profiles
+
+The engine builds the model clients from your agent host's `Models`. A `tacklr.ModelProfile` names a profile that agents and specialists run on (`HostedAgent.Model`, `HostedSpecialist.Model`):
+
+```go
+host.Models = []tacklr.ModelProfile{
+	{Name: "main", Kind: "anthropic", APIKey: os.Getenv("ANTHROPIC_API_KEY"), Model: "claude-opus-5-5"},
+	{Name: "fast", Kind: "openai", APIKey: os.Getenv("OPENAI_API_KEY"), Model: "gpt-5-mini", Window: 400_000},
+}
+```
+
+| Field | Effect |
+|---|---|
+| `Name` | The profile's name. |
+| `Kind` | `anthropic` or `openai`. |
+| `Endpoint` | The client's base URL (`WithURL`). Empty is the provider's default. |
+| `APIKey` | The key. It is a secret: it stays in the registration, in memory. |
+| `Model` | The provider's model id. |
+| `Window` | The context window in tokens. Zero is the model's `MaxContextWindow`; a model that reports none fails the turn with `tacklr.ErrInvalid`. |
+| `MaxTokens` | Anthropic: the limit on each response (`WithMaxTokens`). Zero is 64,000. |
+| `Effort` | Anthropic: `low`, `medium`, `high`, `xhigh` or `max` (`WithEffort`). Empty is the model's default. |
+| `ReasoningLevel` | OpenAI: the reasoning effort, `low`, `medium` or `high` (`WithReasoningLevel`). Empty sends none. |
+| `ReasoningSummary` | OpenAI: `auto`, `concise` or `detailed` (`WithReasoningSummary`). Empty is `auto` when `ReasoningLevel` is set. |
+| `ProviderOnly` | OpenAI: the OpenRouter provider slugs routing is pinned to, with fallbacks off (`WithProviderOnly`). |
+| `Retry` | How a request, and a count of its tokens, runs again (a `tacklr.Retry`). Nil is the default (see [Errors](#errors)). |
+
+A setting of the other provider's kind, or a value it does not take, fails the agent host before it registers. The engine keeps a client across registrations whose profile is byte-equal, and builds it again when it changes. The engine builds only these two clients; for any other model, serve it on an OpenAI-compatible Responses API endpoint and give it a profile of kind `openai` at that `Endpoint`.
 
 ## Claude
 
@@ -42,7 +70,7 @@ What the client does for you:
 | Platform | Use |
 |---|---|
 | Claude API | The default. |
-| Microsoft Foundry | `WithURL("https://<resource>.services.ai.azure.com/anthropic/v1")`, the resource's API key, and the deployment name as the model. Set `WithContextWindow` when the deployment name does not start with `claude-`. Entra ID tokens are not supported. |
+| Microsoft Foundry | `WithURL("https://<resource>.services.ai.azure.com/anthropic/v1")`, the resource's API key, and the deployment name as the model. Set the profile's `Window` when the deployment name does not start with `claude-`. Entra ID tokens are not supported. |
 | Amazon Bedrock, Google Vertex AI | Not supported. They serve Claude through their own request formats and authentication (AWS SigV4, Google OAuth), and their OpenAI-compatible endpoints do not serve Claude. |
 
 ## OpenAI and compatible endpoints
@@ -76,45 +104,10 @@ Both clients map provider failures to the same errors, so the runtime and your c
 
 | Error | Means | What happens |
 |---|---|---|
-| wraps `model.ErrNetwork` | A transport failure, a timeout, a rate limit, an overload, or a 5xx | The request runs again (`ModelRetry`). |
+| wraps `model.ErrNetwork` | A transport failure, a timeout, a rate limit, an overload, or a 5xx | The request runs again. |
 | `model.ErrContextLength` | The request is larger than the context window | The turn collapses the window and asks again, once. |
-| `model.ErrModelRefused` | The model refused to answer | The request runs again (`ModelRetry`), since a content filter often clears; the last refusal fails the turn with failure kind `refused` (`session.FailRefused`). |
+| `model.ErrModelRefused` | The model refused to answer | The request runs again, since a content filter often clears; the last refusal fails the turn with failure kind `refused` (`session.FailRefused`). |
 | `model.ErrMaxTokens` | The response reached its token limit | The turn fails with failure kind `max_tokens`. |
 | any other error | Any other HTTP error; its message names the status and error code | The turn fails. |
 
-`AgentOptions.ModelRetry` is how a request, and a count of its tokens, runs again: a `tacklr.Retry`, as a tool's side effects use (see [Side effects](tools.md#side-effects)). By default it makes 3 attempts, on `tacklr.KindNetwork`, `tacklr.KindRefused` and `tacklr.KindAuthExpired` (the one default of every `Retry`), waiting a second and then doubling up to 30 seconds. `tacklr.Retry{Attempts: 1}` makes one. Each attempt is a chat span of its own.
-
-## Write your own model
-
-Implement `model.Model`. The `model` package imports nothing of the harness, so a client depends only on it and `message`:
-
-```go
-type Model interface {
-	Invoke(ctx context.Context, req model.Request, emit func(model.Delta)) (model.Reply, error)
-	CountTokens(ctx context.Context, req model.Request) (int, error)
-	MaxContextWindow() (int, error)
-	SupportsMIME(mimeType string) bool
-	Identity() model.Identity
-}
-```
-
-`model.Request` holds the messages, the tools (each a `model.ToolDef`: its name as the model calls it, description, JSON Schema and whether it is strict), the system prompt, a cache key (the session id), and `CachePrefix`: the number of leading messages that stay the same from request to request (the goal and the plan document), so a provider with cache breakpoints marks `Messages[CachePrefix-1]`. The model holds no state for a request, so it must be safe to share.
-
-`Invoke` sends one streaming request and returns once the response ends:
-
-- Call `emit` with each piece of text or reasoning as it streams: a `Delta` with `Kind` `DeltaText` or `DeltaReasoning`, the item's `MessageID`, and the new `Content`.
-- Return a `Reply` with each complete item as a message: text as a `RoleAssistant` message, reasoning as a `RoleReasoning` message, and each tool call as a `RoleAssistant` message with the call in `ToolCalls`. Put the provider's replay data for a reasoning item in `EncryptedContent`; you get it back on the message in later requests. Put the token usage in `Usage`; `Usage.Input` is everything the request sent, cached tokens included.
-- Return any failure as the error, a request the client cannot send included, and the context's error once it ends.
-
-Put the messages in the order the model wrote them. The harness keeps that order in the window.
-
-The other methods:
-
-- `CountTokens` counts what `Invoke` would send, with the provider's API. A provider that cannot count returns an error that wraps `model.ErrCannotCount`. Do not count with a local tokenizer.
-- `MaxContextWindow` returns the window in tokens, or an error for a model it does not know.
-- `SupportsMIME` reports whether the model accepts a type of user input. Empty and `text/*` types are always true.
-- `Identity` names the provider and the model for the model spans.
-
-Map failures to the errors in the table above. Wrap transport failures with `model.Network(err)`.
-
-To test a model, point it at an `httptest` server that speaks the provider's API. The tests of `anthropic` and `openai` show the pattern.
+A request, and a count of its tokens, runs again as the profile's `Retry`, by default a `tacklr.Retry` with its defaults, as a tool's side effects use (see [Side effects](tools.md#side-effects)): 3 attempts, on `tacklr.KindNetwork`, `tacklr.KindRefused` and `tacklr.KindAuthExpired` (the one default of every `Retry`), waiting a second and then doubling up to 30 seconds. Each attempt is a chat span of its own.

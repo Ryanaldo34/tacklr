@@ -11,21 +11,13 @@ import (
 
 // MCP transports for MCPServer.Type.
 const (
-	// MCPStdio launches the MCP server as a subprocess and communicates
-	// over stdin/stdout. It is the default when Type is empty.
-	MCPStdio = "stdio"
-	// MCPHTTP connects to a remote MCP server over streamable HTTP.
+	// MCPHTTP connects to a remote MCP server over streamable HTTP. It is
+	// the default when Type is empty.
 	MCPHTTP = "http"
 	// MCPSSE connects to a remote MCP server over server-sent events.
 	// Deprecated by the MCP spec; prefer MCPHTTP.
 	MCPSSE = "sse"
 )
-
-// MCPEnv is a single environment variable for a stdio MCP server.
-type MCPEnv struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
-}
 
 // MCPHeader is a single HTTP header sent with requests to an HTTP-based MCP
 // server.
@@ -58,44 +50,29 @@ type MCPTool struct {
 }
 
 // MCPServer is one MCP server a session connects to, which the session's
-// creator or a prompt names. A stdio server sets Command/Args/Env with no
-// Type, while HTTP and SSE servers set Type plus URL/Headers. The harness
-// connects through AgentOptions.MCP.
+// creator or a prompt names: a remote server at URL. The engine connects
+// it through its MCPClient.
 type MCPServer struct {
 	// Name is a human-readable identifier for the server. It is used as the
 	// tool namespace so that tools from this server are grouped together and
 	// disambiguated from tools provided by other servers or the harness itself.
 	Name string `json:"name"`
 
-	// Type selects the MCP transport: MCPHTTP ("http") or
-	// MCPSSE ("sse"). When empty or MCPStdio ("stdio"), the
-	// server is launched as a subprocess over stdio.
+	// Type selects the MCP transport: MCPHTTP ("http", the default when
+	// empty) or MCPSSE ("sse").
 	Type string `json:"type,omitempty"`
 
-	// Command is the path to the MCP server executable (stdio transport).
-	Command string `json:"command,omitempty"`
-
-	// Args are command-line arguments passed to the server (stdio transport).
-	Args []string `json:"args,omitempty"`
-
-	// Env are explicit environment variables set when launching the server.
-	// Host process variables are inherited only as the host's MCP client
-	// allows. They are logged with the session: no secret goes here
-	// (Credential).
-	Env []MCPEnv `json:"env,omitempty"`
-
-	// URL is the endpoint URL (http and sse transports).
+	// URL is the server's http(s) endpoint.
 	URL string `json:"url,omitempty"`
 
-	// Headers are HTTP headers included in requests to the server (http and
-	// sse transports). They are logged with the session like Env.
+	// Headers are HTTP headers included in requests to the server. They
+	// are logged with the session: no secret goes here (Credential).
 	Headers []MCPHeader `json:"headers,omitempty"`
 
 	// Credential, when set, is where the token of the server's credential
 	// goes, which the host's Credentials gives by the name
-	// MCPCredential(Name) when the harness connects: the environment
-	// variable of a stdio server, or the header of an http or sse one,
-	// where Authorization gets "Bearer <token>".
+	// MCPCredential(Name) when the harness connects: the header it goes
+	// in, where Authorization gets "Bearer <token>".
 	Credential string `json:"credential,omitempty"`
 }
 
@@ -103,14 +80,9 @@ type MCPServer struct {
 // host's Credentials: mcp:<server>.
 func MCPCredential(server string) string { return "mcp:" + server }
 
-// WithToken is c with token where its Credential says: in its
-// environment for a stdio server, else in its headers, where
+// WithToken is c with token in the header its Credential names, where
 // Authorization gets "Bearer <token>". c is not modified.
 func (c MCPServer) WithToken(token string) MCPServer {
-	if c.Type == "" || c.Type == MCPStdio {
-		c.Env = append(slices.Clone(c.Env), MCPEnv{Name: c.Credential, Value: token})
-		return c
-	}
 	if strings.EqualFold(c.Credential, "Authorization") {
 		token = "Bearer " + token
 	}
@@ -118,28 +90,18 @@ func (c MCPServer) WithToken(token string) MCPServer {
 	return c
 }
 
-// Validate rejects incomplete transports and unsafe environment/header names.
+// Validate rejects a server without a name or an http(s) URL, an unknown
+// transport and unsafe header or credential names.
 func (c MCPServer) Validate() error {
 	if strings.TrimSpace(c.Name) == "" {
 		return fmt.Errorf("mcp: server name is required")
 	}
-	switch c.Type {
-	case "", MCPStdio:
-		if strings.TrimSpace(c.Command) == "" {
-			return fmt.Errorf("mcp server %q: command is required for stdio transport", c.Name)
-		}
-	case MCPHTTP, MCPSSE:
-		parsed, err := url.Parse(c.URL)
-		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-			return fmt.Errorf("mcp server %q: valid http(s) URL is required", c.Name)
-		}
-	default:
+	if c.Type != "" && c.Type != MCPHTTP && c.Type != MCPSSE {
 		return fmt.Errorf("mcp server %q: unsupported transport %q", c.Name, c.Type)
 	}
-	for _, env := range c.Env {
-		if strings.TrimSpace(env.Name) == "" || strings.ContainsAny(env.Name, "=\r\n") {
-			return fmt.Errorf("mcp server %q: invalid environment variable name", c.Name)
-		}
+	parsed, err := url.Parse(c.URL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("mcp server %q: valid http(s) URL is required", c.Name)
 	}
 	if strings.ContainsAny(c.Credential, "=\r\n") {
 		return fmt.Errorf("mcp server %q: invalid credential name", c.Name)

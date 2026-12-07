@@ -13,63 +13,65 @@ import (
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// TestNewAgent_refusesAnInvalidConfiguration: each broken option fails
-// construction with an error that names it, a turn of an unknown
-// specialist is invalid, and a valid configuration without a window
-// takes the model's window.
-func TestNewAgent_refusesAnInvalidConfiguration(t *testing.T) {
+// registered is a registration of an agent host whose agent, support,
+// runs on m with the system prompt prompt, its model profile's window
+// window (zero: the model's), and connects servers.
+func registered(m model.Model, window int, prompt string, servers ...session.MCPServer) *tacklr.Registered {
+	man := agenthost.Manifest{
+		AgentHost: agenthost.Info{Name: "acme", Version: "1"},
+		Models:    []agenthost.Model{{Name: "main", Provider: "main", Model: "gpt-4o", Window: window}},
+		Agents:    []agenthost.Agent{{Name: "support", Model: "main", Prompt: []agenthost.Section{{Name: "role", Text: prompt}}}},
+	}
+	for _, srv := range servers {
+		man.MCP = append(man.MCP, agenthost.MCP{Server: agenthost.MCPServer{Name: srv.Name, Type: srv.Type, URL: srv.URL, Credential: srv.Credential}})
+		man.Agents[0].MCP = append(man.Agents[0].MCP, srv.Name)
+	}
+	return &tacklr.Registered{Registration: &registry.Registration{Manifest: man}, Models: map[string]model.Model{"main": m}, MCP: mcp.Client{}}
+}
+
+// TestRegistered_aSessionItsAgentHostCannotRunIsRefused: a session of an
+// agent or a specialist the agent host does not have is not found, naming
+// the agent host; one whose model profile has no window, on a model that
+// reports none, or whose own MCP server shares a name with its agent
+// host's, is invalid; a profile with no window on a model that reports one
+// runs.
+func TestRegistered_aSessionItsAgentHostCannotRunIsRefused(t *testing.T) {
 	t.Parallel()
-	model := openai.New(nil).WithModel("gpt-4o")
-	noNamespace, err := brain.NewEngine(brain.NewMemoryStore())
-	if err != nil {
-		t.Fatal(err)
+	known, unknown := openai.New(nil).WithModel("o3"), openai.New(nil).WithModel("custom")
+	build := func(r *tacklr.Registered, turn tacklr.Turn) error {
+		h, err := r.Harness(t.Context(), turn)
+		if err == nil {
+			h.Close()
+		}
+		return err
 	}
-	remote := func(name, url string) session.MCPServer {
-		return session.MCPServer{Name: name, Type: session.MCPHTTP, URL: url}
-	}
-	cases := map[string]struct {
-		opts tacklr.AgentOptions
-		want string
-	}{
-		"no model":                           {tacklr.AgentOptions{}, "Model is required"},
-		"a model that reports no window":     {tacklr.AgentOptions{Model: model}, "context window"},
-		"a retry of no MCP server":           {tacklr.AgentOptions{Model: model, MCPRetry: map[string]tacklr.Retry{"kb": {}}}, `MCPRetry: "kb" is none of MCPConfigs' servers`},
-		"a brain without a search namespace": {tacklr.AgentOptions{Model: model, Brain: noNamespace}, "SearchNamespace is required"},
-		"an invalid MCP transport":           {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{{Name: "stdio"}}}, "stdio"},
-		"MCP servers without a client":       {tacklr.AgentOptions{Model: model, MCPConfigs: []session.MCPServer{remote("remote", "https://example.test")}}, "MCP is required"},
-		"a duplicate MCP server": {tacklr.AgentOptions{Model: model, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{
-			remote("remote", "https://example.test/a"), remote("remote", "https://example.test/b"),
-		}}, "duplicate MCP server"},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			if tc.opts.Model != nil && !strings.Contains(name, "reports no window") {
-				tc.opts.MaxWindowSize = 8192
-			}
 
-			_, err := tacklr.NewAgent(t.Context(), tc.opts)
+	runs := build(registered(known, 0, ""), tacklr.Turn{ID: "s"})
+	agent := build(registered(known, 0, ""), tacklr.Turn{ID: "s", Agent: "billing"})
+	specialist := build(registered(known, 0, ""), tacklr.Turn{ID: "s", Specialist: "gone"})
+	window := build(registered(unknown, 0, ""), tacklr.Turn{ID: "s"})
+	server := session.MCPServer{Name: "svc", Type: session.MCPHTTP, URL: "http://127.0.0.1:1/mcp"}
+	twice := build(registered(known, 0, "", server), tacklr.Turn{ID: "s", MCP: []session.MCPServer{server}})
 
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("construct = %v, want an error naming %q", err, tc.want)
-			}
-		})
+	if runs != nil || !errors.Is(window, tacklr.ErrInvalid) || !strings.Contains(window.Error(), "models[0].window") {
+		t.Fatalf("a model that reports its window %v, one that does not %v; want it built, then invalid", runs, window)
 	}
-	a, err := tacklr.NewAgent(t.Context(), tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3")})
-	if err != nil {
-		t.Fatalf("an agent on a model that reports its window = %v, want it built", err)
+	if !errors.Is(twice, tacklr.ErrInvalid) {
+		t.Fatalf("a session server named as its agent host's %v, want invalid", twice)
 	}
-	if _, err := a.Harness(t.Context(), tacklr.Turn{Specialist: "gone"}); !errors.Is(err, tacklr.ErrInvalid) {
-		t.Fatalf("a turn of an unknown specialist = %v, want invalid", err)
+	if !errors.Is(agent, tacklr.ErrNotFound) || !strings.Contains(agent.Error(), "agent billing is not in agent host acme 1") || !errors.Is(specialist, tacklr.ErrNotFound) {
+		t.Fatalf("an unknown agent %v, an unknown specialist %v; want both not found", agent, specialist)
 	}
 }
 
@@ -90,16 +92,14 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 	hs := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil))
 	t.Cleanup(hs.Close)
 	model, provider := scripted(t)
-	opts := tacklr.AgentOptions{
-		Model: model, MaxWindowSize: 8192, SystemPrompt: "be brief",
-		MCP: mcp.Client{},
-		MCPConfigs: []session.MCPServer{
-			{Name: "svc", Type: session.MCPHTTP, URL: hs.URL},
-		},
-	}
+	r := registered(model, 8192, "be brief", session.MCPServer{Name: "svc", Type: session.MCPHTTP, URL: hs.URL})
 	var ran string
 	for range 2 {
-		h := harness(t, opts, tacklr.Turn{ID: "prefix"})
+		h, err := r.Harness(t.Context(), tacklr.Turn{ID: "prefix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.Close)
 		st := prompt(t, h, tacklr.State{}, "go")
 		if _, _, _, err := h.Infer(t.Context(), st, newStream(t).out); err != nil {
 			t.Fatal(err)
@@ -127,9 +127,9 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 // TestHarness_anMCPServerConnectsWithItsCredential: an MCP server with a
 // Credential connects with the token the host's Credentials gives for
 // the root session; the harness of a session whose credential the host
-// does not have fails with that credential expired, so a later build has
-// the same tools; a host with no Credentials is refused as invalid, and
-// one the server refuses fails with its refusal.
+// does not have, or that has no Credentials, fails with that credential
+// expired, so a later build has the same tools, and one the server
+// refuses fails with its refusal.
 func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -147,13 +147,9 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	}))
 	t.Cleanup(hs.Close)
 	model, _ := scripted(t)
-	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}, MCPConfigs: []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: hs.URL, Credential: "Authorization"}}}
-	a, err := tacklr.NewAgent(t.Context(), opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := registered(model, 8192, "", session.MCPServer{Name: "kb", Type: session.MCPHTTP, URL: hs.URL, Credential: "Authorization"})
 	build := func(creds credential.Credentials) (*tacklr.Harness, error) {
-		return a.Harness(t.Context(), tacklr.Turn{ID: "s", Credentials: creds})
+		return r.Harness(t.Context(), tacklr.Turn{ID: "s", Credentials: creds})
 	}
 
 	h, err := build(testcreds.New(credential.Credential{Name: session.MCPCredential("kb"), Token: "kb-secret"}))
@@ -166,7 +162,8 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	_, none := build(nil)
 	_, refused := build(testcreds.New(credential.Credential{Name: session.MCPCredential("kb"), Token: "wrong"}))
 
-	if found != "found" || !reflect.DeepEqual(missing, &credential.Expired{Credentials: []string{"mcp:kb"}}) || !errors.Is(none, tacklr.ErrInvalid) || refused == nil {
-		t.Fatalf("found %q, without the credential %v, without credentials %v, refused %v; want found, then mcp:kb expired, then invalid, then the server's refusal", found, missing, none, refused)
+	expired := &credential.Expired{Credentials: []string{"mcp:kb"}}
+	if found != "found" || !reflect.DeepEqual(missing, expired) || !reflect.DeepEqual(none, expired) || refused == nil {
+		t.Fatalf("found %q, without the credential %v, without credentials %v, refused %v; want found, then mcp:kb expired twice, then the server's refusal", found, missing, none, refused)
 	}
 }

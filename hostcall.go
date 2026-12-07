@@ -50,13 +50,13 @@ func (h *hosted) tools(spec agenthost.Specialist) []*Tool {
 	return tools
 }
 
-// hostedServers are the MCP servers of reg's agent host that its default agent
-// lists, with their static headers from its secrets, for the sessions of
-// its tree, and how each one's tools' calls run again, by the server's name.
-func hostedServers(reg *registry.Registration) ([]session.MCPServer, map[string]Retry) {
+// hostedServers are the MCP servers of reg's agent host that agent lists,
+// with their static headers from its secrets, for the sessions of its
+// tree, and how each one's tools' calls run again, by the server's name.
+func hostedServers(reg *registry.Registration, agent agenthost.Agent) ([]session.MCPServer, map[string]Retry) {
 	var servers []session.MCPServer
 	retries := map[string]Retry{}
-	for _, name := range reg.Manifest.DefaultAgent().MCP {
+	for _, name := range agent.MCP {
 		i := slices.IndexFunc(reg.Manifest.MCP, func(m agenthost.MCP) bool { return m.Server.Name == name })
 		m := reg.Manifest.MCP[i]
 		servers = append(servers, m.Config(reg.Secrets.MCP[name]))

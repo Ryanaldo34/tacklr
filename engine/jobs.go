@@ -59,7 +59,8 @@ func (s *sess) lost() []jobRef {
 // and gives back the job's run, which starts. A job the tool did not queue
 // again, and each one when the session's harness cannot be built, runs to
 // fail with why. It fails with registry.ErrLost when a replay's agent host was
-// lost, which stops the run: the next one resumes them.
+// lost, and with why the harness's registration could not be had, which
+// stops the run: the next one resumes them.
 func (r *run) resume() error {
 	s := r.s
 	s.mu.Lock()
@@ -73,7 +74,10 @@ func (r *run) resume() error {
 		calls[j.Call.ID] = *j.Call
 	}
 	ctx := r.stepContext()
-	h, bindings, err := r.harness(ctx)
+	h, bindings, err, stop := r.harness(ctx)
+	if stop != nil {
+		return stop
+	}
 	runs := map[string]tacklr.JobRun{}
 	for id, call := range calls {
 		if err == nil {
@@ -82,7 +86,7 @@ func (r *run) resume() error {
 			s.mu.Unlock()
 			replayed, err := h.Replay(ctx, r.st, bindings, call, recorded)
 			if err != nil {
-				slog.Warn("the agent host's stream was lost while its jobs replayed; they replay again", "area", telemetry.AreaRuntime, "session", s.id, "call", id, "error", err)
+				failed(ctx, s.id, "lost", err)
 				return err
 			}
 			maps.Copy(runs, replayed)

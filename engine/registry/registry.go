@@ -56,8 +56,8 @@ var (
 
 // The store and graph kinds the engine opens a brain on.
 var (
-	storeKinds = []string{"postgres"}
-	graphKinds = []string{"helixgraph"}
+	storeKinds = []string{"memory", "postgres"}
+	graphKinds = []string{"helixgraph", "memory"}
 )
 
 // Config is the server's configuration.
@@ -121,6 +121,13 @@ func (s *Server) Current(ctx context.Context) (*Registration, error) {
 	}
 }
 
+// Active is the active registration, or nil while there is none.
+func (s *Server) Active() *Registration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active
+}
+
 // Registration is one agent host's registration: its digest, manifest and
 // secrets, as the agent host sent them.
 type Registration struct {
@@ -145,6 +152,10 @@ type Registration struct {
 // Done is closed when the registration stops taking new work: a newer
 // registration replaced it, or it hung up.
 func (r *Registration) Done() <-chan struct{} { return r.done }
+
+// Context ends when the registration hangs up: what was built for it is
+// released then.
+func (r *Registration) Context() context.Context { return r.ctx }
 
 // pending is a stream Open waits for: the agent host attaches to it on
 // endpoint, and stream is set before attached closes.

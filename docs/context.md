@@ -16,7 +16,7 @@ Before a round is added, the window estimates the next request's size from three
 2. **The provider's count.** Over the pressure, the window asks the provider for an exact count (`Model.CountTokens`).
 3. **The bound alone.** When the provider cannot count (`CountTokens` returns `model.ErrCannotCount`), the window uses the bound for the rest of the session. The bound is high for text (about four bytes for each token), so such a window collapses earlier.
 
-The window's size is `AgentOptions.MaxWindowSize`. Zero uses the model's `MaxContextWindow`.
+The window's size is the model profile's `Window` (`tacklr.ModelProfile.Window`). Zero uses the model's `MaxContextWindow`; a model that reports none fails the turn with `tacklr.ErrInvalid`.
 
 ## When the window is full
 
@@ -53,4 +53,4 @@ The system prompt and the tools stay the same for the life of a session's harnes
 
 ## What a model must do
 
-A `model.Model` takes part in sizing. It counts with the provider's API, reports the input tokens of each response, and reports a request that is too long as `model.ErrContextLength`. See [Models](models.md#write-your-own-model).
+A `model.Model` takes part in sizing. It counts with the provider's API, reports the input tokens of each response, and reports a request that is too long as `model.ErrContextLength`. See [Models](models.md#errors).

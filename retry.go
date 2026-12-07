@@ -84,7 +84,7 @@ func KindOf(err error) ErrorKind {
 }
 
 // Retry is how a unit of work that fails runs again: a side effect of a
-// tool (SideEffect) or a model request (AgentOptions.ModelRetry). It is
+// tool (SideEffect) or a model request (Profile.Retry). It is
 // plain data. An error of a kind
 // in FailOn is fatal; one of a kind in RetryOn runs the work again after a
 // backoff, until Attempts ran; any other error, and the last attempt's, is

@@ -115,6 +115,7 @@ Tacklr's own diagnostics are `slog` records with their context (`slog.WarnContex
 | `tacklr.context.handoff.total` | counter | `gen_ai.agent.name`, `outcome` (ok, fallback) |
 | `tacklr.context.compress.total` | counter | `gen_ai.agent.name` |
 | `tacklr.commit.total` | counter | `outcome` |
+| `tacklr.agent_host.failure.total` | counter | `reason` (lost: the agent host's stream was lost; build: what its registration configures could not be built) |
 
 The engine records a turn's metrics with its span: a turn a run goes on with after a crash counts again, as kind `continue`.
 

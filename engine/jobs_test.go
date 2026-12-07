@@ -61,7 +61,7 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 	goOn := sync.OnceFunc(func() { close(wentOn) })
 	var mu sync.Mutex
 	var seen []string
-	model := openaitest.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+	model := openaitest.URL(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		last := openaitest.LastMessage(msgs)
 		mu.Lock()
 		for _, m := range msgs {
@@ -133,9 +133,9 @@ type restartable struct {
 	holds                        bool
 }
 
-// agent is the agent of the first engine, or with first unset of the
-// engine that recovers it.
-func (r *restartable) agent(t *testing.T, first bool) tacklr.AgentOptions {
+// host is the provider and the agent host of the first engine, or with
+// first unset of the engine that recovers it.
+func (r *restartable) host(t *testing.T, first bool) (string, tacklr.AgentHost) {
 	t.Helper()
 	build := tacklr.NewTool(tacklr.ToolConfig{Name: "build", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		n := r.runs.Add(1)
@@ -169,7 +169,7 @@ func (r *restartable) agent(t *testing.T, first bool) tacklr.AgentOptions {
 		}
 		return "held", nil
 	}})
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		compiled := slices.IndexFunc(msgs, func(m *message.Message) bool { return strings.Contains(m.Content, "(compile)") })
 		switch {
 		case openaitest.LastMessage(msgs).Content == "go":
@@ -179,7 +179,7 @@ func (r *restartable) agent(t *testing.T, first bool) tacklr.AgentOptions {
 		}
 		return openaitest.Text("waiting")
 	})
-	return agent(model, build, hold)
+	return model, tacklr.AgentHost{Tools: []*tacklr.Tool{build, hold}}
 }
 
 // TestEngine_aJobGoesOnAfterARestart: an engine that stops while a job
@@ -206,7 +206,8 @@ func TestEngine_aJobGoesOnAfterARestart(t *testing.T) {
 			// Arrange
 			r := &restartable{linking: make(chan struct{}), holding: make(chan struct{}), holds: tc.holds}
 			L := memory.New()
-			first := start(t, engine.Config{Agent: r.agent(t, true), Ledger: L, Addr: "proc"})
+			provider, b := r.host(t, true)
+			first, _ := hostedWith(t, engine.Config{Ledger: L}, provider, b)
 			ctx := t.Context()
 			id := create(t, first, engine.CreateSession{})
 			if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
@@ -219,13 +220,13 @@ func TestEngine_aJobGoesOnAfterARestart(t *testing.T) {
 			if err := first.Shutdown(ctx); err != nil {
 				t.Fatal(err)
 			}
-			again := r.agent(t, false)
+			provider, again := r.host(t, false)
 			if tc.gone {
 				again.Tools = slices.DeleteFunc(again.Tools, func(tool *tacklr.Tool) bool { return tool.Name() == "build" })
 			}
 
 			// Act
-			second := start(t, engine.Config{Agent: again, Ledger: L, Addr: "proc"})
+			second, _ := hostedWith(t, engine.Config{Ledger: L}, provider, again)
 			sub := subscribe(t, second, id)
 			recoverErr := second.Recover(ctx)
 			end := last(untilEnd(t, sub))
@@ -258,7 +259,7 @@ func TestEngine_cancelChildStopsAJobAndASpecialist(t *testing.T) {
 		close(jobStopped)
 		return "", ctx.Err()
 	})
-	model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+	model := openaitest.URL(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		results := openaitest.ToolResults(msgs)
 		switch {
 		case openaitest.LastMessage(msgs).Content == "slow":
@@ -318,7 +319,7 @@ func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T
 	// Arrange
 	var mu sync.Mutex
 	asked := map[string][]string{}
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch last := openaitest.LastMessage(msgs); {
 		case last.Content == "go":
 			return openaitest.Calls(openaitest.Call("p1", "create_plan", `{"plan":"ship","todos":[{"title":"t"}]}`))
@@ -338,7 +339,7 @@ func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T
 		return openaitest.Text("done")
 	})
 	L := memory.New()
-	e, _ := hostedWith(t, engine.Config{Agent: agent(model), Ledger: L}, researching(nil, nil))
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, researching(nil, nil))
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{State: map[string]any{"tier": "pro"}})
 
@@ -423,7 +424,7 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	starter := queue("start", "sync", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
 		return tacklr.SideEffect(jc, "sync", tacklr.Retry{}, sync(1))
 	})
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch openaitest.LastMessage(msgs).Content {
 		case "go":
 			return openaitest.Calls(openaitest.Call("s1", "start", `{}`),
@@ -437,7 +438,7 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	creds := testcreds.New(credential.Credential{Name: "crm", Token: "stale"})
 	b := researching([]string{"start"}, []string{"lookup"}, starter, lookup)
 	b.Credentials = creds
-	e, _ := hostedWith(t, engine.Config{Agent: agent(model), Ledger: L}, b)
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, b)
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)

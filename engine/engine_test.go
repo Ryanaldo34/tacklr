@@ -18,7 +18,6 @@ import (
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/ledger/postgres"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -28,7 +27,7 @@ import (
 func start(t *testing.T, cfg engine.Config) *engine.Engine {
 	t.Helper()
 	cfg.Backoff = cmp.Or(cfg.Backoff, 5*time.Millisecond)
-	e, err := engine.New(t.Context(), cfg)
+	e, err := engine.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,9 +112,9 @@ func newWaiter(name string) *waiter {
 // caller is a model that calls tool on "go", answers "done: " and the
 // results once it has them, and "hi" to anything else. requests counts its
 // requests.
-func caller(t *testing.T, tool string, requests *atomic.Int32) model.Model {
+func caller(t *testing.T, tool string, requests *atomic.Int32) string {
 	t.Helper()
-	return openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	return openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		requests.Add(1)
 		switch last := openaitest.LastMessage(msgs); {
 		case last.Role == message.RoleTool:
@@ -157,7 +156,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 		}})
 		return []*tacklr.Tool{fast, pay}
 	}
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		requests.Add(1)
 		if results := openaitest.ToolResults(msgs); len(results) > 0 {
 			return openaitest.Text("done: " + strings.Join(results, ", "))
@@ -165,7 +164,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 		return openaitest.Calls(openaitest.Call("f1", "fast", `{}`), openaitest.Call("p1", "pay", `{}`))
 	})
 	L := memory.New()
-	first := start(t, engine.Config{Agent: agent(model, tools(true)...), Ledger: L, Addr: "proc"})
+	first, _ := hostedWith(t, engine.Config{Ledger: L}, model, tacklr.AgentHost{Tools: tools(true)})
 	ctx := t.Context()
 	id := create(t, first, engine.CreateSession{})
 	sub := subscribe(t, first, id)
@@ -179,7 +178,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	}
 
 	// Act
-	second := start(t, engine.Config{Agent: agent(model, tools(false)...), Ledger: L, Addr: "proc"})
+	second, _ := hostedWith(t, engine.Config{Ledger: L}, model, tacklr.AgentHost{Tools: tools(false)})
 	resumed := subscribe(t, second, id)
 	recoverErr := second.Recover(ctx)
 	end := last(untilEnd(t, resumed))
@@ -221,7 +220,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 		return "", ctx.Err()
 	}})
 	L := memory.New()
-	first := start(t, engine.Config{Agent: agent(caller(t, "slow", &requests), slow), Ledger: L, Addr: "proc"})
+	first, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), tacklr.AgentHost{Tools: []*tacklr.Tool{slow}})
 	ctx := t.Context()
 	id := create(t, first, engine.CreateSession{})
 	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
@@ -233,7 +232,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	}
 
 	// Act
-	second := start(t, engine.Config{Agent: agent(caller(t, "slow", &requests)), Ledger: L, Addr: "proc"})
+	second, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), tacklr.AgentHost{Tools: []*tacklr.Tool{slow}})
 	cancelErr := second.Interrupt(ctx, id, engine.Interrupt{Cancel: true})
 	sub, err := second.Subscribe(ctx, id, 0)
 	if err != nil {
@@ -258,16 +257,16 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	for i := range calls {
 		calls[i] = openaitest.Call(fmt.Sprintf("c%d", i), "echo", `{}`)
 	}
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Role == message.RoleTool {
 			return openaitest.Text("done")
 		}
 		return openaitest.Calls(calls...)
 	})
 	echo := tacklr.NewTool(tacklr.ToolConfig{Name: "echo", Handler: func(context.Context) (string, error) { return "ok", nil }})
-	e := start(t, engine.Config{
-		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 1 << 20, Tools: []*tacklr.Tool{echo}},
-		Ledger: memory.New(), Addr: "proc",
+	e, _ := hosted(t, "", tacklr.AgentHost{
+		Models: []tacklr.ModelProfile{{Name: "main", Kind: "openai", Endpoint: model, APIKey: "sk-test", Model: "gpt-4o", Window: 1 << 20}},
+		Tools:  []*tacklr.Tool{echo},
 	})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, engine.CreateSession{})
@@ -312,10 +311,10 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	model := openaitest.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+	model := openaitest.URL(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		ch <- openaitest.Text("hel", "lo")
 	})
-	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, Ledger: memory.New(), Addr: "proc"})
+	e, _ := hosted(t, model, tacklr.AgentHost{})
 	id, err := e.CreateSession(t.Context(), engine.CreateSession{})
 	if err != nil {
 		t.Fatal(err)

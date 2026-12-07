@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
@@ -98,18 +99,20 @@ func userMsg(content string) *message.Message {
 	return &message.Message{Role: message.RoleUser, Content: content}
 }
 
-// harness is the harness of turn's session of an agent of opts, which
-// closes with the test.
-func harness(t *testing.T, opts tacklr.AgentOptions, turn tacklr.Turn) *tacklr.Harness {
+// agent is what a harness of the tests runs: its model profile, its tools,
+// in process, and the brain scope the messages that leave its window are
+// kept in (nil: none).
+type agent struct {
+	profile tacklr.Profile
+	tools   []*tacklr.Tool
+	scope   *brain.Scope
+}
+
+// harness is the harness of turn's session of a, which closes with the
+// test.
+func harness(t *testing.T, a agent, turn tacklr.Turn) *tacklr.Harness {
 	t.Helper()
-	a, err := tacklr.NewAgent(t.Context(), opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h, err := a.Harness(t.Context(), turn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := tacklr.NewHarness(tacklr.NewToolRunner(turn, "test", a.tools), a.profile, a.scope)
 	t.Cleanup(h.Close)
 	return h
 }

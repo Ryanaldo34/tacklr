@@ -8,27 +8,22 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// agent is an agent of m with tools.
-func agent(m model.Model, tools ...*tacklr.Tool) tacklr.AgentOptions {
-	return tacklr.AgentOptions{Model: m, MaxWindowSize: 8192, Tools: tools}
-}
-
-// engineOf is an engine over a memory ledger that runs a.
-func engineOf(t *testing.T, a tacklr.AgentOptions) *engine.Engine {
+// engineOf is an engine whose agent host's agent runs on the provider at
+// the URL provider with tools.
+func engineOf(t *testing.T, provider string, tools ...*tacklr.Tool) *engine.Engine {
 	t.Helper()
-	return start(t, engine.Config{Agent: a, Ledger: memory.New(), Addr: "proc"})
+	e, _ := hosted(t, provider, tacklr.AgentHost{Tools: tools})
+	return e
 }
 
 func create(t *testing.T, e *engine.Engine, req engine.CreateSession) session.ID {
@@ -116,7 +111,7 @@ func TestEngine_anInterruptStopsAHangingToolAndAHangingModelRequest(t *testing.T
 		<-ctx.Done()
 		return "", ctx.Err()
 	}})
-	model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+	model := openaitest.URL(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			ch <- openaitest.Calls(openaitest.Call("b1", "block", `{}`))
 			return
@@ -124,7 +119,7 @@ func TestEngine_anInterruptStopsAHangingToolAndAHangingModelRequest(t *testing.T
 		close(thinking)
 		<-ctx.Done()
 	})
-	e := engineOf(t, agent(model, block))
+	e := engineOf(t, model, block)
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	sub := subscribe(t, e, id)
@@ -181,13 +176,13 @@ func TestEngine_aQueuedPromptWaitsForTheToolsAndAnInterruptingOneStopsThem(t *te
 					return "", ctx.Err()
 				}
 			}})
-			model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+			model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 				if openaitest.LastMessage(msgs).Content == "go" {
 					return openaitest.Calls(openaitest.Call("c1", "slow", `{}`))
 				}
 				return openaitest.Text("done: " + strings.Join(openaitest.ToolResults(msgs), ", "))
 			})
-			e := engineOf(t, agent(model, slow))
+			e := engineOf(t, model, slow)
 			ctx := t.Context()
 			id := create(t, e, engine.CreateSession{})
 			sub := subscribe(t, e, id)
@@ -209,32 +204,23 @@ func TestEngine_aQueuedPromptWaitsForTheToolsAndAnInterruptingOneStopsThem(t *te
 	}
 }
 
-// TestEngine_aTurnTheHarnessRefusesFails: a session the host's
-// SessionScope has no tenant for, and a prompt the model cannot read,
-// each fail the turn, naming why.
-func TestEngine_aTurnTheHarnessRefusesFails(t *testing.T) {
+// TestEngine_aPromptTheModelCannotReadFailsItsTurn: a prompt of content
+// the session's model cannot read fails the turn, naming why.
+func TestEngine_aPromptTheModelCannotReadFailsItsTurn(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	a := agent(openaitest.TextHTTPModel(t, nil))
-	a.SessionScope = func(_ context.Context, id string) (brain.Scope, error) {
-		if id == "unscoped" {
-			return brain.Scope{}, errors.New("no tenant for " + id)
-		}
-		return brain.Scope{}, nil
-	}
-	e := engineOf(t, a)
+	e := engineOf(t, openaitest.ScriptedURL(t, nil))
 	image := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{{
 		Type: message.ContentTypeInputImage, FileData: &message.FileData{MIMEType: "image/png"},
 	}}}
 	id := create(t, e, engine.CreateSession{})
 
 	// Act
-	unscoped := last(prompt(t, e, create(t, e, engine.CreateSession{SessionID: "unscoped"}), "go"))
-	unreadable := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{UserMessage: image}) }))
+	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{UserMessage: image}) }))
 
 	// Assert
-	if unscoped.Type != session.EventError || !strings.Contains(unscoped.Content, "no tenant for unscoped") || unreadable.Type != session.EventError || unreadable.Content == "" {
-		t.Fatalf("the unscoped turn ended %+v, the unreadable one %+v; want both failed naming why", unscoped, unreadable)
+	if end.Type != session.EventError || !strings.Contains(end.Content, "an image needs a URL") {
+		t.Fatalf("the turn ended %+v; want it failed naming why", end)
 	}
 }
 
@@ -258,7 +244,7 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials(t 
 		seen <- got
 		return token, err
 	}})
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch last := openaitest.LastMessage(msgs); {
 		case last.Role == message.RoleTool:
 			return openaitest.Text("done")
@@ -271,7 +257,7 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials(t 
 	L := memory.New()
 	b := researching(nil, []string{"whoami"}, whoami)
 	b.Credentials = creds
-	e, _ := hostedWith(t, engine.Config{Agent: agent(model), Ledger: L}, b)
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, b)
 	id := create(t, e, engine.CreateSession{})
 	auth := engine.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
 
@@ -295,7 +281,7 @@ func TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	deploy := tacklr.NewTool(tacklr.ToolConfig{Name: "deploy", Middleware: []tacklr.Middleware{tacklr.UnlessAutoApprove(tacklr.AskPermission)}, Handler: func(context.Context) (string, error) { return "deployed", nil }})
-	e := engineOf(t, agent(openaitest.ScriptedModel(t, openaitest.CallThenAnswer("deploy", `{}`)), deploy))
+	e := engineOf(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("deploy", `{}`)), deploy)
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
 	auto := func(on *bool) []session.Event {
@@ -317,23 +303,26 @@ func TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff(t *testing.T) {
 	}
 }
 
-// TestEngine_refusesABadRequest: a specialist the agent does not have,
-// MCP servers an agent with no MCP client cannot reach, state with an
-// empty key or that JSON cannot hold, an answer to no ask, and a renewal
-// that names no credential are invalid.
+// TestEngine_refusesABadRequest: MCP servers that share a name, one that
+// is not valid, one whose credential the engine has no Credentials for,
+// state with an empty key or that JSON cannot hold, an answer to no ask,
+// and a renewal that names no credential are invalid; a session of an
+// agent or a specialist its agent host does not have is not found.
 func TestEngine_refusesABadRequest(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	e := engineOf(t, agent(openaitest.ScriptedModel(t, nil)))
+	e := engineOf(t, openaitest.ScriptedURL(t, nil))
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
-	servers := []session.MCPServer{{Name: "remote", Type: session.MCPHTTP, URL: "http://127.0.0.1:1/mcp"}}
+	server := session.MCPServer{Name: "remote", Type: session.MCPHTTP, URL: "http://127.0.0.1:1/mcp"}
 
 	// Act
 	_, nobody := e.CreateSession(ctx, engine.CreateSession{Specialist: "nobody"})
+	_, billing := e.CreateSession(ctx, engine.CreateSession{Agent: "billing"})
 	invalid := map[string]error{
-		"a create's unknown specialist": nobody,
-		"a prompt's MCP servers":        e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: servers}),
+		"a prompt's MCP servers":        e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: []session.MCPServer{server, server}}),
+		"a prompt's server with no URL": e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: []session.MCPServer{{Name: "bare", Type: session.MCPHTTP}}}),
+		"a credential with no source":   e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: server.URL, Credential: "Authorization"}}}),
 		"a prompt's state with no key":  e.Prompt(ctx, id, engine.Prompt{Text: "x", State: map[string]any{"": 1}}),
 		"a resume's bad state":          e.Resume(ctx, id, engine.Resume{State: map[string]any{"f": func() {}}}),
 		"an answer to no ask":           e.Resume(ctx, id, engine.Resume{CallID: "nope", Answer: session.Answer{Text: "x"}}),
@@ -346,6 +335,9 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 			t.Errorf("%s: %v; want invalid", name, err)
 		}
 	}
+	if !errors.Is(nobody, tacklr.ErrNotFound) || !errors.Is(billing, tacklr.ErrNotFound) || !strings.Contains(billing.Error(), "agent billing is not in agent host acme") {
+		t.Fatalf("a create of an unknown specialist %v, of an unknown agent %v; want both not found", nobody, billing)
+	}
 }
 
 // TestEngine_aCallThatLapsesNamingNoCredentialFailsTheTurn: an expiry
@@ -357,7 +349,7 @@ func TestEngine_aCallThatLapsesNamingNoCredentialFailsTheTurn(t *testing.T) {
 	open := tacklr.NewTool(tacklr.ToolConfig{Name: "open", Handler: func(context.Context) (string, error) {
 		return "", credential.ErrExpired
 	}})
-	e := engineOf(t, agent(openaitest.ScriptedModel(t, openaitest.CallThenAnswer("open", `{}`)), open))
+	e := engineOf(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("open", `{}`)), open)
 	id := create(t, e, engine.CreateSession{})
 
 	// Act

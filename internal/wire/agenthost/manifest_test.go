@@ -1,6 +1,7 @@
 package agenthost
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -15,7 +16,7 @@ func full() (Manifest, Secrets) {
 	schema := map[string]any{"type": "object"}
 	return Manifest{
 		AgentHost: Info{Name: "acme-agents", Version: "1"},
-		Models:    []Model{{Name: "main", Provider: "claude", Model: "claude-opus-5-5"}},
+		Models:    []Model{{Name: "main", Provider: "claude", Model: "claude-opus-5-5", Settings: Settings{MaxTokens: 32000, Effort: "high"}}},
 		Tools: []Tool{
 			{Name: "lookup", Schema: schema},
 			{Name: "lookup", Namespace: "crm2", Schema: schema},
@@ -62,6 +63,10 @@ func TestValidateRefusesEachBrokenRuleNamingNoSecret(t *testing.T) {
 		{"a provider of a kind the engine has no client for", func(_ *Manifest, s *Secrets) {
 			s.Providers["claude"] = Provider{Kind: "bedrock", APIKey: "sk-secret"}
 		}, `secrets.providers.claude.kind "bedrock" is none of [anthropic openai]`},
+		{"an openai setting on an anthropic model", func(m *Manifest, _ *Secrets) { m.Models[0].Settings.ReasoningLevel = "high" }, "models[0]: reasoning_level, reasoning_summary and provider_only are openai settings"},
+		{"an anthropic setting on an openai model", func(_ *Manifest, s *Secrets) { s.Providers["claude"] = Provider{Kind: "openai"} }, "models[0]: max_tokens and effort are anthropic settings"},
+		{"a negative max_tokens", func(m *Manifest, _ *Secrets) { m.Models[0].Settings.MaxTokens = -1 }, "models[0]: max_tokens -1 is negative"},
+		{"an effort the provider does not take", func(m *Manifest, _ *Secrets) { m.Models[0].Settings.Effort = "extreme" }, `models[0]: effort "extreme" is none of [low medium high xhigh max]`},
 		{"provider secrets no model uses", func(_ *Manifest, s *Secrets) { s.Providers["spare"] = Provider{Kind: "openai"} }, "secrets.providers.spare is no model's provider"},
 		{"an MCP server that is not valid", func(m *Manifest, _ *Secrets) { m.MCP[0].Server.URL = "" }, `mcp[0]: mcp server "crm": valid http(s) URL is required`},
 		{"two MCP servers of one name", func(m *Manifest, _ *Secrets) { m.MCP = append(m.MCP, m.MCP[0]) }, `mcp[1]: server name "crm" is another server's`},
@@ -112,18 +117,22 @@ func TestValidateRefusesEachBrokenRuleNamingNoSecret(t *testing.T) {
 	}
 }
 
-func TestSessionIsTheDefaultAgentForNoneElseTheNamedSpecialist(t *testing.T) {
+func TestSessionIsTheNamedAgentOrTheDefaultAndTheNamedSpecialist(t *testing.T) {
 	m, _ := full()
 
-	agent, agentFound := m.Session("")
-	researcher, researcherFound := m.Session("researcher")
-	_, ghostFound := m.Session("ghost")
+	agent, asSpecialist, agentErr := m.Session("", "")
+	named, _, namedErr := m.Session("support", "researcher")
+	_, researcher, researcherErr := m.Session("", "researcher")
+	_, _, ghostAgent := m.Session("ghost", "")
+	_, _, ghostSpecialist := m.Session("support", "ghost")
 
-	require.True(t, agentFound)
-	require.Equal(t, Specialist{Name: "support", Model: "main", Tools: []string{"lookup", RunCommand}, Specialists: []string{"researcher"}}, agent)
-	require.True(t, researcherFound)
+	require.NoError(t, errors.Join(agentErr, namedErr, researcherErr))
+	require.Equal(t, m.Agents[0], agent)
+	require.Equal(t, m.Agents[0], named)
+	require.Equal(t, Specialist{Name: "support", Model: "main", Tools: []string{"lookup", RunCommand}, Specialists: []string{"researcher"}}, asSpecialist)
 	require.Equal(t, m.Specialists[0], researcher)
-	require.False(t, ghostFound)
+	require.EqualError(t, ghostAgent, "agent ghost is not in agent host acme-agents 1")
+	require.EqualError(t, ghostSpecialist, "specialist ghost is not in agent host acme-agents 1")
 }
 
 func TestValidateLetsAUserToolNamedRunCommandRunWithoutASandbox(t *testing.T) {

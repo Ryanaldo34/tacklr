@@ -193,12 +193,6 @@ linters:
         linters:
           - usestdlibvars
 
-      # Local MCP stdio launches trusted config commands.
-      - path: ^mcp/
-        text: "G204"
-        linters:
-          - gosec
-
     warn-unused: true
 
 issues:

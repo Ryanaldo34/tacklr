@@ -95,11 +95,28 @@ type AgentHost struct {
 
 // ModelProfile is a model the agent host's agents run on, by Name: the
 // provider of Kind (anthropic or openai) at Endpoint with APIKey, the
-// provider's model id, and its context window in tokens (zero: the
-// model's).
+// provider's model id, its context window in tokens (zero: the model's),
+// the settings of its requests, and how a request, and a count of its
+// tokens, runs again when it fails (nil: 3 attempts).
 type ModelProfile struct {
 	Name, Kind, Endpoint, APIKey, Model string
 	Window                              int
+	// MaxTokens limits each response of an anthropic model (zero:
+	// 64,000).
+	MaxTokens int
+	// Effort is an anthropic model's effort: low, medium, high, xhigh or
+	// max (empty: the model's default).
+	Effort string
+	// ReasoningLevel is an openai model's reasoning effort: low, medium
+	// or high (empty: none sent).
+	ReasoningLevel string
+	// ReasoningSummary is an openai model's reasoning summary: auto,
+	// concise or detailed (empty: auto when ReasoningLevel is set).
+	ReasoningSummary string
+	// ProviderOnly pins an openai model's OpenRouter routing to these
+	// provider slugs, with fallbacks off.
+	ProviderOnly []string
+	Retry        *Retry
 }
 
 // HostedMCP is an MCP server the engine connects for the agent host's agents
@@ -138,9 +155,10 @@ type HostedSpecialist struct {
 }
 
 // Knowledge is an agent host's brain: its store and graph (nil: none),
-// by kind (postgres; helixgraph) and DSN, its embedder, the scope of its
-// sessions (Namespace and Principals), its kind and relation catalogs, and
-// the kinds its agents may save (none: no save).
+// by kind (memory or postgres; memory or helixgraph) and DSN, its
+// embedder, the scope of its sessions (Namespace and Principals), its kind
+// and relation catalogs, and the kinds its agents may save (none: no
+// save).
 type Knowledge struct {
 	Store      KnowledgeBackend
 	Graph      *KnowledgeBackend
@@ -218,7 +236,14 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		}
 	}
 	for _, p := range b.Models {
-		m.Models = append(m.Models, agenthost.Model{Name: p.Name, Provider: p.Name, Model: p.Model, Window: p.Window})
+		model := agenthost.Model{Name: p.Name, Provider: p.Name, Model: p.Model, Window: p.Window, Settings: agenthost.Settings{
+			MaxTokens: p.MaxTokens, Effort: p.Effort, ReasoningLevel: p.ReasoningLevel, ReasoningSummary: p.ReasoningSummary, ProviderOnly: p.ProviderOnly,
+		}}
+		if p.Retry != nil {
+			retry := wireRetry(*p.Retry)
+			model.Retry = &retry
+		}
+		m.Models = append(m.Models, model)
 		s.Providers[p.Name] = agenthost.Provider{Kind: p.Kind, Endpoint: p.Endpoint, APIKey: p.APIKey}
 	}
 	tools := map[string]*Tool{}
@@ -266,7 +291,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 	}
 	for _, server := range b.MCP {
 		srv := server.Server
-		entry := agenthost.MCP{Server: agenthost.MCPServer{Name: srv.Name, Type: srv.Type, Command: srv.Command, Args: srv.Args, Env: srv.Env, URL: srv.URL, Credential: srv.Credential}}
+		entry := agenthost.MCP{Server: agenthost.MCPServer{Name: srv.Name, Type: srv.Type, URL: srv.URL, Credential: srv.Credential}}
 		if server.Retry != nil {
 			retry := wireRetry(*server.Retry)
 			entry.Retry = &retry

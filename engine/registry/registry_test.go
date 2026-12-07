@@ -48,7 +48,7 @@ func TestCheckRefusesWhatTheEngineCannotRun(t *testing.T) {
 		{"a built-in whose requirement is missing", register(agenthost.Protocol, valid),
 			"tools[1]: built-in save needs write_kinds"},
 		{"store and graph kinds the engine cannot open", register(agenthost.Protocol, unsupported),
-			"knowledge.graph and secrets.brain.graph are not both set\nknowledge.store.kind \"sqlite\" is none of [postgres]\nknowledge.graph.kind \"neo4j\" is none of [helixgraph]\ntools[1]: built-in save needs write_kinds"},
+			"knowledge.graph and secrets.brain.graph are not both set\nknowledge.store.kind \"sqlite\" is none of [memory postgres]\nknowledge.graph.kind \"neo4j\" is none of [helixgraph memory]\ntools[1]: built-in save needs write_kinds"},
 		{"a built-in group that is not known", register(agenthost.Protocol, unknown),
 			"tools[0]: built-in group \"gadgets\" is not known"},
 	}

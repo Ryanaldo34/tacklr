@@ -14,8 +14,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/engine"
-	"github.com/ryanaldo34/tacklr/ledger/memory"
-	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
@@ -57,13 +55,13 @@ func TestEngine_aSessionKeepsItsMCPConnectionUntilItsServersChange(t *testing.T)
 			connects.Add(1)
 		}
 	})
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if last := openaitest.LastMessage(msgs); last.Role == message.RoleTool {
 			return openaitest.Text("answer: " + last.Content)
 		}
 		return openaitest.Calls(message.ToolCall{ID: "s" + openaitest.LastMessage(msgs).Content, Name: "search", Namespace: "kb", Arguments: `{}`})
 	})
-	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, MCP: mcp.Client{}}, Ledger: memory.New(), Addr: "proc"})
+	e, _ := hosted(t, model, tacklr.AgentHost{})
 	id := create(t, e, engine.CreateSession{})
 	server := session.MCPServer{Type: session.MCPHTTP, Name: "kb", URL: url}
 	moved := server

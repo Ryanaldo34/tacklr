@@ -14,9 +14,11 @@ pool, err := pgxpool.NewWithConfig(ctx, cfg)
 ledger, err := ledgerpg.New(pool, ledgerpg.Options{}) // schema "tacklr"
 err = ledger.Setup(ctx)                                // creates what is missing; run on each deploy
 
-sessions, err := engine.New(ctx, engine.Config{ // checks and builds the agent once
-	Agent:       agent,
+reg := registry.New(registry.Config{}) // serve it over TLS 1.3 and HTTP/2, verifying client certificates
+
+sessions, err := engine.New(engine.Config{
 	Ledger:      ledger,
+	Registry:    reg,         // where your agent host registers (tacklr.Serve)
 	Credentials: tokens,      // your credential.Credentials: your users' tokens, which Tacklr never stores
 	Addr:        "runtime-1", // this process, as its sessions' owner
 	Backoff:     time.Second, // the first wait before a stopped run or job runs again; the default
@@ -32,7 +34,15 @@ defer sessions.Shutdown(ctx)
 - **Brain writes are data.** Saving to the agent's brain, and forgetting a closed session's messages, are recorded in the step's entry, then carried out. A crash before they are done carries them out again from the log.
 - **A tool call** appends its own entry when it ends, so a reply whose calls were cut short runs only the calls that did not end.
 - **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life, which the ledger records; a session's children are its owner's too, and only the owner appends to their logs. An engine asked to prompt, resume, interrupt, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine: the session's state row and its tail, never its window. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns that have not ended. A session ends once it is closed, or once a specialist's task ends, and the ledger records it (`ledger.Session.Ended`): `Owned` no longer lists it.
-- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session runs, keeps it while the session is in memory, and builds it again when a prompt changes its MCP servers. It closes when the session leaves memory.
+- **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session runs, keeps it while the session is in memory, and builds it again when a prompt changes its MCP servers or another registration becomes active. It closes when the session leaves memory.
+
+## The agent host
+
+Everything a session runs on comes from the active agent host's registration: the engine builds the model clients from its `Models`, the brain from its `Knowledge`, the sandbox client from its `Sandbox` (the first supervisor), and connects its `MCP` servers with the session's own. Its tools, built-ins included, run in the agent host's process. Secrets (API keys, DSNs, PEM keys, MCP headers) stay in the registration, in memory, for its life only.
+
+- **One active registration.** The latest valid one wins. The one it replaces drains: its calls in flight run until they end. A live resource (a model client, the brain, the sandbox client) carries over to the new registration only when its config is byte-equal; otherwise the engine builds it again.
+- **No agent host.** `CreateSession` fails with `engine.ErrUnavailable`. A step of a session that exists waits until one registers, and never fails its turn. A step whose agent host stream is lost, or whose registration the engine cannot build (a bad DSN, PEM or key), runs again after a backoff (`Config.Backoff`); each such failure is logged and counted in `tacklr.agent_host.failure.total`, by reason (`lost`, `build`).
+- **An agent.** `CreateSession.Agent` names the agent the session runs, and its specialists run it too; empty is the agent host's default agent. `CreateSession` fails with `tacklr.ErrNotFound` for an agent or specialist the agent host does not have. When a newer registration drops the agent or specialist a session runs, its turn fails with failure kind `not_found` (`agent X is not in agent host N V`), and the session works again once a registration has it.
 
 ## Stores
 
@@ -64,11 +74,11 @@ Clients send no tokens:
 |---|---|
 | `CreateSession.Mounts` | The user's folders, one per name: provider, name, and folder ids. |
 | `Prompt.Auth`, `Resume.Auth` (`engine.AuthContext`) | Folders to add, replace by name, or drop by name or provider. |
-| `CreateSession.MCPServers`, `Prompt.MCPServers` | MCP servers; a server's `Credential` names the header or variable that gets its token. |
+| `CreateSession.MCPServers`, `Prompt.MCPServers` | MCP servers; each is a remote server at its `URL`, and its `Credential` names the header that gets its token. |
 
 A tool reads a credential in a side effect (`Attempt.Credential`, see [Tools](tools.md#side-effects)), the sandbox supervisor reads the folders' from its own `Credentials` (see [Workspace](workspace.md#users-own-folders)), and the harness reads an MCP server's when it connects. Your own service credentials stay in the sources and tools you build.
 
-When a side effect fails with the user's credentials expired, Tacklr refreshes them once and runs it again at once. When a credential cannot refresh, the call that hit it gets no result and the session waits for it, a wait its log records, so it survives a restart: its clients get an `EventExpired` event naming the lapsed credentials, and `Status.Expired` shows them. A job whose credentials lapse waits the same way while the turn goes on. Every wait names its credentials: a folder's name (`mount.ParamName`), an MCP server's `mcp:<server>` (`session.MCPCredential`), or the name a tool's side effect reads. Once your store holds new tokens, call `Renewed(ctx, id, names...)` with the names (`Status.Expired` has them; none is `tacklr.ErrInvalid`) on any session of the tree: every session of the tree, the root and its specialists, whose calls or jobs wait for them runs them again, each from where it stopped. A `Prompt` or a `Resume` that ends a wait renews the whole tree the same way; a cancel and `Close` end the wait. Only user tokens wait: a service credential a source or tool refuses (S3, Azure Blob, an API key) is an ordinary tool error. A request with an MCP server that is not valid, or that names a `Credential` when the engine has no `Credentials`, or that names a specialist the agent does not have, fails with `tacklr.ErrInvalid`; `engine.New` refuses an agent whose own MCP server names a `Credential` with no `Credentials`.
+When a side effect fails with the user's credentials expired, Tacklr refreshes them once and runs it again at once. When a credential cannot refresh, the call that hit it gets no result and the session waits for it, a wait its log records, so it survives a restart: its clients get an `EventExpired` event naming the lapsed credentials, and `Status.Expired` shows them. A job whose credentials lapse waits the same way while the turn goes on. Every wait names its credentials: a folder's name (`mount.ParamName`), an MCP server's `mcp:<server>` (`session.MCPCredential`), or the name a tool's side effect reads. Once your store holds new tokens, call `Renewed(ctx, id, names...)` with the names (`Status.Expired` has them; none is `tacklr.ErrInvalid`) on any session of the tree: every session of the tree, the root and its specialists, whose calls or jobs wait for them runs them again, each from where it stopped. A `Prompt` or a `Resume` that ends a wait renews the whole tree the same way; a cancel and `Close` end the wait. Only user tokens wait: a service credential a source or tool refuses (S3, Azure Blob, an API key) is an ordinary tool error. A request with an MCP server that is not valid, or that names a `Credential` when the engine has no `Credentials`, fails with `tacklr.ErrInvalid`; an agent host's MCP server that names a `Credential` when the engine has none makes the session wait for `mcp:<server>`.
 
 Prompts, tool arguments and results are in the log as they are. Encrypt them at rest in your database if you need to.
 
@@ -103,7 +113,7 @@ Jobs and specialists end the same way: the end of one no call waits on enters th
 
 ## Retries and idempotency
 
-A model request, or a count of its tokens, that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx) or a model refusal runs again after a backoff, up to 3 times: `AgentOptions.ModelRetry` changes this (see [Models](models.md#errors)). A tool's error is its call's result; a tool runs its own retries in its side effects (see [Side effects](tools.md#side-effects)).
+A model request, or a count of its tokens, that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx) or a model refusal runs again after a backoff, up to 3 attempts unless its model profile's `Retry` says otherwise (see [Models](models.md#errors)). A tool's error is its call's result; a tool runs its own retries in its side effects (see [Side effects](tools.md#side-effects)).
 
 A step that fails on the ledger or a brain write is not the step's failure: the session's run stops, waits, reads its log again and goes on, until the store is back. A job whose side effect or end the ledger refuses runs again the same way, from its records.
 

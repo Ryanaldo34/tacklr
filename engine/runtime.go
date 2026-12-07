@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
@@ -112,7 +114,7 @@ func (r *run) write(in input) error {
 		case out.EndTurn != "":
 			ended = &out
 		case out.Start != nil:
-			ident := identity{Specialist: out.Start.Name, Parent: s.id, Mounts: next.Mounts, Task: true}
+			ident := identity{Agent: next.Agent, Specialist: out.Start.Name, Parent: s.id, Mounts: next.Mounts, Task: true}
 			task := wake{Kind: wakePrompt, Prompt: Prompt{Text: out.Start.Task}, Trace: s.span}
 			var rows []session.RowChange
 			if out.Start.Fork {
@@ -201,17 +203,26 @@ func (r *run) write(in input) error {
 	return nil
 }
 
-// carryOut carries out the brain writes the last entry asks for. It
-// fails with the error of one that failed, which stops the run: the next
-// carries them out again from its log after a backoff.
+// carryOut carries out the brain writes the last entry asks for, in the
+// brain of the active registration, which it waits for: a keep, and a
+// close's forget of the messages the session saved in the namespace of
+// its registration's knowledge. A registration with no brain saved none,
+// and keeps none. It fails with the error of one that failed, which stops
+// the run: the next carries them out again from its log after a backoff.
 func (r *run) carryOut() error {
 	ctx, s := r.stepContext(), r.s
+	if len(s.state.Writes) == 0 {
+		return nil
+	}
+	reg, err := r.registered(ctx)
+	if err != nil || reg.Brain == nil {
+		return err
+	}
 	for _, w := range s.state.Writes {
-		var err error
 		if w.Keep != nil {
-			err = r.e.agent.Save(ctx, *w.Keep)
+			err = reg.Brain.SaveSessionMessages(ctx, w.Keep.Scope.Namespace, w.Keep.Session, w.Keep.ID, w.Keep.Messages)
 		} else {
-			err = r.e.agent.ForgetSession(ctx, string(s.id))
+			err = reg.Brain.Erase(ctx, brain.Scope{Namespace: reg.Manifest.Knowledge.Namespace.ForSession(string(s.id))})
 		}
 		if err != nil {
 			return err
@@ -290,33 +301,60 @@ func (r *run) emitter(b *buffer) func(session.Event) {
 	}
 }
 
+// registered is the active registration, which it waits for, with what
+// the engine built for it (live). It fails with ctx's error, and with why
+// what the registration configures could not be built, which it logs and
+// counts: the step runs again after a backoff.
+func (r *run) registered(ctx context.Context) (*tacklr.Registered, error) {
+	reg, err := r.e.cfg.Registry.Current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out, err := r.e.live.registered(ctx, reg)
+	if err != nil {
+		err = fmt.Errorf("%w: %w", errUnbuilt, err)
+		failed(ctx, r.s.id, "build", err)
+	}
+	return out, err
+}
+
+// errUnbuilt is a step that stopped because what its registration
+// configures could not be built.
+var errUnbuilt = errors.New("engine: the agent host's registration could not be built")
+
+// failed logs and counts a failure of the agent host a step needed: its
+// stream was lost, or what its registration configures could not be
+// built. The step runs again.
+func failed(ctx context.Context, id session.ID, reason string, err error) {
+	slog.Warn("the step's agent host failed; the step runs again", "area", telemetry.AreaRuntime, "session", id, "reason", reason, "error", err)
+	failures, _ := telemetry.Meter().Int64Counter(telemetry.MetricAgentHostFailures, metric.WithDescription("Steps the agent host failed, which run again, by reason"))
+	failures.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelReason, reason)))
+}
+
 // harness is the session's harness, in the session's tree with the
-// host's Credentials and the active registration's agent host, and the turn's
-// mounts. It waits for a registration while the engine has a Registry and
-// none is active. The session keeps its harness while it is in memory: it
-// is built again only once its MCP servers or the active registration
-// changed.
-func (r *run) harness(ctx context.Context) (*tacklr.Harness, []mount.Binding, error) {
+// host's Credentials, of the active registration, which it waits for,
+// and the turn's mounts. The session keeps its harness while it is in
+// memory: it is built again only once its MCP servers or the active
+// registration changed. It fails with the harness's error, which fails
+// the step, and stops with registered's, which runs it again.
+func (r *run) harness(ctx context.Context) (h *tacklr.Harness, bindings []mount.Binding, err, stop error) {
 	s := r.s
-	var reg *registry.Registration
-	if r.e.cfg.Registry != nil {
-		var err error
-		if reg, err = r.e.cfg.Registry.Current(ctx); err != nil {
-			return nil, nil, err
-		}
-	}
 	s.mu.Lock()
-	servers, bindings, parent := s.state.MCP, s.state.Mounts, s.state.Parent
+	servers, bindings, parent, ident := s.state.MCP, s.state.Mounts, s.state.Parent, s.state.identity
 	s.mu.Unlock()
-	if s.h == nil || reg != s.reg || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
-		s.closeHarness()
-		h, err := r.e.agent.Harness(ctx, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Specialist: s.state.Specialist, MCP: servers, Credentials: r.e.cfg.Credentials, AgentHost: reg})
-		if err != nil {
-			return nil, nil, err
-		}
-		s.h, s.mcp, s.reg = h, servers, reg
+	registered, err := r.registered(ctx)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	return s.h, bindings, nil
+	if s.h == nil || registered.Registration != s.reg || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
+		s.closeHarness()
+		h, err := registered.Harness(ctx, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist, MCP: servers, Credentials: r.e.cfg.Credentials})
+		if err != nil {
+			return nil, nil, err, nil
+		}
+		s.h, s.mcp, s.reg = h, servers, registered.Registration
+	}
+	return s.h, bindings, nil, nil
 }
 
 // Attributes of a turn's span.
@@ -351,7 +389,7 @@ type turnSpan struct {
 // a child of the turn's trace with a link to s.Link, and makes it the
 // span the turn's steps run in. Call it with s.mu held.
 func (r *run) beginTurn(st *sessionState, s *starting) {
-	agent, id := r.e.agent.Label(st.Specialist), string(r.s.id)
+	agent, id := cmp.Or(st.Specialist, st.Agent), string(r.s.id)
 	attrs := []attribute.KeyValue{
 		attribute.String(telemetry.AttrGenAIOperationName, telemetry.OperationInvokeAgent),
 		attribute.String(telemetry.AttrGenAIAgentName, agent),
@@ -441,8 +479,10 @@ func (r *run) steps() (err error) {
 				return nil
 			}
 		} else {
-			h, bindings, err := r.harness(r.stepContext())
+			h, bindings, err, stopped := r.harness(r.stepContext())
 			switch {
+			case stopped != nil:
+				return stopped
 			case err != nil:
 				in.Err = err
 			case req.Kind == reqCommit:
@@ -562,7 +602,7 @@ func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.B
 	if err := cmp.Or(stopped(ctx), err); err != nil {
 		logged(false)
 		if errors.Is(err, registry.ErrLost) {
-			slog.Warn("the agent host's call stream was lost; the step runs again", "area", telemetry.AreaRuntime, "session", s.id, "call", in.Tool.ID, "error", err)
+			failed(ctx, s.id, "lost", err)
 			s.mu.Lock()
 			s.stepCancel(err)
 			s.mu.Unlock()

@@ -34,7 +34,7 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 		openaitest.Text("hel", "lo"),
 		openaitest.Calls(message.ToolCall{ID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
 	})
-	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup()}}, tacklr.Turn{ID: "infer"})
+	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup()}}, tacklr.Turn{ID: "infer"})
 	st := prompt(t, h, tacklr.State{}, "go")
 	s := newStream(t)
 
@@ -73,7 +73,7 @@ func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 		cancel()
 		<-req.Done()
 	})
-	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192}, tacklr.Turn{ID: "cancel"})
+	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 8192}}, tacklr.Turn{ID: "cancel"})
 	st := prompt(t, h, tacklr.State{}, "go")
 
 	// Act
@@ -94,7 +94,7 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	t.Parallel()
 	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
 	free := tacklr.NewTool(tacklr.ToolConfig{Name: "free", Handler: func(context.Context) (string, error) { return "free-ok", nil }})
-	h := harness(t, tacklr.AgentOptions{Model: openaitest.TextHTTPModel(t, nil), MaxWindowSize: 8192, Tools: []*tacklr.Tool{gate, free}}, tacklr.Turn{ID: "cancel-round"})
+	h := harness(t, agent{profile: tacklr.Profile{Model: openaitest.TextHTTPModel(t, nil), Window: 8192}, tools: []*tacklr.Tool{gate, free}}, tacklr.Turn{ID: "cancel-round"})
 	st := prompt(t, h, tacklr.State{}, "go")
 	out := newStream(t).out
 	r := round(t, h.ToolRunner, st, call("g1", "gate", "{}"), call("f1", "free", "{}"))
@@ -132,7 +132,7 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 func TestCommit_failsARoundTooLargeWithNoResultToCut(t *testing.T) {
 	t.Parallel()
 	model, _ := counted(t, windowTokens)
-	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 500}, tacklr.Turn{ID: "too-large"})
+	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 500}}, tacklr.Turn{ID: "too-large"})
 	st := prompt(t, h, tacklr.State{}, "go")
 
 	_, _, err := h.Commit(t.Context(), st, tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)

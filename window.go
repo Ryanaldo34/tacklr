@@ -35,7 +35,7 @@ type TokenCount struct {
 // next rounds append without collapsing. A round still over the window's
 // size has its largest results cut.
 func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, counted int) (State, []Keep, error) {
-	msgs, count, size, prefix := st.Window, st.Count, int(a.opts.MaxWindowSize), st.prefix()
+	msgs, count, size, prefix := st.Window, st.Count, int(a.profile.Window), st.prefix()
 	if counted > 0 {
 		count = TokenCount{Tokens: counted, Messages: len(msgs)}
 	}
@@ -104,7 +104,7 @@ func (a *Harness) refit(ctx context.Context, st State) (State, []Keep, error) {
 // archives what it replaced.
 func (a *Harness) collapse(ctx context.Context, msgs []*message.Message, keep, end int) ([]*message.Message, []Keep, error) {
 	slog.InfoContext(ctx, "context window over pressure, collapsing it into a summary",
-		"area", telemetry.AreaModelTasks, "max_size", a.opts.MaxWindowSize, "messages", end)
+		"area", telemetry.AreaModelTasks, "max_size", a.profile.Window, "messages", end)
 	text, err := a.summarize(ctx, msgs[:end], keep)
 	if err != nil {
 		return nil, nil, err
@@ -140,9 +140,9 @@ func (a *Harness) bound(count TokenCount, msgs, round []*message.Message) int {
 func (a *Harness) measure(ctx context.Context, count TokenCount, msgs, round []*message.Message, prefix int) (int, error) {
 	if !a.cannotCount.Load() {
 		var n int
-		err := a.opts.modelRetry().Run(ctx, func(ctx context.Context) error {
+		err := a.profile.retry().Run(ctx, func(ctx context.Context) error {
 			var err error
-			n, err = a.opts.Model.CountTokens(ctx, a.request(slices.Concat(msgs, round), prefix))
+			n, err = a.profile.Model.CountTokens(ctx, a.request(slices.Concat(msgs, round), prefix))
 			return err
 		})
 		if err == nil {

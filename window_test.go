@@ -16,16 +16,6 @@ import (
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 )
 
-// knowledge is an empty Brain.
-func knowledge(t *testing.T) *brain.Engine {
-	t.Helper()
-	eng, err := brain.NewEngine(brain.NewMemoryStore())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return eng
-}
-
 // overPressure is the harness of a session with a Brain and its State: a
 // planned goal and two large prompts that a 100-character follow-up
 // takes past the window's pressure. The model counts with count and
@@ -33,7 +23,7 @@ func knowledge(t *testing.T) *brain.Engine {
 func overPressure(t *testing.T, count func([]*message.Message) (int, error), reply ...[]openaitest.Chunk) (*tacklr.Harness, tacklr.State) {
 	t.Helper()
 	model, _ := counted(t, count, reply...)
-	opts := tacklr.AgentOptions{Model: model, ModelRetry: tacklr.Retry{Attempts: 1}, MaxWindowSize: 1000, Brain: knowledge(t), SearchNamespace: storetest.Namespace(t, "org", "acme")}
+	opts := agent{profile: tacklr.Profile{Model: model, Window: 1000, Retry: tacklr.Retry{Attempts: 1}}, scope: &brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
 	h, st := planned(t, "collapse", opts, tacklr.Todo{Title: "t"})
 	st = prompt(t, h, st, strings.Repeat("a", 350))
 	return h, prompt(t, h, st, strings.Repeat("b", 350)+" "+collapsedToken)
@@ -107,7 +97,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 	const token = "unique-retain-handoff-token"
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Text("the handoff")})
 	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(context.Context) (string, error) { return token, nil }})
-	opts := tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Brain: knowledge(t), SearchNamespace: storetest.Namespace(t, "org", "acme"), Tools: []*tacklr.Tool{lookup}}
+	opts := agent{profile: tacklr.Profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup}, scope: &brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
 	h, st := planned(t, "handoff", opts, tacklr.Todo{Title: "A", Description: "first"}, tacklr.Todo{Title: "B", Status: tacklr.TodoStatusCompleted}, tacklr.Todo{Title: "C", Description: "next"})
 	parts := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{
 		{Type: message.ContentTypeInputText, Text: "look it up"},
@@ -142,7 +132,7 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 func TestHandoff_fallsBackToThePlanWhenTheModelGivesNoHandoff(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Fail(http.StatusBadGateway, "handoff stream failed")})
-	h, st := planned(t, "fallback", tacklr.AgentOptions{Model: model, ModelRetry: tacklr.Retry{Attempts: 1}, MaxWindowSize: 8192}, tacklr.Todo{Title: "First"}, tacklr.Todo{Title: "Ship", Description: "finish"})
+	h, st := planned(t, "fallback", agent{profile: tacklr.Profile{Model: model, Window: 8192, Retry: tacklr.Retry{Attempts: 1}}}, tacklr.Todo{Title: "First"}, tacklr.Todo{Title: "Ship", Description: "finish"})
 	r := round(t, h.ToolRunner, st, call("c1", "complete_todo", `{"title":"First"}`))
 
 	st, _, err := h.Commit(t.Context(), st, tacklr.CommitIn{Round: r}, newStream(t).out)
@@ -169,7 +159,7 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	thought := openaitest.Reasoning("read it all")
 	p := &provider{replies: [][]openaitest.Chunk{{openaitest.Text("reading")}, {thought, openaitest.Calls(call("b1", "big", "{}"))}, {openaitest.Text("summary")}}}
 	model := openaitest.CountedHTTPModel(t, p.respond, nil)
-	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: window, Tools: []*tacklr.Tool{big}}, tacklr.Turn{ID: "uncounted"})
+	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: window}, tools: []*tacklr.Tool{big}}, tacklr.Turn{ID: "uncounted"})
 	st := prompt(t, h, tacklr.State{}, "go")
 	out := newStream(t).out
 	reading, _, _, err := h.Infer(t.Context(), st, out)
@@ -219,7 +209,7 @@ func TestInfer_aRequestOverTheWindowCollapsesItAndAsksOnceMore(t *testing.T) {
 			t.Parallel()
 			// Arrange
 			model, _ := scripted(t, tc.replies...)
-			h := harness(t, tacklr.AgentOptions{Model: model, ModelRetry: tacklr.Retry{Attempts: 1}, MaxWindowSize: 100_000}, tacklr.Turn{ID: "refit"})
+			h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 100_000, Retry: tacklr.Retry{Attempts: 1}}}, tacklr.Turn{ID: "refit"})
 			st := prompt(t, h, tacklr.State{}, "go")
 			out := newStream(t).out
 			if tc.answer {

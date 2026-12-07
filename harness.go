@@ -24,14 +24,16 @@ import (
 )
 
 // Harness is an agent as one session runs it: a ToolRunner of its tools,
-// its own, its agent host's and the MCP servers', with the session's
-// model, which keeps its window (Infer and Commit). It holds no State: each step takes
-// the session's. Agent.Harness builds one per session, and the engine
-// keeps it for the session's life.
+// its agent host's and the MCP servers', with the session's model, which
+// keeps its window (Infer and Commit). It holds no State: each step takes
+// the session's. Registered.Harness builds one per session, and the
+// engine keeps it while the session is in memory.
 type Harness struct {
 	*ToolRunner
-	opts  AgentOptions
-	scope brain.Scope
+	profile Profile
+	// scope is the brain scope the messages that leave the window are
+	// kept in; nil keeps none.
+	scope *brain.Scope
 	// prompt, defs, prefixSize and fingerprint are the system prompt and
 	// the tool definitions every request sends, their encoded size, and a
 	// hash of both.
@@ -48,12 +50,13 @@ type Harness struct {
 	cannotCount atomic.Bool
 }
 
-// newHarness is the harness of runner's session with opts and its system
-// prompt, the same for every request and every build from the same
-// inputs, so a provider's prompt cache holds across requests and rebuilds:
-// it computes the request prefix once.
-func newHarness(runner *ToolRunner, opts AgentOptions, scope brain.Scope, prompt string) *Harness {
-	h := &Harness{ToolRunner: runner, opts: opts, scope: scope, prompt: prompt}
+// newHarness is the harness of runner's session on profile with its
+// system prompt, keeping the messages that leave its window in scope (nil:
+// none). The prompt is the same for every request and every build from the
+// same inputs, so a provider's prompt cache holds across requests and
+// rebuilds: it computes the request prefix once.
+func newHarness(runner *ToolRunner, profile Profile, prompt string, scope *brain.Scope) *Harness {
+	h := &Harness{ToolRunner: runner, profile: profile, scope: scope, prompt: prompt}
 	sum := sha256.New()
 	_, _ = io.WriteString(sum, h.prompt)
 	h.prefixSize = len(h.prompt)
@@ -117,9 +120,9 @@ func (a *Harness) commitRound(ctx context.Context, st State, round []*message.Me
 }
 
 // keepsHistory reports whether messages that leave the window are saved
-// for search: the session has a Brain and an id.
+// for search: the session has a brain scope and an id.
 func (a *Harness) keepsHistory() bool {
-	return a.opts.Brain != nil && strings.TrimSpace(a.turn.ID) != ""
+	return a.scope != nil && strings.TrimSpace(a.turn.ID) != ""
 }
 
 // archive is the brain write that keeps the messages that leave the window
@@ -139,7 +142,7 @@ func (a *Harness) archive(window []*message.Message) []Keep {
 			SearchText: messageSearchText(m),
 		})
 	}
-	return []Keep{{ID: uuid.New(), Scope: a.scope, Session: a.turn.ID, Messages: msgs}}
+	return []Keep{{ID: uuid.New(), Scope: *a.scope, Session: a.turn.ID, Messages: msgs}}
 }
 
 func messageSearchText(m *message.Message) string {
@@ -213,7 +216,7 @@ func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(s
 		if err != nil {
 			return st, nil, fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
-		bad := slices.DeleteFunc(mimes, a.opts.Model.SupportsMIME)
+		bad := slices.DeleteFunc(mimes, a.profile.Model.SupportsMIME)
 		if len(bad) > 0 {
 			return st, nil, fmt.Errorf("%w: unsupported content type(s): %s", ErrInvalid, strings.Join(bad, ", "))
 		}

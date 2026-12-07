@@ -109,12 +109,28 @@ func CountedHTTPModel(tb testing.TB, respond Respond, count func(msgs []*message
 	return newHTTPModel(tb, "gpt-4o", respond, count)
 }
 
-// ScriptedModel is HTTPModel answering each request with reply.
-func ScriptedModel(tb testing.TB, reply Reply) model.Model {
+// URL is the base URL of a local provider that answers with respond and
+// counts a request's content length as its tokens, for a client the test
+// does not build itself: an engine builds its own from a registration.
+func URL(tb testing.TB, respond Respond) string {
 	tb.Helper()
-	return HTTPModel(tb, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- Chunk) {
+	return serve(tb, respond, contentTokens)
+}
+
+// ScriptedURL is URL answering each request with reply (nil: "ok").
+func ScriptedURL(tb testing.TB, reply Reply) string {
+	tb.Helper()
+	return URL(tb, scripted(reply))
+}
+
+func scripted(reply Reply) Respond {
+	return func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- Chunk) {
+		if reply == nil {
+			ch <- Text("ok")
+			return
+		}
 		ch <- reply(msgs)
-	})
+	}
 }
 
 // CallThenAnswer calls tool with args, and answers "done: " and the tool's
@@ -162,6 +178,13 @@ func contentTokens(msgs []*message.Message) (int, error) {
 }
 
 func newHTTPModel(tb testing.TB, id string, respond Respond, count func(msgs []*message.Message) (int, error)) model.Model {
+	tb.Helper()
+	return openai.New(nil).WithAPIKey("test-key").WithModel(id).WithURL(serve(tb, respond, count))
+}
+
+// serve serves a provider that answers with respond and counts with count
+// until the test ends, and is its base URL.
+func serve(tb testing.TB, respond Respond, count func(msgs []*message.Message) (int, error)) string {
 	tb.Helper()
 	usage := count
 	if usage == nil {
@@ -243,7 +266,7 @@ func newHTTPModel(tb testing.TB, id string, respond Respond, count func(msgs []*
 		send(wire.Event{Type: "response.completed", Response: wire.Response{Status: "completed", Usage: wire.Usage{InputTokens: n, OutputTokens: 1}}})
 	}))
 	tb.Cleanup(srv.Close)
-	return openai.New(srv.Client()).WithAPIKey("test-key").WithModel(id).WithURL(srv.URL)
+	return srv.URL
 }
 
 // events are the Responses API events of c.

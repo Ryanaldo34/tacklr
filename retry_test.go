@@ -29,7 +29,7 @@ func TestInfer_aModelRequestRunsAgainAsModelRetrySays(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			model, provider := scripted(t, []openaitest.Chunk{refused}, []openaitest.Chunk{openaitest.Text("back")})
-			h := harness(t, tacklr.AgentOptions{Model: model, ModelRetry: tc.retry, MaxWindowSize: 8192}, tacklr.Turn{ID: "retry"})
+			h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 8192, Retry: tc.retry}}, tacklr.Turn{ID: "retry"})
 			st := prompt(t, h, tacklr.State{}, "go")
 
 			round, _, _, err := h.Infer(t.Context(), st, newStream(t).out)

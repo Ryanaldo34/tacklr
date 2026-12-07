@@ -636,10 +636,14 @@ func (t *stepper) fail(f *session.Failure) request {
 }
 
 // failure is err as the failure a turn ends with: its text, and the kind
-// a client acts on: a cancel, or the class of the model's stop.
+// a client acts on: a cancel, an agent or specialist its agent host does
+// not have, or the class of the model's stop.
 func failure(err error) *session.Failure {
-	if errors.Is(err, context.Canceled) {
+	switch {
+	case errors.Is(err, context.Canceled):
 		return &session.Failure{Text: context.Canceled.Error(), Kind: session.FailCancelled}
+	case errors.Is(err, tacklr.ErrNotFound):
+		return &session.Failure{Text: err.Error(), Kind: session.FailNotFound}
 	}
 	return &session.Failure{Text: err.Error(), Kind: session.FailKind(model.StopClass(err))}
 }
