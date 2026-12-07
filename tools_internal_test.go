@@ -14,7 +14,7 @@ import (
 type schema struct {
 	Type                 any               `json:"type"`
 	Description          string            `json:"description"`
-	Enum                 []string          `json:"enum"`
+	Enum                 []any             `json:"enum"`
 	Properties           map[string]schema `json:"properties"`
 	Required             []string          `json:"required"`
 	Items                *schema           `json:"items"`
@@ -22,13 +22,15 @@ type schema struct {
 	ContentEncoding      string            `json:"contentEncoding"`
 }
 
-// TestNewTool_describesItsArgumentsAsAStrictSchema: a tool is offered by
-// its qualified name, strict, and its arguments' schema names each field
-// with its type, description and enum, lists every field as required,
-// makes an optional field nullable, flattens an embedded struct, treats a
-// time as a string and bytes as base64, and stops a recursive type at a fixed depth. A tool
-// without arguments takes an empty object.
-func TestNewTool_describesItsArgumentsAsAStrictSchema(t *testing.T) {
+// TestNewTool_describesItsArgumentsAsASchema: a tool is offered by its
+// qualified name, and its arguments' schema names each field with its
+// type, description and enum, lists every field as required, makes an
+// optional field nullable, its enum too, flattens an embedded struct,
+// treats a time as a string and bytes as base64, and stops a recursive
+// type at a fixed depth. A schema with a map or an interface is not
+// strict; one without is, and so is a tool without arguments, which
+// takes an empty object.
+func TestNewTool_describesItsArgumentsAsASchema(t *testing.T) {
 	t.Parallel()
 	type Inner struct {
 		Value string `json:"value"`
@@ -40,7 +42,7 @@ func TestNewTool_describesItsArgumentsAsAStrictSchema(t *testing.T) {
 	type args struct {
 		Inner
 		Field    string  `json:"field_name" desc:"A field" enum:"a,b,c"`
-		Optional *string `json:"optional,omitempty"`
+		Optional *string `json:"optional,omitempty" enum:"x"`
 		Skipped  string  `json:"-"`
 		private  string  //nolint:unused
 		Plain    bool
@@ -49,9 +51,11 @@ func TestNewTool_describesItsArgumentsAsAStrictSchema(t *testing.T) {
 		When     time.Time      `json:"when"`
 		Data     []byte         `json:"data"`
 		Tree     node           `json:"tree"`
+		Anything any            `json:"anything"`
 	}
 	get := NewTool(ToolConfig{Name: "get", Description: "Get it", Handler: func(context.Context, args) (string, error) { return "", nil }}).def()
 	greet := NewTool(ToolConfig{Name: "greet", Namespace: "ado", Handler: func(context.Context) (string, error) { return "", nil }}).def()
+	tree := NewTool(ToolConfig{Name: "tree", Handler: func(context.Context, node) (string, error) { return "", nil }}).def()
 	asSchema := func(params map[string]any) schema {
 		raw, _ := json.Marshal(params)
 		var s schema
@@ -63,16 +67,16 @@ func TestNewTool_describesItsArgumentsAsAStrictSchema(t *testing.T) {
 
 	p, empty := asSchema(get.Parameters), asSchema(greet.Parameters)
 
-	if get.Name != "get" || get.Description != "Get it" || !get.Strict || greet.Name != "ado__greet" {
-		t.Fatalf("tools %+v and %+v, want get and ado__greet, strict", get, greet)
+	if get.Name != "get" || get.Description != "Get it" || get.Strict || greet.Name != "ado__greet" || !greet.Strict || !tree.Strict {
+		t.Fatalf("tools %+v, %+v and %+v, want get not strict, ado__greet and tree strict", get, greet, tree)
 	}
-	want := []string{"Plain", "data", "field_name", "items", "lookup", "optional", "tree", "value", "when"}
+	want := []string{"Plain", "anything", "data", "field_name", "items", "lookup", "optional", "tree", "value", "when"}
 	if got := slices.Sorted(maps.Keys(p.Properties)); !slices.Equal(got, want) || !slices.Equal(slices.Sorted(slices.Values(p.Required)), want) || p.AdditionalProperties != false {
 		t.Fatalf("properties %v, required %v, want %v for both", got, p.Required, want)
 	}
 	props := p.Properties
-	if f := props["field_name"]; f.Type != "string" || f.Description != "A field" || !slices.Equal(f.Enum, []string{"a", "b", "c"}) ||
-		fmt.Sprint(props["optional"].Type) != "[string null]" || props["Plain"].Type != "boolean" || props["when"].Type != "string" ||
+	if f := props["field_name"]; f.Type != "string" || f.Description != "A field" || fmt.Sprint(f.Enum) != "[a b c]" ||
+		fmt.Sprint(props["optional"].Type) != "[string null]" || fmt.Sprint(props["optional"].Enum) != "[x <nil>]" || props["anything"].Type != nil || props["Plain"].Type != "boolean" || props["when"].Type != "string" ||
 		props["data"].Type != "string" || props["data"].ContentEncoding != "base64" ||
 		props["items"].Items.Type != "string" || props["lookup"].AdditionalProperties.(map[string]any)["type"] != "integer" ||
 		props["tree"].Properties["weight"].Type != "number" {

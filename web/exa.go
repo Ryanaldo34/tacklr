@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/httpstatus"
 	"github.com/ryanaldo34/tacklr/internal/rest"
 	"github.com/ryanaldo34/tacklr/model"
 )
@@ -19,7 +20,6 @@ import (
 const (
 	defaultBaseURL = "https://api.exa.ai"
 	defaultTimeout = 45 * time.Second
-	maxErrorBody   = 512
 )
 
 // Exa calls Exa’s Search and Contents APIs. NewExa sets its fields.
@@ -51,43 +51,37 @@ func (c *Exa) Contents(ctx context.Context, req ContentsRequest) (*ContentsRespo
 }
 
 // post sends req to op and decodes the answer into out. A 4xx answer
-// other than a refused key or a rate limit is a tacklr.Correction the
-// model can fix; a network failure and a retryable status
-// (rest.Retryable) are tacklr.ErrNetwork; any other failure, such as a
-// refused API key or an answer that does not decode, is tacklr.ErrFailed.
+// other than a refused key is a tacklr.Correction the model can fix; a
+// network failure and a retryable status (httpstatus.Retryable) are
+// tacklr.ErrNetwork; any other failure, such as a refused API key or an
+// answer that does not decode, is tacklr.ErrFailed.
 func (c *Exa) post(ctx context.Context, op string, req, out any) error {
 	if c.APIKey == "" {
 		return fmt.Errorf("exa: API key is required")
 	}
 	api := rest.Client{
-		Base:     strings.TrimRight(c.BaseURL, "/") + "/",
-		HTTP:     c.HTTPClient,
-		Header:   http.Header{"X-Api-Key": {c.APIKey}, "Accept": {"application/json"}},
-		MapError: func(e *rest.Error) error { return e },
+		Base:   strings.TrimRight(c.BaseURL, "/") + "/",
+		HTTP:   c.HTTPClient,
+		Header: http.Header{"X-Api-Key": {c.APIKey}, "Accept": {"application/json"}},
+		MapError: func(e *rest.Error) error {
+			failed := fmt.Errorf("exa %s: %w: %s", op, e, cmp.Or(strings.TrimSpace(string(e.Body)), http.StatusText(e.Code)))
+			switch {
+			case httpstatus.Retryable(e.Code):
+				return model.Network(fmt.Errorf("the search provider failed: %w", failed))
+			case e.Code/100 == 4 && e.Code != http.StatusUnauthorized && e.Code != http.StatusForbidden:
+				return tacklr.Correction(failed, "the search provider rejected that request. Simplify the query or drop include_domains and retry")
+			}
+			return fmt.Errorf("the search provider failed: %w", errors.Join(tacklr.ErrFailed, failed))
+		},
 	}
 	err := api.Call(ctx, http.MethodPost, op, nil, req, out)
-	e, replied := errors.AsType[*rest.Error](err)
-	switch {
-	case err == nil:
-		return nil
-	case !replied:
-		if _, sent := errors.AsType[*url.Error](err); sent {
-			return model.Network(fmt.Errorf("exa %s: the search provider failed: %w", op, err))
-		}
-		return fmt.Errorf("exa %s: the search provider failed: %w", op, errors.Join(tacklr.ErrFailed, err))
+	if _, sent := errors.AsType[*url.Error](err); sent {
+		return model.Network(fmt.Errorf("exa %s: the search provider failed: %w", op, err))
 	}
-	body := strings.TrimSpace(string(e.Body))
-	if len(body) > maxErrorBody {
-		body = body[:maxErrorBody] + "…"
+	if _, replied := errors.AsType[*rest.Error](err); err == nil || replied {
+		return err
 	}
-	failed := fmt.Errorf("exa %s: status %d: %s", op, e.Code, cmp.Or(body, http.StatusText(e.Code)))
-	switch {
-	case rest.Retryable(e.Code):
-		return model.Network(fmt.Errorf("the search provider failed: %w", failed))
-	case e.Code/100 == 4 && e.Code != http.StatusUnauthorized && e.Code != http.StatusForbidden:
-		return tacklr.Correction(failed, "the search provider rejected that request. Simplify the query or drop include_domains and retry")
-	}
-	return fmt.Errorf("the search provider failed: %w", errors.Join(tacklr.ErrFailed, failed))
+	return fmt.Errorf("exa %s: the search provider failed: %w", op, errors.Join(tacklr.ErrFailed, err))
 }
 
 // SearchRequest is the part of POST /search the tools send, in Exa's

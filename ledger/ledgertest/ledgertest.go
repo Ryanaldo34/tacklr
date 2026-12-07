@@ -250,7 +250,8 @@ func aStateIsTheNewestValueOfEachRowAsOfAnEntry(t *testing.T, s ledger.Store) {
 		commit(put("message", "1", "an edited reply"), put("plan", "", "1. look"), del("state", "k")),
 		commit(put("message", "0", "a summary"), del("message", "1"), put("state", "k", "hello")),
 	}
-	add(t, s, "s", log...)
+	add(t, s, "s", log[:4]...)
+	add(t, s, "s", log[4:]...)
 	want := map[session.Seq][]string{
 		0:  nil,
 		1:  {"message/0=hello"},

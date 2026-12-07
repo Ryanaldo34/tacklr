@@ -6,6 +6,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -17,10 +18,20 @@ const MaxReadFileBytes = 32 << 20
 // for a path. The provider reads, writes, and returns the error.
 // Tree creates the session and mounts /workspace. Its mounts and codecs are
 // set before Tree (or OpenVFS.WithCodecs) returns it and not changed after.
-// The agent harness only borrows the pointer.
+// It caches the size of each document's text by path and Version, so a
+// stat decodes a document once for each version.
 type MountSession struct {
 	mounts map[string]mountEntry
-	codecs *codecRegistry
+	codecs codecRegistry
+
+	mu    sync.Mutex
+	sizes map[string]textSize
+}
+
+// textSize is the size of a document's text at a version of its file.
+type textSize struct {
+	version string
+	size    int64
 }
 
 // mountEntry is the backend of one member, by its name under /workspace.

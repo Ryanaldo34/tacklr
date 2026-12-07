@@ -1,6 +1,9 @@
 package engine
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -48,8 +51,10 @@ type identity struct {
 	// the agent.
 	Specialist string `json:"specialist,omitempty"`
 	// Parent is the session the session is a child of: it closes with it.
-	Parent session.ID            `json:"parent,omitempty"`
-	Mounts []session.MountRecipe `json:"mounts,omitempty"`
+	Parent session.ID `json:"parent,omitempty"`
+	// Mounts are the folders the session mounts on each step, one per
+	// alias (mount.Binding.Alias).
+	Mounts []mount.Binding `json:"mounts,omitempty"`
 	// Task says the session is a specialist a call started: it runs its
 	// first prompt, its task, then ends, and its parent gets how it ended.
 	Task bool `json:"task,omitempty"`
@@ -59,8 +64,9 @@ type identity struct {
 type CreateSession struct {
 	SessionID  session.ID
 	MCPServers []session.MCPServer
-	// Mounts seeds the session recipe cache.
-	Mounts []session.MountRecipe
+	// Mounts are the folders the session mounts, one per alias
+	// (mount.Binding.Alias); a binding with no alias is ignored.
+	Mounts []mount.Binding
 	// Parent, when set, makes the session a child of that session: it
 	// belongs to the parent's tree, which Close and Delete act on. It is
 	// not one of the parent's children that list_children lists.
@@ -87,7 +93,7 @@ type Prompt struct {
 	// next step.
 	MCPServers []session.MCPServer `json:"mcpServers,omitempty"`
 	// Auth is the user's folders the session mounts from its next step.
-	Auth session.AuthContext `json:"auth,omitzero"`
+	Auth AuthContext `json:"auth,omitzero"`
 	// State is host values the turn's first step writes into the
 	// session's user state. JSON-serializable values only. No tokens or
 	// clients.
@@ -98,13 +104,49 @@ type Prompt struct {
 	AutoApprove *bool `json:"autoApprove,omitempty"`
 }
 
+// AuthContext is the mount intent a prompt or a resume brings to its
+// session: the user's folders, which hold no secret. The host's
+// Credentials holds their tokens.
+type AuthContext struct {
+	// Bindings are folders to mount by their alias (mount.Binding.Alias):
+	// each replaces the session's folder of its alias. A binding with no
+	// alias is ignored.
+	Bindings []mount.Binding `json:"bindings,omitempty"`
+	// Drop removes the session's folders by alias or provider, before
+	// Bindings apply.
+	Drop []string `json:"drop,omitempty"`
+}
+
+// apply is mounts, a session's folders by alias, with a's drops, then its
+// bindings; mounts is not modified.
+func (a AuthContext) apply(mounts []mount.Binding) []mount.Binding {
+	out := slices.DeleteFunc(slices.Clone(mounts), func(b mount.Binding) bool {
+		return slices.ContainsFunc(a.Drop, func(d string) bool {
+			d = strings.TrimSpace(d)
+			return b.Alias() == d || b.Provider == d
+		})
+	})
+	for _, b := range a.Bindings {
+		alias := b.Alias()
+		if alias == "" {
+			continue
+		}
+		if i := slices.IndexFunc(out, func(m mount.Binding) bool { return m.Alias() == alias }); i >= 0 {
+			out[i] = b
+		} else {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
 // Resume is the input of Engine.Resume: the user's Answer to the ask of
 // the call CallID, mounts and state. A Resume without a CallID only
 // brings mounts and state.
 type Resume struct {
-	CallID string              `json:"callId,omitempty"`
-	Answer session.Answer      `json:"answer,omitzero"`
-	Auth   session.AuthContext `json:"auth,omitzero"`
+	CallID string         `json:"callId,omitempty"`
+	Answer session.Answer `json:"answer,omitzero"`
+	Auth   AuthContext    `json:"auth,omitzero"`
 	// State is host values the resumed step writes into the session's
 	// user state.
 	State map[string]any `json:"state,omitempty"`

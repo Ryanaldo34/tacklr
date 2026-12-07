@@ -58,7 +58,8 @@ const (
 	AttrToolRewritten = "tacklr.tool.rewritten"
 	AttrModelPhase    = "tacklr.model.phase"
 	AttrOutcome       = "tacklr.outcome"
-	AttrErrorCode     = "tacklr.error.code" // the provider's error code
+	// AttrErrorCode is the provider's error code.
+	AttrErrorCode = "tacklr.error.code"
 )
 
 // GenAI provider values (closed enum).
@@ -87,7 +88,9 @@ const (
 // Log event names (OTel Logs Record.SetEventName): what happened within an
 // operation, with its dynamic values as attributes.
 const (
-	EventToolFailed = "tool.failed"
+	// EventProviderFailed is the error of a model request that failed.
+	EventProviderFailed = "provider.failed"
+	EventToolFailed     = "tool.failed"
 	// EventToolInstruction is the reason middleware gave a call's ask or
 	// deny.
 	EventToolInstruction = "tool.instruction"

@@ -43,7 +43,7 @@ func filesSession(t *testing.T) (*vfs.MountSession, vfs.Files) {
 func readAll(t *testing.T, o *vfs.OpenFile) string {
 	t.Helper()
 	buf := make([]byte, o.Size()+8)
-	n, err := o.ReadAt(buf, 0)
+	n, err := o.ReadAt(t.Context(), buf, 0)
 	require.ErrorIs(t, err, io.EOF)
 	return string(buf[:n])
 }
@@ -59,9 +59,9 @@ func TestFiles_writesPlainTextAtOffsetsAndKeepsItOnClose(t *testing.T) {
 	_, err = created.WriteAt([]byte("J"), 0)
 	require.NoError(t, err)
 	require.NoError(t, created.Close(ctx))
-	appended, err := files.Open(ctx, "/workspace/work/new.txt", vfs.OpenMode{Append: true})
+	appended, err := files.Open(ctx, "/workspace/work/new.txt", vfs.OpenMode{Write: true})
 	require.NoError(t, err)
-	_, err = appended.WriteAt([]byte("!"), 0)
+	_, err = appended.WriteAt([]byte("!"), 5)
 	require.NoError(t, err)
 	require.NoError(t, appended.Sync(ctx))
 	require.NoError(t, appended.Truncate(3))
@@ -89,8 +89,8 @@ func TestFiles_readsADocumentAsItsProjectedText(t *testing.T) {
 	require.NoError(t, err)
 
 	head := make([]byte, 2)
-	_, headErr := doc.ReadAt(head, 0)
-	_, pastEndErr := doc.ReadAt(head, st.Size)
+	_, headErr := doc.ReadAt(ctx, head, 0)
+	_, pastEndErr := doc.ReadAt(ctx, head, st.Size)
 	text := readAll(t, doc)
 	require.Contains(t, text, "Title")
 	require.Equal(t, int64(len(text)), st.Size)
@@ -113,7 +113,7 @@ func TestFiles_readsAndWritesEveryFileThatIsNotADocumentAsItsBytes(t *testing.T)
 	require.NoError(t, err)
 
 	tail := make([]byte, 2)
-	tailN, tailErr := bigFile.ReadAt(tail, vfs.MaxReadFileBytes-1)
+	tailN, tailErr := bigFile.ReadAt(ctx, tail, vfs.MaxReadFileBytes-1)
 	_, writeErr := bin.WriteAt([]byte("x"), 0)
 	truncateErr := bin.Truncate(3)
 	closeErr := bin.Close(ctx)
@@ -168,7 +168,8 @@ func TestFiles_refusesWhatTheViewCannotDo(t *testing.T) {
 	}{
 		{"a new entry beside the workspace", files.Mkdir(ctx, "/x"), vfs.ErrNotMounted},
 		{"removing a root entry", files.Remove(ctx, "/workspace"), vfs.ErrPermission},
-		{"a move of the workspace", files.Rename(ctx, "/workspace", "/workspace/work/x"), vfs.ErrIsDir},
+		{"a move of the workspace", files.Rename(ctx, "/workspace", "/workspace/work/x"), vfs.ErrPermission},
+		{"a move out of a read-only mount", files.Rename(ctx, "/workspace/ro/x.txt", "/workspace/work/x.txt"), vfs.ErrReadOnly},
 		{"a move of a missing file", files.Rename(ctx, "/workspace/work/none", "/workspace/work/x"), vfs.ErrNotExist},
 		{"a move into a read-only mount", files.Rename(ctx, "/workspace/work/note.txt", "/workspace/ro/note.txt"), vfs.ErrReadOnly},
 		{"a move of a document", files.Rename(ctx, "/workspace/work/Spec.docx", "/workspace/work/Old.docx"), vfs.ErrReadOnly},
@@ -176,6 +177,7 @@ func TestFiles_refusesWhatTheViewCannotDo(t *testing.T) {
 		{"a file created beside the mounts", open("/x.txt", vfs.OpenMode{Create: true}), vfs.ErrNotMounted},
 		{"a new document", open("/workspace/work/new.docx", vfs.OpenMode{Create: true}), vfs.ErrReadOnly},
 		{"a file created in a read-only mount", open("/workspace/ro/x.txt", vfs.OpenMode{Create: true}), vfs.ErrReadOnly},
+		{"a file opened to write in a read-only mount", open("/workspace/ro/x.txt", vfs.OpenMode{Write: true}), vfs.ErrReadOnly},
 		{"a missing file", open("/workspace/work/none", vfs.OpenMode{}), vfs.ErrNotExist},
 		{"a directory", open("/workspace/work", vfs.OpenMode{}), vfs.ErrIsDir},
 		{"a write to a document", open("/workspace/work/Spec.docx", vfs.OpenMode{Write: true}), vfs.ErrReadOnly},

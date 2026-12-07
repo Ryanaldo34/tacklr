@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -72,6 +73,23 @@ func effectEntry(sc effectScope, rec tacklr.Effect) ledger.Entry {
 type queued struct {
 	Seq  session.Seq
 	Wake wake
+}
+
+// mailbox is session id's mailbox in store: the wakes logged after taken,
+// through to. It fails for a wake the engine did not write.
+func mailbox(ctx context.Context, store ledger.Store, id session.ID, taken, to session.Seq) ([]queued, error) {
+	wakes, err := store.Read(ctx, id, taken+1, to, kindWake)
+	if err != nil {
+		return nil, err
+	}
+	mail := make([]queued, len(wakes))
+	for i, en := range wakes {
+		mail[i].Seq = en.Seq
+		if err := decode(id, fmt.Sprintf("entry %d", en.Seq), en.Value, &mail[i].Wake); err != nil {
+			return nil, err
+		}
+	}
+	return mail, nil
 }
 
 // wakeEntry is w as an entry of a session's log.

@@ -32,11 +32,11 @@ const (
 
 // Event is one thing a session did, for its subscribers.
 type Event struct {
-	Type      EventType
-	MessageID string
-	Content   string
-	Data      []byte
-	ToolCalls []message.ToolCall
+	Type      EventType          `json:"type"`
+	MessageID string             `json:"messageId,omitempty"`
+	Content   string             `json:"content,omitempty"`
+	Data      []byte             `json:"data,omitempty"`
+	ToolCalls []message.ToolCall `json:"toolCalls,omitempty"`
 	// Delta marks a piece of a message or reasoning text as the model
 	// streams it. A delta goes live to the subscribers that listen now and
 	// is never stored: the message's complete event, which is stored,
@@ -67,9 +67,9 @@ type Failure struct {
 	Kind FailKind `json:"kind,omitempty"`
 }
 
-// FailKind names a turn failure a client acts on: a refusal, the token
-// limit, a request over the context window, or a cancel. Empty is any
-// other failure.
+// FailKind names a turn failure a client acts on: a cancel, or the class
+// of the model's stop (model.StopClass): a refusal, the token limit, a
+// request over the context window. Empty is any other failure.
 type FailKind string
 
 const (

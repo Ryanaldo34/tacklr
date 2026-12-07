@@ -84,10 +84,10 @@ func (s stream) Write(p []byte) (int, error) {
 // Serve sends ready, then runs each script the supervisor sends on conn,
 // with runner, and replies done, until the supervisor closes the
 // connection, which stops the run that goes on. The supervisor sends runs,
-// one at a time, and may stop the one that goes on. Serve returns once the
-// run ended, with an error if the connection fails or carries a frame it
-// cannot read.
-func Serve(conn io.ReadWriter, runner Runner) error {
+// one at a time, and may stop the one that goes on. Each run ends with
+// ctx. Serve returns once the run ended, with an error if the connection
+// fails or carries a frame it cannot read.
+func Serve(ctx context.Context, conn io.ReadWriter, runner Runner) error {
 	if err := wire.Write(conn, wire.GuestMessage{Type: wire.TypeReady}); err != nil {
 		return err
 	}
@@ -97,25 +97,26 @@ func Serve(conn io.ReadWriter, runner Runner) error {
 		defer mu.Unlock()
 		return wire.WriteData(conn, kind, data)
 	}
-	stop := context.CancelFunc(func() {})
 	var runs sync.WaitGroup
 	defer runs.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.CancelFunc(func() {})
 	for {
 		f, err := wire.Read[wire.GuestMessage](conn)
 		switch {
+		case errors.Is(err, io.EOF):
+			return nil
 		case err != nil:
-			stop()
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
 			return err
 		case f.Message.Type == wire.TypeStop:
 			stop()
 		case f.Message.Type == wire.TypeRun:
-			var ctx context.Context
-			ctx, stop = context.WithCancel(context.Background())
+			run, cancelRun := context.WithCancel(ctx)
+			stop = cancelRun
 			runs.Go(func() {
-				code, err := runner.Run(ctx, f.Message.Script, output)
+				defer cancelRun()
+				code, err := runner.Run(run, f.Message.Script, output)
 				done := wire.GuestMessage{Type: wire.TypeDone, Code: code}
 				if err != nil {
 					done.Error = err.Error()

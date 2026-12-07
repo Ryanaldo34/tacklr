@@ -10,7 +10,6 @@ package vfstest
 import (
 	"bytes"
 	"errors"
-	"io"
 	"path"
 	"slices"
 	"testing"
@@ -26,8 +25,8 @@ type Backend struct {
 	Root string
 	// ReadsAfterRemove reports what a handle opened before Remove reads. A
 	// local file keeps its open inode, so the handle reads the old content.
-	// A remote object downloads on the first Read, which then finds the
-	// object gone (ErrNotExist).
+	// A remote object reads from the backend at each offset, which then
+	// finds the object gone (ErrNotExist).
 	ReadsAfterRemove bool
 }
 
@@ -42,11 +41,10 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 
 		_, statErr := route.Stat(ctx)
 		_, openErr := route.Open(ctx)
-		_, textErr := route.ReadText(ctx)
 		_, listErr := route.ReadDir(ctx)
 		removeErr := route.Remove(ctx)
 
-		for name, err := range map[string]error{"stat": statErr, "open": openErr, "read text": textErr, "list": listErr, "remove": removeErr} {
+		for name, err := range map[string]error{"stat": statErr, "open": openErr, "list": listErr, "remove": removeErr} {
 			if !errors.Is(err, vfs.ErrNotExist) {
 				t.Errorf("%s = %v, want ErrNotExist", name, err)
 			}
@@ -100,7 +98,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 		}
 	})
 
-	t.Run("a large file reads at offsets past the read-ahead window and streams", func(t *testing.T) {
+	t.Run("a large file reads at offsets past the read-ahead window and whole", func(t *testing.T) {
 		t.Parallel()
 		ctx, b := t.Context(), newBackend(t)
 		name := path.Join(b.Root, "big.bin")
@@ -114,18 +112,18 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 		t.Cleanup(func() { _ = f.Close() })
 		at := make([]byte, 64)
 		off := len(want) - 100
-		n, atErr := f.ReadAt(at, int64(off))
-		streamed, readErr := io.ReadAll(f)
+		n, atErr := f.ReadAt(ctx, at, int64(off))
+		whole, readErr := b.Session.Route(ctx, name).ReadFile(ctx)
 
 		if atErr != nil || !bytes.Equal(at[:n], want[off:off+64]) {
 			t.Fatalf("ReadAt(%d) = %d bytes, err=%v", off, n, atErr)
 		}
-		if readErr != nil || !bytes.Equal(streamed, want) {
-			t.Fatalf("streamed read = %d bytes, err=%v", len(streamed), readErr)
+		if readErr != nil || !bytes.Equal(whole, want) {
+			t.Fatalf("whole read = %d bytes, err=%v", len(whole), readErr)
 		}
 	})
 
-	t.Run("a directory lists its children and is no file", func(t *testing.T) {
+	t.Run("a directory lists its children, is no file and keeps them from a remove", func(t *testing.T) {
 		t.Parallel()
 		ctx, b := t.Context(), newBackend(t)
 		dir := path.Join(b.Root, "folder")
@@ -134,30 +132,20 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 
 		st, statErr := b.Session.Route(ctx, dir).Stat(ctx)
 		_, openErr := b.Session.Route(ctx, dir).Open(ctx)
-		_, textErr := b.Session.Route(ctx, dir).ReadText(ctx)
 		ents, listErr := b.Session.Route(ctx, dir).ReadDir(ctx)
+		removeErr := b.Session.Route(ctx, dir).Remove(ctx)
 
 		if statErr != nil || !st.IsDir || st.Version != "" {
 			t.Fatalf("stat = %+v %v, want a directory without a version", st, statErr)
 		}
-		if !errors.Is(openErr, vfs.ErrIsDir) || !errors.Is(textErr, vfs.ErrIsDir) {
-			t.Fatalf("open = %v, read text = %v, want ErrIsDir", openErr, textErr)
+		if !errors.Is(openErr, vfs.ErrIsDir) {
+			t.Fatalf("open = %v, want ErrIsDir", openErr)
 		}
 		if listErr != nil || len(ents) != 1 || ents[0].Name != "child.txt" || ents[0].IsDir {
 			t.Fatalf("listing = %+v %v, want [child.txt]", ents, listErr)
 		}
-	})
-
-	t.Run("a text file reads back as a document at its path", func(t *testing.T) {
-		t.Parallel()
-		ctx, b := t.Context(), newBackend(t)
-		name := path.Join(b.Root, "lines.txt")
-		mustWrite(t, b, name, []byte("one\ntwo\n"))
-
-		doc, err := b.Session.Route(ctx, name).ReadText(ctx)
-
-		if err != nil || doc.Text() != "one\ntwo\n" || doc.Path() != name || doc.MediaType() != "text/plain" {
-			t.Fatalf("read text = %+v %v, want the text/plain document at %s", doc, err, name)
+		if !errors.Is(removeErr, vfs.ErrNotEmpty) {
+			t.Fatalf("remove of a directory with an entry = %v, want ErrNotEmpty", removeErr)
 		}
 	})
 
@@ -254,7 +242,8 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 
 		removeErr := b.Session.Route(ctx, name).Remove(ctx)
 		_, statErr := b.Session.Route(ctx, name).Stat(ctx)
-		got, readErr := io.ReadAll(f)
+		got := make([]byte, len("soon gone"))
+		_, readErr := f.ReadAt(ctx, got, 0)
 
 		if removeErr != nil || !errors.Is(statErr, vfs.ErrNotExist) {
 			t.Fatalf("remove = %v, then stat = %v, want ErrNotExist", removeErr, statErr)

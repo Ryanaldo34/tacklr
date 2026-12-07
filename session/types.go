@@ -1,10 +1,6 @@
 package session
 
-import (
-	"errors"
-
-	"github.com/ryanaldo34/tacklr/vfs/mount"
-)
+import "errors"
 
 // ID is a session's durable identifier.
 type ID string
@@ -12,26 +8,6 @@ type ID string
 // Seq is the position of an entry in a session's log: entries are
 // numbered from 1 with no gaps.
 type Seq uint64
-
-// AuthContext is the mount intent a prompt or a resume brings to its
-// session: the user's folders, which hold no secret. The host's
-// Credentials holds their tokens.
-type AuthContext struct {
-	// Bindings are this slice's mounts. A binding with an alias upserts
-	// the recipe.
-	Bindings []mount.Binding `json:"bindings,omitempty"`
-	// Drop removes cached recipes by alias or provider. Applied before Bindings.
-	Drop []string `json:"drop,omitempty"`
-}
-
-// MountRecipe is a folder the session mounts on each turn, remembered
-// across turns: its provider, alias and params, which hold no secret.
-type MountRecipe struct {
-	Provider string            `json:"provider"`
-	Alias    string            `json:"alias"`
-	Params   map[string]string `json:"params,omitempty"`
-	Writable bool              `json:"writable,omitempty"`
-}
 
 var (
 	// ErrNotFound is a session that is unknown, closed, or already torn down.

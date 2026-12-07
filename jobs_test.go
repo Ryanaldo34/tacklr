@@ -2,6 +2,7 @@ package tacklr_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -137,9 +138,10 @@ func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 // TestQueue_aJobIsASideEffectOfItsCall: Queue gives the job's id at once
 // and its run to the runtime; the job's side effects are its own, apart
 // from its call's of the same key; a key the call used already fails it.
-// A replay of the call after a restart gives the job's run back; a
-// replay of a tool the agent no longer has, or whose side effect has no
-// record, gives none.
+// A fatal side effect fails its job whatever the job returns. A replay of
+// the call after a restart gives the job's run back; a replay of a tool
+// the agent no longer has, or whose side effect has no record, gives
+// none.
 func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	t.Parallel()
 	keys := make(chan string, 2)
@@ -166,7 +168,14 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 		}
 		return "both", nil
 	})
-	r := tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", []*tacklr.Tool{build, twice})
+	doomed := tool("doomed", func(cc *tacklr.CallContext) (string, error) {
+		_, err := cc.Queue("charge", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
+			_, _ = tacklr.SideEffect(jc, "card", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 0, tacklr.ErrFailed })
+			return "charged", nil
+		})
+		return "queued", err
+	})
+	r := tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", []*tacklr.Tool{build, twice, doomed})
 	calls, jobLog := &effectLog{}, &effectLog{}
 
 	out, runs, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
@@ -175,6 +184,8 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	gone := r.Replay(t.Context(), tacklr.State{}, nil, call("c3", "removed", "{}"), calls.recorded)
 	unrecorded := r.Replay(t.Context(), tacklr.State{}, nil, call("c4", "build", "{}"), nil)
 	queuedTwice := text(run(t, r, tacklr.State{}, tacklr.CallIn{Tool: call("c2", "twice", "{}")}))
+	_, doomedRuns, _ := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c5", "doomed", "{}")}, (&effectLog{}).effects(), newStream(t).out)
+	_, fatalErr := doomedRuns["jobs/c5/charge"](t.Context(), (&effectLog{}).effects(), newStream(t).out)
 
 	if err != nil || text(out) != "started jobs/c1/compile" || !slices.Equal(out.Queued, []tacklr.Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
 		t.Fatalf("call %+v %v; want the job's id at once", out, err)
@@ -190,5 +201,8 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	}
 	if !strings.Contains(queuedTwice, `side effect "compile" ran twice`) {
 		t.Fatalf("queued twice: %q; want the call failed", queuedTwice)
+	}
+	if !errors.Is(fatalErr, tacklr.ErrFailed) {
+		t.Fatalf("job with a fatal side effect: %v; want it failed with it", fatalErr)
 	}
 }

@@ -103,7 +103,7 @@ func TestFilterPlan_catalogRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cat := eng.Catalog()
+	cat := eng.Kinds()
 
 	cases := []struct {
 		name    string
@@ -144,11 +144,10 @@ func TestFilterPlan_catalogRules(t *testing.T) {
 	}
 }
 
-// TestSearch_catalogRestrictsKindsAndFreezesIt: under a catalog, a search
-// returns exactly the registered record whose part matches, not the record of
-// an unregistered kind with the same words, and the first search freezes the
-// catalog against more migrations.
-func TestSearch_catalogRestrictsKindsAndFreezesIt(t *testing.T) {
+// TestSearch_catalogRestrictsKinds: under a catalog, a search returns
+// exactly the registered record whose part matches, not the record of an
+// unregistered kind with the same words.
+func TestSearch_catalogRestrictsKinds(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := brain.NewMemoryStore()
@@ -161,7 +160,7 @@ func TestSearch_catalogRestrictsKindsAndFreezesIt(t *testing.T) {
 		{ID: uuid.New(), Kind: "OrphanKind", Content: "negotiation terms", ParentID: &orphanID, Position: new(1)},
 	} {
 		obj.Namespace = scope.Namespace
-		if err := storetest.Put(store, obj); err != nil {
+		if err := storetest.Put(ctx, store, obj); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -174,147 +173,39 @@ func TestSearch_catalogRestrictsKindsAndFreezesIt(t *testing.T) {
 	}
 
 	page, _, searchErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "negotiation"})
-	applyErr := eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Deal", IsParent: true})
 
 	if got := slices.Collect(page.Results.Objects()); searchErr != nil || !slices.Equal(idsOf(got), []uuid.UUID{docID}) {
 		t.Errorf("search under a catalog = %v %v, want the Document alone, through its Chunk", titlesOf(got), searchErr)
 	}
-	if !errors.Is(applyErr, brain.ErrInvalid) || !strings.Contains(applyErr.Error(), "frozen") {
-		t.Errorf("apply kinds after a search = %v, want the frozen catalog error", applyErr)
-	}
 }
 
-// TestApplyKinds_migrationAddAndModify: each migration replaces the catalog
-// and the durable kinds, a new engine loads them from the store, PersistKinds
-// writes kinds, and a search freezes the catalog.
-func TestApplyKinds_migrationAddAndModify(t *testing.T) {
+// TestPersistKinds_storesValidKindsForTheNextEngine: PersistKinds upserts
+// valid kinds, normalized, so an engine built from Store.ListKinds serves
+// the latest of each, and refuses a batch with an invalid or a repeated
+// kind, writing none of it.
+func TestPersistKinds_storesValidKindsForTheNextEngine(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := brain.NewMemoryStore()
-	eng, err := brain.NewEngine(store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	v1 := brain.KindSpec{Kind: "Document", IsParent: true, Description: "docs v1"}
+	v2 := brain.KindSpec{Kind: " Document ", IsParent: true, Description: "docs v2", Fields: []brain.FieldSpec{{Name: "stage", Type: brain.FieldTypeString}}}
+	chunk := brain.KindSpec{Kind: "Chunk", IsPart: true}
 
-	if err := eng.ApplyKinds(ctx,
-		brain.KindSpec{
-			Kind: "Document", IsParent: true, Description: "docs v1",
-			Fields: []brain.FieldSpec{{Name: "stage", Type: brain.FieldTypeString}},
-		},
-		brain.KindSpec{Kind: "Chunk", IsPart: true},
-	); err != nil {
-		t.Fatal(err)
-	}
-	if eng.Catalog().Empty() || len(eng.Catalog().Names()) != 2 {
-		t.Fatalf("catalog after v1: %v", eng.Catalog().Names())
-	}
-	row, err := storetest.Kind(ctx, store, "Document")
-	if err != nil || row.Description != "docs v1" {
-		t.Fatalf("durable v1: %+v err=%v", row, err)
-	}
+	firstErr := brain.PersistKinds(ctx, store, v1, chunk)
+	secondErr := brain.PersistKinds(ctx, store, v2)
+	invalidErr := brain.PersistKinds(ctx, store, brain.KindSpec{Kind: "Note"}, brain.KindSpec{Kind: "Deal/x"})
+	repeatedErr := brain.PersistKinds(ctx, store, brain.KindSpec{Kind: "Note"}, brain.KindSpec{Kind: "Note"})
+	stored, listErr := store.ListKinds(ctx)
+	eng, engErr := brain.NewEngine(store, brain.WithKinds(stored...))
 
-	if err := eng.ApplyKinds(ctx,
-		brain.KindSpec{
-			Kind: "Document", IsParent: true, Description: "docs v2",
-			Fields: []brain.FieldSpec{
-				{Name: "stage", Type: brain.FieldTypeString},
-				{Name: "amount", Type: brain.FieldTypeNumber},
-			},
-		},
-		brain.KindSpec{Kind: "Chunk", IsPart: true},
-		brain.KindSpec{Kind: "Deal", IsParent: true, Fields: []brain.FieldSpec{
-			{Name: "stage", Type: brain.FieldTypeString},
-		}},
-	); err != nil {
+	if err := errors.Join(firstErr, secondErr, listErr, engErr); err != nil {
 		t.Fatal(err)
 	}
-	doc, ok := eng.Catalog().Get("Document")
-	if !ok || doc.Description != "docs v2" || len(doc.Fields) != 2 {
-		t.Fatalf("catalog document v2: %+v", doc)
+	if invalidErr == nil || !strings.Contains(repeatedErr.Error(), "duplicate kind") {
+		t.Errorf("persist an invalid kind = %v, a repeated one = %v, want both refused", invalidErr, repeatedErr)
 	}
-	if _, ok := eng.Catalog().Get("Deal"); !ok {
-		t.Fatal("deal missing from catalog")
-	}
-	if len(eng.Catalog().Names()) != 3 {
-		t.Fatalf("names: %v", eng.Catalog().Names())
-	}
-	row, err = storetest.Kind(ctx, store, "Document")
-	if err != nil || row.Description != "docs v2" {
-		t.Fatalf("durable v2: %+v err=%v", row, err)
-	}
-
-	eng2, err := brain.NewEngine(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := eng2.LoadKindsFromStore(ctx); err != nil {
-		t.Fatal(err)
-	}
-	spec, ok := eng2.Catalog().Get("Document")
-	if !ok || len(spec.Fields) != 2 || spec.Description != "docs v2" {
-		t.Fatalf("loaded: %+v ok=%v", spec, ok)
-	}
-
-	if err := brain.PersistKinds(ctx, store, brain.KindSpec{
-		Kind: "Note", IsParent: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := storetest.Kind(ctx, store, "Note"); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, _, err := eng2.Search(ctx, brain.Scope{Namespace: storetest.Namespace(t, "org", "freeze")}, brain.SearchRequest{Query: "x"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := eng2.LoadKindsFromStore(ctx); err == nil {
-		t.Fatal("want frozen load error")
-	}
-}
-
-// TestApplyKinds_invalidBatchFailsClosed: a migration with an invalid or a
-// repeated kind changes neither the catalog nor the store, PersistKinds
-// refuses an invalid kind, and loading
-// a stored kind that is invalid or has fields that do not parse fails and
-// keeps the catalog.
-func TestApplyKinds_invalidBatchFailsClosed(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	store := brain.NewMemoryStore()
-	eng, err := brain.NewEngine(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	loadStored := func(row brain.ObjectKind) error {
-		s := brain.NewMemoryStore()
-		if err := s.PutKind(ctx, row); err != nil {
-			t.Fatal(err)
-		}
-		e, err := brain.NewEngine(s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = e.LoadKindsFromStore(ctx)
-		if !e.Catalog().Empty() {
-			t.Errorf("catalog after a failed load of %+v = %v, want it empty", row, e.Catalog().Names())
-		}
-		return err
-	}
-
-	invalidErr := eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Document", IsParent: true}, brain.KindSpec{})
-	repeatedErr := eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Document"}, brain.KindSpec{Kind: "Document"})
-	persistErr := brain.PersistKinds(ctx, store, brain.KindSpec{Kind: "Deal/x"})
-	badNameErr := loadStored(brain.ObjectKind{Kind: "Deal/x"})
-	badFieldsErr := loadStored(brain.ObjectKind{Kind: "Deal", FilterableFields: []byte(`{"not":"a list"}`)})
-
-	_, storedErr := storetest.Kind(ctx, store, "Document")
-	if invalidErr == nil || !strings.Contains(repeatedErr.Error(), "duplicate kind") || !eng.Catalog().Empty() || !errors.Is(storedErr, brain.ErrNotFound) {
-		t.Errorf("invalid batch %v, repeated kind %v, then catalog %v and stored %v, want both refused and nothing written", invalidErr, repeatedErr, eng.Catalog().Names(), storedErr)
-	}
-	if persistErr == nil {
-		t.Error("persist an invalid kind succeeded, want it refused")
-	}
-	if badNameErr == nil || badFieldsErr == nil || !strings.Contains(badFieldsErr.Error(), "filterable_fields") {
-		t.Errorf("load a stored kind with a bad name %v, with fields that do not parse %v, want both to fail", badNameErr, badFieldsErr)
+	doc := eng.Kinds()["Document"]
+	if !slices.Equal(eng.Kinds().RecordKinds(), []string{"Document"}) || doc.Description != "docs v2" || len(doc.Fields) != 1 || doc.Fields[0].Operators == nil {
+		t.Errorf("kinds from the store = %+v, want Chunk and Document v2 with its normalized stage field", eng.Kinds())
 	}
 }

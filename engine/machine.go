@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -111,7 +112,7 @@ const (
 type starting struct {
 	Kind  wakeKind
 	User  *message.Message
-	Auth  session.AuthContext
+	Auth  AuthContext
 	State map[string]any
 	Link  telemetry.Carrier
 }
@@ -185,6 +186,21 @@ type sessionState struct {
 // state it was created with. It waits for a wake.
 func newState(id session.ID, ident identity, hostState map[string]any) *sessionState {
 	return &sessionState{SessionID: id, identity: ident, HostState: maps.Clone(hostState), Next: request{Kind: reqTake, Block: true}}
+}
+
+// closed reports whether the session was delivered a close: it closed,
+// holds one, or has one in its mailbox. Clients no longer find it.
+func (t *sessionState) closed() bool {
+	isClose := func(w wake) bool { return w.Kind == wakeClose }
+	return t.Phase == phaseClosed || slices.ContainsFunc(t.Held, isClose) || slices.ContainsFunc(t.Mail, func(q queued) bool { return isClose(q.Wake) })
+}
+
+// clone is a copy of the state as its log has it, with its mailbox, for a
+// step to advance. A state the engine encoded always reads back.
+func (t *sessionState) clone() *sessionState {
+	next := &sessionState{Mail: t.Mail}
+	_ = json.Unmarshal(encode(t), next)
+	return next
 }
 
 // jobKind says what runs a job of the session: a goroutine of the
@@ -441,7 +457,7 @@ func (t *stepper) apply(w wake) request {
 		if err := t.Round.Answer(r.CallID, r.Answer); err == nil && t.Phase == phaseParked {
 			return t.begin(starting{Kind: wakeResume, Auth: r.Auth, State: r.State, Link: w.Trace})
 		}
-		t.Mounts = r.Auth.Apply(t.Mounts)
+		t.Mounts = r.Auth.apply(t.Mounts)
 		t.queueState(r.State)
 	case wakeClose:
 		t.Phase = phaseClosed
@@ -513,7 +529,7 @@ func renews(w wake, exp *mount.Expired) bool {
 func (t *stepper) begin(s starting) request {
 	t.outs = append(t.outs, output{Begin: &s})
 	t.queueState(s.State)
-	t.Mounts = s.Auth.Apply(t.Mounts)
+	t.Mounts = s.Auth.apply(t.Mounts)
 	t.Terminal, t.Err, t.Result, t.Finished = "", nil, "", false
 	t.Phase = phaseRunning
 	var first tacklr.CommitIn
@@ -618,20 +634,12 @@ func (t *stepper) fail(f *session.Failure) request {
 }
 
 // failure is err as the failure a turn ends with: its text, and the kind
-// of stop a client acts on.
+// a client acts on: a cancel, or the class of the model's stop.
 func failure(err error) *session.Failure {
-	f := &session.Failure{Text: err.Error()}
-	switch {
-	case errors.Is(err, context.Canceled):
-		f.Text, f.Kind = context.Canceled.Error(), session.FailCancelled
-	case errors.Is(err, model.ErrContextLength):
-		f.Kind = session.FailContextLength
-	case errors.Is(err, model.ErrMaxTokens):
-		f.Kind = session.FailMaxTokens
-	case errors.Is(err, model.ErrModelRefused):
-		f.Kind = session.FailRefused
+	if errors.Is(err, context.Canceled) {
+		return &session.Failure{Text: context.Canceled.Error(), Kind: session.FailCancelled}
 	}
-	return f
+	return &session.Failure{Text: err.Error(), Kind: session.FailKind(model.StopClass(err))}
 }
 
 // cancel stops the session's jobs and specialists and drops what it
@@ -713,7 +721,7 @@ func (t *stepper) cancelJobs() {
 // steer queues a prompt onto the turn, with its mounts and state.
 func (t *stepper) steer(p Prompt) {
 	t.Inbox = append(t.Inbox, userMessage(p))
-	t.Mounts = p.Auth.Apply(t.Mounts)
+	t.Mounts = p.Auth.apply(t.Mounts)
 	t.queueState(p.State)
 }
 

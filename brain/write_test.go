@@ -138,7 +138,7 @@ func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 	scope := brain.Scope{Namespace: tenant(t)}
 	doc := docWithParts(t, eng, scope, "A", nil, "a part")
 	b := save(t, eng, scope, brain.Object{Kind: "Note", Title: "B"})
-	partsTree, err := store.GetTree(ctx, scope, doc.ID, 0)
+	partsTree, err := store.GetTree(ctx, scope, doc.ID, brain.PartQuery{})
 	parts := partsTree.Parts
 	if err != nil {
 		t.Fatal(err)

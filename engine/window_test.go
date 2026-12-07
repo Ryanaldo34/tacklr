@@ -14,11 +14,10 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// TestEngine_theMessagesAHandoffReplacesAreSearchable: once a turn hands
-// off its window, the messages the handoff replaced are the session's
-// saved messages in the agent's brain, which a search of the session
-// finds.
-func TestEngine_theMessagesAHandoffReplacesAreSearchable(t *testing.T) {
+// TestEngine_whatAStepKeepsIsSavedOnceItIsLogged: the messages a step's
+// handoff replaced, which it keeps, are saved in the agent's brain once
+// its entry is logged, where a search of the session finds them.
+func TestEngine_whatAStepKeepsIsSavedOnceItIsLogged(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	const token = "unique-handoff-token"

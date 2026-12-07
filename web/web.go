@@ -93,7 +93,7 @@ func searchRequest(args searchArgs) (SearchRequest, []string, error) {
 		}
 	}
 	if query == "" {
-		return SearchRequest{}, nil, fmt.Errorf("query is required. Pass a natural-language question or sentence")
+		return SearchRequest{}, nil, tacklr.Correctionf(tacklr.ErrInvalid, "query is required. Pass a natural-language question or sentence")
 	}
 	n := args.NumResults
 	if n <= 0 {
@@ -201,9 +201,9 @@ func WebFetch(client *Exa) *tacklr.Tool {
 			req := ContentsRequest{URLs: fetchURLs(args.URLs), Text: TextOptions{MaxCharacters: fetchTextCap, Verbosity: "compact"}}
 			switch {
 			case len(req.URLs) == 0:
-				return "", fmt.Errorf("at least one http(s) url is required")
+				return "", tacklr.Correctionf(tacklr.ErrInvalid, "at least one http(s) url is required. Pass the page URLs to read")
 			case len(req.URLs) > fetchMaxURLs:
-				return "", fmt.Errorf("at most %d urls per call; fetch the most relevant pages first", fetchMaxURLs)
+				return "", tacklr.Correctionf(tacklr.ErrInvalid, "at most %d urls per call. Fetch the most relevant pages first", fetchMaxURLs)
 			}
 			if q := strings.TrimSpace(args.HighlightQuery); q != "" {
 				req.Highlights = &HighlightsOptions{Query: q}

@@ -25,9 +25,8 @@ import (
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/ryanaldo34/tacklr/internal/provider"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // observed is what the process-wide providers recorded during a test.
@@ -170,7 +169,8 @@ func (o observed) span(t *testing.T, name string, attrs ...attribute.KeyValue) s
 // client span named chat and its model, with its provider, its phase, and
 // the session and agent that made it. It ends with its outcome, the
 // provider-reported usage and, on failure, error.type, the HTTP status and
-// the provider's error code (cut to 64 bytes). The GenAI metrics count its
+// the provider's error code (cut to 64 bytes), with the error's text
+// logged unless it was a cancel. The GenAI metrics count its
 // duration and its tokens by type.
 func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 	o := observe(t)
@@ -181,13 +181,13 @@ func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 	}
 
 	_, ok := telemetry.StartModelSpan(t.Context(), call(telemetry.GenAIProviderOpenAI, "gpt-4o", "turn"))
-	ok.End(nil, telemetry.TokenUsage{Input: 10, Output: 5, Reasoning: 2, Cached: 4, CacheWrite: 3})
+	ok.End(nil, model.Usage{Input: 10, Output: 5, Reasoning: 2, Cached: 4, CacheWrite: 3})
 	_, limited := telemetry.StartModelSpan(t.Context(), call(telemetry.GenAIProviderOpenAI, "gpt-4o", "handoff"))
-	limited.End(rateLimited, telemetry.TokenUsage{})
+	limited.End(rateLimited, model.Usage{})
 	_, cancelled := telemetry.StartModelSpan(t.Context(), call("", "llama", "compress"))
-	cancelled.End(context.Canceled, telemetry.TokenUsage{})
+	cancelled.End(context.Canceled, model.Usage{})
 	_, bare := telemetry.StartModelSpan(t.Context(), telemetry.ModelCall{Phase: "compress"})
-	bare.End(nil, telemetry.TokenUsage{})
+	bare.End(nil, model.Usage{})
 
 	turn := o.span(t, "chat gpt-4o", attribute.String(telemetry.AttrModelPhase, "turn"))
 	if want := []attribute.KeyValue{
@@ -209,8 +209,8 @@ func TestModelSpan_recordsTheRequestAndItsOutcome(t *testing.T) {
 		attribute.String(telemetry.AttrErrorType, "provider_4xx"),
 		attribute.Int(telemetry.AttrHTTPStatus, http.StatusTooManyRequests),
 		attribute.String(telemetry.AttrErrorCode, code[:64]))
-	if failed.Status().Code != codes.Error {
-		t.Fatalf("rate-limited span status = %v, want an error", failed.Status())
+	if events := strings.Join(o.events.names(), " "); failed.Status().Code != codes.Error || events != telemetry.EventProviderFailed+"/ERROR" {
+		t.Fatalf("rate-limited span status = %v, events %v; want an error, logged", failed.Status(), events)
 	}
 	o.span(t, "chat llama", attribute.String(telemetry.AttrGenAIProviderName, telemetry.GenAIProviderUnknown), attribute.String(telemetry.AttrOutcome, telemetry.OutcomeCancelled))
 	o.span(t, "chat", attribute.String(telemetry.AttrGenAIProviderName, telemetry.GenAIProviderUnknown))
@@ -343,44 +343,5 @@ func TestTransport_carriesTheTraceToTheSystemItReaches(t *testing.T) {
 
 	if traced.TraceID() != span.SpanContext().TraceID() || untraced.IsValid() {
 		t.Fatalf("traced = %v, untraced = %v; want the caller's trace, then none", traced.TraceID(), untraced)
-	}
-}
-
-// brokenStore is a host's Credentials whose store cannot be reached.
-type brokenStore struct{}
-
-func (brokenStore) Get(context.Context, string, string) (mount.Credential, error) {
-	return mount.Credential{}, errors.New("the store is down")
-}
-
-func (brokenStore) Refresh(context.Context, string, mount.Credential) (mount.Credential, error) {
-	return mount.Credential{}, errors.New("the store is down")
-}
-
-// TestCredentials_spansEachGetAndRefreshWithItsOutcome: each get and
-// refresh of the host's credentials is a span with the provider and the
-// outcome, and a failure, or a refresh, is a log event; none means none.
-func TestCredentials_spansEachGetAndRefreshWithItsOutcome(t *testing.T) {
-	o := observe(t)
-	drive := mount.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "old"}
-	host := testcreds.New(drive)
-	host.Renews(mount.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "new"})
-	creds, broken := telemetry.Credentials(host), telemetry.Credentials(brokenStore{})
-
-	_, getErr := creds.Get(t.Context(), "s", "drive")
-	refreshed, refreshErr := creds.Refresh(t.Context(), "s", drive)
-	_, lapsedErr := creds.Refresh(t.Context(), "s", refreshed)
-	_, brokenErr := broken.Get(t.Context(), "s", "drive")
-
-	if getErr != nil || refreshErr != nil || !errors.Is(lapsedErr, mount.ErrAuthExpired) || brokenErr == nil || telemetry.Credentials(nil) != nil {
-		t.Fatalf("get %v, refresh %v, lapsed %v, broken %v; want the host's outcomes", getErr, refreshErr, lapsedErr, brokenErr)
-	}
-	gdrive := attribute.String(telemetry.AttrCredentialProvider, mount.ProviderGoogleDrive)
-	o.span(t, telemetry.OperationGetCredential, gdrive, attribute.String(telemetry.AttrOutcome, telemetry.OutcomeOK))
-	o.span(t, telemetry.OperationRefreshCredential, gdrive, attribute.String(telemetry.AttrOutcome, telemetry.OutcomeOK))
-	o.span(t, telemetry.OperationRefreshCredential, gdrive, attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
-	o.span(t, telemetry.OperationGetCredential, attribute.String(telemetry.AttrOutcome, telemetry.OutcomeError))
-	if events := strings.Join(o.events.names(), " "); events != "credential.refreshed/INFO credential.refresh_failed/WARN credential.get_failed/WARN" {
-		t.Errorf("events = %v, want the refresh, then the failures", events)
 	}
 }

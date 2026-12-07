@@ -39,30 +39,24 @@ type sess struct {
 	// stepCancel stops the step that runs, when it can be cancelled: a
 	// cancel the session is delivered, or its run stopping.
 	stepCancel context.CancelCauseFunc
-	// subs are the session's subscribers.
-	subs map[*subscriber]struct{}
-	// recent are the latest event entries; every event from recentFrom on
-	// is among them. Followers read it without s.mu, so its entries are
-	// only appended to and dropped from the front, never moved.
-	recent     []ledger.Entry
-	recentFrom session.Seq
 	// running says the session's goroutine runs.
 	running bool
-	// state is the session's state. Its run changes it under mu, and reads
-	// it without; deliver reads it under mu.
+	// state is the session's state as its log has it, and its mailbox.
+	// Its run swaps in the state a step advanced to once the step's entry
+	// is logged, under mu, and reads it without.
 	state *sessionState
 	// span is the context of the span of the session's running turn
 	// (rowSpan).
 	span telemetry.Carrier
-	// st is the session's State, and saved the State as of its last step
-	// entry; only its run, or a load, touches them. pending are the calls
-	// of the Tools step it waits on that ran before its last run stopped,
-	// by id, which its next run takes. records are the records of the side
-	// effects of the open round's calls and of the calls with running
-	// jobs, by scope and key, under mu.
-	st, saved tacklr.State
-	pending   map[string]tacklr.Call
-	records   map[effectScope]map[string]tacklr.Effect
+	// st is the session's State as of its last step entry; only its run,
+	// or a load, touches it. pending are the calls of the Tools step it
+	// waits on that ran before its last run stopped, by id, which its next
+	// run takes. records are the records of the side effects of the open
+	// round's calls and of the calls with running jobs, by scope and key,
+	// under mu.
+	st      tacklr.State
+	pending map[string]tacklr.Call
+	records map[effectScope]map[string]tacklr.Effect
 	// jobs stop the jobs of the session that run in this process, by id.
 	jobs map[session.ID]context.CancelFunc
 	// h is the session's harness, and mcp the MCP servers it connected.
@@ -70,6 +64,15 @@ type sess struct {
 	// change; it closes when the session leaves memory.
 	h   *tacklr.Harness
 	mcp []session.MCPServer
+
+	// stream guards the session's subscribers, their queues and its
+	// recent events apart from mu, so a delta never waits on the ledger.
+	// recent are the latest event entries; every event from recentFrom on
+	// is among them.
+	stream     sync.Mutex
+	subs       map[*subscriber]struct{}
+	recent     []ledger.Entry
+	recentFrom session.Seq
 }
 
 // errStopped is a run that stopped because the engine shut down.
@@ -124,28 +127,14 @@ func (s *sess) load(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("session %s: %w", s.id, err)
 	}
-	wakes, err := L.Read(ctx, s.id, state.TakenThrough+1, rec.Tail, kindWake)
-	if err != nil {
+	if state.Mail, err = mailbox(ctx, L, s.id, state.TakenThrough, rec.Tail); err != nil {
 		return err
 	}
-	mail := make([]queued, len(wakes))
-	for i, en := range wakes {
-		mail[i].Seq = en.Seq
-		if err := decode(s.id, fmt.Sprintf("entry %d", en.Seq), en.Value, &mail[i].Wake); err != nil {
-			return err
-		}
-	}
-	s.rec, s.tail, s.recent, s.recentFrom = rec, rec.Tail, nil, rec.Tail+1
-	state.Mail = mail
-	s.state, s.span, s.st, s.saved, s.pending, s.records = state, span, st, st, pending, records
+	s.rec, s.tail, s.state, s.span, s.st, s.pending, s.records = rec, rec.Tail, state, span, st, pending, records
+	s.stream.Lock()
+	s.recent, s.recentFrom = nil, rec.Tail+1
+	s.stream.Unlock()
 	return nil
-}
-
-// closed reports whether the session was delivered a close: clients no
-// longer find it. Call it with s.mu held.
-func (s *sess) closed() bool {
-	isClose := func(w wake) bool { return w.Kind == wakeClose }
-	return s.state.Phase == phaseClosed || slices.ContainsFunc(s.state.Held, isClose) || slices.ContainsFunc(s.state.Mail, func(q queued) bool { return isClose(q.Wake) })
 }
 
 // busy reports whether the session has work: wakes, brain writes, a
@@ -159,7 +148,10 @@ func (s *sess) busy() bool {
 // job. Its harness closes, and the next operation on the session reads it
 // again (Engine.own). Call it with s.mu held.
 func (s *sess) evict() {
-	if s.running || len(s.subs) > 0 || len(s.jobs) > 0 {
+	s.stream.Lock()
+	subscribed := len(s.subs) > 0
+	s.stream.Unlock()
+	if s.running || subscribed || len(s.jobs) > 0 {
 		return
 	}
 	s.closeHarness()
@@ -169,12 +161,23 @@ func (s *sess) evict() {
 
 // append writes w, the session's own entries, after the log's tail, and
 // others to other sessions, in one write, in the trace of ctx; only the
-// engine's shutdown stops it. It returns the tails of others. Call it
-// with s.mu held, and with the mu of each session others add to
-// (Engine.lock).
+// engine's shutdown stops it, and tells the session's subscribers of the
+// events it logged. It returns the tails of others. Call it with s.mu
+// held, and with the mu of each session others add to (Engine.lock).
 func (s *sess) append(ctx context.Context, w ledger.Write, others ...ledger.Write) ([]session.Seq, error) {
+	tails, events, err := s.write(ctx, w, others...)
+	if len(events) > 0 {
+		s.logged(events)
+	}
+	return tails, err
+}
+
+// write is append without telling the subscribers: it returns the event
+// entries it logged, with their Seq, for the caller to pass to logged once
+// what they report is done.
+func (s *sess) write(ctx context.Context, w ledger.Write, others ...ledger.Write) ([]session.Seq, []ledger.Entry, error) {
 	if err := s.e.ctx.Err(); err != nil {
-		return nil, errStopped
+		return nil, nil, errStopped
 	}
 	w.ID = s.id
 	writes := append([]ledger.Write{w}, others...)
@@ -186,36 +189,30 @@ func (s *sess) append(ctx context.Context, w ledger.Write, others ...ledger.Writ
 	}
 	tails, err := s.e.cfg.Ledger.Append(trace.ContextWithSpan(s.e.ctx, trace.SpanFromContext(ctx)), writes...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	tail := tails[0]
-	first := tail - session.Seq(len(w.Entries)) + 1
-	logged := false
+	s.tail = tails[0]
+	first := s.tail - session.Seq(len(w.Entries)) + 1
+	var events []ledger.Entry
 	for i, en := range w.Entries {
 		if en.Kind == kindEvent {
-			en.Seq, logged = first+session.Seq(i), true
-			s.recent = append(s.recent, en)
+			en.Seq = first + session.Seq(i)
+			events = append(events, en)
 		}
 	}
-	if drop := len(s.recent) - recentEvents; drop > 0 {
-		s.recentFrom = s.recent[drop-1].Seq + 1
-		s.recent = s.recent[drop:]
-	}
-	s.tail = tail
-	if logged {
-		s.logged()
-	}
-	return tails[1:], nil
+	return tails[1:], events, nil
 }
 
 // commit appends w, the session's step, in one write with the sessions it
 // creates and the wakes it sends others (sends, by session), and puts each
-// wake in the mailbox of its session when this process has it in memory.
-// It returns the sessions to start once s.mu is released: the ones it
-// created, and the ones it woke that are not in memory. Call it with s.mu
+// wake in the mailbox of its session when this process has it in memory;
+// one it does not is forgotten, so its next read has the write. It
+// returns the sessions to start once s.mu is released: the ones it
+// created, and the ones it woke that are not in memory; and the event
+// entries of w, for logged once the step is done. Call it with s.mu
 // held; it unlocks it to lock the sessions it wakes (Engine.lock), and
 // holds it again when it returns.
-func (s *sess) commit(ctx context.Context, w ledger.Write, creates []ledger.Write, sends map[session.ID][]wake) ([]session.ID, error) {
+func (s *sess) commit(ctx context.Context, w ledger.Write, creates []ledger.Write, sends map[session.ID][]wake) ([]session.ID, []ledger.Entry, error) {
 	targets := s.e.lock(s, slices.Sorted(maps.Keys(sends)))
 	writes := creates
 	for _, t := range targets {
@@ -225,29 +222,30 @@ func (s *sess) commit(ctx context.Context, w ledger.Write, creates []ledger.Writ
 		}
 		writes = append(writes, tw)
 	}
-	tails, err := s.append(ctx, w, writes...)
+	tails, events, err := s.write(ctx, w, writes...)
 	var start []session.ID
 	for i, t := range targets {
 		switch wakes := sends[t.id]; {
-		case err == nil && t.owned:
+		case !t.owned:
+			s.e.drop(t)
+			start = append(start, t.id)
+		case err == nil:
 			t.tail = tails[len(creates)+i]
 			seq := t.tail - session.Seq(len(wakes))
 			for _, wk := range wakes {
 				seq++
 				t.queue(seq, wk)
 			}
-		case err == nil:
-			start = append(start, t.id)
 		}
 		t.mu.Unlock()
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, c := range creates {
 		start = append(start, c.ID)
 	}
-	return start, nil
+	return start, events, nil
 }
 
 // deliver logs w in the session's mailbox, in the trace of ctx, and
@@ -258,7 +256,7 @@ func (s *sess) commit(ctx context.Context, w ledger.Write, creates []ledger.Writ
 // held.
 func (s *sess) deliver(ctx context.Context, w wake) error {
 	switch {
-	case s.closed():
+	case s.state.closed():
 		return nil
 	case s.state.Ended && w.Kind != wakeClose:
 		return fmt.Errorf("%w: session %s ended", session.ErrNotFound, s.id)
@@ -307,18 +305,21 @@ func (s *sess) closeHarness() {
 // loop runs the session until it suspends. A run the ledger or a brain
 // write stopped runs again (retry), from the session read from the ledger
 // again; one the engine's shutdown stopped, or one whose session is gone
-// or no longer reads, stops for good and forgets the session.
+// or no longer reads, stops for good and forgets the session, whose
+// subscriptions end with why it is gone.
 func (s *sess) loop() {
 	ctx, forget := context.WithCancel(s.e.ctx)
 	defer forget()
 	runs := 0
+	var gone error
 	err := retry(ctx, s.e.cfg.Backoff, func() error {
 		if runs++; runs > 1 {
 			s.mu.Lock()
-			err := s.load(ctx)
+			err := s.load(s.span.Context(ctx))
 			s.mu.Unlock()
 			if err != nil {
 				slog.Error("session reload failed", "area", telemetry.AreaRuntime, "session", s.id, "error", err)
+				gone = err
 				forget()
 				return err
 			}
@@ -338,30 +339,29 @@ func (s *sess) loop() {
 	s.closeHarness()
 	s.owned = false
 	s.e.drop(s)
+	s.endSubscribers(gone)
 }
 
 // runOnce is one run of the session, from its state, until it suspends
 // (run.steps); it returns why it stopped before.
 func (s *sess) runOnce() error {
 	s.mu.Lock()
-	r := &run{e: s.e, s: s, done: s.pending}
+	r := &run{e: s.e, s: s, st: s.st, done: s.pending}
 	s.pending = map[string]tacklr.Call{}
 	s.mu.Unlock()
 	return r.steps()
 }
 
-// retry runs attempt until it succeeds or ctx ends: after a failure it
-// waits as tacklr.Retry.Wait says for a Retry of backoff, whatever the
-// error. It returns ctx's error once ctx ends.
+// retry runs attempt until it succeeds: after a failure it waits as
+// tacklr.Retry.Wait says for a Retry of backoff, whatever the error. It
+// returns ctx's error once ctx ends after a failure.
 func retry(ctx context.Context, backoff time.Duration, attempt func() error) error {
-	for failed := 1; ; failed++ {
-		if err := attempt(); err == nil || ctx.Err() != nil {
-			return ctx.Err()
-		}
+	for failed := 1; attempt() != nil; failed++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(tacklr.Retry{Backoff: backoff}.Wait(failed)):
 		}
 	}
+	return nil
 }

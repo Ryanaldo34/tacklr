@@ -266,21 +266,34 @@ func TestAdvance_anAnswerWhileTheTurnRunsRunsItsCall(t *testing.T) {
 	}
 }
 
-// TestAdvance_aResumeWithoutAnAnswerBringsItsCredentials: a resume that
-// answers no ask applies its credentials and state to the session in any
-// phase, and runs no turn.
-func TestAdvance_aResumeWithoutAnAnswerBringsItsCredentials(t *testing.T) {
+// TestAdvance_aResumeWithoutAnAnswerBringsItsMountsAndState: a resume
+// that answers no ask applies its mounts and state to the session in any
+// phase, and runs no turn: it drops folders by provider, replaces one by
+// its alias, adds a new one, and ignores a binding with no alias.
+func TestAdvance_aResumeWithoutAnAnswerBringsItsMountsAndState(t *testing.T) {
 	t.Parallel()
-	auth := wake{Kind: wakeResume, Resume: Resume{Auth: session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive"}}}}, State: map[string]any{"k": "v"}}}
+	// Arrange
+	folder := func(provider, alias, id string) mount.Binding {
+		return mount.Binding{Provider: provider, Params: map[string]string{mount.ParamName: alias, mount.ParamFolderID: id}}
+	}
+	mounted := func() *sessionState {
+		st := fresh()
+		st.Mounts = []mount.Binding{folder("gdrive", "docs", "fld-0"), folder("local", "scratch", "")}
+		return st
+	}
+	auth := wake{Kind: wakeResume, Resume: Resume{Auth: AuthContext{Drop: []string{" local "}, Bindings: []mount.Binding{
+		folder("gdrive", "docs", "fld-1"), {Provider: "gdrive"}, folder("msgraph", "drive", "fld-2"),
+	}}, State: map[string]any{"k": "v"}}}
 
 	// Act
-	idle := drive(fresh(), auth).settle()
-	parkedTurn := drive(fresh(), said("go")).to(reqInfer).feed(reply("c1"), outcomes(parked("c1"))).post(auth).settle()
+	idle := drive(mounted(), auth).settle()
+	parkedTurn := drive(mounted(), said("go")).to(reqInfer).feed(reply("c1"), outcomes(parked("c1"))).post(auth).settle()
 
 	// Assert
+	want := []mount.Binding{folder("gdrive", "docs", "fld-1"), folder("msgraph", "drive", "fld-2")}
 	for name, p := range map[string]*probe{"idle": idle, "parked": parkedTurn} {
-		if len(p.st.Mounts) != 1 || p.st.Mounts[0].Alias != "drive" || p.st.HostState["k"] != "v" || p.last.Kind != reqTake {
-			t.Errorf("%s: mounts %+v, state %v, then %s; want the drive mounted, the state queued and a wait", name, p.st.Mounts, p.st.HostState, p.last.Kind)
+		if !reflect.DeepEqual(p.st.Mounts, want) || p.st.HostState["k"] != "v" || p.last.Kind != reqTake {
+			t.Errorf("%s: mounts %+v, state %v, then %s; want %+v, the state queued and a wait", name, p.st.Mounts, p.st.HostState, p.last.Kind, want)
 		}
 	}
 }
@@ -389,6 +402,26 @@ func TestAdvance_aTaskSessionEndsWithItsTurnAndTellsItsParent(t *testing.T) {
 		if got := tc.p.delivered[0]; got.ID != "s" || got.Name != "ci" || got.Output != tc.output || got.Failed != tc.failed {
 			t.Errorf("%s: delivered %+v; want %q, failed %v", name, got, tc.output, tc.failed)
 		}
+	}
+}
+
+// TestAdvance_aSessionTakesTheWakesThatConcernIt: the end of a job a
+// session does not run does not reach its turn, which commits its prompt
+// alone; a task session that ended takes a close, and nothing else.
+func TestAdvance_aSessionTakesTheWakesThatConcernIt(t *testing.T) {
+	t.Parallel()
+	// Act
+	prompted := drive(fresh(), jobDone("j9", "late", false), said("go")).to(reqCommit)
+	ended := drive(newState("s", identity{Specialist: "ci", Parent: "p", Task: true}, nil), said("go")).to(reqInfer).feed(text("done")).settle()
+	before := len(ended.events)
+	ended.post(woke(wakeCancel), woke(wakeClose)).settle()
+
+	// Assert
+	if users := prompted.last.Commit.Users; len(users) != 1 || users[0].Content != "go" {
+		t.Fatalf("committed %+v; want the prompt alone", users)
+	}
+	if after := ended.events[before:]; len(after) != 1 || after[0].Type != session.EventClosed || ended.closes != 1 {
+		t.Fatalf("the ended session's events %+v, %d child closes; want it closed", after, ended.closes)
 	}
 }
 

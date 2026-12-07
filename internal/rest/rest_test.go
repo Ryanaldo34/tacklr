@@ -163,15 +163,3 @@ func TestMediaOpensTheReplyOfALinkUnderBase(t *testing.T) {
 	require.Equal(t, "/files/a?alt=media bytes=0-1", string(body))
 	require.NoError(t, dropErr)
 }
-
-// TestRetryableIsATimeoutARateLimitOrAServerFailure: only those statuses
-// may succeed when the same request goes again.
-func TestRetryableIsATimeoutARateLimitOrAServerFailure(t *testing.T) {
-	t.Parallel()
-	got := map[int]bool{}
-	for _, code := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusGatewayTimeout} {
-		got[code] = rest.Retryable(code)
-	}
-
-	require.Equal(t, map[int]bool{400: false, 401: false, 408: true, 429: true, 500: true, 504: true}, got)
-}

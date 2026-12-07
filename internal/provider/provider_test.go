@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/provider"
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/model"
 )
 
@@ -34,7 +34,8 @@ func classify(status int, body []byte) error {
 // request is a request to srv, or to a closed server when gone.
 func request(t *testing.T, h http.Handler, gone bool) provider.Request {
 	t.Helper()
-	srv := testhttp.New(t, h)
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
 	if gone {
 		srv.Close()
 	}
@@ -137,7 +138,8 @@ func TestStream_eachFailureIsTheStreamsError(t *testing.T) {
 }
 
 // TestCount_isTheAnswersInputTokens: a count is the answer's input_tokens.
-// An API without the endpoint fails with ErrCannotCount and names it;
+// An API without the endpoint fails with ErrCannotCount, which no retry
+// runs again, and names it;
 // another error answer is the classifier's; a body that is not JSON, a
 // body cut off, an API that is gone and a URL that does not parse fail.
 func TestCount_isTheAnswersInputTokens(t *testing.T) {
@@ -149,9 +151,8 @@ func TestCount_isTheAnswersInputTokens(t *testing.T) {
 		want    func(n int, err error) bool
 	}{
 		"a count": {handler: answer(http.StatusOK, `{"input_tokens":42}`, 0), want: func(n int, err error) bool { return err == nil && n == 42 }},
-		"an API without the endpoint": {handler: answer(http.StatusMethodNotAllowed, "", 0), want: func(_ int, err error) bool {
-			_, ok := errors.AsType[*provider.APIStatusError](err)
-			return ok && errors.Is(err, model.ErrCannotCount) && strings.Contains(err.Error(), "http://127.0.0.1")
+		"an API without the endpoint": {handler: answer(http.StatusNotImplemented, "", 0), want: func(_ int, err error) bool {
+			return errors.Is(err, model.ErrCannotCount) && !errors.Is(err, model.ErrNetwork) && strings.Contains(err.Error(), "http://127.0.0.1")
 		}},
 		"an error answer": {handler: answer(http.StatusBadRequest, "too long", 0), want: func(_ int, err error) bool {
 			return err.Error() == "provider HTTP 400 (code): too long"
@@ -188,7 +189,7 @@ func TestReady_needsAKeyThenAModel(t *testing.T) {
 
 	noKey, noModel, ready := provider.Ready("", "m"), provider.Ready("k", ""), provider.Ready("k", "m")
 
-	if !errors.Is(noKey, provider.ErrApiKeyNotSet) || !errors.Is(noModel, provider.ErrModelNotSet) || ready != nil {
+	if !errors.Is(noKey, provider.ErrAPIKeyNotSet) || !errors.Is(noModel, provider.ErrModelNotSet) || ready != nil {
 		t.Errorf("no key = %v, no model = %v, ready = %v", noKey, noModel, ready)
 	}
 }

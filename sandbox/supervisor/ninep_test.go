@@ -142,14 +142,20 @@ func TestWorkspaceWritesBackAFileThatItsFidsShare(t *testing.T) {
 	require.Equal(t, "HELLO", string(written))
 }
 
-func TestWorkspaceMakesMovesAndRemovesFiles(t *testing.T) {
+func TestWorkspaceMakesMovesEmptiesAndRemovesFiles(t *testing.T) {
 	dir, root := serve9P(t)
 	work := walk(t, root, "work")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "large.bin"), make([]byte, vfs.MaxReadFileBytes+1), 0o600))
 
 	_, mkdirErr := work.Mkdir("out", 0o755, wire.GuestUID, wire.GuestGID)
 	renameErr := work.RenameAt("names.txt", walk(t, root, "work", "out"), "moved.txt")
 	removeErr := walk(t, root, "work").UnlinkAt("Spec.docx", 0)
+	emptyErr := walk(t, root, "work", "large.bin").SetAttr(p9.SetAttrMask{Size: true}, p9.SetAttr{Size: 0})
 
+	require.NoError(t, emptyErr)
+	large, err := os.Stat(filepath.Join(dir, "large.bin"))
+	require.NoError(t, err)
+	require.Zero(t, large.Size())
 	require.NoError(t, mkdirErr)
 	require.NoError(t, renameErr)
 	require.NoError(t, removeErr)
@@ -203,13 +209,12 @@ func TestErrnoIsTheErrnoOfATreeErrorElseEIO(t *testing.T) {
 	w := newWorkspace(t.Context(), vfs.Files{})
 	require.Equal(t, linux.EIO, w.errno("/work", io.ErrUnexpectedEOF))
 	require.Equal(t, linux.ENOTSUP, w.errno("/work", vfs.ErrNotSupported))
+	require.Equal(t, linux.ENOTEMPTY, w.errno("/work", vfs.ErrNotEmpty))
 }
 
 func TestWorkspaceOfATreeWithNoMountsIsAnEmptyDirectory(t *testing.T) {
-	ms, err := vfs.Tree()(t.Context(), t.Name(), vfs.Request{})
-	require.NoError(t, err)
 	server, conn := net.Pipe()
-	go p9.NewServer(newWorkspace(t.Context(), vfs.NewFiles(ms))).Handle(server, server)
+	go p9.NewServer(newWorkspace(t.Context(), vfs.NewFiles(new(vfs.MountSession)))).Handle(server, server)
 	client, err := p9.NewClient(conn)
 	require.NoError(t, err)
 	defer client.Close()

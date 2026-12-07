@@ -55,6 +55,32 @@ func TestTokenHolderCallersAtOnceShareOneGetAndOneRefresh(t *testing.T) {
 	})
 }
 
+func TestTokenHolderAFetchItsCallerCancelsLeavesTheWaitersToFetchAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := holder(testcreds.New(drive("t", time.Time{})))
+		release := h.Credentials.(*testcreds.Store).Hold()
+		first, cancel := context.WithCancel(t.Context())
+		firstErr, waited := make(chan error, 1), make(chan string, 1)
+		go func() {
+			_, err := h.Token(first)
+			firstErr <- err
+		}()
+		synctest.Wait()
+		go func() {
+			token, _ := h.Token(t.Context())
+			waited <- token
+		}()
+		synctest.Wait()
+
+		cancel()
+		synctest.Wait()
+		release()
+
+		require.ErrorIs(t, <-firstErr, context.Canceled)
+		require.Equal(t, "t", <-waited)
+	})
+}
+
 func TestTokenHolderCallersWaitingForAFailedGetGetItsError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := testcreds.New()

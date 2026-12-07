@@ -26,7 +26,7 @@ func serve(t *testing.T, r worker.Runner) (net.Conn, <-chan error) {
 	t.Helper()
 	conn, supervisor := net.Pipe()
 	served := make(chan error, 1)
-	go func() { served <- worker.Serve(conn, r) }()
+	go func() { served <- worker.Serve(t.Context(), conn, r) }()
 	t.Cleanup(func() { _ = supervisor.Close() })
 	ready, err := wire.Read[wire.GuestMessage](supervisor)
 	require.NoError(t, err)
@@ -77,11 +77,13 @@ func TestRunStreamsTheOutputAndReturnsTheExitCode(t *testing.T) {
 func TestRunEndsWhenBashExits(t *testing.T) {
 	conn, served := serve(t, runner(t))
 
-	run(t, conn, "(sleep 30; echo late) & echo on")
+	run(t, conn, "sleep 30 & echo $!")
 	stdout, _, done := readRun(t, conn)
 	require.NoError(t, conn.Close())
 
-	require.Equal(t, "on\n", stdout)
+	pid, err := strconv.Atoi(strings.TrimSpace(stdout))
+	require.NoError(t, err)
+	require.NoError(t, syscall.Kill(pid, syscall.SIGKILL))
 	require.Equal(t, 0, done.Code)
 	require.NoError(t, <-served)
 }
@@ -153,7 +155,7 @@ func TestServeFailsWhenItCannotSendReady(t *testing.T) {
 	conn, supervisor := net.Pipe()
 	require.NoError(t, supervisor.Close())
 
-	err := worker.Serve(conn, runner(t))
+	err := worker.Serve(t.Context(), conn, runner(t))
 
 	require.Error(t, err)
 }

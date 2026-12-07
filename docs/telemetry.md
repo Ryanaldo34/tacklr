@@ -32,28 +32,34 @@ flowchart TB
 
 | Span | Kind | Where | Static attributes | At its end |
 |------|------|-------|-------------------|------------|
-| `invoke_agent {agent}` | INTERNAL | The engine's run of the session | `gen_ai.operation.name` invoke_agent, `gen_ai.agent.name`, `gen_ai.conversation.id`, `tacklr.turn.kind`, `tacklr.session.parent` | `tacklr.outcome` (ok, parked, expired, cancelled, error), `error.type` |
+| `invoke_agent {agent}` | INTERNAL | The engine's run of the session | `gen_ai.operation.name` invoke_agent, `gen_ai.agent.name`, `gen_ai.conversation.id`, `tacklr.turn.kind`, `tacklr.session.parent` | `tacklr.outcome` (ok, parked, expired, cancelled, error, stopped: its run stopped on the ledger, a brain write or a shutdown), `error.type` |
 | `chat {model}` | CLIENT | Step | `gen_ai.operation.name` chat, `gen_ai.provider.name`, `gen_ai.request.model`, `tacklr.model.phase` | `gen_ai.usage.*`, `error.type`, `http.response.status_code`, `tacklr.error.code` |
 | `execute_tool {tool}` | INTERNAL | Step | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `tacklr.tool.namespace` | `tacklr.outcome`, `error.type`, `tacklr.tool.instruction` (run, ask, deny: what its middleware decided), `tacklr.tool.rewritten` (an `After` changed its result) |
 | `run_job {tool}` | INTERNAL | A job a call queued, in the span of the turn that queued it or ran it again | `gen_ai.conversation.id`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `tacklr.job.key` | `tacklr.outcome` (ok, error, cancelled) |
-| `tacklr.context.handoff` | INTERNAL | Step | the session and agent | `tacklr.outcome` (ok, fallback, error) |
+| `tacklr.context.handoff` | INTERNAL | Step | the session and agent | `tacklr.outcome` (ok, fallback: the model wrote no hand-off, so it was built from the plan) |
 | `get_credential` | INTERNAL | A read of a user's credential from the host's `mount.Credentials`: a side effect's, an MCP server's connect, or a sandbox folder's on the supervisor, in the span of the work that reads it | | `tacklr.credential.provider`, `tacklr.outcome` (ok, expired: the user has none, error) |
 | `refresh_credential` | INTERNAL | A refresh of one: a side effect's whose credential expired, or a sandbox folder's, in place, during a run | `tacklr.credential.provider` | `tacklr.outcome` (ok, expired: the user must reconnect, error) |
+| `tacklr.sandbox.boot` | INTERNAL | The supervisor's boot of a microVM for a session, in the trace of the call that started the worker | `gen_ai.conversation.id` | the span's status |
+| `tacklr.sandbox.run` | INTERNAL | One script's run in the microVM, in the trace of the tool call that sent it | `gen_ai.conversation.id` | the span's status |
+| `tacklr.sandbox.open_tree` | INTERNAL | Opening the run's workspace tree from its bindings | | the span's status |
+| `tacklr.vfs.{op}` | INTERNAL | A workspace operation on a mount (`stat`, `open`, `put`, `read_dir`, `remove`, `mkdir`), plus `read_range` and `git_clone` | `tacklr.vfs.mount` | the span's status |
+| `{method}` | CLIENT | A REST call to Drive, Docs, Sheets, Microsoft Graph or Exa | `http.request.method`, `server.address` | `error.type` (the HTTP status) |
+| `helix {op}` | CLIENT | A query to HelixDB | `db.system.name` helixdb, `db.operation.name` | the span's status |
 
 The span of your backend's call is the turn's parent: the turn's `invoke_agent` span is its child. A turn that parks ends its `invoke_agent` span with outcome `parked`, and one that waits for the user's credentials with outcome `expired`. The resume is a second `invoke_agent` span in the same trace, with a link to the span of the `Resume` call that answered it. A tool call that asks its user ends its `execute_tool` span with outcome `parked`, and one whose user credentials expired with outcome `expired`.
 
-There are no other spans besides Postgres's. A token is never in a span or a log. A step has no span of its own: its model requests and tool calls are its spans.
+The other spans are Postgres's and MCP's (below). A token is never in a span or a log. A step has no span of its own: its model requests and tool calls are its spans.
 
 ## How the trace crosses each system
 
 | Hop | What carries the trace |
 |-----|------------------------|
 | Your backend → session | The engine writes the context of each call (`Prompt`, `Resume`, `Cancel`, `Close`, `Renewed`) into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it |
-| Turn → its steps | The engine logs the context of the turn's span with the step that starts it, so it outlives a park and a crash. Each step runs in the turn's span; a run that goes on with a turn after a crash starts a `continue` span linked to the span it lost |
+| Turn → its steps | The engine logs the context of the turn's span with the step that starts it, so it outlives a park and a crash. Each step runs in the turn's span; a run that stops ends the turn's span as `stopped`, and the run that goes on with the turn starts a `continue` span linked to it |
 | Turn → specialist | The child's first wake, its task, carries the turn's context, and starts the child's turn in it |
 | Turn → job | The job's `run_job` span starts in the turn's span; its end, a wake to the session, carries the job's context |
 | `run_command` → supervisor | Each run carries the call's trace context to the supervisor, which reads and refreshes the folders' credentials in it |
-| Step → model provider, MCP server | `telemetry.Transport` writes the `traceparent` header on each request (both model clients and MCP over HTTP use it), so a gateway or an MCP server continues the trace. It starts no span: `chat` and `execute_tool` are the client spans |
+| Step → model provider, MCP server | `telemetry.Transport` writes the `traceparent` header on each request (both model clients and MCP over HTTP use it), so a gateway or an MCP server continues the trace. It starts no span: `chat` is the model's client span, and package `mcp` starts a client span for each MCP request (`initialize`, `tools/list`, `tools/call {tool}`, with `mcp.method.name` and `tacklr.mcp.server`) |
 | Step → Postgres | A CLIENT span for each statement, batch and copy under the step's trace (the OpenTelemetry database conventions), on a pool configured with `ledger/postgres.Configure` or `brain/postgres.Configure` |
 
 Sampling is parent-based in every process (`export.Init`), so each process follows the decision of the trace it joins: a trace is whole or absent.
@@ -85,16 +91,16 @@ Logs carry what changes within an operation, correlated to its span:
 | `turn.started` | `invoke_agent` | the prompt's length |
 | `turn.ended` (error) | `invoke_agent` | the error's text |
 | `gen_ai.request` | `chat` | the window's messages and tool pairs, whether it follows tool calls |
-| `provider.failed` (error) | `chat` | the input items, `error.type`, the HTTP status and error code |
+| `provider.failed` (error) | `chat` | the error's text (the span has `error.type`, the HTTP status and error code) |
 | `tool.failed` (warn) | `execute_tool` | the error's text |
 | `tool.instruction` | `execute_tool` | the reason middleware gave its ask or deny |
 | `credential.refreshed` | `refresh_credential` | `credential.name` |
 | `credential.refresh_failed` (warn) | `refresh_credential` | `credential.name`, the error's text |
 | `credential.get_failed` (warn) | `get_credential` | `credential.name`, the error's text |
 | `tacklr.context.handoff` | the handoff | the open todos |
-| `plan.installed` | the step | the todos and the open todos, or the error |
+| `plan.installed` | the step | the todos and the open todos |
 
-Tacklr's own diagnostics are `slog` records with their context (`slog.WarnContext`, ...), with an `area` field (runtime, harness, model_tasks, context). With `export.SlogHandler` they reach the same logs, with the trace and span ids.
+Tacklr's own diagnostics are `slog` records with their context (`slog.WarnContext`, ...), with an `area` field (runtime, harness, model_tasks). With `export.SlogHandler` they reach the same logs, with the trace and span ids.
 
 ## Metrics
 
@@ -106,11 +112,12 @@ Tacklr's own diagnostics are `slog` records with their context (`slog.WarnContex
 | `gen_ai.client.token.usage` | histogram ({token}) | the same, `gen_ai.token.type` (input, output, reasoning) |
 | `tacklr.tool.calls`, `tacklr.tool.duration` | counter, histogram (s) | `gen_ai.agent.name`, `gen_ai.tool.name`, `tacklr.tool.namespace`, `status` (the call's `tacklr.outcome`: ok, error, parked, expired) |
 | `tacklr.park.total` | counter | `gen_ai.agent.name`, `kind` (permission, question) |
-| `tacklr.context.handoff.total`, `tacklr.context.compress.total` | counter | `gen_ai.agent.name`, `outcome` |
+| `tacklr.context.handoff.total` | counter | `gen_ai.agent.name`, `outcome` (ok, fallback) |
+| `tacklr.context.compress.total` | counter | `gen_ai.agent.name` |
 | `tacklr.commit.total` | counter | `outcome` |
 
 The engine records a turn's metrics with its span: a turn a run goes on with after a crash counts again, as kind `continue`.
 
 ## For contributors
 
-Package `telemetry` depends only on the OpenTelemetry API. `telemetry/export` installs the SDK and the exporters in a program. Start the model and tool spans with the package's starters (`StartModelSpan` with a `ModelCall`, `StartToolSpan` with a `Tool`, ended with the outcome the harness decides), which take the session and the agent as fields, and carry a trace across a boundary with `telemetry.Inject` and `Carrier.Context`. `TestEngine_aTurnIsOneTraceThroughEverySystemItTouches` in `engine` checks the whole trace.
+Package `telemetry` depends only on the OpenTelemetry API and package `model`. `telemetry/credtrace` wraps a host's `mount.Credentials` in the `get_credential` and `refresh_credential` spans. `telemetry/export` installs the SDK and the exporters in a program. Start the model and tool spans with the package's starters (`StartModelSpan` with a `ModelCall`, `StartToolSpan` with a `Tool`, ended with the outcome the harness decides), which take the session and the agent as fields, and carry a trace across a boundary with `telemetry.Inject` and `Carrier.Context`. `TestEngine_aTurnIsOneTraceThroughEverySystemItTouches` in `engine` checks the whole trace.

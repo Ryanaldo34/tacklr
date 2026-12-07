@@ -1,6 +1,8 @@
-// Package postgres is a ledger.Store in Postgres. An Append to one session
-// is one statement and one round trip; one that creates a session or writes
-// to several is one transaction.
+// Package postgres is a ledger.Store in Postgres. An Append is one
+// statement per session it writes, sent in one batch: one round trip for
+// one session, and one transaction for several. Each version of a State
+// row holds the entry that superseded it, so a State reads only the
+// versions live at its entry.
 //
 // The host owns the connection pool and passes it in. Every table is
 // qualified by the schema, so the pool needs no search_path. Run
@@ -9,6 +11,7 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -16,7 +19,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ryanaldo34/tacklr/internal/pgschema"
@@ -98,9 +100,11 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_rows (
 	kind       text NOT NULL,
 	key        text NOT NULL,
 	seq        bigint NOT NULL,
-	hash       bytea,
+	until      bigint,
+	hash       bytea NOT NULL,
 	PRIMARY KEY (session_id, kind, key, seq)
 );
+CREATE INDEX IF NOT EXISTS ledger_rows_live ON {s}.ledger_rows (session_id, until, kind, key);
 
 CREATE TABLE IF NOT EXISTS {s}.ledger_values (
 	root text NOT NULL,
@@ -129,32 +133,27 @@ func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, err
 
 func (s *Store) Append(ctx context.Context, writes ...ledger.Write) ([]session.Seq, error) {
 	tails := make([]session.Seq, len(writes))
-	write := func(q querier) error {
-		for i, w := range writes {
-			var err error
-			if c := w.Create; c != nil {
-				_, err = q.Exec(ctx, s.sql(`
-					INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner)
-					VALUES ($1, $2, $3, $4, $5)`),
-					w.ID, c.Root, c.Parent, c.Created, c.Owner)
-				if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" {
-					err = session.ErrExists
-				}
-			}
-			if err == nil {
-				tails[i], err = s.append(ctx, q, w)
-			}
-			if err != nil {
+	batch := &pgx.Batch{}
+	for i, w := range writes {
+		batch.Queue(s.sql(appendSQL), appendArgs(w)...).QueryRow(func(row pgx.Row) error {
+			var tail *uint64
+			switch err := row.Scan(&tail); {
+			case err != nil:
 				return err
+			case tail == nil && w.Create != nil:
+				return session.ErrExists
+			case tail == nil:
+				return session.ErrNotFound
 			}
-		}
-		return nil
+			tails[i] = session.Seq(*tail)
+			return nil
+		})
 	}
 	var err error
-	if len(writes) == 1 && writes[0].Create == nil {
-		err = write(s.pool)
+	if len(writes) == 1 {
+		err = s.pool.SendBatch(ctx, batch).Close()
 	} else {
-		err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return write(tx) })
+		err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return tx.SendBatch(ctx, batch).Close() })
 	}
 	if err != nil {
 		return nil, err
@@ -162,68 +161,96 @@ func (s *Store) Append(ctx context.Context, writes ...ledger.Write) ([]session.S
 	return tails, nil
 }
 
-// querier is the pool, or a transaction on it.
-type querier interface {
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
+// appendSQL is one write: it creates the session ($2) or moves its tail,
+// adds the entries, closes the live version of each row the write changes
+// at the entry that changes it first, adds the versions it puts, each live
+// until the entry of the write that changes it next, and stores their
+// values once per tree. It returns the new tail, or NULL for a session to
+// create that is taken or one to add to that is not there.
+const appendSQL = `
+	WITH created AS (
+		INSERT INTO {s}.ledger_sessions (id, root, parent, created_at, owner, tail, ended)
+		SELECT $1, $3, $4, $5, $6, cardinality($7::text[]), $19 WHERE $2
+		ON CONFLICT DO NOTHING
+		RETURNING root, 0::bigint AS base, tail
+	), moved AS (
+		UPDATE {s}.ledger_sessions SET tail = tail + cardinality($7::text[]), ended = ended OR $19
+		WHERE id = $1 AND NOT $2
+		RETURNING root, tail - cardinality($7::text[]) AS base, tail
+	), m AS (
+		SELECT * FROM created UNION ALL SELECT * FROM moved
+	), added AS (
+		INSERT INTO {s}.ledger_entries (session_id, seq, kind, value, at)
+		SELECT $1, m.base + e.n, e.kind, e.value, e.at
+		FROM m, unnest($7::text[], $8::bytea[], $9::timestamptz[]) WITH ORDINALITY AS e (kind, value, at, n)
+	), superseded AS (
+		UPDATE {s}.ledger_rows r SET until = m.base + c.n
+		FROM m, unnest($10::bigint[], $11::text[], $12::text[]) AS c (n, kind, key)
+		WHERE r.session_id = $1 AND r.until IS NULL AND r.kind = c.kind AND r.key = c.key
+	), versions AS (
+		INSERT INTO {s}.ledger_rows (session_id, kind, key, seq, until, hash)
+		SELECT $1, v.kind, v.key, m.base + v.n, m.base + v.until, v.hash
+		FROM m, unnest($13::bigint[], $14::text[], $15::text[], $16::bigint[], $17::bytea[]) AS v (n, kind, key, until, hash)
+	), stored AS (
+		INSERT INTO {s}.ledger_values (root, hash, data)
+		SELECT m.root, v.hash, v.data
+		FROM m, unnest($17::bytea[], $18::bytea[]) AS v (hash, data)
+		ON CONFLICT DO NOTHING
+	)
+	SELECT (SELECT tail FROM m)`
 
-// append is w's entries and end on q.
-func (s *Store) append(ctx context.Context, q querier, w ledger.Write) (session.Seq, error) {
+// row names one row of a State.
+type row struct{ kind, key string }
+
+// appendArgs are the arguments of w's appendSQL: its entries; the rows it
+// changes, each at the first entry that does; and the versions it puts,
+// the last change to a row in one entry winning, each with the entry of
+// the write that changes it next, if any.
+func appendArgs(w ledger.Write) []any {
+	var rec ledger.Session
+	if w.Create != nil {
+		rec = *w.Create
+	}
 	kinds := make([]string, len(w.Entries))
 	values := make([][]byte, len(w.Entries))
 	ats := make([]time.Time, len(w.Entries))
-	var rowAt []int64
-	var rowKinds, rowKeys []string
-	var rowHashes, hashes, data [][]byte
+	var changedAt, putAt []int64
+	var changedKinds, changedKeys, putKinds, putKeys []string
+	var until []*int64
+	var hashes, data [][]byte
+	live := map[row]int{}
+	changed := map[row]bool{}
 	for i, e := range w.Entries {
 		kinds[i], values[i], ats[i] = string(e.Kind), e.Value, e.At
-		changed := map[[2]string]int{}
+		n := int64(i + 1)
+		last := map[row]session.RowChange{}
+		var order []row
 		for _, c := range e.Changes {
-			var hash []byte
-			if !c.Delete {
-				h := ledger.HashOf(c.Value)
-				hash = h[:]
-				hashes, data = append(hashes, hash), append(data, c.Value)
+			r := row{c.Kind, c.Key}
+			if _, ok := last[r]; !ok {
+				order = append(order, r)
 			}
-			if k, ok := changed[[2]string{c.Kind, c.Key}]; ok {
-				rowHashes[k] = hash
-				continue
+			last[r] = c
+		}
+		for _, r := range order {
+			if v, ok := live[r]; ok {
+				until[v] = &n
+				delete(live, r)
+			} else if !changed[r] {
+				changedAt, changedKinds, changedKeys = append(changedAt, n), append(changedKinds, r.kind), append(changedKeys, r.key)
 			}
-			changed[[2]string{c.Kind, c.Key}] = len(rowAt)
-			rowAt, rowKinds, rowKeys, rowHashes = append(rowAt, int64(i+1)), append(rowKinds, c.Kind), append(rowKeys, c.Key), append(rowHashes, hash)
+			changed[r] = true
+			if c := last[r]; !c.Delete {
+				h := sha256.Sum256(c.Value)
+				live[r] = len(putAt)
+				putAt, putKinds, putKeys, until = append(putAt, n), append(putKinds, r.kind), append(putKeys, r.key), append(until, nil)
+				hashes, data = append(hashes, h[:]), append(data, c.Value)
+			}
 		}
 	}
-	var tail *uint64
-	err := q.QueryRow(ctx, s.sql(`
-		WITH moved AS (
-			UPDATE {s}.ledger_sessions SET tail = tail + cardinality($2::text[]), ended = ended OR $11
-			WHERE id = $1
-			RETURNING root, tail - cardinality($2::text[]) AS base, tail
-		), added AS (
-			INSERT INTO {s}.ledger_entries (session_id, seq, kind, value, at)
-			SELECT $1, m.base + e.n, e.kind, e.value, e.at
-			FROM moved m, unnest($2::text[], $3::bytea[], $4::timestamptz[]) WITH ORDINALITY AS e (kind, value, at, n)
-		), rows AS (
-			INSERT INTO {s}.ledger_rows (session_id, kind, key, seq, hash)
-			SELECT $1, r.kind, r.key, m.base + r.n, r.hash
-			FROM moved m, unnest($5::bigint[], $6::text[], $7::text[], $8::bytea[]) AS r (n, kind, key, hash)
-		), stored AS (
-			INSERT INTO {s}.ledger_values (root, hash, data)
-			SELECT m.root, v.hash, v.data
-			FROM moved m, unnest($9::bytea[], $10::bytea[]) AS v (hash, data)
-			ON CONFLICT DO NOTHING
-		)
-		SELECT (SELECT tail FROM moved)`),
-		w.ID, kinds, values, ats,
-		rowAt, rowKinds, rowKeys, rowHashes, hashes, data, w.End).Scan(&tail)
-	switch {
-	case err != nil:
-		return 0, err
-	case tail == nil:
-		return 0, session.ErrNotFound
-	}
-	return session.Seq(*tail), nil
+	return []any{w.ID, w.Create != nil, rec.Root, rec.Parent, rec.Created, rec.Owner,
+		kinds, values, ats, changedAt, changedKinds, changedKeys,
+		putAt, putKinds, putKeys, until, hashes, data, w.End}
 }
 
 func (s *Store) Read(ctx context.Context, id session.ID, from, to session.Seq, kinds ...ledger.Kind) ([]ledger.Entry, error) {
@@ -266,13 +293,10 @@ func (s *Store) entries(rows pgx.Rows) ([]ledger.Entry, error) {
 
 func (s *Store) State(ctx context.Context, id session.ID, at session.Seq, kinds ...string) ([]session.Row, error) {
 	rows, err := s.pool.Query(ctx, s.sql(`
-		SELECT r.kind, r.key, r.hash IS NOT NULL, v.data
+		SELECT r.kind, r.key, v.data
 		FROM {s}.ledger_sessions s
-		LEFT JOIN LATERAL (
-			SELECT DISTINCT ON (kind, key) kind, key, hash FROM {s}.ledger_rows
-			WHERE session_id = s.id AND seq <= $2 AND ($3::text[] IS NULL OR kind = ANY($3))
-			ORDER BY kind, key, seq DESC
-		) r ON true
+		LEFT JOIN {s}.ledger_rows r ON r.session_id = s.id AND r.seq <= $2 AND (r.until IS NULL OR r.until > $2)
+			AND ($3::text[] IS NULL OR r.kind = ANY($3))
 		LEFT JOIN {s}.ledger_values v ON v.root = s.root AND v.hash = r.hash
 		WHERE s.id = $1
 		ORDER BY r.kind COLLATE "C", r.key COLLATE "C"`), id, bigint(uint64(at)), kinds)
@@ -282,11 +306,10 @@ func (s *Store) State(ctx context.Context, id session.ID, at session.Seq, kinds 
 	var out []session.Row
 	found := false
 	var kind, key *string
-	var live bool
 	var data []byte
-	_, err = pgx.ForEachRow(rows, []any{&kind, &key, &live, &data}, func() error {
+	_, err = pgx.ForEachRow(rows, []any{&kind, &key, &data}, func() error {
 		found = true
-		if live {
+		if kind != nil {
 			out = append(out, session.Row{Kind: *kind, Key: *key, Value: data})
 		}
 		return nil

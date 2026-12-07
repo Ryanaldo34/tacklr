@@ -25,9 +25,9 @@ Over the pressure, the window makes room in this order:
 1. **Collapse.** Everything after the user's first message and the plan becomes one summary that the model writes. The new round goes after the summary. Reasoning in the messages that stay is dropped, because it was about messages that the summary replaced.
 2. **Cut.** When the round alone is still larger than the window, its largest tool results are cut until it fits. Each cut result ends with a note that says how much was kept and tells the agent to run a narrower command or query for the rest. The full result is not kept.
 
-A round with nothing to cut fails the commit. When any part of a commit fails (a count, the summary, a save), the commit saves nothing, and the window stays as it was.
+A round with nothing to cut fails the commit. When a count or the summary fails, the commit changes nothing, and the window stays as it was.
 
-With a knowledge store, the messages a collapse removes are saved as the session's searchable messages, and the summary tells the agent that `search` finds them.
+With a knowledge store, the messages a collapse or a hand-off removes are saved as the session's searchable messages, and the summary tells the agent that `search` finds them. They are saved once the step that removed them is logged: a save that fails runs again from the log until it succeeds, and the window does not wait for it.
 
 ## Plans and hand-offs
 

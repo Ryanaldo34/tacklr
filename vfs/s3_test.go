@@ -88,7 +88,7 @@ func TestS3_failingServerFailsTheOperation(t *testing.T) {
 	}{
 		{"a stat whose head fails", faultproxy.Rule{Match: request(http.MethodHead, "f.txt"), Fault: failed}, "f.txt", routeOps["stat"], nil},
 		{"a stat of a directory whose list fails", faultproxy.Rule{Match: list, Fault: failed}, "d", routeOps["stat"], nil},
-		{"a read the server does not find", faultproxy.Rule{Match: request(http.MethodGet, "f.txt"), Fault: notFound}, "f.txt", routeOps["text"], vfs.ErrNotExist},
+		{"a document the server does not find", faultproxy.Rule{Match: request(http.MethodGet, "f.txt"), Fault: notFound}, "f.txt", routeOps["text"], vfs.ErrNotExist},
 		{"a listing that fails", faultproxy.Rule{Match: list, Fault: failed}, "", routeOps["list"], nil},
 		{"a removal of a directory whose list fails", faultproxy.Rule{Match: func(r *http.Request) bool { return list(r) && lists.Add(1) > 1 }, Fault: failed}, "d", routeOps["remove"], nil},
 		{"a mkdir whose lookup fails", faultproxy.Rule{Match: request(http.MethodHead, "m1"), Fault: failed}, "m1", routeOps["mkdir"], nil},
@@ -97,7 +97,7 @@ func TestS3_failingServerFailsTheOperation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			proxy, proxied := s3test.Proxy(t)
-			ms, err := vfs.Tree(vfs.At("data", vfs.S3(awss3.API{Client: proxied}, bucket)))(ctx, "s", vfs.Request{})
+			ms, err := vfs.Tree(vfs.At("data", vfs.S3(awss3.API{Client: proxied}, bucket))).WithCodecs(typesCodec{"text/plain"})(ctx, "s", vfs.Request{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -135,33 +135,30 @@ func TestS3_readsKeysAHostWroteItself(t *testing.T) {
 	if rootErr != nil || !root.IsDir {
 		t.Errorf("stat of the bucket = %+v %v, want a directory", root, rootErr)
 	}
-	if outerErr == nil {
-		t.Error("remove of a directory that holds only a directory succeeded, want not empty")
+	if !errors.Is(outerErr, vfs.ErrNotEmpty) {
+		t.Errorf("remove of a directory that holds only a directory = %v, want ErrNotEmpty", outerErr)
 	}
 }
 
-// TestS3_aStoredContentTypeChoosesTheCodec: the Content-Type an object was
-// stored with is its media type, and decides its codec: a Markdown hint
-// reads as Markdown, and an image hint over UTF-8 bytes has no codec.
-func TestS3_aStoredContentTypeChoosesTheCodec(t *testing.T) {
+// TestS3_aStoredContentTypeIsTheMediaType: the Content-Type an object
+// was stored with, without its parameters, is its media type over its
+// name and bytes.
+func TestS3_aStoredContentTypeIsTheMediaType(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	client, bucket := s3test.Start(t)
 	putTyped(ctx, t, client, bucket, "notes", "# title\n\nbody\n", "text/markdown; charset=utf-8")
-	putTyped(ctx, t, client, bucket, "blob", "looks like utf8 text", "image/png")
+	putTyped(ctx, t, client, bucket, "blob.txt", "looks like utf8 text", "image/png")
 	ms, err := vfs.Tree(vfs.At("data", vfs.S3(awss3.API{Client: client}, bucket)))(ctx, "s", vfs.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	md, mdErr := ms.Route(ctx, "/workspace/data/notes").ReadText(ctx)
-	_, pngErr := ms.Route(ctx, "/workspace/data/blob").OpenDocument(ctx)
+	md, mdErr := ms.Route(ctx, "/workspace/data/notes").Stat(ctx)
+	png, pngErr := ms.Route(ctx, "/workspace/data/blob.txt").Stat(ctx)
 
-	if mdErr != nil || md.MediaType() != "text/markdown" {
-		t.Errorf("read text of a Markdown hint = %v %v, want text/markdown", md, mdErr)
-	}
-	if !errors.Is(pngErr, vfs.ErrNoCodec) {
-		t.Errorf("document of an image hint = %v, want ErrNoCodec", pngErr)
+	if mdErr != nil || md.MediaType != "text/markdown" || pngErr != nil || png.MediaType != "image/png" {
+		t.Errorf("stats = %+v %v and %+v %v, want text/markdown and image/png", md, mdErr, png, pngErr)
 	}
 }
 

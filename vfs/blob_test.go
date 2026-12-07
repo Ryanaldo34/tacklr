@@ -37,7 +37,7 @@ func TestBlob_serverAnswersReachTheCaller(t *testing.T) {
 	proxy.Set(faultproxy.Rule{Match: list, Fault: faultproxy.Answer(http.StatusOK, `<?xml version="1.0" encoding="utf-8"?><EnumerationResults ContainerName="`+container+`"></EnumerationResults>`)})
 	noSegment, noSegmentErr := route("").ReadDir(ctx)
 	proxy.Set(faultproxy.Rule{Match: method(http.MethodGet), Fault: faultproxy.Answer(http.StatusNotFound, "")})
-	_, uncodedErr := route("f.txt").ReadText(ctx)
+	_, uncodedErr := route("f.txt").ReadFile(ctx)
 	proxy.Set(faultproxy.Rule{Match: method(http.MethodHead), Fault: faultproxy.Answer(http.StatusOK, "")})
 	bare, bareErr := route("f.txt").Stat(ctx)
 

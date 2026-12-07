@@ -1,6 +1,6 @@
 // Package testgit runs an in-process git host for one bare repository: smart
 // HTTP (git http-backend over net/http/cgi) behind a basic-auth token, and SSH
-// (git upload-pack / receive-pack) behind one deploy key. It needs the git CLI
+// (git upload-pack) behind one deploy key. It serves fetches only. It needs the git CLI
 // and no Docker.
 package testgit
 
@@ -70,7 +70,6 @@ func (s *Server) seed(t testing.TB, files map[string]string) {
 	Run(t, work, "add", "--all")
 	Run(t, work, "commit", "--quiet", "--allow-empty", "-m", "seed")
 	Run(t, s.root, "clone", "--quiet", "--bare", work, s.bare())
-	Run(t, s.bare(), "config", "http.receivepack", "true")
 }
 
 // Run runs git in dir with a fixed identity and no user or system config,
@@ -164,8 +163,7 @@ func (s *Server) serveSSH(conn net.Conn, cfg *ssh.ServerConfig) {
 	}
 }
 
-// serveSession runs "git-upload-pack '/repo.git'" (or receive-pack) against
-// the served root.
+// serveSession runs "git-upload-pack '/repo.git'" against the served root.
 func (s *Server) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 	defer ch.Close()
 	for req := range reqs {
@@ -176,13 +174,13 @@ func (s *Server) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		var exe struct{ Command string }
 		err := ssh.Unmarshal(req.Payload, &exe)
 		svc, arg, _ := strings.Cut(exe.Command, " ")
-		if err != nil || (svc != "git-upload-pack" && svc != "git-receive-pack") {
+		if err != nil || svc != "git-upload-pack" {
 			_ = req.Reply(false, nil)
 			return
 		}
 		_ = req.Reply(true, nil)
 		repo := filepath.Join(s.root, filepath.Base(strings.Trim(arg, "'\"/")))
-		cmd := exec.Command("git", strings.TrimPrefix(svc, "git-"), repo) //nolint:gosec // G204: svc is one of two fixed services; repo is under the test root
+		cmd := exec.Command("git", "upload-pack", repo) //nolint:gosec // G204: repo is under the test root
 		cmd.Stdout, cmd.Stderr = ch, ch.Stderr()
 		stdin, _ := cmd.StdinPipe()
 		go func() { _, _ = io.Copy(stdin, ch) }()

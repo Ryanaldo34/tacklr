@@ -58,7 +58,7 @@ func (s *sess) lost() []jobRef {
 func (r *run) resume() {
 	s := r.s
 	s.mu.Lock()
-	lost, st := s.lost(), s.st
+	lost := s.lost()
 	s.mu.Unlock()
 	if len(lost) == 0 {
 		return
@@ -75,7 +75,7 @@ func (r *run) resume() {
 			s.mu.Lock()
 			recorded := maps.Clone(s.records[effectScope{Call: id}])
 			s.mu.Unlock()
-			maps.Copy(runs, h.Replay(ctx, st, bindings, call, recorded))
+			maps.Copy(runs, h.Replay(ctx, r.st, bindings, call, recorded))
 		}
 	}
 	s.mu.Lock()

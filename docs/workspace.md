@@ -47,7 +47,7 @@ A binding names the folder, and holds no secret. Send bindings in `engine.Prompt
 ```go
 err := sessions.Prompt(ctx, id, engine.Prompt{
 	Text: "Summarize the spec",
-	Auth: session.AuthContext{Bindings: []mount.Binding{{
+	Auth: engine.AuthContext{Bindings: []mount.Binding{{
 		Provider: mount.ProviderGoogleDrive,
 		Params:   map[string]string{mount.ParamName: "drive", mount.ParamFolderID: folderID},
 	}}},
@@ -66,7 +66,7 @@ Workspace: vfs.Tree(
 ),
 ```
 
-A member is bound when a binding's name (or provider) is the member's name. `vfs.Tree` gives a bound member a `mount.TokenHolder` of the supervisor's credentials for the root session, named by the member's name, so two folders of one provider can be two accounts. A Drive or Graph member with no binding in the turn is not mounted.
+A member is bound when a binding's name is the member's name, and a Drive or Graph member refuses a binding of another provider. `vfs.Tree` gives a bound member a `mount.TokenHolder` of the supervisor's credentials for the root session, named by the member's name, so two folders of one provider can be two accounts. A Drive or Graph member with no binding in the turn is not mounted.
 
 The holder gets the token with `Get` on the first request, and refreshes it with `Refresh` a minute before it expires and after the source refuses it, in place: a script that runs on goes on with the new token. Each get and refresh is a span in the trace of the run (see [Telemetry](telemetry.md)).
 
@@ -85,7 +85,7 @@ The agent has one tool for files, `run_command`. A session's first call boots it
 
 - Google Docs, Sheets, Word (`.docx`) and Excel (`.xlsx`) read as their text and cannot be written, moved, or created. Word and Excel need `WithCodecs(adapters.Codecs()...)` on the tree.
 - Every other file (text, code, images, any other type) reads and writes as its bytes, with the size the source reports. Reads go to the source at each offset, so a file of any size reads; a write holds the whole file, up to 32 MiB.
-- A write goes to the source when the script closes the file. Nothing is cached between calls, and only the workspace is sure to last from one call to the next.
+- A write goes to the source when the script closes the file, and only the workspace is sure to last from one call to the next. While the supervisor has the tree open, it keeps the size of each document's text for its `Version`, and a Drive member keeps the IDs of the folders it walked.
 
 `run_command` asks no permission on its own. To have the user allow each script, attach the middleware: `sandbox.RunCommand(client).With(tacklr.AskPermission)` (see [Tools](tools.md#middleware)). Without a sandbox client, the agent has no file access. To add the tool yourself, add `sandbox.RunCommand(client)` to `AgentOptions.Tools`.
 
@@ -94,21 +94,31 @@ The agent has one tool for files, `run_command`. A session's first call boots it
 A `*vfs.MountSession` is the tree for one session. `Route` picks the source of a path, and the file operations are on the route:
 
 ```go
-ms, err := vfs.Tree(vfs.At("work", vfs.Local("/srv/tacklr/work")))(ctx, "session-1", vfs.Request{})
+ms, err := vfs.Tree(vfs.At("work", vfs.Local("/srv/tacklr/work"))).WithCodecs(adapters.Codecs()...)(ctx, "session-1", vfs.Request{})
 
 note := ms.Route(ctx, "/workspace/work/note.txt")
 err = note.WriteFile(ctx, []byte("a\nb\nc\n"))
 
-doc, err := note.ReadText(ctx) // the file as a document, through its codec
-fmt.Println(doc.Text())
+text, err := ms.Route(ctx, "/workspace/work/spec.docx").ReadText(ctx) // the document's text
 ```
 
 | `Route` method | Does |
 |---|---|
 | `ReadFile`, `WriteFile` | Whole files as bytes. |
-| `Open` | Streams a file, with range reads on remote sources. |
-| `ReadText`, `OpenDocument` | A file as a document, through its codec. A document cannot be written back. |
+| `Open` | A `vfs.File` that reads at offsets, with range reads on remote sources. |
+| `ReadText` | A document as its text, through the codec of its media type. |
 | `Stat`, `ReadDir`, `MkdirAll`, `Remove` | The usual file operations. |
+
+A codec turns a document's bytes into its text:
+
+```go
+type Codec interface {
+	MediaTypes() []string
+	Decode(ctx context.Context, data []byte) (string, error)
+}
+```
+
+Google Docs and Word files read as HTML, and Google Sheets and Excel files as one `# Sheet: <title>` line for each sheet followed by its rows, with tab-separated cells. Add your own codecs with `WithCodecs`; `vfs.RichText` and `vfs.WorkbookText` write the same text from your own model.
 
 `FileInfo.Version` changes when a file's content changes (an ETag on S3 and Azure Blob, a checksum on Drive, a content tag on Graph), so you can find changed files without reading them.
 
@@ -116,8 +126,10 @@ fmt.Println(doc.Text())
 
 | Limit | Value |
 |---|---|
-| A whole-file read or write | 32 MiB (`vfs.MaxReadFileBytes`) |
-`Open` streams, so it has no file size limit.
+| A whole-file read or write, or a document | 32 MiB (`vfs.MaxReadFileBytes`) |
+| The cells of a workbook | 200,000 (`vfs.MaxSheetCells`) |
+
+`Open` reads at offsets, so it has no file size limit.
 
 ### Errors
 
@@ -127,7 +139,8 @@ fmt.Println(doc.Text())
 | `vfs.ErrNotMounted` | The path is not under a mount. |
 | `vfs.ErrReadOnly` | The mount is read-only. |
 | `vfs.ErrTooLarge` | The file is over the size limit. |
-| `vfs.ErrNoCodec`, `vfs.ErrNotTextual` | The file's type cannot be read as a document. |
+| `vfs.ErrNoCodec` | The file's type has no codec, so it is no document. |
+| `vfs.ErrNotEmpty` | A removed directory has entries. |
 | `vfs.ErrAuthExpired` | The user's token expired and could not be refreshed. The session waits until the host renews it. |
 | `vfs.ErrPermission` | The source refused the request. |
 
@@ -148,4 +161,4 @@ type Provider interface {
 }
 ```
 
-A `File` is an `io.ReadCloser` and an `io.ReaderAt` with a `Stat() FileInfo`. `Stat` must set `FileInfo.MediaType` on files, and should set `Version`. Your `Open` checks that the root is a directory it can reach. Keep your clients and credentials in the `Open` closure, not in the mount, so they never reach the session's log.
+A `File` has `ReadAt(ctx, p, off)`, `Close` and `Stat() FileInfo`. A directory with entries does not remove: `Remove` returns `vfs.ErrNotEmpty`. `Stat` must set `FileInfo.MediaType` on files, and should set `Version`. Your `Open` checks that the root is a directory it can reach. Keep your clients and credentials in the `Open` closure, not in the mount, so they never reach the session's log.

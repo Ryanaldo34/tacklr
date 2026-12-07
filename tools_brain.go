@@ -66,7 +66,7 @@ func (b brainTools) page(ctx context.Context, cc *CallContext, tool string, scop
 		return "", err
 	}
 	cc.setRest(tool, rest)
-	return formatBrainJSON(page)
+	return formatBrainJSON(page), nil
 }
 
 type searchArgs struct {
@@ -124,7 +124,7 @@ Returns one ranked list. Each result is an object (with evidence snippets when i
 			})
 		},
 	})
-	setEnum(t, "kind", b.engine.Catalog().RecordKinds())
+	setEnum(t, "kind", b.engine.Kinds().RecordKinds())
 	return t
 }
 
@@ -157,7 +157,7 @@ Returns the object with its content, its kind (with the fields a search can filt
 			if err != nil {
 				return "", fmt.Errorf("%s: %w", id, err)
 			}
-			return formatBrainJSON(opened)
+			return formatBrainJSON(opened), nil
 		},
 	})
 }
@@ -206,7 +206,7 @@ Returns one list, newest links first within each depth; each result's relation s
 			})
 		},
 	})
-	setEnum(t, "kind", b.engine.Catalog().RecordKinds())
+	setEnum(t, "kind", b.engine.Kinds().RecordKinds())
 	return t
 }
 
@@ -226,7 +226,7 @@ func (b brainTools) newSaveTool(kinds []string) *Tool {
 		DisplayName: "Save {kind}: {title}",
 		Description: `Save a record that later steps and sessions can search. Call when something you learned should survive this step. Pass id to update a record you saved before.
 
-Returns the saved record. Fails if title is empty, kind is not one of the kinds you may save, or a field is invalid (the error names the valid choices).` + kindGuide(b.engine.Catalog(), kinds),
+Returns the saved record. Fails if title is empty, kind is not one of the kinds you may save, or a field is invalid (the error names the valid choices).` + kindGuide(b.engine.Kinds(), kinds),
 		Category: message.ToolCategoryEdit,
 		Access:   ToolWriteAccess,
 		Timeout:  30 * time.Second,
@@ -259,7 +259,7 @@ Returns the saved record. Fails if title is empty, kind is not one of the kinds 
 			if err != nil {
 				return "", err
 			}
-			return formatBrainJSON(saved.Rich(true))
+			return formatBrainJSON(saved.Rich(true)), nil
 		},
 	})
 	setEnum(t, "kind", kinds)
@@ -317,7 +317,7 @@ Linking the same pair again updates the note and role. Removing a link that is a
 			if err := b.engine.Link(ctx, scope, req); err != nil {
 				return "", err
 			}
-			return formatBrainJSON(linkResult{From: from.String(), To: to.String(), Relation: relation, Linked: !args.Remove, Note: meta.Note, Role: meta.Role})
+			return formatBrainJSON(linkResult{From: from.String(), To: to.String(), Relation: relation, Linked: !args.Remove, Note: meta.Note, Role: meta.Role}), nil
 		},
 	})
 	names := make([]string, 0, len(relations))
@@ -330,12 +330,12 @@ Linking the same pair again updates the note and role. Removing a link that is a
 
 // kindGuide describes each kind the save tool writes: what a record of it
 // holds and its fields. A kind the catalog does not have is listed by name.
-func kindGuide(catalog *brain.KindCatalog, kinds []string) string {
+func kindGuide(catalog brain.KindCatalog, kinds []string) string {
 	var sb strings.Builder
 	sb.WriteString("\n\nKinds you may save:")
 	for _, kind := range kinds {
 		sb.WriteString("\n- " + kind)
-		spec, ok := catalog.Get(kind)
+		spec, ok := catalog[kind]
 		if !ok {
 			continue
 		}
@@ -388,28 +388,21 @@ func ends(kinds []string) string {
 	return strings.Join(kinds, " or ")
 }
 
-// setEnum makes the tool's string property prop one of values; no values
-// leaves it free. An optional (nullable) property also takes null.
+// setEnum makes the tool's string property prop one of values (enum);
+// no values leaves it free.
 func setEnum(t *Tool, prop string, values []string) {
 	if len(values) == 0 {
 		return
 	}
 	props, _ := t.parameters["properties"].(map[string]any)
-	schema, _ := props[prop].(map[string]any) // every caller names a property the tool has
-	enum := make([]any, 0, len(values)+1)
-	for _, v := range values {
-		enum = append(enum, v)
-	}
-	if types, ok := schema["type"].([]any); ok && slices.Contains(types, any("null")) {
-		enum = append(enum, nil)
-	}
-	schema["enum"] = enum
+	schema, _ := props[prop].(map[string]any)
+	enum(schema, values)
 }
 
-func formatBrainJSON(v any) (string, error) {
-	// Every result is brain data or a plain struct: it always encodes.
+// formatBrainJSON is v, brain data or a plain struct, as indented JSON.
+func formatBrainJSON(v any) string {
 	b, _ := json.MarshalIndent(v, "", "  ")
-	return string(b), nil
+	return string(b)
 }
 
 // newBrainTools builds the knowledge tools: search, open and related; save

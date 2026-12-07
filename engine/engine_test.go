@@ -71,15 +71,16 @@ func exec(t *testing.T, pool *pgxpool.Pool, sql string) {
 }
 
 // refuse makes the ledger in schema refuse each entry cond holds for (SQL
-// over its session_id and kind), and so the whole write it is in, until
-// restore runs.
-func refuse(t *testing.T, pool *pgxpool.Pool, schema, cond string) (restore func()) {
+// over its session_id, kind and value), and so the whole write it is in,
+// until restore runs. name tells the refusals of one ledger apart.
+func refuse(t *testing.T, pool *pgxpool.Pool, schema, name, cond string) (restore func()) {
 	t.Helper()
-	exec(t, pool, "CREATE FUNCTION "+schema+".refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "+
+	fn := schema + ".refuse_" + name
+	exec(t, pool, "CREATE FUNCTION "+fn+"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "+
 		"IF EXISTS (SELECT FROM (SELECT NEW.*) e WHERE "+cond+") THEN RAISE EXCEPTION 'refused'; END IF; "+
 		"RETURN NEW; END $$")
-	exec(t, pool, "CREATE TRIGGER refused BEFORE INSERT ON "+schema+".ledger_entries FOR EACH ROW EXECUTE FUNCTION "+schema+".refuse()")
-	return func() { exec(t, pool, "DROP TRIGGER refused ON "+schema+".ledger_entries") }
+	exec(t, pool, "CREATE TRIGGER refused_"+name+" BEFORE INSERT ON "+schema+".ledger_entries FOR EACH ROW EXECUTE FUNCTION "+fn+"()")
+	return func() { exec(t, pool, "DROP TRIGGER refused_"+name+" ON "+schema+".ledger_entries") }
 }
 
 // waiter is a tool whose first run waits until release closes; every later

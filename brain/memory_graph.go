@@ -126,7 +126,7 @@ func (g *MemoryGraph) Unlink(ctx context.Context, from, to uuid.UUID, rel string
 // a query matches. A query that does not embed ranks the text alone.
 func (g *MemoryGraph) rank(ctx context.Context, docs []Object, query string) [][]ScoredID {
 	lists := [][]ScoredID{lexicalScores(docs, query)}
-	if vec, err := g.opts.Embedding.EmbedOne(ctx, query); err == nil && vec != nil {
+	if vec := g.opts.Embedding.EmbedQuery(ctx, query); vec != nil {
 		lists = append(lists, vectorScores(docs, g.opts.Embedding.Model(), vec))
 	}
 	return lists

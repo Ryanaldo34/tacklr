@@ -85,10 +85,10 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		takeover.ID = f.docA
 
 		_, putErr := s.Put(ctx, f.scopeB, indexed(takeover))
-		_, treeErr := s.PutTree(ctx, f.scopeB, indexed(takeover), parts())
+		_, treeErr := s.PutTree(ctx, f.scopeB, indexed(takeover), Parts())
 		delErr := s.SoftDelete(ctx, f.scopeB, f.docA, time.Now().UTC())
 		_, getErr := s.Get(ctx, f.scopeB, f.docA)
-		_, treeReadErr := s.GetTree(ctx, f.scopeB, f.docA, 0)
+		_, treeReadErr := s.GetTree(ctx, f.scopeB, f.docA, brain.PartQuery{})
 		mine, mineErr := s.Get(ctx, f.scopeA, f.docA)
 
 		for name, err := range map[string]error{"put": putErr, "put tree": treeErr, "soft delete": delErr, "get": getErr, "get tree": treeReadErr} {
@@ -106,15 +106,16 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		ctx, s, f := arrange(t, newStore, &Embedder{})
 
 		many, _ := s.GetMany(ctx, f.scopeB, []uuid.UUID{f.docA, f.docB})
-		byProp, propErr := s.GetByProperty(ctx, f.scopeB, "path", "/shared.md")
+		byProp, propErr := s.GetByPath(ctx, f.scopeB, "/shared.md")
+		_, unknownErr := s.GetByPath(ctx, f.scopeB, "/missing.md")
 		semantic, _ := s.Search(ctx, f.scopeB, brain.RecordSearch{Query: "shared", Limit: 10})
 		exact, _ := s.Search(ctx, f.scopeB, brain.RecordSearch{Query: "shared", Exact: true, Limit: 10})
 
 		if got := objectIDs(many); !slices.Equal(got, []uuid.UUID{f.docB}) {
 			t.Errorf("get many = %v, want [%s]", got, f.docB)
 		}
-		if propErr != nil || byProp.ID != f.docB {
-			t.Errorf("get by property = %s %v", byProp.ID, propErr)
+		if propErr != nil || byProp.ID != f.docB || !errors.Is(unknownErr, brain.ErrNotFound) {
+			t.Errorf("get by path = %s %v, an unknown path = %v", byProp.ID, propErr, unknownErr)
 		}
 		for name, hits := range map[string][]brain.ScoredID{"search": semantic, "exact search": exact} {
 			mine := []uuid.UUID{f.docB, f.chunkB}
@@ -123,8 +124,8 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 					t.Errorf("%s hit %s, want only tenant B's record and its part", name, h.ID)
 				}
 			}
-			if !slices.Contains(scoredIDs(hits), f.chunkB) {
-				t.Errorf("%s = %v, want tenant B's matching part", name, scoredIDs(hits))
+			if !slices.Contains(IDs(hits), f.chunkB) {
+				t.Errorf("%s = %v, want tenant B's matching part", name, IDs(hits))
 			}
 		}
 	})
@@ -134,7 +135,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		ctx, s, f := arrange(t, newStore, nil)
 		teamNS := append(f.a.Clone(), brain.Attr{Name: "team", Value: "x"})
 		doc := newDoc(teamNS, "team plan")
-		_, err := s.PutTree(ctx, brain.Scope{Namespace: teamNS}, indexed(doc), parts(newChunk(doc, "shared roadmap text", 0)))
+		_, err := s.PutTree(ctx, brain.Scope{Namespace: teamNS}, indexed(doc), Parts(Chunk(doc, "shared roadmap text", 0)))
 		must(t, err)
 		other := brain.Scope{Namespace: brain.Namespace{{Name: "team", Value: "x"}, f.a[0]}}
 
@@ -144,7 +145,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		kept, keptErr := s.Get(ctx, brain.Scope{Namespace: teamNS}, doc.ID)
 
 		if !errors.Is(getErr, brain.ErrNotFound) || len(hits) != 0 {
-			t.Errorf("another tenant's get = %v, search = %v, want nothing", getErr, scoredIDs(hits))
+			t.Errorf("another tenant's get = %v, search = %v, want nothing", getErr, IDs(hits))
 		}
 		if eraseErr != nil || len(erased) != 0 || keptErr != nil || kept.ID != doc.ID {
 			t.Errorf("another tenant's erase = %v %v, then the owner's get = %v, want nothing erased", erased, eraseErr, keptErr)
@@ -156,8 +157,8 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		ctx, s, f := arrange(t, newStore, nil)
 		restricted := newDoc(f.a, "board minutes")
 		restricted.Readers = []string{"group:board"}
-		chunk := newChunk(restricted, "quarterly board minutes", 0)
-		_, err := s.PutTree(ctx, f.scopeA, indexed(restricted), parts(chunk))
+		chunk := Chunk(restricted, "quarterly board minutes", 0)
+		_, err := s.PutTree(ctx, f.scopeA, indexed(restricted), Parts(chunk))
 		must(t, err)
 		board := brain.Scope{Namespace: f.a, Principals: []string{"user:ann", "group:board"}}
 
@@ -170,11 +171,11 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		if getErr != nil || !slices.Equal(got.Readers, []string{"group:board"}) {
 			t.Errorf("board member get = %+v %v", got, getErr)
 		}
-		if got := scoredIDs(hits); !slices.Equal(got, []uuid.UUID{chunk.ID}) {
+		if got := IDs(hits); !slices.Equal(got, []uuid.UUID{chunk.ID}) {
 			t.Errorf("board member search = %v", got)
 		}
 		if !errors.Is(hiddenErr, brain.ErrNotFound) || len(hidden) != 0 || !errors.Is(updateErr, brain.ErrNotFound) {
-			t.Errorf("non-member get = %v, search = %v, put = %v, want nothing", hiddenErr, scoredIDs(hidden), updateErr)
+			t.Errorf("non-member get = %v, search = %v, put = %v, want nothing", hiddenErr, IDs(hidden), updateErr)
 		}
 	})
 
@@ -183,9 +184,9 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		ctx, s, f := arrange(t, newStore, nil)
 		parent := newDoc(f.a, "doc a")
 		parent.ID = f.docA
-		next := newChunk(parent, "replacement text", 0)
+		next := Chunk(parent, "replacement text", 0)
 
-		_, replaced := s.PutTree(ctx, f.scopeA, indexed(parent), parts(next))
+		_, replaced := s.PutTree(ctx, f.scopeA, indexed(parent), Parts(next))
 		swapped := treeParts(ctx, s, f.scopeA, f.docA)
 		deleted := s.SoftDelete(ctx, f.scopeA, f.docA, time.Now().UTC())
 		_, partErr := s.Get(ctx, f.scopeA, next.ID)
@@ -204,22 +205,22 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		ctx, s, f := arrange(t, newStore, emb)
 		parent := newDoc(f.a, "doc a")
 		parent.ID = f.docA
-		first, second := newChunk(parent, "car manual", 0), newChunk(parent, "banana bread", 1)
-		_, err := s.PutTree(ctx, f.scopeA, indexed(parent), parts(first, second))
+		first, second := Chunk(parent, "car manual", 0), Chunk(parent, "banana bread", 1)
+		_, err := s.PutTree(ctx, f.scopeA, indexed(parent), Parts(first, second))
 		must(t, err)
 		before := emb.Texts()
 		moved := second
 		moved.Position = new(0)
-		added := newChunk(parent, "appendix text", 1)
+		added := Chunk(parent, "appendix text", 1)
 
-		_, reorderErr := s.PutTree(ctx, f.scopeA, indexed(parent), parts(moved, added))
+		_, reorderErr := s.PutTree(ctx, f.scopeA, indexed(parent), Parts(moved, added))
 		reordered := treeParts(ctx, s, f.scopeA, f.docA)
 		embedded := emb.Texts() - before
 		racing := func(yield func(brain.Indexed, error) bool) {
-			if !yield(newChunk(parent, "loser text", 0), nil) {
+			if !yield(Chunk(parent, "loser text", 0), nil) {
 				return
 			}
-			_, err := s.PutTree(ctx, f.scopeA, indexed(parent), parts(newChunk(parent, "winner text", 0)))
+			_, err := s.PutTree(ctx, f.scopeA, indexed(parent), Parts(Chunk(parent, "winner text", 0)))
 			must(t, err)
 		}
 		_, conflictErr := s.PutTree(ctx, f.scopeA, indexed(parent), racing)
@@ -239,7 +240,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		if embedded != 2 {
 			t.Errorf("reorder embedded %d texts, want the parent and the new part (2)", embedded)
 		}
-		if !errors.Is(conflictErr, brain.ErrConflict) || !slices.Equal(contents(won), []string{"winner text"}) || !slices.Contains(scoredIDs(bySynonym), won[0].ID) {
+		if !errors.Is(conflictErr, brain.ErrConflict) || !slices.Equal(contents(won), []string{"winner text"}) || !slices.Contains(IDs(bySynonym), won[0].ID) {
 			t.Errorf("tree that lost the race = %v, parts %v, want ErrConflict and the winner's tree", conflictErr, contents(won))
 		}
 		if !errors.Is(goneErr, brain.ErrConflict) {
@@ -247,24 +248,34 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		}
 	})
 
-	t.Run("get tree reads a record with its first parts, or a part with its record and its record's parts", func(t *testing.T) {
+	t.Run("get tree reads an object, a part's record, and the parts the query picks by key", func(t *testing.T) {
 		t.Parallel()
 		ctx, s, f := arrange(t, newStore, nil)
 		parent := newDoc(f.a, "doc a")
 		parent.ID = f.docA
-		first, second, third := newChunk(parent, "one", 0), newChunk(parent, "two", 1), newChunk(parent, "three", 2)
-		_, err := s.PutTree(ctx, f.scopeA, indexed(parent), parts(third, first, second))
+		first, second, third, fourth := Chunk(parent, "one", 0), Chunk(parent, "two", 1), Chunk(parent, "three", 2), Chunk(parent, "four", 3)
+		third.Title = "intro"
+		_, err := s.PutTree(ctx, f.scopeA, indexed(parent), Parts(third, fourth, first, second))
 		must(t, err)
+		key := brain.PartKey{Position: 0, ID: first.ID}
 
-		record, recordErr := s.GetTree(ctx, f.scopeA, f.docA, 2)
-		part, partErr := s.GetTree(ctx, f.scopeA, second.ID, 0)
-		_, missingErr := s.GetTree(ctx, f.scopeA, uuid.New(), 0)
+		record, recordErr := s.GetTree(ctx, f.scopeA, f.docA, brain.PartQuery{Limit: 2})
+		after, afterErr := s.GetTree(ctx, f.scopeA, f.docA, brain.PartQuery{After: &key, Limit: 1})
+		part, partErr := s.GetTree(ctx, f.scopeA, second.ID, brain.PartQuery{Around: 1})
+		filtered, filteredErr := s.GetTree(ctx, f.scopeA, f.docA, brain.PartQuery{Filters: plan(t, brain.Filter{Title: brain.StringMatch{In: []string{"chunk"}}, UpdatedAfter: time.Unix(1, 0)})})
+		_, missingErr := s.GetTree(ctx, f.scopeA, uuid.New(), brain.PartQuery{})
 
-		if recordErr != nil || record.Object.ID != f.docA || record.Parent != nil || !slices.Equal(objectIDs(record.Parts), []uuid.UUID{first.ID, second.ID}) {
-			t.Errorf("tree of doc a, two parts = %+v %v, want doc a with its first two parts by position", record, recordErr)
+		if recordErr != nil || record.Object.ID != f.docA || record.Parent != nil || record.Total != 4 || !slices.Equal(objectIDs(record.Parts), []uuid.UUID{first.ID, second.ID}) {
+			t.Errorf("tree of doc a, two parts = %+v %v, want doc a with its first two parts of four by position", record, recordErr)
+		}
+		if afterErr != nil || after.Total != 3 || !slices.Equal(objectIDs(after.Parts), []uuid.UUID{second.ID}) {
+			t.Errorf("tree after the first part, one part = %+v %v, want the second of three", after.Parts, afterErr)
 		}
 		if partErr != nil || part.Object.ID != second.ID || part.Parent == nil || part.Parent.ID != f.docA || !slices.Equal(objectIDs(part.Parts), []uuid.UUID{first.ID, second.ID, third.ID}) {
-			t.Errorf("tree of a part = %+v %v, want the part, doc a, and every part of doc a", part, partErr)
+			t.Errorf("tree of a part = %+v %v, want the part, doc a, and the parts one position from it", part, partErr)
+		}
+		if filteredErr != nil || filtered.Total != 3 || !slices.Equal(objectIDs(filtered.Parts), []uuid.UUID{first.ID, second.ID, fourth.ID}) {
+			t.Errorf("tree filtered on the parts' title and time = %+v %v, want the three titled chunk", filtered.Parts, filteredErr)
 		}
 		if !errors.Is(missingErr, brain.ErrNotFound) {
 			t.Errorf("tree of an unknown id = %v, want ErrNotFound", missingErr)
@@ -276,15 +287,15 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		ctx, s, f := arrange(t, newStore, &Embedder{})
 		parent := newDoc(f.a, "doc a")
 		parent.ID = f.docA
-		car, title, blank := newChunk(parent, "the car is red", 0), newChunk(parent, "red notes", 1), newChunk(parent, "", 2)
+		car, title, blank := Chunk(parent, "the car is red", 0), Chunk(parent, "red notes", 1), Chunk(parent, "", 2)
 		title.Title, blank.Title = "red", ""
-		_, err := s.PutTree(ctx, f.scopeA, indexed(parent), parts(car, title, blank))
+		_, err := s.PutTree(ctx, f.scopeA, indexed(parent), Parts(car, title, blank))
 		must(t, err)
 		search := func(q brain.RecordSearch) []uuid.UUID {
 			q.Limit = 10
 			hits, err := s.Search(ctx, f.scopeA, q)
 			must(t, err)
-			return scoredIDs(hits)
+			return IDs(hits)
 		}
 
 		if got := search(brain.RecordSearch{Query: "automobile"}); len(got) == 0 || got[0] != car.ID {
@@ -297,7 +308,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			t.Errorf("exact search = %v, want the part titled red first", got)
 		}
 		if hits, _ := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "red", Limit: 1}); len(hits) != 1 {
-			t.Errorf("search with limit 1 = %v", scoredIDs(hits))
+			t.Errorf("search with limit 1 = %v", IDs(hits))
 		}
 		if got := search(brain.RecordSearch{Query: "!?", Exact: true}); len(got) != 0 {
 			t.Errorf("exact search with no words = %v, want nothing", got)
@@ -311,13 +322,13 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 
 		_, putErr := s.Put(ctx, f.scopeA, indexed(poisoned))
 		tree := newDoc(f.a, "doc")
-		_, treeErr := s.PutTree(ctx, f.scopeA, indexed(tree), parts(newChunk(tree, "poison part", 0)))
-		_, parentErr := s.PutTree(ctx, f.scopeA, indexed(newDoc(f.a, "poison parent")), parts())
+		_, treeErr := s.PutTree(ctx, f.scopeA, indexed(tree), Parts(Chunk(tree, "poison part", 0)))
+		_, parentErr := s.PutTree(ctx, f.scopeA, indexed(newDoc(f.a, "poison parent")), Parts())
 		_, getErr := s.Get(ctx, f.scopeA, poisoned.ID)
 		byWords, searchErr := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "poison roadmap", Limit: 10})
 
-		if searchErr != nil || !slices.Equal(scoredIDs(byWords), []uuid.UUID{f.chunkA}) {
-			t.Errorf("search whose query does not embed = %v %v, want the lexical hit", scoredIDs(byWords), searchErr)
+		if searchErr != nil || !slices.Equal(IDs(byWords), []uuid.UUID{f.chunkA}) {
+			t.Errorf("search whose query does not embed = %v %v, want the lexical hit", IDs(byWords), searchErr)
 		}
 		if putErr == nil || treeErr == nil || parentErr == nil || !errors.Is(getErr, brain.ErrNotFound) {
 			t.Errorf("writes with a failing embedder = %v, %v, %v, then get %v, want them to fail and store nothing", putErr, treeErr, parentErr, getErr)
@@ -333,12 +344,12 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		closedDoc := newDoc(f.a, "closed deal")
 		closedDoc.Kind = "Note"
 		closedDoc.Properties = map[string]any{"stage": "closed", "amount": 20.0, "urgent": false, "label": true, "owner": nil, "meta": map[string]any{"a": 1.0}}
-		open, closed := newChunk(openDoc, "roadmap open item", 0), newChunk(closedDoc, "roadmap closed item", 0)
+		open, closed := Chunk(openDoc, "roadmap open item", 0), Chunk(closedDoc, "roadmap closed item", 0)
 		for _, tree := range []struct {
 			doc  brain.Object
 			part brain.Indexed
 		}{{openDoc, open}, {closedDoc, closed}} {
-			_, err := s.PutTree(ctx, f.scopeA, indexed(tree.doc), parts(tree.part))
+			_, err := s.PutTree(ctx, f.scopeA, indexed(tree.doc), Parts(tree.part))
 			must(t, err)
 		}
 		both := []uuid.UUID{open.ID, closed.ID}
@@ -366,7 +377,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			{map[string]any{"created_after": "2000-01-01"}, both},
 		} {
 			hits, err := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "roadmap", Filters: plan(t, Filter(t, tc.filter)), Limit: 10})
-			got := sortedIDs(scoredIDs(hits))
+			got := sortedIDs(IDs(hits))
 			if err != nil || !slices.Equal(got, sortedIDs(tc.want)) {
 				t.Errorf("filter %v = %v %v, want %v", tc.filter, got, err, tc.want)
 			}
@@ -382,8 +393,8 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		older.Properties = map[string]any{"stage": "open"}
 		newer.Properties = map[string]any{"stage": "open"}
 		closed.Properties = map[string]any{"stage": "closed"}
-		olderChunk := newChunk(older, "shared roadmap text", 0)
-		_, err := s.PutTree(ctx, f.scopeA, indexed(older), parts(olderChunk))
+		olderChunk := Chunk(older, "shared roadmap text", 0)
+		_, err := s.PutTree(ctx, f.scopeA, indexed(older), Parts(olderChunk))
 		must(t, err)
 		for _, doc := range []brain.Object{newer, closed} {
 			_, err := s.Put(ctx, f.scopeA, indexed(doc))
@@ -410,8 +421,8 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 			"search among ids":             {among, amongErr, []uuid.UUID{olderChunk.ID}},
 			"list the open records of ids": {listedAmong, listedAmongErr, []uuid.UUID{older.ID}},
 		} {
-			if tc.err != nil || !slices.Equal(scoredIDs(tc.got), tc.want) {
-				t.Errorf("%s = %v %v, want %v", name, scoredIDs(tc.got), tc.err, tc.want)
+			if tc.err != nil || !slices.Equal(IDs(tc.got), tc.want) {
+				t.Errorf("%s = %v %v, want %v", name, IDs(tc.got), tc.err, tc.want)
 			}
 		}
 	})
@@ -426,8 +437,8 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 
 		hits, err := s.Search(ctx, f.scopeA, brain.RecordSearch{Query: "refunds", Limit: 10})
 
-		if err != nil || !slices.Equal(scoredIDs(hits), []uuid.UUID{policy.ID}) || hits[0].ParentID != nil {
-			t.Errorf("search a record's own words = %v %v, want the record, with no parent", scoredIDs(hits), err)
+		if err != nil || !slices.Equal(IDs(hits), []uuid.UUID{policy.ID}) || hits[0].ParentID != nil {
+			t.Errorf("search a record's own words = %v %v, want the record, with no parent", IDs(hits), err)
 		}
 	})
 
@@ -464,15 +475,15 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		ctx, s, f := arrange(t, newStore, nil)
 		session := brain.Scope{Namespace: f.a, SessionID: "s1"}
 		window := newDoc(f.a.ForSession("s1"), "window")
-		message := newChunk(window, "zebra transcript", 0)
-		_, err := s.PutTree(ctx, brain.Scope{Namespace: window.Namespace, SessionID: "s1"}, indexed(window), parts(message))
+		message := Chunk(window, "zebra transcript", 0)
+		_, err := s.PutTree(ctx, brain.Scope{Namespace: window.Namespace, SessionID: "s1"}, indexed(window), Parts(message))
 		must(t, err)
 
 		named, namedErr := s.Search(ctx, session, brain.RecordSearch{Query: "zebra", Limit: 10})
 		_, hostErr := s.Get(ctx, f.scopeA, message.ID)
 
-		if namedErr != nil || !slices.Equal(scoredIDs(named), []uuid.UUID{message.ID}) || !errors.Is(hostErr, brain.ErrNotFound) {
-			t.Errorf("search naming the session = %v %v, get without it = %v, want the message, then ErrNotFound", scoredIDs(named), namedErr, hostErr)
+		if namedErr != nil || !slices.Equal(IDs(named), []uuid.UUID{message.ID}) || !errors.Is(hostErr, brain.ErrNotFound) {
+			t.Errorf("search naming the session = %v %v, get without it = %v, want the message, then ErrNotFound", IDs(named), namedErr, hostErr)
 		}
 	})
 }
@@ -507,8 +518,8 @@ func arrange(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain
 		title string
 	}{{f.a, &f.docA, &f.chunkA, "doc a"}, {f.b, &f.docB, &f.chunkB, "doc b"}} {
 		doc := newDoc(tenant.ns, tenant.title)
-		chunk := newChunk(doc, "shared roadmap text", 0)
-		_, err := s.PutTree(ctx, brain.Scope{Namespace: tenant.ns}, indexed(doc), parts(chunk))
+		chunk := Chunk(doc, "shared roadmap text", 0)
+		_, err := s.PutTree(ctx, brain.Scope{Namespace: tenant.ns}, indexed(doc), Parts(chunk))
 		must(t, err)
 		*tenant.doc, *tenant.chunk = doc.ID, chunk.ID
 	}
@@ -519,13 +530,13 @@ func newDoc(ns brain.Namespace, title string) brain.Object {
 	now := time.Now().UTC()
 	return brain.Object{
 		ID: uuid.New(), Kind: "Document", Title: title, Namespace: ns,
-		Properties: map[string]any{"path": "/shared.md"}, CreatedAt: now, UpdatedAt: now,
+		Properties: map[string]any{brain.PropVFSPath: "/shared.md"}, CreatedAt: now, UpdatedAt: now,
 	}
 }
 
-// newChunk is a part of parent at position, indexed by its content, as
+// Chunk is a part of parent at position, indexed by its content, as
 // Engine hands it to PutTree.
-func newChunk(parent brain.Object, content string, position int) brain.Indexed {
+func Chunk(parent brain.Object, content string, position int) brain.Indexed {
 	return brain.Indexed{Object: brain.Object{
 		ID: uuid.New(), Kind: "Chunk", Title: "chunk", Content: content, Namespace: parent.Namespace,
 		Readers: parent.Readers, ParentID: &parent.ID, Position: new(position), Properties: map[string]any{},
@@ -537,7 +548,8 @@ func indexed(obj brain.Object) brain.Indexed {
 	return brain.Indexed{Object: obj, Text: obj.Title}
 }
 
-func parts(in ...brain.Indexed) iter.Seq2[brain.Indexed, error] {
+// Parts yields in as PutTree parts.
+func Parts(in ...brain.Indexed) iter.Seq2[brain.Indexed, error] {
 	return func(yield func(brain.Indexed, error) bool) {
 		for _, p := range in {
 			if !yield(p, nil) {
@@ -563,7 +575,8 @@ func objectIDs(objs []brain.Object) []uuid.UUID {
 	return out
 }
 
-func scoredIDs(hits []brain.ScoredID) []uuid.UUID {
+// IDs are the ids of hits, in order.
+func IDs(hits []brain.ScoredID) []uuid.UUID {
 	out := make([]uuid.UUID, len(hits))
 	for i, h := range hits {
 		out[i] = h.ID
@@ -584,7 +597,7 @@ func must(t *testing.T, err error) {
 
 // treeParts is id's record's parts under scope.
 func treeParts(ctx context.Context, s brain.Store, scope brain.Scope, id uuid.UUID) []brain.Object {
-	t, _ := s.GetTree(ctx, scope, id, 0)
+	t, _ := s.GetTree(ctx, scope, id, brain.PartQuery{})
 	return t.Parts
 }
 
@@ -619,21 +632,7 @@ func plan(t testing.TB, f brain.Filter) brain.FilterPlan {
 }
 
 // Put writes obj straight to s under obj's own namespace, indexed by its text.
-func Put(s brain.Store, obj brain.Object) error {
-	_, err := s.Put(context.Background(), brain.Scope{Namespace: obj.Namespace}, brain.Indexed{Object: obj, Text: obj.IndexText()})
+func Put(ctx context.Context, s brain.Store, obj brain.Object) error {
+	_, err := s.Put(ctx, brain.Scope{Namespace: obj.Namespace}, brain.Indexed{Object: obj, Text: obj.IndexText()})
 	return err
-}
-
-// Kind is the registered kind named name in s, or brain.ErrNotFound.
-func Kind(ctx context.Context, s brain.Store, name string) (brain.ObjectKind, error) {
-	kinds, err := s.ListKinds(ctx)
-	if err != nil {
-		return brain.ObjectKind{}, err
-	}
-	for _, k := range kinds {
-		if k.Kind == name {
-			return k, nil
-		}
-	}
-	return brain.ObjectKind{}, brain.ErrNotFound
 }

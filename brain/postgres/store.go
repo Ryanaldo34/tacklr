@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -81,52 +80,81 @@ func (s *Store) GetMany(ctx context.Context, scope brain.Scope, ids []uuid.UUID)
 }
 
 // GetTree implements brain.Store in one query: the object, a part's
-// record, and the record's parts.
-func (s *Store) GetTree(ctx context.Context, scope brain.Scope, id uuid.UUID, limit int) (brain.Tree, error) {
-	var lim *int
-	if limit > 0 {
-		lim = &limit
+// record, and the record's parts q picks, each part with q's total.
+func (s *Store) GetTree(ctx context.Context, scope brain.Scope, id uuid.UUID, q brain.PartQuery) (brain.Tree, error) {
+	args := append([]any{id, nil}, scopeArgs(scope)...)
+	args = append(args, nil, nil, nil)
+	if q.Limit > 0 {
+		args[1] = q.Limit
 	}
-	rows, err := s.queryObjects(ctx, treeSQL, append([]any{id, lim}, scopeArgs(scope)...)...)
-	if err != nil {
+	if q.Around > 0 {
+		args[5] = q.Around
+	}
+	if q.After != nil {
+		args[6], args[7] = q.After.Position, q.After.ID
+	}
+	where, fargs := filterSQL(q.Filters, func(column string) string { return column }, len(args)+1)
+	rows, _ := s.db.Query(ctx, fmt.Sprintf(treeSQL, where), append(args, fargs...)...)
+	defer rows.Close()
+	var t brain.Tree
+	read := 0
+	for rows.Next() {
+		var member, total int
+		obj, err := scanObject(rows, &member, new(int64), &total)
+		if err != nil {
+			return brain.Tree{}, err
+		}
+		switch member {
+		case treeObject:
+			t.Object = obj
+		case treeParent:
+			t.Parent = &obj
+		default:
+			t.Parts, t.Total = append(t.Parts, obj), total
+		}
+		read++
+	}
+	if err := rows.Err(); err != nil {
 		return brain.Tree{}, fmt.Errorf("postgres: get tree: %w", err)
 	}
-	i := slices.IndexFunc(rows, func(o brain.Object) bool { return o.ID == id })
-	if i < 0 {
+	if read == 0 {
 		return brain.Tree{}, fmt.Errorf("%w: %s", brain.ErrNotFound, id)
-	}
-	t := brain.Tree{Object: rows[i]}
-	self := false
-	for _, row := range rows {
-		switch {
-		case row.ID == id && !self:
-			self = true
-		case t.Object.ParentID != nil && row.ID == *t.Object.ParentID:
-			t.Parent = &row
-		default:
-			t.Parts = append(t.Parts, row)
-		}
 	}
 	return t, nil
 }
 
-// treeSQL selects the object, a part's record, and the record's first $2
-// parts, ordered by position, so the parts come back in order.
+// The members of a tree row.
+const (
+	treeObject = iota
+	treeParent
+	treePart
+)
+
+// treeSQL selects the object, a part's record, and the record's parts that
+// pass the filters (%s, from $9), within $6 positions of a part ($6 NULL:
+// all), after the key ($7, $8) when set, by key, at most $2 ($2 NULL: all),
+// each with how many there are before the limit.
 var treeSQL = `
 	WITH t AS (
-		SELECT id AS tid, parent_id AS tparent FROM objects
+		SELECT id AS tid, parent_id AS tparent, coalesce(position, 0) AS tpos FROM objects
 		WHERE id = $1 AND deleted_at IS NULL AND ` + readable("", 3) + `
+	), parts AS (
+		SELECT ` + objectSelectCols + `, ` + fmt.Sprint(treePart) + `,
+		       row_number() OVER (ORDER BY coalesce(position, 0), id) AS rn, count(*) OVER () AS total
+		FROM objects JOIN t ON parent_id = coalesce(tparent, tid)
+		WHERE deleted_at IS NULL AND ` + readable("", 3) + `
+		  AND ($6::int IS NULL OR tparent IS NULL OR abs(coalesce(position, 0) - tpos) <= $6)
+		  AND ($7::int IS NULL OR (coalesce(position, 0), id) > ($7, $8::uuid))%s
+		ORDER BY rn
+		LIMIT $2
 	)
-	(SELECT ` + objectSelectCols + ` FROM objects JOIN t ON id = tid)
+	SELECT ` + objectSelectCols + `, ` + fmt.Sprint(treeObject) + ` AS member, 0::bigint AS rn, 0::bigint FROM objects JOIN t ON id = tid
 	UNION ALL
-	(SELECT ` + objectSelectCols + ` FROM objects JOIN t ON id = tparent
-	 WHERE deleted_at IS NULL AND ` + readable("", 3) + `)
+	SELECT ` + objectSelectCols + `, ` + fmt.Sprint(treeParent) + `, 0, 0 FROM objects JOIN t ON id = tparent
+	WHERE deleted_at IS NULL AND ` + readable("", 3) + `
 	UNION ALL
-	(SELECT ` + objectSelectCols + ` FROM objects JOIN t ON parent_id = coalesce(tparent, tid)
-	 WHERE deleted_at IS NULL AND ` + readable("", 3) + `
-	 ORDER BY position ASC NULLS LAST, id ASC
-	 LIMIT $2)
-	ORDER BY position ASC NULLS LAST, id ASC`
+	SELECT * FROM parts
+	ORDER BY member, rn`
 
 // Put implements brain.Store: it embeds in.Text, then runs a full-column
 // upsert that clears a soft delete and returns the stored row. The conflict
@@ -240,39 +268,40 @@ func (s *Store) Record(ctx context.Context, ev brain.AuditEvent) error {
 }
 
 // PutKind implements brain.Store.
-func (s *Store) PutKind(ctx context.Context, k brain.ObjectKind) error {
+func (s *Store) PutKind(ctx context.Context, k brain.KindSpec) error {
 	const q = `
-		INSERT INTO object_kinds (kind, description, is_part, is_parent, filterable_fields)
-		VALUES ($1, $2, $3, $4, $5::jsonb)
+		INSERT INTO object_kinds (kind, description, is_parent, is_part, fields)
+		VALUES ($1, $2, $3, $4, coalesce($5::jsonb, '[]'))
 		ON CONFLICT (kind) DO UPDATE SET
 			description = EXCLUDED.description,
-			is_part = EXCLUDED.is_part,
 			is_parent = EXCLUDED.is_parent,
-			filterable_fields = EXCLUDED.filterable_fields`
-	if _, err := s.db.Exec(ctx, q, k.Kind, k.Description, k.IsPart, k.IsParent, []byte(k.FilterableFields)); err != nil {
+			is_part = EXCLUDED.is_part,
+			fields = EXCLUDED.fields`
+	if _, err := s.db.Exec(ctx, q, k.Kind, k.Description, k.IsParent, k.IsPart, k.Fields); err != nil {
 		return fmt.Errorf("postgres: put kind: %w", err)
 	}
 	return nil
 }
 
-// kindSelect reads object_kinds rows in brain.ObjectKind field order.
-const kindSelect = `SELECT kind, coalesce(description, ''), is_part, is_parent, filterable_fields FROM object_kinds`
-
 // ListKinds implements brain.Store.
-func (s *Store) ListKinds(ctx context.Context) ([]brain.ObjectKind, error) {
-	rows, _ := s.db.Query(ctx, kindSelect+` ORDER BY kind ASC`)
-	kinds, err := pgx.CollectRows(rows, pgx.RowToStructByPos[brain.ObjectKind])
+func (s *Store) ListKinds(ctx context.Context) ([]brain.KindSpec, error) {
+	rows, _ := s.db.Query(ctx, `SELECT kind, description, is_parent, is_part, fields FROM object_kinds ORDER BY kind`)
+	kinds, err := pgx.CollectRows(rows, pgx.RowToStructByPos[brain.KindSpec])
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list kinds: %w", err)
 	}
 	return kinds, nil
 }
 
-// GetByProperty implements brain.Store.
-func (s *Store) GetByProperty(ctx context.Context, scope brain.Scope, key, value string) (brain.Object, error) {
-	return scanObject(s.db.QueryRow(ctx, `SELECT `+objectSelectCols+` FROM objects
-		WHERE deleted_at IS NULL AND properties->>$1 = $2 AND `+readable("", 3)+` LIMIT 1`,
-		append([]any{key, value}, scopeArgs(scope)...)...))
+// GetByPath implements brain.Store over idx_objects_vfs_path.
+func (s *Store) GetByPath(ctx context.Context, scope brain.Scope, path string) (brain.Object, error) {
+	obj, err := scanObject(s.db.QueryRow(ctx, `SELECT `+objectSelectCols+` FROM objects
+		WHERE properties->>'`+brain.PropVFSPath+`' = $1 AND deleted_at IS NULL AND `+readable("", 2)+` LIMIT 1`,
+		append([]any{path}, scopeArgs(scope)...)...))
+	if errors.Is(err, brain.ErrNotFound) {
+		return brain.Object{}, fmt.Errorf("%w: no object has path %s", brain.ErrNotFound, path)
+	}
+	return obj, err
 }
 
 // queryObjects runs a query that selects objectSelectCols.
@@ -281,11 +310,12 @@ func (s *Store) queryObjects(ctx context.Context, q string, args ...any) ([]brai
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (brain.Object, error) { return scanObject(row) })
 }
 
-// scanObject reads one objectSelectCols row. No row is brain.ErrNotFound.
-func scanObject(row pgx.Row) (brain.Object, error) {
+// scanObject reads one objectSelectCols row, then the columns after them
+// into extra. No row is brain.ErrNotFound.
+func scanObject(row pgx.Row, extra ...any) (brain.Object, error) {
 	var o brain.Object
-	err := row.Scan(&o.ID, &o.Kind, &o.Title, &o.Summary, &o.Properties, &o.Content, &o.ContentType,
-		&o.ParentID, &o.Position, &o.Namespace, &o.Readers, &o.EmbeddingModel, &o.CreatedAt, &o.UpdatedAt, &o.DeletedAt)
+	err := row.Scan(append([]any{&o.ID, &o.Kind, &o.Title, &o.Summary, &o.Properties, &o.Content, &o.ContentType,
+		&o.ParentID, &o.Position, &o.Namespace, &o.Readers, &o.EmbeddingModel, &o.CreatedAt, &o.UpdatedAt, &o.DeletedAt}, extra...)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return brain.Object{}, brain.ErrNotFound
 	}

@@ -3,7 +3,7 @@ package brain
 import (
 	"cmp"
 	"fmt"
-	"sync"
+	"maps"
 )
 
 // EngineConfig holds engine-owned knobs (not tool arguments). Ranking,
@@ -68,15 +68,11 @@ func WithGraph(g Graph) EngineOption {
 	return func(eng *Engine) { eng.graph = g }
 }
 
-// WithKinds registers host-defined object kinds at construct time.
-// Invalid specs cause NewEngine to fail. Kinds are host/user-owned for determinism.
+// WithKinds registers host-defined object kinds; NewEngine fails when one
+// is invalid or repeated. A host that keeps its kinds in the store passes
+// what Store.ListKinds returns.
 func WithKinds(specs ...KindSpec) EngineOption {
-	return func(eng *Engine) {
-		if eng.bootErr != nil {
-			return
-		}
-		eng.bootErr = eng.catalog.register(specs...)
-	}
+	return func(eng *Engine) { eng.specs = append(eng.specs, specs...) }
 }
 
 // Engine is the boundary over a Store and an optional Graph. It validates
@@ -89,14 +85,8 @@ type Engine struct {
 	relations []RelationSpec
 	audit     AuditFunc
 	cfg       EngineConfig
-	catalog   *KindCatalog // always non-nil; empty ⇒ open mode
-	bootErr   error        // set by WithKinds when registration fails
-	// registry is the store's kind registry, read once by the first Open in
-	// open mode (a failed read is retried by the next).
-	registry struct {
-		sync.Mutex
-		kinds map[string]ObjectKind
-	}
+	specs     []KindSpec
+	kinds     KindCatalog
 }
 
 // NewEngine builds an Engine over a Store. store must be non-nil.
@@ -104,19 +94,17 @@ func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
 	if store == nil {
 		return nil, fmt.Errorf("brain: store is required")
 	}
-	e := &Engine{
-		store:   store,
-		cfg:     DefaultEngineConfig(),
-		catalog: newKindCatalog(),
-	}
+	e := &Engine{store: store, cfg: DefaultEngineConfig()}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(e)
 		}
 	}
-	if e.bootErr != nil {
-		return nil, e.bootErr
+	kinds, err := newKindCatalog(e.specs)
+	if err != nil {
+		return nil, err
 	}
+	e.kinds, e.specs = kinds, nil
 	e.cfg = e.cfg.withDefaults()
 	return e, nil
 }
@@ -125,11 +113,9 @@ func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
 // the link tool.
 func (e *Engine) HasGraph() bool { return e.graph != nil }
 
-// Catalog returns the process kind catalog for inspection. Empty means open
-// mode. Prefer store.Setup plus LoadKindsFromStore, or ApplyKinds; do not
-// mutate catalog fields directly.
-func (e *Engine) Catalog() *KindCatalog {
-	return e.catalog
+// Kinds returns a copy of the engine's kind catalog; empty is open mode.
+func (e *Engine) Kinds() KindCatalog {
+	return maps.Clone(e.kinds)
 }
 
 func (e *Engine) normalizeLimit(limit int) int {

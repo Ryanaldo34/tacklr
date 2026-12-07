@@ -2,6 +2,7 @@ package sandboxtest
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -39,7 +40,7 @@ const (
 // configuration file, attaches to /workspace over 9P, and serves the
 // control port with worker.Serve and /bin/bash, as the user of the VM's
 // namespaces, in a directory of its own. That directory is not the
-// workspace: a line written to its FIFO walk is a /workspace path the
+// workspace: a line written to the FIFO ../walk is a /workspace path the
 // guest walks over 9P. A SIGTERM, from a script's kill 1, powers the VM
 // off: it exits 0, as Firecracker does when its guest reboots.
 func Main(m *testing.M) {
@@ -109,19 +110,19 @@ func boot() error {
 		_ = wire.Write(control, wire.GuestMessage{Type: wire.TypeDone})
 		select {}
 	}
-	dir, err := filepath.Abs("guest")
+	vmDir, err := os.Getwd()
 	if err != nil {
 		return err
 	}
+	dir, walks := filepath.Join(vmDir, "guest"), filepath.Join(vmDir, "walk")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return err
 	}
-	walks := filepath.Join(dir, "walk")
 	if err := unix.Mkfifo(walks, 0o600); err != nil {
 		return err
 	}
 	go walk(root, walks)
-	return worker.Serve(control, worker.Runner{Bash: "/bin/bash", Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}})
+	return worker.Serve(context.Background(), control, worker.Runner{Bash: "/bin/bash", Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}})
 }
 
 // walk walks root to each path written to the FIFO walks.

@@ -260,22 +260,11 @@ func (cc *CallContext) Queue(key string, fn func(ctx context.Context, jc *JobCon
 	return j, nil
 }
 
-// jobs are the session's running jobs and the ones this run started or
-// queued.
-func (cc *CallContext) jobs() []Job {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	out := slices.Clone(cc.in.Running)
-	for _, s := range cc.out.Starts {
-		out = append(out, Job{ID: s.ID, Name: s.Name})
-	}
-	return append(out, cc.out.Queued...)
-}
-
-// cancelChild stops one job or specialist of this session and drops it
-// from the children. An id that names none fails with a correction.
+// cancelChild stops one running job or specialist of this session and
+// drops it from the children. An id that names none fails with a
+// correction.
 func (cc *CallContext) cancelChild(id string) error {
-	if !slices.ContainsFunc(cc.jobs(), func(j Job) bool { return j.ID == id }) {
+	if !slices.ContainsFunc(cc.in.Running, func(j Job) bool { return j.ID == id }) {
 		return Correctionf(ErrNotFound, "%q is none of the session's jobs or specialists. Call list_children and pass an id from that list", id)
 	}
 	cc.mu.Lock()

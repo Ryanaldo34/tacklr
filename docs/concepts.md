@@ -6,7 +6,7 @@ This page explains the words the rest of the documentation uses.
 
 A **session** is one long-lived conversation with an agent. You create it with `Engine.CreateSession`, send it prompts, and close it with `Close`. Between prompts it waits and uses no compute.
 
-A session is durable. Its runtime records the result of each step, so after a crash or a deploy the session continues from the last finished step on any machine. A step that finished never runs again. A tool call that was cut off runs again from the top, and each of its side effects that ended returns its recorded outcome instead of running again (see [Side effects](tools.md#side-effects)).
+A session is durable. Its runtime records the result of each step, so after a crash or a deploy the session continues from the last finished step, on the engine that owns it: the one at the address that created it. A step that finished never runs again. A tool call that was cut off runs again from the top, and each of its side effects that ended returns its recorded outcome instead of running again (see [Side effects](tools.md#side-effects)).
 
 `*engine.Engine` is the only API your backend needs:
 
@@ -19,7 +19,7 @@ A session is durable. Its runtime records the result of each step, so after a cr
 | `Subscribe` | Streams the session's events from a sequence number. |
 | `Cancel` | Stops the running turn and the session's children. The session stays open. |
 | `Close` | Ends the session and deletes what it saved. |
-| `Status`, `Head`, `Jobs` | Report the session's state, its latest event, and its child sessions. |
+| `Status`, `Head`, `Jobs` | Report the session's status, the sequence of the last entry of its log, and its running jobs and specialists. |
 
 ## Turn
 
@@ -49,7 +49,7 @@ The session's **State** (`tacklr.State`) is a value: its context window, plan, u
 
 The **harness** (`tacklr.Harness`) does the work of each step. It holds only the agent's configuration: its model, tools, MCP clients, specialists, skills and search scope, never a session's State. Its tool calls run on its `tacklr.ToolRunner`, which holds the tools, their middleware and resources and the session's credentials but no model, so a tool step needs no model; `NewToolRunner` builds one alone. You do not create it: the engine checks your `AgentOptions` once, in `engine.New`, and builds a harness for each session's MCP servers, which it keeps while the session is in memory.
 
-The engine decides which step comes next, from the session's phase (idle, running, parked on a question, or closed) and the wake it takes. Each step's entry in the session's log holds its result and the engine's state after it, so a session that runs again loads the state at its log's tail and goes on; nothing is computed again. What a step does to other sessions (start a job, cancel one, tell the parent how the session ended, close the children of a closed session) is written with its entry, in one atomic ledger write: the new sessions and the wakes in their logs are there exactly when the step is. What it asks of the brain (save a record, forget a closed session's messages) is data in its entry, carried out once the entry is logged. A step that cannot log its write, or a brain write that fails, stops the run, which goes on from the log after a backoff.
+The engine decides which step comes next, from the session's phase (idle, running, parked on its asks, waiting for credentials, or closed) and the wake it takes. Each step's entry in the session's log holds its result and the engine's state after it, so a session that runs again loads the state at its log's tail and goes on; nothing is computed again. What a step does to other sessions (start a job, cancel one, tell the parent how the session ended, close the children of a closed session) is written with its entry, in one atomic ledger write: the new sessions and the wakes in their logs are there exactly when the step is. What it asks of the brain (save a record, forget a closed session's messages) is data in its entry, carried out once the entry is logged. A step that cannot log its write, or a brain write that fails, stops the run, which goes on from the log after a backoff.
 
 ## Context window
 

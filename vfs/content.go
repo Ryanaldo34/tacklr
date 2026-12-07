@@ -15,48 +15,19 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 )
 
-// Codec decodes raw bytes into a Document IR.
-// mediaType is the file's FileInfo.MediaType; codecs must not re-sniff. A
-// codec that is not an IdentityCodec projects its files: the shell
-// (vfs.Files) reads one as the Text of its Textual document and refuses
-// writes.
+// Codec decodes the files of its media types to the text the shell
+// reads. A file whose media type has a codec is a document: it reads as
+// its decoded text and cannot be written. Every other file is bytes.
 type Codec interface {
 	MediaTypes() []string
-	Decode(ctx context.Context, path, mediaType string, data []byte) (Document, error)
-}
-
-// IdentityCodec is a Codec whose persist form is the UTF-8 payload itself
-// (no container), so the shell reads and writes its files as bytes.
-// TextCodec implements it. Office/cloud codecs (Word, Google Docs) must
-// not. Register those codecs under their native media types; do not steal
-// text/markdown.
-type IdentityCodec interface {
-	Codec
-	Identity()
+	Decode(ctx context.Context, data []byte) (string, error)
 }
 
 // codecRegistry maps media types to the codecs a MountSession reads
 // documents with. It is immutable: a host adds codecs to its tree with
-// OpenVFS.WithCodecs.
-type codecRegistry struct {
-	codecs map[string]Codec
-}
-
-// builtinCodecs is TextCodec for the text types, which every registry has.
-// A host adds the rest with OpenVFS.WithCodecs (package vfs/adapters has
-// Word and Excel); a mounted backend adds the codecs of its own native
+// OpenVFS.WithCodecs, and a mounted backend the codecs of its own native
 // types (codecSource).
-var builtinCodecs = textRegistry(textMediaTypes)
-
-// textRegistry takes the text types as an argument so they are initialized
-// first.
-func textRegistry(textTypes []string) *codecRegistry {
-	r := &codecRegistry{codecs: make(map[string]Codec, len(textTypes))}
-	for _, mt := range textTypes {
-		r.codecs[mt] = TextCodec{}
-	}
-	return r
-}
+type codecRegistry map[string]Codec
 
 // codecSource is a backend with native file types of its own (Drive's
 // Google Docs and Sheets). Mounting it adds those codecs to the session.
@@ -66,51 +37,34 @@ type codecSource interface {
 
 // adding returns r plus the codecs of types r does not have yet, so two
 // mounts of one backend add its codecs once.
-func (r *codecRegistry) adding(codecs []Codec) *codecRegistry {
-	out := &codecRegistry{codecs: maps.Clone(r.codecs)}
+func (r codecRegistry) adding(codecs []Codec) codecRegistry {
+	out := maps.Clone(r)
 	for _, c := range codecs {
 		for _, mt := range c.MediaTypes() {
-			if _, ok := out.codecs[mt]; !ok {
-				out.codecs[mt] = c
+			if _, ok := out[mt]; !ok {
+				out[mt] = c
 			}
 		}
 	}
 	return out
 }
 
-// with returns r plus codecs, leaving r as it is.
-func (r *codecRegistry) with(codecs ...Codec) (*codecRegistry, error) {
-	out := &codecRegistry{codecs: maps.Clone(r.codecs)}
+// with returns r plus codecs, leaving r as it is. A type that has a codec
+// already is ErrAlreadyRegistered.
+func (r codecRegistry) with(codecs ...Codec) (codecRegistry, error) {
+	out := maps.Clone(r)
 	for _, c := range codecs {
-		if c == nil {
-			return nil, errors.New("vfs: codec required")
+		if c == nil || len(c.MediaTypes()) == 0 || slices.Contains(c.MediaTypes(), "") {
+			return nil, errors.New("vfs: a codec needs media types")
 		}
-		types := c.MediaTypes()
-		if len(types) == 0 {
-			return nil, errors.New("vfs: codec media types required")
-		}
-		for _, mt := range types {
-			if mt == "" {
-				return nil, errors.New("vfs: codec media type required")
+		for _, mt := range c.MediaTypes() {
+			if _, exists := out[mt]; exists {
+				return nil, fmt.Errorf("%w: %q", ErrAlreadyRegistered, mt)
 			}
-			if _, exists := out.codecs[mt]; exists {
-				return nil, fmt.Errorf("%w: %s", ErrAlreadyRegistered, mt)
-			}
-			out.codecs[mt] = c
+			out[mt] = c
 		}
 	}
 	return out, nil
-}
-
-// projected reports whether mediaType has a codec that is not an
-// IdentityCodec: its documents read as projected text, not their bytes.
-func (r *codecRegistry) projected(mediaType string) bool {
-	c, ok := r.codecs[mediaType]
-	if !ok {
-		return false
-	}
-	_, identity := c.(IdentityCodec)
-	return !identity
 }
 
 // octetStream is the media type of a file whose type is not known.
@@ -168,33 +122,6 @@ func sniffBytes(sample []byte) string {
 	}
 	return mt
 }
-
-// isText reports whether TextCodec owns mediaType.
-func isText(mediaType string) bool {
-	if strings.HasPrefix(mediaType, "text/") {
-		return true
-	}
-	switch mediaType {
-	case "application/json", "application/yaml", "application/toml",
-		"application/xml", "application/sql":
-		return true
-	default:
-		return false
-	}
-}
-
-// textMediaTypes is the unique set of extension-map media types TextCodec
-// owns.
-var textMediaTypes = func() []string {
-	var out []string
-	for _, mt := range extMediaTypes {
-		if isText(mt) {
-			out = append(out, mt)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}()
 
 func errFileExceeds(limit int) error {
 	return fmt.Errorf("%w (max %d bytes)", ErrTooLarge, limit)

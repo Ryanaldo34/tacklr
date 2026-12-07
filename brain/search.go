@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -75,15 +77,12 @@ func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (Pa
 	case req.Near != nil && req.Within != uuid.Nil:
 		return Page{}, Rest{}, fmt.Errorf("%w: give within or near, not both", ErrInvalid)
 	}
-	filters, err := f.Plan(e.catalog)
+	filters, err := f.Plan(e.kinds)
 	if err != nil {
 		return Page{}, Rest{}, err
 	}
-	if !e.catalog.Empty() {
-		e.catalog.Freeze()
-		if !f.Kind.set() {
-			filters = append(filters, inCondition(FieldKind, e.catalog.Names()))
-		}
+	if len(e.kinds) > 0 && !f.Kind.set() {
+		filters = append(filters, inCondition(FieldKind, slices.Sorted(maps.Keys(e.kinds))))
 	}
 	limit := e.normalizeLimit(req.Limit)
 	host := scope

@@ -49,6 +49,9 @@ type run struct {
 	// the step started it: its entry logs its context (rowSpan).
 	span      *turnSpan
 	spanMoved bool
+	// st is the session's State as the step that runs staged it; its entry
+	// logs the rows it changed.
+	st tacklr.State
 	// done are the calls of the Tools step that ran, by id, under s.mu:
 	// the step runs the others, and its entry deletes their call rows.
 	done map[string]tacklr.Call
@@ -78,37 +81,41 @@ func (b *buffer) take() []ledger.Entry {
 	return entries
 }
 
-// write advances the session's state with in, and appends the step's
-// entry after its durable events: with the State rows the step changed,
-// its turn span's context when it started one, and the state it advanced
-// to, which asks for the brain writes it made. The same write creates the
-// specialists the step starts, a forked one with a copy of the session's
-// window and user state, and logs the wakes it sends: a cancel to a
-// specialist, its end to the parent, a close or a renewal to each child,
-// a renewal to the root; once it is logged, it stops the jobs the step
-// cancels and starts the sessions it created or woke. It fails with the
-// ledger's error, which stops the run.
+// write advances a copy of the session's state with in, and appends the
+// step's entry after its durable events: with the State rows the step
+// changed, its turn span's context when it started one, and the state it
+// advanced to, which asks for the brain writes it made. The same write
+// creates the specialists the step starts, a forked one with a copy of the
+// session's window and user state, and logs the wakes it sends: a cancel
+// to a specialist, its end to the parent, a close or a renewal to each
+// child, a renewal to the root. Once it is logged, the state and the
+// State it staged are the session's, the turn's span ends when the step
+// ended the turn, the jobs the step cancels stop and the sessions it
+// created or woke start. It fails with the ledger's error, which stops
+// the run.
 func (r *run) write(in input) error {
 	s := r.s
 	s.mu.Lock()
+	next := s.state.clone()
 	var creates []ledger.Write
 	var stops []session.ID
 	var children *wake
+	var ended *output
 	sends := map[session.ID][]wake{}
-	for _, out := range s.state.advance(in) {
+	for _, out := range next.advance(in) {
 		switch {
 		case out.Emit != nil:
 			r.events.add(*out.Emit)
 		case out.Begin != nil:
-			r.beginTurn(out.Begin)
+			r.beginTurn(next, out.Begin)
 		case out.EndTurn != "":
-			r.endTurn(out.EndTurn, out.Err)
+			ended = &out
 		case out.Start != nil:
-			ident := identity{Specialist: out.Start.Name, Parent: s.id, Mounts: s.state.Mounts, Task: true}
+			ident := identity{Specialist: out.Start.Name, Parent: s.id, Mounts: next.Mounts, Task: true}
 			task := wake{Kind: wakePrompt, Prompt: Prompt{Text: out.Start.Task}, Trace: s.span}
 			var rows []session.RowChange
 			if out.Start.Fork {
-				rows = tacklr.Rows(tacklr.State{}, s.st.Fork())
+				rows = tacklr.Rows(tacklr.State{}, r.st.Fork())
 			}
 			id := session.ID(out.Start.ID)
 			creates = append(creates, r.e.newSession(id, ledger.Session{Root: s.rec.Root, Parent: s.id}, newState(id, ident, nil), rows, task))
@@ -117,7 +124,7 @@ func (r *run) write(in input) error {
 		case out.Cancel != nil:
 			sends[out.Cancel.ID] = append(sends[out.Cancel.ID], wake{Kind: wakeCancel})
 		case out.Deliver != nil:
-			sends[s.state.Parent] = append(sends[s.state.Parent], wake{Kind: wakeJob, Job: *out.Deliver})
+			sends[next.Parent] = append(sends[next.Parent], wake{Kind: wakeJob, Job: *out.Deliver})
 		case out.Root != nil:
 			sends[s.rec.Root] = append(sends[s.rec.Root], *out.Root)
 		case out.Children != nil:
@@ -125,17 +132,16 @@ func (r *run) write(in input) error {
 		}
 	}
 	for _, k := range r.keeps {
-		s.state.Writes = append(s.state.Writes, brainWrite{Keep: &k})
+		next.Writes = append(next.Writes, brainWrite{Keep: &k})
 	}
-	r.keeps = nil
-	rows := tacklr.Rows(s.saved, s.st)
+	rows := tacklr.Rows(s.st, r.st)
 	for id := range r.done {
 		rows = append(rows, session.RowChange{Row: session.Row{Kind: rowCall, Key: id}, Delete: true})
 	}
 	var drop []effectScope
 	for sc, recs := range s.records {
-		open := s.state.Round != nil && slices.ContainsFunc(s.state.Round.Calls, func(c tacklr.Call) bool { return c.In.Tool.ID == sc.Call && !c.Out.Done() })
-		if open || slices.ContainsFunc(s.state.Jobs, func(j jobRef) bool { return j.Kind == jobQueued && j.Call.ID == sc.Call }) {
+		open := next.Round != nil && slices.ContainsFunc(next.Round.Calls, func(c tacklr.Call) bool { return c.In.Tool.ID == sc.Call && !c.Out.Done() })
+		if open || slices.ContainsFunc(next.Jobs, func(j jobRef) bool { return j.Kind == jobQueued && j.Call.ID == sc.Call }) {
 			continue
 		}
 		drop = append(drop, sc)
@@ -146,7 +152,7 @@ func (r *run) write(in input) error {
 	if r.spanMoved {
 		rows = append(rows, session.RowChange{Row: session.Row{Kind: rowSpan, Value: encode(s.span)}})
 	}
-	rows = append(rows, session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(s.state)}})
+	rows = append(rows, session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(next)}})
 	ctx := r.stepContext()
 	var err error
 	if children != nil {
@@ -159,17 +165,25 @@ func (r *run) write(in input) error {
 		}
 	}
 	var start []session.ID
+	var events []ledger.Entry
 	if err == nil {
-		w := ledger.Write{Entries: append(r.events.take(), ledger.Entry{Kind: kindStep, Changes: rows}), End: s.state.Ended}
-		start, err = s.commit(ctx, w, creates, sends)
+		w := ledger.Write{Entries: append(r.events.take(), ledger.Entry{Kind: kindStep, Changes: rows}), End: next.Ended}
+		start, events, err = s.commit(ctx, w, creates, sends)
 	}
 	if err == nil {
-		s.saved, r.done, r.spanMoved = s.st, map[string]tacklr.Call{}, false
+		next.Mail = slices.DeleteFunc(s.state.Mail, func(q queued) bool { return q.Seq <= next.TakenThrough })
+		s.state, s.st, r.keeps, r.done, r.spanMoved = next, r.st, nil, map[string]tacklr.Call{}, false
 		for _, sc := range drop {
 			delete(s.records, sc)
 		}
 		for _, id := range stops {
 			s.stopJob(id)
+		}
+		if ended != nil {
+			r.endTurn(ended.EndTurn, ended.Err)
+		}
+		if len(events) > 0 {
+			s.logged(events)
 		}
 	}
 	s.mu.Unlock()
@@ -271,7 +285,7 @@ func (r *run) emitter(b *buffer) func(session.Event) {
 func (r *run) harness(ctx context.Context) (*tacklr.Harness, []mount.Binding, error) {
 	s := r.s
 	s.mu.Lock()
-	servers, bindings := s.state.MCP, session.Bind(s.state.Mounts)
+	servers, bindings := s.state.MCP, s.state.Mounts
 	s.mu.Unlock()
 	if s.h == nil || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
 		s.closeHarness()
@@ -289,6 +303,10 @@ const (
 	attrTurnKind      = "tacklr.turn.kind"
 	attrParentSession = "tacklr.session.parent"
 )
+
+// outcomeStopped is the outcome of a turn's span whose run stopped: the
+// ledger or a brain write failed, or the engine shut down.
+const outcomeStopped = "stopped"
 
 // The engine's metrics.
 const (
@@ -308,11 +326,10 @@ type turnSpan struct {
 	started time.Time
 }
 
-// beginTurn starts the span of the turn s, as a child of the turn's trace
-// with a link to s.Link, and makes it the span the turn's steps run in.
-// Call it with s.mu held.
-func (r *run) beginTurn(s *starting) {
-	st := r.s.state
+// beginTurn starts the span of the turn s of the session in state st, as
+// a child of the turn's trace with a link to s.Link, and makes it the
+// span the turn's steps run in. Call it with s.mu held.
+func (r *run) beginTurn(st *sessionState, s *starting) {
 	agent, id := r.e.agent.Label(st.Specialist), string(r.s.id)
 	attrs := []attribute.KeyValue{
 		attribute.String(telemetry.AttrGenAIOperationName, telemetry.OperationInvokeAgent),
@@ -340,8 +357,8 @@ func (r *run) beginTurn(s *starting) {
 }
 
 // endTurn ends the turn's span, when this run runs it, with outcome (ok,
-// error, cancelled, parked, expired) and the failure that ended it, and
-// counts the turn by its outcome.
+// error, cancelled, parked, expired, stopped) and the failure that ended
+// it, and counts the turn by its outcome.
 func (r *run) endTurn(outcome string, f *session.Failure) {
 	s := r.span
 	if s == nil {
@@ -375,14 +392,20 @@ func (r *run) endTurn(outcome string, f *session.Failure) {
 // a restart stopped, which the step that logs a call that queued them
 // can bring. It returns nil once the session suspends, and why the run
 // cannot go on: the ledger's or a brain write's error, or errStopped once
-// the engine shuts down.
-func (r *run) steps() error {
+// the engine shuts down; then the turn's span ends as stopped, and the
+// next run goes on with the turn in a span of its own.
+func (r *run) steps() (err error) {
+	defer func() {
+		if err != nil {
+			r.endTurn(outcomeStopped, nil)
+		}
+	}()
 	if err := r.carryOut(); err != nil {
 		return err
 	}
 	if s := r.s; s.state.Phase == phaseRunning {
 		s.mu.Lock()
-		r.beginTurn(&starting{Kind: turnContinue, Link: s.span})
+		r.beginTurn(s.state, &starting{Kind: turnContinue, Link: s.span})
 		s.mu.Unlock()
 	}
 	for {
@@ -422,22 +445,15 @@ func (r *run) steps() error {
 	}
 }
 
-// keep makes st and keeps, a step's, the session's.
-func (r *run) keep(st tacklr.State, keeps []tacklr.Keep) {
-	r.s.mu.Lock()
-	r.s.st, r.keeps = st, keeps
-	r.s.mu.Unlock()
-}
-
 // commit is a commit step; the commit metric counts how it ended. A
 // cancel does not stop it.
 func (r *run) commit(h *tacklr.Harness, in tacklr.CommitIn) error {
-	st, keeps, err := h.Commit(r.stepContext(), r.s.st, in, r.emitter(&r.events))
+	st, keeps, err := h.Commit(r.stepContext(), r.st, in, r.emitter(&r.events))
 	outcome := telemetry.OutcomeOK
 	if err != nil {
 		outcome = telemetry.OutcomeError
 	} else {
-		r.keep(st, keeps)
+		r.st, r.keeps = st, keeps
 	}
 	commits, _ := telemetry.Meter().Int64Counter(metricCommitTotal, metric.WithDescription("Session commits by outcome"))
 	commits.Add(r.stepContext(), 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, outcome)))
@@ -452,7 +468,7 @@ func (r *run) infer(h *tacklr.Harness) (*tacklr.Round, error) {
 	var keeps []tacklr.Keep
 	err, _ := r.wait(func(ctx context.Context) error {
 		var err error
-		round, st, keeps, err = h.Infer(ctx, r.s.st, r.emitter(&r.events))
+		round, st, keeps, err = h.Infer(ctx, r.st, r.emitter(&r.events))
 		return err
 	})
 	switch {
@@ -460,7 +476,7 @@ func (r *run) infer(h *tacklr.Harness) (*tacklr.Round, error) {
 		r.events.take()
 		return nil, err
 	case err == nil:
-		r.keep(st, keeps)
+		r.st, r.keeps = st, keeps
 	}
 	return round, err
 }
@@ -469,16 +485,16 @@ func (r *run) infer(h *tacklr.Harness) (*tacklr.Round, error) {
 // maxToolCalls at once, except the calls that ran before. A call appends
 // its entry and its events when it ran, so a step that runs again runs
 // only the calls that did not. It returns the calls that ran, why the
-// others did not (the turn's cancel, or a call's failure), and the
-// ledger's error when a call's append failed, which stops the run.
+// others did not (the turn's cancel, or the failure of the first call of
+// the reply that failed), and the ledger's error when a call's append
+// failed, which stops the run.
 func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.CallIn) ([]tacklr.Call, error, error) {
 	s := r.s
-	var mu sync.Mutex
-	var failed error
+	errs := make([]error, len(calls))
 	err, stop := r.wait(func(ctx context.Context) error {
 		sem := make(chan struct{}, maxToolCalls)
 		var wg sync.WaitGroup
-		for _, in := range calls {
+		for i, in := range calls {
 			s.mu.Lock()
 			_, done := r.done[in.Tool.ID]
 			s.mu.Unlock()
@@ -488,15 +504,11 @@ func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.
 			wg.Go(func() {
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				if err := r.runCall(ctx, h, bindings, in); err != nil {
-					mu.Lock()
-					failed = cmp.Or(failed, err)
-					mu.Unlock()
-				}
+				errs[i] = r.runCall(ctx, h, bindings, in)
 			})
 		}
 		wg.Wait()
-		return failed
+		return cmp.Or(errs...)
 	})
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -522,7 +534,7 @@ func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.B
 	effects := s.sideEffects(effectScope{Call: in.Tool.ID}, r.appendCall)
 	s.mu.Unlock()
 	var b buffer
-	out, runs, err := h.RunCall(ctx, s.st, bindings, in, effects, r.emitter(&b))
+	out, runs, err := h.RunCall(ctx, r.st, bindings, in, effects, r.emitter(&b))
 	if err := cmp.Or(ctx.Err(), err); err != nil {
 		return err
 	}

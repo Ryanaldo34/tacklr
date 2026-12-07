@@ -23,7 +23,7 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 	ctx := t.Context()
 	emb := &storetest.Embedder{}
 	const batch, slots, total = 4, 2, 1000
-	store := brain.NewMemoryStore(brain.WithMemoryEmbedding(brain.Embedding{Embedder: emb, BatchSize: batch, Concurrency: slots}))
+	store := embeddingStore(brain.Embedding{Embedder: emb, BatchSize: batch, Concurrency: slots})
 	eng, err := brain.NewEngine(store)
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +40,7 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 	}
 
 	doc, err := eng.PutTree(ctx, scope, brain.Object{Kind: "Document", Title: "big"}, parts)
-	kidsTree, treeErr := store.GetTree(ctx, scope, doc.ID, 0)
+	kidsTree, treeErr := store.GetTree(ctx, scope, doc.ID, brain.PartQuery{})
 	kids := kidsTree.Parts
 
 	if err != nil || treeErr != nil {
@@ -92,7 +92,7 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 		"a part of an unknown kind":           {[]brain.EngineOption{catalog}, "v2", brain.Parts(brain.Object{Kind: "Unknown", Content: "x"}), "Unknown", ""},
 		"a parent with no kind":               {nil, "v2", brain.Parts(), "kind is required", " "},
 	} {
-		store := brain.NewMemoryStore(brain.WithMemoryEmbedding(brain.Embedding{Embedder: emb}))
+		store := embeddingStore(brain.Embedding{Embedder: emb})
 		eng, err := brain.NewEngine(store, tc.opts...)
 		if err != nil {
 			t.Fatal(err)
@@ -106,7 +106,7 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 		renamed.Kind = cmp.Or(tc.kind, renamed.Kind)
 
 		_, err = eng.PutTree(ctx, scope, renamed, tc.parts)
-		kidsTree, _ := store.GetTree(ctx, scope, doc.ID, 0)
+		kidsTree, _ := store.GetTree(ctx, scope, doc.ID, brain.PartQuery{})
 		kids := kidsTree.Parts
 		parent, _ := store.Get(ctx, scope, doc.ID)
 

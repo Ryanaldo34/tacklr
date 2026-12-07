@@ -43,8 +43,8 @@ func New(client *http.Client) *Model {
 	return &Model{httpClient: provider.NewClient(client), baseURL: defaultBaseURL}
 }
 
-// WithApiKey sets the API key, sent as x-api-key.
-func (m *Model) WithApiKey(key string) *Model {
+// WithAPIKey sets the API key, sent as x-api-key.
+func (m *Model) WithAPIKey(key string) *Model {
 	m.apiKey = key
 	return m
 }
@@ -148,7 +148,9 @@ func (m *Model) post(path string, body any) provider.Request {
 	}
 }
 
-// request is req on the wire, with this model's settings.
+// request is req on the wire, with this model's settings: adaptive
+// thinking, summarized so the reasoning streams as text, on a model that
+// has it.
 func (m *Model) request(req model.Request) request {
 	r := request{
 		Model:        m.model,
@@ -166,7 +168,6 @@ func (m *Model) request(req model.Request) request {
 		r.ToolChoice = &toolChoice{Type: "none"}
 	}
 	if !hasPrefix(m.model, noAdaptiveThinkingModels) {
-		// Summarized, so the reasoning streams as text; the default omits it.
 		r.Thinking = &thinking{Type: "adaptive", Display: "summarized"}
 	}
 	if m.effort != "" {
@@ -181,7 +182,7 @@ var smallWindowModels = []string{"claude-3", "claude-haiku-4-5", "claude-sonnet-
 
 // noAdaptiveThinkingModels predate adaptive thinking. Requests to them
 // send no thinking configuration.
-var noAdaptiveThinkingModels = smallWindowModels
+var noAdaptiveThinkingModels = []string{"claude-3", "claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-1", "claude-opus-4-0", "claude-sonnet-4-0", "claude-opus-4-2", "claude-sonnet-4-2"}
 
 // modelName is the model id after a gateway's prefix (vendor/model).
 func modelName(model string) string {

@@ -9,18 +9,11 @@ package ledger
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"time"
 
 	"github.com/ryanaldo34/tacklr/session"
 )
-
-// Hash is a SHA-256 digest.
-type Hash [sha256.Size]byte
-
-// HashOf is the hash of data.
-func HashOf(data []byte) Hash { return sha256.Sum256(data) }
 
 // Kind says what an entry records.
 type Kind string

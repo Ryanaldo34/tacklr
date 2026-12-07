@@ -21,7 +21,7 @@ const graphItemFields = "id,name,size,cTag,lastModifiedDateTime,folder,file,pack
 
 // Graph opens a user's OneDrive or SharePoint folder through the Graph v1.0
 // REST API (no Microsoft SDK), which authenticates with the slot's Token:
-// an unbound member is skipped. base
+// an unbound member is skipped, and a binding of another provider fails. base
 // is the API root, ending in "/" ("" for the public Graph endpoint; set it
 // for a national cloud or a proxy); httpClient nil is http.DefaultClient.
 // The binding's driveId, else the drive of its siteId, else the user's own
@@ -34,6 +34,9 @@ func Graph(base string, httpClient *http.Client, account string) Open {
 			return nil, nil
 		}
 		b := slot.Binding
+		if b.Provider != mount.ProviderMicrosoft {
+			return nil, fmt.Errorf("vfs: a %q binding cannot mount a Graph folder", b.Provider)
+		}
 		c := apiClient(slot.Token, base, "https://graph.microsoft.com/v1.0/", httpClient)
 		acct, err := graphAccount(account, b.Params[mount.ParamAccount])
 		if err != nil {
@@ -192,17 +195,13 @@ func (p *graphProvider) Open(ctx context.Context, name string) (File, error) {
 	case item.mime() == "":
 		return nil, ErrNoCodec
 	}
-	return newRemoteFile(ctx, graphFileInfo(item), func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
-		h := http.Header{}
-		if r := httprange.Header(off, n); r != "" {
-			h.Set("Range", r)
-		}
-		res, err := p.c.Media(ctx, p.itemPath(item.ID, "")+"/content", nil, h) //nolint:bodyclose // httprange.Body returns the body or closes it
+	return &remoteFile{info: graphFileInfo(item), fetch: func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
+		res, err := p.c.Media(ctx, p.itemPath(item.ID, "")+"/content", nil, http.Header{"Range": {httprange.Header(off, n)}}) //nolint:bodyclose // httprange.Body returns the body or closes it
 		if err != nil {
 			return nil, err
 		}
 		return httprange.Body(res, off, n)
-	}), nil
+	}}, nil
 }
 
 // ReadDir implements Provider. It follows @odata.nextLink, which carries
@@ -233,11 +232,21 @@ func (p *graphProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, e
 	return out, nil
 }
 
-// Remove implements Provider: the item goes to the recycle bin.
+// Remove implements Provider: the item, or the folder with nothing in it,
+// goes to the recycle bin.
 func (p *graphProvider) Remove(ctx context.Context, name string) error {
 	item, err := p.resolve(ctx, name)
 	if err != nil {
 		return err
+	}
+	if item.Folder != nil {
+		var page struct{ Value []graphItem }
+		if err := p.c.Call(ctx, http.MethodGet, p.itemPath(item.ID, "")+"/children", url.Values{"$select": {"id"}, "$top": {"1"}}, nil, &page); err != nil {
+			return err
+		}
+		if len(page.Value) > 0 {
+			return ErrNotEmpty
+		}
 	}
 	return p.c.Call(ctx, http.MethodDelete, p.itemPath(item.ID, ""), nil, nil, nil)
 }

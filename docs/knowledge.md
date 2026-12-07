@@ -41,8 +41,8 @@ graph, err := helixgraph.Open(ctx, client, helixgraph.Options{
 	Embedding:     emb,
 })
 
-eng, err := brain.NewEngine(store, brain.WithGraph(graph))
-err = eng.LoadKindsFromStore(ctx)
+kinds, err = store.ListKinds(ctx) // what Setup stored
+eng, err := brain.NewEngine(store, brain.WithGraph(graph), brain.WithKinds(kinds...))
 ```
 
 - Tacklr has no embedding client. Without an `Embedder`, search ranks by words only.
@@ -69,7 +69,9 @@ deal := brain.KindSpec{
 - With no kinds registered, the store accepts any kind and any properties.
 - With kinds registered, an unknown kind, an unknown property, or a missing required property fails the write.
 - A parent kind (`IsParent`) is a record. A part kind (`IsPart`) is a piece of a record, such as a chunk of a file.
-- Register kinds with `brain.WithKinds` or `Engine.ApplyKinds`.
+- Register kinds with `brain.WithKinds`. An engine's kinds are fixed once `NewEngine` returns; build a new engine to change them.
+- `brain.PersistKinds` (and `postgres.Store.Setup`) keeps kinds in the store; `Store.ListKinds` reads them back.
+- `open` shows an object's kind with its fields when the kind is registered.
 
 ## Namespaces and access
 
@@ -104,7 +106,7 @@ The agent usually works in this order: `search` to find candidates, `search` wit
 - **`within`** searches only the parts of one record or file record.
 - **`near`** searches only the records linked to one record, up to `depth` links away, for example "what in this deal's neighborhood mentions the budget". It needs a graph.
 
-A record's matching parts do not appear as results of their own. They are attached to their record as **evidence**: a snippet of the part, with the part's properties, such as the line numbers your code stored, so the agent can read that part of the file with `run_command`.
+A record's matching parts do not appear as results of their own. They are attached to their record as **evidence**: the part's id, title, position and a snippet around the match. The agent opens the part, or reads that part of the file with `run_command`.
 
 Filters test the record. The filter keys are `kind`, `title`, `created_after`, `created_before`, `updated_after`, `updated_before`, and the kind's own fields. A wrong kind or filter fails with an error that lists the valid choices, so the model can correct its call. Each page says whether there is `more`, and `more: true` returns the next page of the tool's last call, also after the session restarts.
 
@@ -119,7 +121,7 @@ Filters test the record. The filter keys are `kind`, `title`, `created_after`, `
 
 `related` follows two kinds of connection:
 
-- **Containment**: a record's parts, its parent, and the parts near a part (`child`, `parent`, `sibling`).
+- **Containment**: a record's parts, a page at a time, or a part's parent and the parts within `EngineConfig.SiblingRadius` positions of it (`child`, `parent`, `sibling`).
 - **Links**: labeled edges in the graph, such as `Deal has_contact Person`, each with an optional note. `related` follows them up to 4 hops, and each result says which record it came through.
 
 The agent can narrow a walk with `relations`, `direction` (`out` or `in`), `kind`, and a link `status`. The graph applies every condition before it fills a page, so a page holds only matching records. Results come nearest first, then newest first. `more` pages through the whole neighborhood, also after the session restarts, and `counts` give the total and the number for each relation, so the agent knows how much a page leaves out.
@@ -138,11 +140,9 @@ A tool argument that takes a record id also takes an absolute workspace path: th
 
 Do not also write the same content as another record: search would return it twice.
 
-## Session messages and specialist results
+## Session messages
 
 When a session's window collapses or hands off, the messages that leave it are saved as **session messages** first: one `SessionWindow` record per window, with a `SessionMessage` part per message. They are in the session's own namespace (the host namespace plus `session=<id>`), so `search` in that session finds them and no other session does. Closing the session erases them, and `PurgeDeleted` removes windows last saved before its cutoff.
-
-The result of a blocking specialist is saved as an `Episode` record, so later sessions in the namespace can find it. Register `tacklr.EpisodeKinds()` when you register kinds of your own.
 
 ## When something fails
 

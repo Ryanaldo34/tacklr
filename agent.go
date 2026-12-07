@@ -8,13 +8,10 @@ import (
 	"fmt"
 	"slices"
 
-	"go.opentelemetry.io/otel/metric"
-
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
-	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -64,7 +61,7 @@ type AgentOptions struct {
 	Brain *brain.Engine
 	// BrainWriteKinds are the kinds the save tool may write; it lists them
 	// as its kind choices, each with its registered description and fields.
-	// Empty: no save tool. Register them with brain.WithKinds or ApplyKinds.
+	// Empty: no save tool. Register them with brain.WithKinds.
 	// Ignored when Brain is nil.
 	BrainWriteKinds []string
 	// SearchNamespace is the host ceiling for brain tools: the widest
@@ -113,8 +110,7 @@ type Agent struct {
 	skills []skills.Summary
 	// specialists are the options of every specialist of the agent's tree,
 	// by its name, which is unique in the tree.
-	specialists            map[string]AgentOptions
-	handoffs, compressions metric.Int64Counter
+	specialists map[string]AgentOptions
 }
 
 // NewAgent checks opts and builds the agent: MaxWindowSize from the model
@@ -127,8 +123,6 @@ func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
 		return nil, err
 	}
 	a := &Agent{specialists: map[string]AgentOptions{}}
-	a.handoffs, _ = telemetry.Meter().Int64Counter("tacklr.context.handoff.total", metric.WithDescription("Context handoffs after plan progress"))
-	a.compressions, _ = telemetry.Meter().Int64Counter("tacklr.context.compress.total", metric.WithDescription("Context window compressions under pressure"))
 	if opts.Skills != nil {
 		listed, err := opts.Skills.List(ctx)
 		if err != nil {
@@ -275,7 +269,7 @@ func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 		return nil, err
 	}
 	runner.tools = append(runner.tools, mcpTools...)
-	h := newHarness(runner, opts, brain.Scope{Namespace: scope.Namespace.Clone(), Principals: slices.Clone(scope.Principals)}, a.skills, a.handoffs, a.compressions)
+	h := newHarness(runner, opts, brain.Scope{Namespace: scope.Namespace.Clone(), Principals: slices.Clone(scope.Principals)}, a.skills)
 	h.mcpClose = mcpClose
 	return h, nil
 }
@@ -362,18 +356,7 @@ func (opts AgentOptions) sessionScope(ctx context.Context, id string) (brain.Sco
 // Save makes the brain write k in the agent's brain. It fails with the
 // brain's error.
 func (a *Agent) Save(ctx context.Context, k Keep) error {
-	if k.Episode == "" {
-		return a.opts.Brain.SaveSessionMessages(ctx, k.Scope.Namespace, k.Session, k.ID, k.Messages)
-	}
-	_, err := a.opts.Brain.Save(ctx, k.Scope, brain.Object{
-		ID:         k.ID,
-		Kind:       KindEpisode,
-		Title:      "specialist",
-		Content:    k.Episode,
-		Namespace:  k.Scope.Namespace,
-		Properties: map[string]any{"session_id": k.Session},
-	})
-	return err
+	return a.opts.Brain.SaveSessionMessages(ctx, k.Scope.Namespace, k.Session, k.ID, k.Messages)
 }
 
 // ForgetSession deletes the messages session id saved in the agent's

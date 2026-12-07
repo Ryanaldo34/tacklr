@@ -5,12 +5,15 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/testcreds"
+	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
@@ -75,26 +78,35 @@ func TestRunEndsWithItsContext(t *testing.T) {
 }
 
 func TestWarmWorkerKeepsItsWorkerUntilItEnds(t *testing.T) {
-	warm := &warmWorker{client: newClient(t, supervisor.Config{Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
-		if len(req.Bindings) > 0 {
-			return nil, errors.New("no folder")
-		}
-		return vfs.Tree()(ctx, session, req)
-	}}), session: "s", root: "root"}
+	api := testdrive.Tree()
+	api.Fail(testdrive.Fault{Call: "files.list", Status: http.StatusUnauthorized})
+	tree := vfs.Tree(vfs.At("drive", testdrive.Open(t, api)))
+	warm := &warmWorker{client: newClient(t, supervisor.Config{
+		Credentials: testcreds.New(mount.Credential{Name: "drive", Token: "t"}),
+		Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
+			if len(req.Bindings) > 0 && req.Bindings[0].Provider == "broken" {
+				return nil, errors.New("no folder")
+			}
+			return tree(ctx, session, req)
+		},
+	}), session: "s", root: "root"}
 	defer warm.Close()
-	broken := []mount.Binding{{Provider: mount.ProviderGoogleDrive}}
+	broken := []mount.Binding{{Provider: "broken"}}
+	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}
 
 	_, keptErr := warm.run(t.Context(), "touch kept", nil)
 	_, failErr := warm.run(t.Context(), "true", broken)
+	_, lapsedErr := warm.run(t.Context(), "echo drive/a > ../walk; sleep 30", drive)
 	kept, _ := warm.run(t.Context(), "ls", nil)
 	_, endErr := warm.run(t.Context(), "kill 1; sleep 30", nil)
 	next, _ := warm.run(t.Context(), "ls", nil)
 
 	require.NoError(t, keptErr)
 	require.EqualError(t, failErr, "sandbox: the worker could not run the script: the workspace could not open: no folder")
-	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\nkept\nwalk\n--- stderr ---\n", kept)
+	require.Equal(t, &mount.Expired{Credentials: []string{"drive"}}, lapsedErr)
+	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\nkept\n--- stderr ---\n", kept)
 	require.ErrorIs(t, endErr, ErrExited)
-	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\nwalk\n--- stderr ---\n", next)
+	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\n--- stderr ---\n", next)
 }
 
 func TestWarmWorkerReportsAWorkerThatCannotStart(t *testing.T) {

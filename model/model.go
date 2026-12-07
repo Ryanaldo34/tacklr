@@ -148,3 +148,14 @@ func (e *stop) Unwrap() error { return e.parent }
 
 // ErrorClass is the error.type of a span that ended with the stop.
 func (e *stop) ErrorClass() string { return e.class }
+
+// StopClass is the class of the stop err is: refused, max_tokens or
+// context_length (ErrModelRefused, ErrMaxTokens, ErrContextLength), else
+// empty. It is the error.type a span records and the kind of failure a
+// turn ends with.
+func StopClass(err error) string {
+	if s, ok := errors.AsType[*stop](err); ok {
+		return s.class
+	}
+	return ""
+}

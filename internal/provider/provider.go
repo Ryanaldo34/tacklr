@@ -14,15 +14,15 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr/internal/rest"
+	"github.com/ryanaldo34/tacklr/internal/httpstatus"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 var (
-	// ErrApiKeyNotSet and ErrModelNotSet are a request of a client that
+	// ErrAPIKeyNotSet and ErrModelNotSet are a request of a client that
 	// has no API key or no model id.
-	ErrApiKeyNotSet = errors.New("api key not set")
+	ErrAPIKeyNotSet = errors.New("api key not set")
 	ErrModelNotSet  = errors.New("model not set")
 	// ErrUnknownModel is the MaxContextWindow error of a model id whose
 	// window the client does not know.
@@ -73,7 +73,7 @@ func (e *APIStatusError) ErrorClass() string {
 // Is reports a status the engine retries as model.ErrNetwork: a
 // timeout, a rate limit, or a server failure.
 func (e *APIStatusError) Is(target error) bool {
-	return target == model.ErrNetwork && rest.Retryable(e.Status)
+	return target == model.ErrNetwork && httpstatus.Retryable(e.Status)
 }
 
 // Request is one POST of a model API: Body goes as JSON to URL with
@@ -108,7 +108,7 @@ func UnknownModel(model string) error {
 // Ready is the error of a model client that has no API key or no model.
 func Ready(apiKey, model string) error {
 	if apiKey == "" {
-		return ErrApiKeyNotSet
+		return ErrAPIKeyNotSet
 	}
 	if model == "" {
 		return ErrModelNotSet
@@ -136,7 +136,7 @@ func (r Request) post(ctx context.Context) (*http.Response, error) {
 		return resp, nil
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, rest.MaxErrorBody))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, httpstatus.MaxErrorBody))
 	return nil, r.Classify(resp.StatusCode, body)
 }
 
@@ -149,7 +149,7 @@ func Count(ctx context.Context, r Request) (int, error) {
 	if api, ok := errors.AsType[*APIStatusError](err); ok {
 		switch api.Status {
 		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-			return 0, fmt.Errorf("%s has no token count endpoint: %w: %w", r.URL, model.ErrCannotCount, err)
+			return 0, fmt.Errorf("%s has no token count endpoint (%s): %w", r.URL, err.Error(), model.ErrCannotCount)
 		}
 	}
 	if err != nil {

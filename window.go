@@ -111,15 +111,6 @@ func (a *Harness) refit(ctx context.Context, st State) (State, []Keep, error) {
 	return st.withWindow(msgs, TokenCount{}), keeps, nil
 }
 
-// installPlan is st with the window set to its first user message and the
-// plan document.
-func installPlan(st State) (State, error) {
-	if st.Document == "" {
-		return st, fmt.Errorf("install plan document: no plan document")
-	}
-	return st.withWindow([]*message.Message{st.Window[0], planDocument(st.Document)}, TokenCount{}), nil
-}
-
 // collapse replaces msgs[keep:end], after the protected prefix of keep
 // messages, with one summary of msgs[:end], and gives the brain write that
 // archives what it replaced.

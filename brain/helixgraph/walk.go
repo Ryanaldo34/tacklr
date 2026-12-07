@@ -177,7 +177,7 @@ func (g *Graph) Neighborhood(ctx context.Context, scope brain.Scope, nq brain.Ne
 		names = append(names, page+"_rows", page+"_edges")
 	}
 	var out map[string]json.RawMessage
-	if err := g.exec(ctx, b.q.Returning(append(names, b.overs...)...), &out); err != nil {
+	if err := g.exec(ctx, "brain_neighborhood", b.q.Returning(append(names, b.overs...)...), &out); err != nil {
 		return brain.NeighborPage{}, err
 	}
 	page := brain.NeighborPage{Truncated: b.truncated(out)}
@@ -271,7 +271,7 @@ func (g *Graph) walkLabels(ctx context.Context, scope brain.Scope, w brain.Walk)
 	var out map[string][]struct {
 		Label string `json:"$label"`
 	}
-	if err := g.exec(ctx, b.q.Returning(names...), &out); err != nil {
+	if err := g.exec(ctx, "brain_walk_labels", b.q.Returning(names...), &out); err != nil {
 		return nil, err
 	}
 	var labels []string
@@ -296,7 +296,7 @@ func (g *Graph) Reach(ctx context.Context, scope brain.Scope, w brain.Walk) (bra
 		names = append(names, name)
 	}
 	var out map[string]json.RawMessage
-	if err := g.exec(ctx, b.q.Returning(append(names, b.overs...)...), &out); err != nil {
+	if err := g.exec(ctx, "brain_reach", b.q.Returning(append(names, b.overs...)...), &out); err != nil {
 		return brain.Reached{}, err
 	}
 	reached := brain.Reached{Truncated: b.truncated(out)}

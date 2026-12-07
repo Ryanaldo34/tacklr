@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"maps"
 	"slices"
 	"sync"
@@ -19,7 +20,7 @@ type Store struct {
 	mu       sync.Mutex
 	sessions map[session.ID]*record
 	// values are each tree's row values by hash.
-	values map[session.ID]map[ledger.Hash][]byte
+	values map[session.ID]map[hash][]byte
 }
 
 type record struct {
@@ -33,15 +34,18 @@ type record struct {
 type version struct {
 	seq  session.Seq
 	row  row
-	hash ledger.Hash
+	hash hash
 }
+
+// hash is the SHA-256 of a row value, which a tree stores once.
+type hash = [sha256.Size]byte
 
 // row names one row of a State.
 type row struct{ kind, key string }
 
 // New returns an empty Store.
 func New() *Store {
-	return &Store{sessions: map[session.ID]*record{}, values: map[session.ID]map[ledger.Hash][]byte{}}
+	return &Store{sessions: map[session.ID]*record{}, values: map[session.ID]map[hash][]byte{}}
 }
 
 func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error) {
@@ -89,7 +93,7 @@ func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq
 func (s *Store) add(r *record, entries []ledger.Entry) {
 	values := s.values[r.session.Root]
 	if values == nil {
-		values = map[ledger.Hash][]byte{}
+		values = map[hash][]byte{}
 		s.values[r.session.Root] = values
 	}
 	for _, e := range entries {
@@ -97,7 +101,7 @@ func (s *Store) add(r *record, entries []ledger.Entry) {
 		for _, c := range e.Changes {
 			v := version{seq: r.session.Tail, row: row{c.Kind, c.Key}}
 			if !c.Delete {
-				v.hash = ledger.HashOf(c.Value)
+				v.hash = sha256.Sum256(c.Value)
 				if _, ok := values[v.hash]; !ok {
 					values[v.hash] = bytes.Clone(c.Value)
 				}
@@ -137,7 +141,7 @@ func (s *Store) State(_ context.Context, id session.ID, at session.Seq, kinds ..
 	if !ok {
 		return nil, session.ErrNotFound
 	}
-	newest := map[row]ledger.Hash{}
+	newest := map[row]hash{}
 	for _, v := range r.rows {
 		if v.seq > at {
 			break
@@ -151,7 +155,7 @@ func (s *Store) State(_ context.Context, id session.ID, at session.Seq, kinds ..
 	})
 	out := make([]session.Row, 0, len(rows))
 	for _, row := range rows {
-		if h := newest[row]; h != (ledger.Hash{}) {
+		if h := newest[row]; h != (hash{}) {
 			out = append(out, session.Row{Kind: row.kind, Key: row.key, Value: bytes.Clone(s.values[r.session.Root][h])})
 		}
 	}

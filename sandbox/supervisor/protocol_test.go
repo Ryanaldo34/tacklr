@@ -40,7 +40,6 @@ func TestProtocolLetsEachSideSendOnlyWhatItMayNow(t *testing.T) {
 
 		if step.client != nil {
 			accepted = stream.fromClient(*step.client)
-			stream.running = stream.running || accepted
 		} else {
 			accepted = stream.fromGuest(step.guest)
 		}

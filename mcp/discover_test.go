@@ -16,12 +16,12 @@ import (
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// pingServer is an MCP server with one tool, ping.
+// pingServer is an MCP server with one tool, ping, which answers pong.
 func pingServer() *mcpsdk.Server {
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "ok", Version: "v0.0.1"}, nil)
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{Name: "ping"},
 		func(context.Context, *mcpsdk.CallToolRequest, struct{}) (*mcpsdk.CallToolResult, struct{}, error) {
-			return &mcpsdk.CallToolResult{}, struct{}{}, nil
+			return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "pong"}}}, struct{}{}, nil
 		})
 	return srv
 }
@@ -81,38 +81,50 @@ func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
 	}
 }
 
-// TestConnect_closingFailsWithAServerThatFailsToEndItsSession: closing
-// the connections ends each server's session. A server that does not
-// allow the session DELETE (405) counts as closed; one that fails it fails
-// the close with its status.
-func TestConnect_closingFailsWithAServerThatFailsToEndItsSession(t *testing.T) {
+// TestConnect_aStatelessServerListsAndCallsItsTools: a streamable HTTP
+// server that keeps no session (it refuses the GET stream and the
+// session's DELETE) lists its tools, answers a call, and closes.
+func TestConnect_aStatelessServerListsAndCallsItsTools(t *testing.T) {
 	t.Parallel()
+	// Arrange
 	srv := pingServer()
-	mcpHandler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
-	deleting := func(status int) string {
-		hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodDelete {
-				http.Error(w, "no delete", status)
-				return
-			}
-			mcpHandler.ServeHTTP(w, r)
-		}))
-		t.Cleanup(hs.Close)
-		return hs.URL
-	}
-	_, refusing, err := Client{}.Connect(t.Context(), []session.MCPServer{{Type: session.MCPHTTP, Name: "refuses", URL: deleting(http.StatusMethodNotAllowed)}})
+	hs := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, &mcpsdk.StreamableHTTPOptions{Stateless: true}))
+	t.Cleanup(hs.Close)
+
+	// Act
+	tools, closeAll, err := Client{}.Connect(t.Context(), []session.MCPServer{{Type: session.MCPHTTP, Name: "stateless", URL: hs.URL}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, failing, err := Client{}.Connect(t.Context(), []session.MCPServer{{Type: session.MCPHTTP, Name: "fails", URL: deleting(http.StatusInternalServerError)}})
+	pong, callErr := tools[0].Call(t.Context(), json.RawMessage(`{}`))
+	closeErr := closeAll()
+
+	// Assert
+	if len(tools) != 1 || tools[0].Name != "ping" || callErr != nil || pong != "pong" || closeErr != nil {
+		t.Fatalf("tools %+v, call %q %v, close %v; want ping listed, its answer, and a clean close", tools, pong, callErr, closeErr)
+	}
+}
+
+// TestConnect_closingFailsNamingAServerThatWentAway: closing the
+// connection to a server that is gone fails, naming the server.
+func TestConnect_closingFailsNamingAServerThatWentAway(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	srv := pingServer()
+	hs := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil))
+	_, closeAll, err := Client{}.Connect(t.Context(), []session.MCPServer{{Type: session.MCPHTTP, Name: "gone", URL: hs.URL}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	hs.CloseClientConnections()
+	hs.Close()
 
-	refused, failed := refusing(), failing()
+	// Act
+	err = closeAll()
 
-	if refused != nil || failed == nil || !strings.Contains(failed.Error(), "mcp HTTP error (status 500)") {
-		t.Fatalf("close of the server that refuses %v, of the one that fails %v; want nil, then its 500", refused, failed)
+	// Assert
+	if err == nil || !strings.Contains(err.Error(), `mcp server "gone": close`) {
+		t.Fatalf("close = %v, want it to name the server", err)
 	}
 }
 
@@ -141,7 +153,6 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 			})
 	}
 	mcpHandler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
-	// The server needs its bearer token, and answers rpc on the wire itself.
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer shhh" {
 			http.Error(w, "no token", http.StatusUnauthorized)
@@ -166,7 +177,6 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 			answer(`"error":{"code":-32602,"message":"invalid params","data":{"detail":"missing field"}}`)
 		case call.Method == "tools/call" && call.Params.Name == "raw":
 			answer(`"result":{"content":[],"structuredContent":{"k":"raw"}}`)
-		// The first page of tools is raw alone; the next page is the SDK server's.
 		case call.Method == "tools/list" && call.Params.Cursor == "":
 			answer(`"result":{"tools":[{"name":"raw","inputSchema":{"type":"object"}}],"nextCursor":"more"}`)
 		case call.Method == "tools/list":

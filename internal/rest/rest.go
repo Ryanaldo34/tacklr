@@ -1,6 +1,6 @@
 // Package rest calls JSON REST APIs (Google Drive, Docs and Sheets,
-// Microsoft Graph, Exa) over net/http and encoding/json, and owns which
-// HTTP statuses are worth retrying. It links no vendor SDK.
+// Microsoft Graph, Exa) over net/http and encoding/json. It links no vendor
+// SDK.
 package rest
 
 import (
@@ -12,8 +12,16 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/ryanaldo34/tacklr/internal/httpstatus"
+	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -33,19 +41,9 @@ type Client struct {
 	MapError func(*Error) error
 }
 
-// Retryable reports a status that clears on its own, so the same request
-// may succeed later: a timeout, a rate limit, or a server or gateway
-// failure.
-func Retryable(status int) bool {
-	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
-}
-
-// MaxErrorBody is the most of an error reply's body a client reads.
-const MaxErrorBody = 64 << 10
-
 // Error is a non-2xx reply: the HTTP status, the API's error message
 // (Google and Graph both send {"error": {"message": "..."}}), and the
-// reply's body as far as it was read, up to MaxErrorBody.
+// reply's body as far as it was read, up to httpstatus.MaxErrorBody.
 type Error struct {
 	Code    int
 	Message string
@@ -86,10 +84,34 @@ func (c Client) Media(ctx context.Context, path string, q url.Values, header htt
 	return c.send(ctx, http.MethodGet, path, q, nil, "", header)
 }
 
+// The span of a call, its attributes, and the event of a call that
+// failed, with its path and error.
+const (
+	attrMethod    = "http.request.method"
+	attrHost      = "server.address"
+	eventFailed   = "http.failed"
+	eventAttrPath = "url.path"
+)
+
 // send makes the request and returns the reply when it is 2xx, else the
 // MapError of its *Error. A 401 refreshes the token and sends the request
-// once more.
-func (c Client) send(ctx context.Context, method, path string, q url.Values, body []byte, contentType string, header http.Header) (*http.Response, error) {
+// once more. The call is one CLIENT span named by its method, in the trace
+// of ctx, with the API's host.
+func (c Client) send(ctx context.Context, method, path string, q url.Values, body []byte, contentType string, header http.Header) (res *http.Response, err error) {
+	ctx, span := telemetry.Tracer().Start(ctx, method, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String(attrMethod, method)))
+	status := 0
+	defer func() {
+		if err != nil {
+			errorType := telemetry.ErrorClassOther
+			if status != 0 {
+				errorType = strconv.Itoa(status)
+			}
+			span.SetAttributes(attribute.String(telemetry.AttrErrorType, errorType))
+			span.SetStatus(codes.Error, errorType)
+			telemetry.EmitEventSeverity(ctx, eventFailed, log.SeverityWarn, attribute.String(eventAttrPath, path), attribute.String(telemetry.EventAttrError, err.Error()))
+		}
+		span.End()
+	}()
 	u, err := c.resolve(path)
 	if err != nil {
 		return nil, err
@@ -105,12 +127,12 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.String(attrHost, req.URL.Host))
 	maps.Copy(req.Header, c.Header)
 	maps.Copy(req.Header, header)
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
-	var res *http.Response
 	for sent := false; ; sent = true {
 		token := ""
 		if c.Token != nil {
@@ -122,6 +144,8 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 		if res, err = c.HTTP.Do(req); err != nil {
 			return nil, err
 		}
+		status = res.StatusCode
+		span.SetAttributes(attribute.Int(telemetry.AttrHTTPStatus, status))
 		if sent || c.Token == nil || res.StatusCode != http.StatusUnauthorized {
 			break
 		}
@@ -142,7 +166,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	b, _ := io.ReadAll(io.LimitReader(res.Body, MaxErrorBody))
+	b, _ := io.ReadAll(io.LimitReader(res.Body, httpstatus.MaxErrorBody))
 	_ = json.Unmarshal(b, &reply)
 	return nil, c.MapError(&Error{Code: res.StatusCode, Message: reply.Error.Message, Body: b})
 }

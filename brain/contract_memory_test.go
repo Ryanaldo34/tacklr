@@ -12,7 +12,7 @@ import (
 func TestMemoryStore_contract(t *testing.T) {
 	t.Parallel()
 	storetest.Run(t, func(_ *testing.T, emb brain.Embedder) brain.Store {
-		return brain.NewMemoryStore(brain.WithMemoryEmbedding(brain.Embedding{Embedder: emb}))
+		return embeddingStore(brain.Embedding{Embedder: emb})
 	})
 }
 

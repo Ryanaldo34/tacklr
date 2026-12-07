@@ -16,6 +16,7 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/telemetry/credtrace"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -32,16 +33,14 @@ type ToolRunner struct {
 	tools       []*Tool
 	specialists []string
 	resources   *resources
-	parks       metric.Int64Counter
 }
 
 // NewToolRunner is the runner of turn's session with tools, whose
 // spawn_specialist may start specialists, by name; label names the
 // session's agent in telemetry. Root defaults to the session.
 func NewToolRunner(turn Turn, label string, tools []*Tool, specialists ...string) *ToolRunner {
-	turn.Root, turn.Credentials = cmp.Or(turn.Root, turn.ID), telemetry.Credentials(turn.Credentials)
-	parks, _ := telemetry.Meter().Int64Counter("tacklr.park.total", metric.WithDescription("Tool calls that asked their user, by the kind of ask"))
-	return &ToolRunner{turn: turn, label: label, tools: tools, specialists: specialists, resources: &resources{}, parks: parks}
+	turn.Root, turn.Credentials = cmp.Or(turn.Root, turn.ID), credtrace.Credentials(turn.Credentials)
+	return &ToolRunner{turn: turn, label: label, tools: tools, specialists: specialists, resources: &resources{}}
 }
 
 // Close closes the resources the session's tools keep open.
@@ -91,8 +90,10 @@ func (r *ToolRunner) failure(emit func(session.Event), tc message.ToolCall, err 
 // how the run ended: the call's result, its ask, or the specialist it
 // waits on, with the instruction its middleware gave it, and what it
 // writes, starts, queues and stops; and the runs of the jobs it queued,
-// by id, which the runtime starts once the outcome is logged. It changes
-// no State: Commit applies the writes once the call is done. It fails
+// by id, which the runtime starts once the outcome is logged. A call that
+// fails did none of it: its outcome keeps only the user's always-answer
+// (a permission write), which comes from the user, not the tool. It
+// changes no State: Commit applies the writes once the call is done. It fails
 // only with ErrAuthExpired, for a tool that ended with the user's
 // credentials lapsed: the call has no outcome.
 func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, effects Effects, emit func(session.Event)) (CallOut, map[string]JobRun, error) {
@@ -128,10 +129,11 @@ func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Bin
 		return CallOut{}, nil, err
 	case err != nil:
 		span.End(telemetry.OutcomeError, err, attrs...)
-		out.Result = r.failure(emit, tc, err)
+		return CallOut{Result: r.failure(emit, tc, err), Instruction: out.Instruction, Writes: callWrites{Permissions: out.Writes.Permissions}}, nil, nil
 	case out.Ask != nil:
 		out.Ask.CallID = tc.ID
-		r.parks.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelAgent, r.label), attribute.String("kind", out.Ask.Kind())))
+		parks, _ := telemetry.Meter().Int64Counter("tacklr.park.total", metric.WithDescription("Tool calls that asked their user, by the kind of ask"))
+		parks.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelAgent, r.label), attribute.String("kind", out.Ask.Kind())))
 		span.End(telemetry.OutcomeParked, nil, attrs...)
 	case out.Await != "":
 		span.End(telemetry.OutcomeOK, nil, attrs...)

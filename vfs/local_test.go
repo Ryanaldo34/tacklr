@@ -77,8 +77,8 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 	stat := func(name string) func(context.Context) error {
 		return func(ctx context.Context) error { _, err := route(name).Stat(ctx); return err }
 	}
-	openDoc := func(name string) func(context.Context) error {
-		return func(ctx context.Context) error { _, err := route(name).OpenDocument(ctx); return err }
+	open := func(name string) func(context.Context) error {
+		return func(ctx context.Context) error { _, err := route(name).Open(ctx); return err }
 	}
 	list := func(name string) func(context.Context) error {
 		return func(ctx context.Context) error { _, err := route(name).ReadDir(ctx); return err }
@@ -101,7 +101,7 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 			func(ctx context.Context) error { return route("f.txt/sub/x.txt").WriteFile(ctx, []byte("x")) }, is(vfs.ErrNotDir),
 		},
 		"a list through a symlink out of the root is invalid": {list("out"), is(vfs.ErrInvalidPath)},
-		"a document the user cannot read is refused":          {openDoc("locked.txt"), is(vfs.ErrPermission)},
+		"a file the user cannot read is refused":              {open("locked.txt"), is(vfs.ErrPermission)},
 		"a symlink loop fails without the host path":          {stat("loop"), hidesHost(dir, nil)},
 		"a name too long keeps its cause without the host path": {
 			stat(longName), hidesHost(dir, syscall.ENAMETOOLONG),
@@ -185,7 +185,6 @@ func hidesHost(dir string, cause error) func(error) bool {
 // does not open. Nothing outside the root changes.
 func TestLocal_noPathOrSymlinkReachesOutsideItsRoot(t *testing.T) {
 	t.Parallel()
-	// Arrange
 	outside, dir := t.TempDir(), t.TempDir()
 	secret := filepath.Join(outside, "secret")
 	if err := os.WriteFile(secret, []byte("host"), 0o600); err != nil {
@@ -206,7 +205,6 @@ func TestLocal_noPathOrSymlinkReachesOutsideItsRoot(t *testing.T) {
 	}
 	route := func(name string) vfs.Route { return ms.Route(t.Context(), "/workspace/w/"+name) }
 
-	// Act
 	refused := map[string]error{
 		"a write through an absolute link":  route("abs").WriteFile(t.Context(), []byte("x")),
 		"a write through a relative link":   route("rel").WriteFile(t.Context(), []byte("x")),
@@ -220,7 +218,6 @@ func TestLocal_noPathOrSymlinkReachesOutsideItsRoot(t *testing.T) {
 	left, _ := os.ReadFile(secret)
 	entries, _ := os.ReadDir(outside)
 
-	// Assert
 	for name, err := range refused {
 		if !errors.Is(err, vfs.ErrInvalidPath) {
 			t.Errorf("%s: %v; want it refused as an invalid path", name, err)

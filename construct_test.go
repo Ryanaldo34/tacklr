@@ -69,12 +69,13 @@ func TestNewAgent_refusesAnInvalidConfiguration(t *testing.T) {
 		"a nested specialist named as another": {tacklr.AgentOptions{Model: model, Specialists: []*tacklr.Specialist{
 			{Name: "w", Model: model}, {Name: "lead", Model: model, Specialists: []*tacklr.Specialist{{Name: "w", Model: model}}},
 		}}, "duplicate Specialist name w"},
-		"a skill directory without SKILL.md": {tacklr.AgentOptions{Model: model, Skills: skills.Dir{Root: broken}}, "initialize skills"},
+		"a specialist on a model that reports no window": {tacklr.AgentOptions{Model: openai.New(nil).WithModel("o3"), Specialists: []*tacklr.Specialist{{Name: "w", Model: model}}}, "specialist w: tacklr: resolve model context window"},
+		"a skill directory without SKILL.md":             {tacklr.AgentOptions{Model: model, Skills: skills.Dir{Root: broken}}, "initialize skills"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			if tc.opts.Model != nil && name != "a model that reports no window" {
+			if tc.opts.Model != nil && !strings.Contains(name, "reports no window") {
 				tc.opts.MaxWindowSize = 8192
 			}
 
@@ -224,7 +225,8 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 // Credential connects with the token the host's Credentials gives for
 // the root session; the harness of a session whose credential the host
 // does not have, or of a host with no Credentials, fails with the
-// credentials expired, so a later build has the same tools.
+// credentials expired, so a later build has the same tools; one the
+// server refuses fails with its refusal.
 func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -259,8 +261,9 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	found := text(run(t, h.ToolRunner, tacklr.State{}, tacklr.CallIn{Tool: message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: "{}"}}))
 	_, missing := build(testcreds.New())
 	_, none := build(nil)
+	_, refused := build(testcreds.New(mount.Credential{Name: session.MCPCredential("kb"), Token: "wrong"}))
 
-	if found != "found" || !errors.Is(missing, tacklr.ErrAuthExpired) || !errors.Is(none, tacklr.ErrAuthExpired) {
-		t.Fatalf("found %q, without the credential %v, without credentials %v; want found, then the credentials expired", found, missing, none)
+	if found != "found" || !errors.Is(missing, tacklr.ErrAuthExpired) || !errors.Is(none, tacklr.ErrAuthExpired) || refused == nil {
+		t.Fatalf("found %q, without the credential %v, without credentials %v, refused %v; want found, then the credentials expired, then the server's refusal", found, missing, none, refused)
 	}
 }

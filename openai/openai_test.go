@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	modelerr "github.com/ryanaldo34/tacklr/internal/provider"
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai"
@@ -37,13 +36,14 @@ func provider(t *testing.T, events ...string) (*httptest.Server, *request) {
 		stream.WriteString("data: " + ev + "\n\n")
 	}
 	got := &request{}
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &got.body)
 		got.header = r.Header.Clone()
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, stream.String())
 	}))
+	t.Cleanup(srv.Close)
 	return srv, got
 }
 
@@ -111,7 +111,7 @@ func TestInvoke_requiresAKey(t *testing.T) {
 	_, _, invoked := invoke(t.Context(), m, hello())
 	_, counted := m.CountTokens(t.Context(), hello())
 
-	if !errors.Is(invoked, modelerr.ErrApiKeyNotSet) || !errors.Is(counted, modelerr.ErrApiKeyNotSet) {
+	if !errors.Is(invoked, modelerr.ErrAPIKeyNotSet) || !errors.Is(counted, modelerr.ErrAPIKeyNotSet) {
 		t.Fatalf("invoke = %v, count = %v; want no key set", invoked, counted)
 	}
 }
@@ -120,13 +120,14 @@ func TestCountTokens_sendsTheInputToTheCountEndpoint(t *testing.T) {
 	t.Parallel()
 	var path string
 	var body map[string]any
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		path = r.URL.Path
 		_ = json.Unmarshal(raw, &body)
 		_, _ = io.WriteString(w, `{"input_tokens":42}`)
 	}))
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(srv.URL)
+	t.Cleanup(srv.Close)
+	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("gpt-4o").WithURL(srv.URL)
 
 	n, err := m.CountTokens(t.Context(), hello())
 
@@ -180,8 +181,7 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 				reasoning: map[string]any{"effort": "high", "summary": "auto"}, cached: [2]int{12, 8},
 			},
 		},
-		// The strategy decides the profile, not a model id that names GPT-5.6.
-		"OpenRouter": {
+		"OpenRouter, whose strategy decides the profile whatever the model id": {
 			model: func(c *http.Client) *openai.Model {
 				return openai.NewOpenRouter(c).WithModel("openai/gpt-5.6").WithReasoningSummary("concise")
 			},
@@ -194,7 +194,7 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			srv, sent := provider(t, `{"type":"response.completed","response":{"status":"completed","usage":`+tc.usage+`}}`, "[DONE]")
-			m := tc.model(srv.Client()).WithApiKey("k").WithURL(srv.URL)
+			m := tc.model(srv.Client()).WithAPIKey("k").WithURL(srv.URL)
 
 			_, reply, err := invoke(tc.ctx, m, tc.req)
 
@@ -222,7 +222,7 @@ func TestInvoke_pinsProviderOnly(t *testing.T) {
 	m := openai.NewOpenRouter(srv.Client()).
 		WithModel("deepseek/deepseek-v4.1-flash").
 		WithProviderOnly("particle-ai/us/flex").
-		WithApiKey("k").
+		WithAPIKey("k").
 		WithURL(srv.URL)
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}}})
@@ -253,7 +253,7 @@ func same(got any, want string) bool {
 func TestInvoke_sendsEachCallFollowedByItsOutput(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		nil,
@@ -287,7 +287,7 @@ func TestInvoke_sendsEachCallFollowedByItsOutput(t *testing.T) {
 func TestInvoke_marksTheLastToolOutputAsACacheBreakpoint(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: "call_1", Name: "a"}, {ID: "call_2", Name: "b"}}},
@@ -304,7 +304,7 @@ func TestInvoke_marksTheLastToolOutputAsACacheBreakpoint(t *testing.T) {
 func TestInvoke_sendsUserMediaAfterTheText(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "read this", ContentParts: []message.ContentPart{
@@ -325,7 +325,7 @@ func TestInvoke_sendsUserMediaAfterTheText(t *testing.T) {
 func TestInvoke_sendsAUserMessageWithNoUsablePartsAsItsText(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, ContentParts: []message.ContentPart{{Type: message.ContentTypeInputImage}, {Type: message.ContentTypeInputFile}}},
@@ -339,7 +339,7 @@ func TestInvoke_sendsAUserMessageWithNoUsablePartsAsItsText(t *testing.T) {
 func TestInvoke_sendsAReasoningIDOnlyWithItsCiphertext(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleReasoning, MessageID: "rs_store", EncryptedContent: "gAAAAABcipher", Content: "plan"},
@@ -356,7 +356,7 @@ func TestInvoke_sendsAReasoningIDOnlyWithItsCiphertext(t *testing.T) {
 func TestInvoke_sendsToolsAsStrictFunctions(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
 	greet := model.ToolDef{Name: "ado__greet", Parameters: map[string]any{"type": "object"}, Strict: true}
 
 	send(t.Context(), m, model.Request{Messages: hello().Messages, Tools: []model.ToolDef{greet}})
@@ -395,7 +395,7 @@ func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 		`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2}}}}`,
 		"[DONE]",
 	)
-	m := openai.New(srv.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(srv.URL)
+	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("gpt-4o").WithURL(srv.URL)
 
 	deltas, reply, err := invoke(t.Context(), m, hello())
 
@@ -463,12 +463,13 @@ func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 			t.Parallel()
 			srv, _ := provider(t, tc.events...)
 			if status, err := strconv.Atoi(tc.events[0]); err == nil {
-				srv = testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.WriteHeader(status)
 					_, _ = io.WriteString(w, tc.events[1])
 				}))
+				t.Cleanup(srv.Close)
 			}
-			m := openai.New(srv.Client()).WithApiKey("k").WithModel("gpt-4o").WithURL(srv.URL)
+			m := openai.New(srv.Client()).WithAPIKey("k").WithModel("gpt-4o").WithURL(srv.URL)
 
 			_, _, err := invoke(t.Context(), m, hello())
 

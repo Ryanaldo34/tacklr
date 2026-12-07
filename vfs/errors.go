@@ -19,21 +19,15 @@ var (
 	ErrNotDir       = errors.New("not a directory")
 	ErrIsDir        = errors.New("is a directory")
 	ErrExist        = errors.New("already exists")
+	ErrNotEmpty     = errors.New("directory not empty")
 	ErrAuthExpired  = mount.ErrAuthExpired
 	ErrAmbiguous    = errors.New("ambiguous path")
 	ErrPermission   = errors.New("permission denied")
 
-	// Content IR
 	ErrNoCodec = errors.New("no codec for media type")
-	// ErrAlreadyRegistered is returned when Register is called for a media type
-	// that already has a codec. First registration wins.
+	// ErrAlreadyRegistered is a codec for a media type that has one.
 	ErrAlreadyRegistered = errors.New("media type already registered")
-	ErrNotTextual        = errors.New("not a textual document")
-	ErrLineOutOfRange    = errors.New("line out of range")
-	// ErrInvalidA1 is a cell or range address that is not A1 notation.
-	ErrInvalidA1   = errors.New("invalid A1 address")
-	ErrInvalidUTF8 = errors.New("invalid utf-8")
-	ErrTooLarge    = errors.New("file too large")
+	ErrTooLarge          = errors.New("file too large")
 )
 
 // StatusErr is the vfs error of an API reply with HTTP status status

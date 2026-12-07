@@ -71,3 +71,10 @@ func repeatVector(v []float32, n int) [][]float32 {
 func memoryGraph() *brain.MemoryGraph {
 	return brain.NewMemoryGraph(brain.MemoryGraphOptions{EdgeRelations: []string{"about", "has_buyer"}})
 }
+
+// embeddingStore is an empty memory store that embeds with e.
+func embeddingStore(e brain.Embedding) *brain.MemoryStore {
+	s := brain.NewMemoryStore()
+	s.Embedding = e
+	return s
+}

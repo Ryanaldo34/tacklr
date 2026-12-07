@@ -19,10 +19,10 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// TestNew_refusesAConfigWithoutItsStoresItsAddressOrAnAgentItCanRun: an
-// engine needs a ledger, its own address, and an agent
-// that passes its checks at boot.
-func TestNew_refusesAConfigWithoutItsStoresItsAddressOrAnAgentItCanRun(t *testing.T) {
+// TestNew_refusesAConfigWithoutALedgerAnAddressOrAnAgentItCanRun: an
+// engine needs a ledger, its own address, and an agent that passes its
+// checks at boot.
+func TestNew_refusesAConfigWithoutALedgerAnAddressOrAnAgentItCanRun(t *testing.T) {
 	t.Parallel()
 	agent := tacklr.AgentOptions{Model: openaitest.ScriptedModel(t, nil), MaxWindowSize: 8192}
 	full := engine.Config{Agent: agent, Ledger: memory.New(), Addr: "proc"}
@@ -37,10 +37,10 @@ func TestNew_refusesAConfigWithoutItsStoresItsAddressOrAnAgentItCanRun(t *testin
 	}
 }
 
-// TestEngine_aClosedSessionStopsAndClosesItsJobs: a specialist's session
-// that ended takes no prompt. A session closed while a job of its runs
-// stops the job.
-func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
+// TestEngine_closingASessionStopsItsJobs: a session closed while a job of
+// its runs stops the job and is not found; a specialist whose task ended
+// takes no prompt.
+func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	buildStarted, buildStopped := make(chan struct{}), make(chan struct{})
@@ -106,8 +106,8 @@ func TestEngine_aClosedSessionStopsAndClosesItsJobs(t *testing.T) {
 // engine and by another one that reads its log, takes no prompt, and
 // closes again without an error; a close that cannot forget the session's
 // messages at first forgets them once it can. Deleting its tree erases it
-// and the sessions created under it. An unknown session, or parent, is not
-// found.
+// and the sessions created under it, and ends its subscriber. An unknown
+// session, or parent, is not found.
 func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -122,7 +122,7 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	flaky := func(_ context.Context, id string) (brain.Scope, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if forgets[id]++; forgets[id] == 1 {
+		if forgets[id]++; forgets[id] <= 2 {
 			return brain.Scope{}, errors.New("no scope yet")
 		}
 		forgot <- id
@@ -155,15 +155,14 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	_, closed := e.Status(ctx, root)
 	promptErr := e.Prompt(ctx, root, engine.Prompt{Text: "more"})
 	again := e.Close(ctx, root)
-	sub.Close()
-	for range sub.Events() {
-	}
 	cfg.Addr = "proc-b"
 	other := start(t, cfg)
 	_, read := other.Status(ctx, root)
 
 	// Act
 	deleteErr := e.Delete(ctx, root)
+	for range sub.Events() {
+	}
 	_, childErr := other.Status(ctx, child)
 	_, orphan := e.CreateSession(ctx, engine.CreateSession{Parent: "nope"})
 	_, head := e.Head(ctx, "nope")
@@ -177,11 +176,11 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	}
 
 	// Assert
-	if sub.Err() != nil || !errors.Is(closed, session.ErrNotFound) || !errors.Is(read, session.ErrNotFound) || !errors.Is(promptErr, session.ErrNotFound) || again != nil {
-		t.Fatalf("closed subscription %v, the session %v, read by another engine %v, a prompt %v, a second close %v; want no error, not found thrice, and the close safe to repeat", sub.Err(), closed, read, promptErr, again)
+	if !errors.Is(closed, session.ErrNotFound) || !errors.Is(read, session.ErrNotFound) || !errors.Is(promptErr, session.ErrNotFound) || again != nil {
+		t.Fatalf("the closed session %v, read by another engine %v, a prompt %v, a second close %v; want not found thrice, and the close safe to repeat", closed, read, promptErr, again)
 	}
-	if deleteErr != nil || !errors.Is(childErr, session.ErrNotFound) {
-		t.Fatalf("delete %v, then its child %v; want the tree gone", deleteErr, childErr)
+	if deleteErr != nil || !errors.Is(sub.Err(), session.ErrNotFound) || !errors.Is(childErr, session.ErrNotFound) {
+		t.Fatalf("delete %v, its subscriber %v, then its child %v; want the tree gone, and its subscriber ended", deleteErr, sub.Err(), childErr)
 	}
 	for name, err := range unknown {
 		if !errors.Is(err, session.ErrNotFound) {
@@ -190,36 +189,73 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	}
 }
 
-// TestEngine_aLogItCannotReadIsNotRun: a session whose state is not one
-// the engine wrote is not run: Recover names it, and a prompt and a status
-// fail with its decode error.
+// TestEngine_aLogItCannotReadIsNotRun: a session whose log the engine did
+// not write is not run: Recover names it, and a prompt, a status and a
+// subscriber fail with the decode error of its state, a wake in its
+// mailbox, a row of its State or an event; a log with no state is not
+// found.
 func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	L := memory.New()
 	ctx := t.Context()
-	corrupt := ledger.Entry{Kind: "step", Changes: []session.RowChange{{Row: session.Row{Kind: "engine", Value: json.RawMessage(`1`)}}}}
-	if _, err := L.Append(ctx, ledger.Write{ID: "bad", Create: &ledger.Session{Root: "bad", Owner: "proc"}, Entries: []ledger.Entry{corrupt}}); err != nil {
-		t.Fatal(err)
+	state := func(value string) ledger.Entry {
+		return ledger.Entry{Kind: "step", Changes: []session.RowChange{{Row: session.Row{Kind: "engine", Value: json.RawMessage(value)}}}}
+	}
+	idle := state(`{"sessionId":"s","next":{"kind":"take","block":true}}`)
+	row := idle
+	row.Changes = append(row.Changes, session.RowChange{Row: session.Row{Kind: "message", Key: "0", Value: json.RawMessage(`1`)}})
+	logs := map[session.ID][]ledger.Entry{
+		"state": {state(`1`)},
+		"wake":  {idle, {Kind: "wake", Value: json.RawMessage(`1`)}},
+		"row":   {row},
+		"event": {idle, {Kind: "event", Value: json.RawMessage(`1`)}},
+		"empty": nil,
+	}
+	for id, entries := range logs {
+		if _, err := L.Append(ctx, ledger.Write{ID: id, Create: &ledger.Session{Root: id, Owner: "proc"}, Entries: entries}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	e := start(t, engine.Config{Agent: tacklr.AgentOptions{Model: openaitest.ScriptedModel(t, nil), MaxWindowSize: 8192}, Ledger: L, Addr: "proc"})
 
 	// Act
 	recoverErr := e.Recover(ctx)
-	promptErr := e.Prompt(ctx, "bad", engine.Prompt{Text: "go"})
-	_, statusErr := e.Status(ctx, "bad")
+	_, stateStatus := e.Status(ctx, "state")
+	_, wakeStatus := e.Status(ctx, "wake")
+	_, emptyStatus := e.Status(ctx, "empty")
+	sub, err := e.Subscribe(ctx, "event", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range sub.Events() {
+	}
+	unreadable := map[string]error{
+		"a status of its state": stateStatus, "a status of its mailbox": wakeStatus,
+		"a prompt of its state": e.Prompt(ctx, "state", engine.Prompt{Text: "go"}), "a prompt of its mailbox": e.Prompt(ctx, "wake", engine.Prompt{Text: "go"}),
+		"a prompt of its State": e.Prompt(ctx, "row", engine.Prompt{Text: "go"}), "a subscriber": sub.Err(),
+	}
 
 	// Assert
-	for name, err := range map[string]error{"recover": recoverErr, "a prompt": promptErr, "a status": statusErr} {
-		if err == nil || errors.Is(err, session.ErrNotFound) || !strings.Contains(err.Error(), "session bad") {
+	for name, err := range unreadable {
+		if err == nil || errors.Is(err, session.ErrNotFound) || !strings.Contains(err.Error(), "session ") {
 			t.Errorf("%s: %v; want the decode error naming the session", name, err)
 		}
 	}
+	for _, id := range []string{"state", "wake", "row"} {
+		if recoverErr == nil || !strings.Contains(recoverErr.Error(), "session "+id+":") {
+			t.Errorf("recover: %v; want it to name session %s", recoverErr, id)
+		}
+	}
+	if !errors.Is(emptyStatus, session.ErrNotFound) || !errors.Is(e.Prompt(ctx, "empty", engine.Prompt{Text: "go"}), session.ErrNotFound) {
+		t.Fatalf("a log with no state: status %v; want not found", emptyStatus)
+	}
 }
 
-// TestEngine_shutdownWaitsForItsSessionsUntilItsDeadline: a shutdown whose
-// context ended while a step runs on returns the context's error.
-func TestEngine_shutdownWaitsForItsSessionsUntilItsDeadline(t *testing.T) {
+// TestEngine_shutdownWaitsForItsSessionsUntilItsContextEnds: a shutdown
+// whose context ended while a step runs on returns the context's error,
+// and the engine takes no more wakes.
+func TestEngine_shutdownWaitsForItsSessionsUntilItsContextEnds(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	started, hold := make(chan struct{}), make(chan struct{})
@@ -247,9 +283,10 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsDeadline(t *testing.T) {
 	// Act
 	err = e.Shutdown(ended)
 	close(hold)
+	promptErr := e.Prompt(ctx, id, engine.Prompt{Text: "more"})
 
 	// Assert
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("shutdown %v; want its deadline", err)
+	if !errors.Is(err, context.Canceled) || promptErr == nil || !strings.Contains(promptErr.Error(), "shut down") {
+		t.Fatalf("shutdown %v, then a prompt %v; want its context's error, then the prompt refused", err, promptErr)
 	}
 }

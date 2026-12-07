@@ -26,7 +26,7 @@ func TestEngine_aWriteCancelledWhileEmbeddingStoresNothing(t *testing.T) {
 			cancel()
 			return repeatVector([]float32{1, 0}, len(texts)), nil
 		})
-		eng, err := brain.NewEngine(brain.NewMemoryStore(brain.WithMemoryEmbedding(brain.Embedding{Embedder: emb, BatchSize: 1})))
+		eng, err := brain.NewEngine(embeddingStore(brain.Embedding{Embedder: emb, BatchSize: 1}))
 		if err != nil {
 			t.Fatal(err)
 		}

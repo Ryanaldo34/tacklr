@@ -193,7 +193,7 @@ func TestEngine_aToolSeesItsSessionAndThePromptsMounts(t *testing.T) {
 	}})
 	e := engineOf(t, agent(openaitest.ScriptedModel(t, openaitest.CallThenAnswer("mounts", `{}`)), mounts))
 	id := create(t, e, engine.CreateSession{})
-	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
+	auth := engine.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
 
 	// Act
 	evs := turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{Text: "read", Auth: auth}) })
@@ -308,46 +308,6 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 		if !errors.Is(err, tacklr.ErrInvalid) {
 			t.Errorf("%s: %v; want invalid", name, err)
 		}
-	}
-}
-
-// TestEngine_aSpecialistsResultIsKeptInTheBrain: the result of a model
-// specialist a call waited on is kept as an Episode once the turn's step
-// is logged.
-func TestEngine_aSpecialistsResultIsKeptInTheBrain(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	const token = "unique-episode-token"
-	knowledge, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(tacklr.EpisodeKinds()...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ns := brain.Namespace{{Name: "org", Value: "acme"}}
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
-		switch last := openaitest.LastMessage(msgs); {
-		case last.Content == "look":
-			return openaitest.Text(token)
-		case last.Role == message.RoleTool:
-			return openaitest.Text("done")
-		}
-		return openaitest.Calls(openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":true}`))
-	})
-	a := agent(model)
-	a.Brain, a.SearchNamespace = knowledge, ns
-	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model}}
-	e := engineOf(t, a)
-	id := create(t, e, engine.CreateSession{})
-
-	// Act
-	end := last(prompt(t, e, id, "go"))
-	page, _, err := knowledge.Search(t.Context(), brain.Scope{Namespace: ns}, brain.SearchRequest{Query: token, Kind: tacklr.KindEpisode})
-
-	// Assert
-	if end.Type != session.EventComplete || err != nil {
-		t.Fatalf("end %+v, search %v; want the turn answered", end, err)
-	}
-	if hits := slices.Collect(page.Results.Objects()); len(hits) != 1 {
-		t.Fatalf("episodes %+v; want the specialist's result kept once", hits)
 	}
 }
 

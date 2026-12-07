@@ -21,20 +21,18 @@
 //   - File, FileInfo, DirEntry — I/O types. FileInfo.Version changes when
 //     the content changes (ETag, md5Checksum, cTag, or local
 //     size+mtime+inode). Remote ReadAt uses range requests with read-ahead.
-//   - Document / Textual / Structured / TextDocument — content IR, and
-//     Block / StyleMeta / Span, its structured view.
-//   - Codec / TextCodec / IdentityCodec — each MountSession reads documents
-//     with TextCodec, the mounted backends' own types (Drive's Google Docs
-//     and Sheets), and what the host adds with OpenVFS.WithCodecs
-//     (vfs/adapters has Word and Excel). A second codec for a type is
-//     ErrAlreadyRegistered.
+//   - Codec — decodes a document to the text the shell reads. Each
+//     MountSession has the codecs of the mounted backends' own types
+//     (Drive's Google Docs and Sheets) and what the host adds with
+//     OpenVFS.WithCodecs (vfs/adapters has Word and Excel). A second codec
+//     for a type is ErrAlreadyRegistered. RichText and WorkbookText are
+//     the text forms of rich documents and workbooks.
 //   - StatusErr (an API's HTTP status as a sentinel), MaxReadFileBytes, and
 //     the sentinel errors.
 //
-// Codecs own IR translation: Route.OpenDocument decodes a file's bytes
-// with the codec for its media type, and providers only move bytes. A file
-// whose codec is not an IdentityCodec is a document: the shell reads it as
-// its projected text and cannot write it. Every other file is bytes.
+// A file whose media type has a codec is a document: the shell reads it
+// as its text and cannot write it. Every other file is bytes. Each
+// provider call is a tacklr.vfs.<op> span in the trace of its context.
 //
 // This package never imports brain. Host paths and bucket details stay
 // inside providers; MountSession only keeps the members and routes paths.

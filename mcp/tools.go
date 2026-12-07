@@ -70,11 +70,17 @@ func (m Client) Connect(ctx context.Context, servers []session.MCPServer) ([]ses
 // tools lists the tools on a connected client, sorted by name.
 func (c *client) tools(ctx context.Context) ([]session.MCPTool, error) {
 	var all []*mcpsdk.Tool
-	for t, err := range c.session.Tools(ctx, nil) {
-		if err != nil {
-			return nil, c.fail("list tools", err)
+	err := c.traced(ctx, "tools/list", "", func(ctx context.Context) error {
+		for t, err := range c.session.Tools(ctx, nil) {
+			if err != nil {
+				return c.fail("list tools", err)
+			}
+			all = append(all, t)
 		}
-		all = append(all, t)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	slog.InfoContext(ctx, "discovered MCP tools", "area", telemetry.AreaHarness, "server", c.config.Name, "count", len(all))
 	slices.SortFunc(all, func(a, b *mcpsdk.Tool) int { return strings.Compare(a.Name, b.Name) })

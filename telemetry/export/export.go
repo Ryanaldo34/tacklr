@@ -40,10 +40,15 @@ import (
 type Config struct {
 	ServiceName    string
 	ServiceVersion string
-	OTLPEndpoint   string // host:port or URL; falls back to OTEL_EXPORTER_OTLP_ENDPOINT
-	Protocol       string // "grpc" (default) or "http"
-	Insecure       bool
-	SampleRatio    float64 // (0,1]; <=0 means always sample
+	// OTLPEndpoint is host:port or a URL; empty is
+	// OTEL_EXPORTER_OTLP_ENDPOINT.
+	OTLPEndpoint string
+	// Protocol is "grpc" (the default) or "http".
+	Protocol string
+	Insecure bool
+	// SampleRatio is the share of traces sampled, in (0,1]; zero or less
+	// samples every trace.
+	SampleRatio    float64
 	DisableMetrics bool
 	DisableLogs    bool
 }

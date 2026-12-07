@@ -1,107 +1,42 @@
-package engine_test
+package engine
 
 import (
+	"context"
 	"errors"
-	"strings"
-	"sync/atomic"
+	"fmt"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/engine"
-	"github.com/ryanaldo34/tacklr/ledger/memory"
+	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain: while the ledger
-// refuses appends, a call's end is not logged, so the session stops and runs
-// the call again from its log, and a prompt and a create fail. Once the ledger takes
-// appends, the turn ends, and a create of the same id completes the one
-// that failed.
-func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
+// TestFailure_namesTheStopAClientActsOn: a turn's failure carries its
+// error's text, and the kind of a cancel, a request over the context
+// window, the token limit and a refusal; any other failure has no kind.
+func TestFailure_namesTheStopAClientActsOn(t *testing.T) {
 	t.Parallel()
-	// Arrange
-	L, pool, schema := pgLedger(t)
-	var requests atomic.Int32
-	w := newWaiter("wait")
-	e := start(t, engine.Config{
-		Agent:  tacklr.AgentOptions{Model: caller(t, "wait", &requests), MaxWindowSize: 8192, Tools: []*tacklr.Tool{w.tool}},
-		Ledger: L, Addr: "proc",
-	})
-	ctx := t.Context()
-	id, err := e.CreateSession(ctx, engine.CreateSession{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sub, err := e.Subscribe(ctx, id, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	<-w.started
-	restore := refuse(t, pool, schema, "kind = 'call' OR kind = 'wake' OR session_id = 'late'")
-
-	// Act
-	close(w.release)
-	<-w.thrice
-	steer := e.Prompt(ctx, id, engine.Prompt{Text: "steer"})
-	_, refused := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
-	restore()
-	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete })
-	st, stErr := e.Status(ctx, id)
-	late, lateErr := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
-	_, again := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
-
-	// Assert
-	if steer == nil || refused == nil {
-		t.Fatalf("the call ran %d times, the prompt %v, the create %v; want it run again while refused, and the prompt and the create failed", w.runs.Load(), steer, refused)
-	}
-	if end.Type != session.EventComplete || stErr != nil || st.Result != "done: wait-ok" {
-		t.Fatalf("end %+v, status %+v %v; want the turn ended with the call's result", end, st, stErr)
-	}
-	if lateErr != nil || late != "late" || !errors.Is(again, session.ErrExists) {
-		t.Fatalf("the create again %q %v, once more %v; want it completed, then taken", late, lateErr, again)
+	for err, want := range map[error]session.Failure{
+		fmt.Errorf("step: %w", context.Canceled): {Text: "context canceled", Kind: session.FailCancelled},
+		model.ErrContextLength:                   {Text: model.ErrContextLength.Error(), Kind: session.FailContextLength},
+		model.ErrMaxTokens:                       {Text: model.ErrMaxTokens.Error(), Kind: session.FailMaxTokens},
+		model.ErrModelRefused:                    {Text: model.ErrModelRefused.Error(), Kind: session.FailRefused},
+		errors.New("broke"):                      {Text: "broke"},
+	} {
+		if got := failure(err); *got != want {
+			t.Errorf("failure(%v) = %+v; want %+v", err, *got, want)
+		}
 	}
 }
 
-// TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven: a process that
-// did not create a session reads its status and head, and every operation
-// that drives it, or adds a child to it, fails naming its owner.
-func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
+// TestEncode_panicsOnAValueJSONCannotHold: a value the engine cannot log is
+// a bug in the engine, not a log entry.
+func TestEncode_panicsOnAValueJSONCannotHold(t *testing.T) {
 	t.Parallel()
-	// Arrange
-	var requests atomic.Int32
-	cfg := engine.Config{
-		Agent:  tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192},
-		Ledger: memory.New(), Addr: "proc-a",
-	}
-	first := start(t, cfg)
-	ctx := t.Context()
-	id, err := first.CreateSession(ctx, engine.CreateSession{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Addr = "proc-b"
-	second := start(t, cfg)
-
-	// Act
-	st, statusErr := second.Status(ctx, id)
-	_, headErr := second.Head(ctx, id)
-	_, subscribe := second.Subscribe(ctx, id, 0)
-	_, child := second.CreateSession(ctx, engine.CreateSession{Parent: id})
-	driven := map[string]error{
-		"a prompt": second.Prompt(ctx, id, engine.Prompt{Text: "hi"}), "a resume": second.Resume(ctx, id, engine.Resume{}),
-		"a cancel": second.Cancel(ctx, id), "a close": second.Close(ctx, id), "a subscribe": subscribe, "a child": child,
-	}
-
-	// Assert
-	if statusErr != nil || headErr != nil || st.State != engine.Running {
-		t.Fatalf("status %+v %v, head %v; want the session read", st, statusErr, headErr)
-	}
-	for name, err := range driven {
-		if owned, ok := errors.AsType[*engine.OwnerError](err); !ok || owned.Owner != "proc-a" || !strings.Contains(err.Error(), "proc-a") {
-			t.Errorf("%s: %v; want an error naming proc-a", name, err)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("encode of a channel did not panic")
 		}
-	}
+	}()
+
+	encode(make(chan int))
 }

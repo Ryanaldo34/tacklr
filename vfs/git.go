@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // GitRepo configures one git remote as a host-owned mount.
@@ -28,10 +30,11 @@ type GitRepo struct {
 
 // Git clones a remote with the git CLI onto the disk of the sandbox host,
 // which needs git (and ssh for SSH remotes), and mounts the working tree
-// like Local: writes go to the checkout. The agent edits the working tree;
-// the microVM has no git, so the agent cannot commit or push. The clone
-// credential is not kept, and git never runs with it in an existing
-// checkout, whose .git/config the agent controls.
+// like Local: writes go to the checkout. The agent edits the working tree
+// and may commit, but the microVM has no network, so it cannot push. The
+// clone credential is not kept, and git never runs with it in an existing
+// checkout, whose .git/config the agent controls. A clone is a
+// tacklr.vfs.git_clone span.
 //
 // A checkout is a cache of the remote: the first open for a session on a
 // host clones, and later opens on that host reuse the checkout as the
@@ -50,7 +53,10 @@ func Git(repo GitRepo) Open {
 		}
 		dir := filepath.Join(repo.Dir, session, slot.Name)
 		if _, err := os.Stat(filepath.Join(dir, ".git")); errors.Is(err, os.ErrNotExist) {
-			if err := repo.clone(ctx, dir); err != nil {
+			ctx, span := telemetry.Tracer().Start(ctx, spanPrefix+"git_clone")
+			err := repo.clone(ctx, dir)
+			endSpan(span, err)
+			if err != nil {
 				return nil, err
 			}
 		} else if err != nil {

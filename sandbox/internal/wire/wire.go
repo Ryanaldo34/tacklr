@@ -64,9 +64,9 @@ const (
 )
 
 // ClientMessage is a control message of the client link. Open names the
-// session and the root of its tree. A run carries its script, the
-// bindings of its call, which hold no secret, and its trace context
-// (Trace, W3C). Done has the script's exit code, or the reason (Error) it
+// session and the root of its tree, and carries the trace context (Trace,
+// W3C) of the start. A run carries its script, the bindings of its call,
+// which hold no secret, and its trace context. Done has the script's exit code, or the reason (Error) it
 // did not run, and the folders whose credentials lapsed during the run
 // (Expired). Exit is how the VM ended. Refused, before ready, has the
 // HTTP status (Status) and the reason (Error) the worker did not start

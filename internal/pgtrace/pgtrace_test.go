@@ -56,8 +56,10 @@ func TestAStatementIsASpanOfTheTraceInItsContext(t *testing.T) {
 	pool, spans := traced(t)
 	ctx := remote(t.Context())
 
+	_, untraced := pool.Exec(t.Context(), "SELECT 2")
 	_, err := pool.Exec(ctx, "SELECT 1")
 
+	require.NoError(t, untraced)
 	require.NoError(t, err)
 	ended := spans.Ended()
 	require.Len(t, ended, 1)
@@ -71,13 +73,17 @@ func TestAStatementIsASpanOfTheTraceInItsContext(t *testing.T) {
 	require.Equal(t, codes.Unset, s.Status().Code)
 }
 
-func TestAStatementWithNoTraceHasNoSpan(t *testing.T) {
+func TestAStatementWithCTEsIsNamedForTheStatementTheyLeadTo(t *testing.T) {
 	pool, spans := traced(t)
+	ctx := remote(t.Context())
 
-	_, err := pool.Exec(t.Context(), "SELECT 1")
+	_, err := pool.Exec(ctx, "WITH t(n) AS (SELECT 1), u AS MATERIALIZED (SELECT (n) FROM t)\n(SELECT n FROM u)")
 
 	require.NoError(t, err)
-	require.Empty(t, spans.Ended())
+	ended := spans.Ended()
+	require.Len(t, ended, 1)
+	require.Equal(t, "SELECT", ended[0].Name())
+	require.Equal(t, "SELECT", attr(ended[0], "db.operation.name").AsString())
 }
 
 func TestAStatementUnderTheCallersSpanLeavesThatSpanOpen(t *testing.T) {

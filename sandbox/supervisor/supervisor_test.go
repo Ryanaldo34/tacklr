@@ -18,6 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
@@ -65,26 +67,27 @@ func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
 	require.Equal(t, "b", string(names))
 }
 
-func TestAWorkerOpensTheTreeInTheRunsTraceWhenItsBindingsDiffer(t *testing.T) {
+func TestAWorkersBootRunsAndTreeOpensAreSpansOfTheCallersTrace(t *testing.T) {
 	otel.SetTextMapPropagator(propagation.TraceContext{})
-	type open struct {
-		bindings []mount.Binding
-		trace    trace.TraceID
-	}
-	opens := make(chan open, 4)
-	worker, err := start(t, supervisor.Config{Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
-		opens <- open{req.Bindings, trace.SpanContextFromContext(ctx).TraceID()}
+	recorded := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
+	opens := make(chan []mount.Binding, 4)
+	ca := sandboxtest.NewAuthority(t)
+	client := sandbox.NewClient(sandboxtest.Start(t, ca, supervisor.Config{Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
+		opens <- req.Bindings
 		if req.Bindings[0].Provider == "broken" {
 			return nil, errors.New("no folder")
 		}
 		return vfs.Tree()(ctx, session, req)
-	}})
+	}}), sandboxtest.ClientConfig(t, ca, ca))
+	callerTrace := trace.TraceID{1}
+	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: callerTrace, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled}))
+	worker, err := client.Start(ctx, "s", "root")
 	require.NoError(t, err)
+	defer worker.Close()
 	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive}}
 	broken := []mount.Binding{{Provider: "broken"}}
 	mail := []mount.Binding{{Provider: mount.ProviderMicrosoft}}
-	runTrace := trace.TraceID{1}
-	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: runTrace, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled}))
 	var errs []error
 
 	for _, bindings := range [][]mount.Binding{drive, drive, broken, mail} {
@@ -93,12 +96,20 @@ func TestAWorkerOpensTheTreeInTheRunsTraceWhenItsBindingsDiffer(t *testing.T) {
 	}
 
 	close(opens)
-	var got []open
+	var got [][]mount.Binding
 	for o := range opens {
 		got = append(got, o)
 	}
-	require.Equal(t, []open{{drive, runTrace}, {broken, runTrace}, {mail, runTrace}}, got)
+	require.Equal(t, [][]mount.Binding{drive, broken, mail}, got)
 	require.Equal(t, []error{nil, nil, &sandbox.RunError{Message: "the workspace could not open: no folder"}, nil}, errs)
+	var spans []string
+	for _, span := range recorded.Ended() {
+		if span.SpanContext().TraceID() == callerTrace {
+			spans = append(spans, span.Name())
+		}
+	}
+	open, run := "tacklr.sandbox.open_tree", "tacklr.sandbox.run"
+	require.Equal(t, []string{"tacklr.sandbox.boot", open, run, run, open, run, open, run}, spans)
 }
 
 func TestARunStopsAtALapsedCredentialAndNamesItsFolder(t *testing.T) {
@@ -108,7 +119,7 @@ func TestARunStopsAtALapsedCredentialAndNamesItsFolder(t *testing.T) {
 	worker, err := start(t, supervisor.Config{Workspace: vfs.Tree(vfs.At("drive", testdrive.Open(t, api))), Credentials: testcreds.New(mount.Credential{Name: "drive", Token: "t"})})
 	require.NoError(t, err)
 
-	_, lapsedErr := worker.Run(t.Context(), "echo drive/a > walk; sleep 30", drive, io.Discard, io.Discard)
+	_, lapsedErr := worker.Run(t.Context(), "echo drive/a > ../walk; sleep 30", drive, io.Discard, io.Discard)
 	code, nextErr := worker.Run(t.Context(), "true", drive, io.Discard, io.Discard)
 
 	require.Equal(t, &mount.Expired{Credentials: []string{"drive"}}, lapsedErr)

@@ -13,7 +13,7 @@ Both are plain `net/http` clients. Each request carries its own prompt, so one m
 
 ```go
 model := anthropic.New(httpClient).
-	WithApiKey(os.Getenv("ANTHROPIC_API_KEY")).
+	WithAPIKey(os.Getenv("ANTHROPIC_API_KEY")).
 	WithModel("claude-opus-5-5").
 	WithEffort("high")
 ```
@@ -22,7 +22,7 @@ model := anthropic.New(httpClient).
 
 | Option | Default | Effect |
 |---|---|---|
-| `WithApiKey` | none (required) | The API key. |
+| `WithAPIKey` | none (required) | The API key. |
 | `WithModel` | none (required) | The model id, such as `claude-opus-5-5`, `claude-sonnet-5-5`, or `claude-haiku-5-5`. |
 | `WithEffort` | the model's default | `low`, `medium`, `high`, `xhigh`, or `max`. Higher effort means more thinking and more tokens. The default differs by model: `claude-opus-5-5` defaults to `medium`. |
 | `WithMaxTokens` | 64,000 | The limit on each response. |
@@ -49,13 +49,13 @@ What the client does for you:
 
 ```go
 model := openai.New(httpClient).
-	WithApiKey(os.Getenv("OPENAI_API_KEY")).
+	WithAPIKey(os.Getenv("OPENAI_API_KEY")).
 	WithModel("gpt-5-mini")
 ```
 
 | Option | Default | Effect |
 |---|---|---|
-| `WithApiKey` | none (required) | The API key, sent as a bearer token. |
+| `WithAPIKey` | none (required) | The API key, sent as a bearer token. |
 | `WithModel` | none (required) | The model or deployment id. |
 | `WithURL` | `https://api.openai.com/v1` | The base URL of any Responses API endpoint. |
 | `WithReasoningLevel` | none | The reasoning effort (`low`, `medium`, `high`). It also turns on reasoning summaries, so reasoning streams to clients. |
@@ -78,8 +78,8 @@ Both clients map provider failures to the same errors, so the runtime and your c
 |---|---|---|
 | wraps `model.ErrNetwork` | A transport failure, a timeout, a rate limit, an overload, or a 5xx | The request runs again (`ModelRetry`). |
 | `model.ErrContextLength` | The request is larger than the context window | The turn collapses the window and asks again, once. |
-| `model.ErrModelRefused` | The model refused to answer | The request runs again (`ModelRetry`), since a content filter often clears; the last refusal ends the turn with stop reason `refusal`. |
-| `model.ErrMaxTokens` | The response reached its token limit | The turn ends with stop reason `max_tokens`. |
+| `model.ErrModelRefused` | The model refused to answer | The request runs again (`ModelRetry`), since a content filter often clears; the last refusal fails the turn with failure kind `refused` (`session.FailRefused`). |
+| `model.ErrMaxTokens` | The response reached its token limit | The turn fails with failure kind `max_tokens`. |
 | any other error | Any other HTTP error; its message names the status and error code | The turn fails. |
 
 `AgentOptions.ModelRetry` is how a request, and a count of its tokens, runs again: a `tacklr.Retry`, as a tool's side effects use (see [Side effects](tools.md#side-effects)). By default it makes 3 attempts, on `tacklr.KindNetwork`, `tacklr.KindRefused` and `tacklr.KindAuthExpired` (the one default of every `Retry`), waiting a second and then doubling up to 30 seconds. `tacklr.Retry{Attempts: 1}` makes one. Each attempt is a chat span of its own.

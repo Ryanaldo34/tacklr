@@ -1,45 +1,9 @@
 package vfs
 
 import (
-	"context"
-	"errors"
 	"strings"
 	"testing"
 )
-
-// typesCodec is a host codec that claims the media types it lists.
-type typesCodec []string
-
-func (c typesCodec) MediaTypes() []string { return c }
-func (typesCodec) Decode(context.Context, string, string, []byte) (Document, error) {
-	return nil, errors.New("typesCodec decodes nothing")
-}
-
-// TestCodecs_textTypesAreBytesAndHostCodecsAreChecked: the text types are
-// TextCodec's and not projected, an unregistered type is not projected,
-// and a host codec with no codec value, no types, a blank type or a type
-// another codec has is refused.
-func TestCodecs_textTypesAreBytesAndHostCodecsAreChecked(t *testing.T) {
-	t.Parallel()
-	for _, mt := range []string{"text/plain", "text/markdown", "text/x-go", "application/json", "application/yaml", "", octetStream} {
-		if builtinCodecs.projected(mt) {
-			t.Fatalf("projected(%q) = true", mt)
-		}
-	}
-	if c := builtinCodecs.codecs["text/x-go"]; c != (TextCodec{}) {
-		t.Fatalf("codec of text/x-go = %v", c)
-	}
-	for name, codec := range map[string]Codec{
-		"nil":       nil,
-		"no types":  typesCodec(nil),
-		"blank":     typesCodec{""},
-		"duplicate": typesCodec{"text/plain"},
-	} {
-		if _, err := builtinCodecs.with(codec); err == nil {
-			t.Fatalf("%s codec registered", name)
-		}
-	}
-}
 
 // TestMediaTypeOf_takesTheDeclaredTypeElseTheNameElseTheBytes: a type a
 // backend declares wins without its parameters, and octet-stream or no

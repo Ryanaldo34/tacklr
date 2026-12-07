@@ -42,7 +42,7 @@ func TestStore_aTreeCommitThatCannotFinishLeavesThePreviousTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, unencodableErr := eng.PutTree(ctx, scope, doc, brain.Parts(brain.Object{Kind: "Chunk", Content: "x", Properties: map[string]any{"bad": make(chan int)}}))
-	kidsTree, _ := store.GetTree(ctx, scope, doc.ID, 0)
+	kidsTree, _ := store.GetTree(ctx, scope, doc.ID, brain.PartQuery{})
 	kids := kidsTree.Parts
 
 	if !errors.Is(blockedErr, context.DeadlineExceeded) {

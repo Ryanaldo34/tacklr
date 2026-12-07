@@ -42,7 +42,7 @@ func (a API) Head(ctx context.Context, bucket, key string) (vfs.S3Object, error)
 // Get implements vfs.S3API.
 func (a API) Get(ctx context.Context, bucket, key string, off, n int64) (io.ReadCloser, error) {
 	out, err := a.Client.DownloadStream(ctx, bucket, key, &azblob.DownloadStreamOptions{
-		Range: azblob.HTTPRange{Offset: off, Count: max(n, 0)},
+		Range: azblob.HTTPRange{Offset: off, Count: n},
 	})
 	if err != nil {
 		return nil, mapBlobError(err)
@@ -63,13 +63,16 @@ func (a API) Delete(ctx context.Context, bucket, key string) error {
 }
 
 // List implements vfs.S3API with delimiter "/" for virtual directories.
-func (a API) List(ctx context.Context, bucket, prefix string) (keys []string, dirs []string, err error) {
+func (a API) List(ctx context.Context, bucket, prefix string, limit int32) (keys []string, dirs []string, err error) {
 	opts := &container.ListBlobsHierarchyOptions{}
 	if prefix != "" {
 		opts.Prefix = &prefix
 	}
+	if limit > 0 {
+		opts.MaxResults = &limit
+	}
 	pager := a.Client.ServiceClient().NewContainerClient(bucket).NewListBlobsHierarchyPager("/", opts)
-	for pager.More() {
+	for pager.More() && (limit == 0 || len(keys)+len(dirs) < int(limit)) {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
 			return nil, nil, mapBlobError(err)

@@ -287,7 +287,8 @@ func mountGraphHTTP(t *testing.T, srv *httptest.Server, writable bool) *vfs.Moun
 // TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail: a site
 // binding opens that site's library and a personal one /me/drive. A file
 // item id, an organization binding without a site or drive, an unknown
-// account, a site or item Graph does not find and a drive with no id fail.
+// account, a site or item Graph does not find, a drive with no id and a
+// binding of another provider fail.
 func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -298,7 +299,7 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 	noDriveFX.mu.Unlock()
 	open := mustGraph(srv, "")
 	bind := func(params map[string]string) mount.Binding {
-		return mount.Binding{Params: params}
+		return mount.Binding{Provider: mount.ProviderMicrosoft, Params: params}
 	}
 	siteMS, err := vfs.Tree(vfs.At("lib", open), vfs.At("unbound", open))(ctx, "s", vfs.Request{Bindings: []mount.Binding{
 		bind(map[string]string{mount.ParamName: "lib", mount.ParamSiteID: "site-1"}),
@@ -320,6 +321,7 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 		"an unknown site":        {open, bind(map[string]string{mount.ParamSiteID: "no-site"}), vfs.ErrNotExist.Error()},
 		"a missing item":         {open, bind(map[string]string{mount.ParamDriveID: "drv", mount.ParamItemID: "missing"}), vfs.ErrNotExist.Error()},
 		"a drive with no id":     {mustGraph(noDriveSrv, vfs.AccountPersonal), bind(nil), "drive id missing"},
+		"a Drive binding":        {open, mount.Binding{Provider: mount.ProviderGoogleDrive}, "cannot mount a Graph folder"},
 	}
 
 	if members, _ := siteMS.Route(ctx, "/workspace").ReadDir(ctx); len(members) != 1 {
@@ -350,7 +352,7 @@ func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 			return err
 		}
 		defer f.Close()
-		_, err = f.ReadAt(make([]byte, 1), 1)
+		_, err = f.ReadAt(ctx, make([]byte, 1), 1)
 		return err
 	}
 	for name, c := range map[string]struct {
@@ -387,11 +389,12 @@ func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 	}
 }
 
-// TestGraph_aCallGraphRefusesFailsTheOperation: a list, lookup, new folder
-// or write whose Graph call is refused fails with ErrPermission.
+// TestGraph_aCallGraphRefusesFailsTheOperation: a list, lookup, new folder,
+// write or remove whose Graph call is refused fails with ErrPermission.
 func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 	t.Parallel()
 	write := func(ctx context.Context, r vfs.Route) error { return r.WriteFile(ctx, []byte("x")) }
+	remove := func(ctx context.Context, r vfs.Route) error { return errors.Join(r.MkdirAll(ctx), r.Remove(ctx)) }
 	for name, c := range map[string]struct {
 		method, id, tail string
 		path             string
@@ -402,6 +405,7 @@ func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 		"a lookup before a mkdir":  {http.MethodGet, "f1", "", "a.txt/x", routeOps["mkdir"]},
 		"a new folder":             {http.MethodPost, "root", "children", "sub", routeOps["mkdir"]},
 		"the folder of a new file": {http.MethodPost, "root", "children", "sub/new.txt", write},
+		"the children of a folder": {http.MethodGet, "dir-d", "children", "d", remove},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -420,8 +424,7 @@ func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 }
 
 // TestGraph_aTokenRefusedOnceRefreshedIsExpired: a user's token the API
-// refuses is refreshed once from the host's Credentials, and a refusal of
-// the refreshed one too is ErrAuthExpired.
+// refuses even once refreshed is ErrAuthExpired.
 func TestGraph_aTokenRefusedOnceRefreshedIsExpired(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -432,10 +435,9 @@ func TestGraph_aTokenRefusedOnceRefreshedIsExpired(t *testing.T) {
 	creds.Renews(mount.Credential{Name: "legal", Token: "new"})
 	open := vfs.Graph(srv.URL+"/", srv.Client(), vfs.AccountPersonal)
 
-	_, err := open(t.Context(), vfs.Slot{Session: "s", Name: "legal", Token: &mount.TokenHolder{Credentials: creds, Session: "root", Name: "legal"}})
+	_, err := open(t.Context(), vfs.Slot{Name: "legal", Binding: mount.Binding{Provider: mount.ProviderMicrosoft}, Token: &mount.TokenHolder{Credentials: creds, Session: "root", Name: "legal"}})
 
-	want := []testcreds.Call{{Op: "get", Session: "root", Name: "legal"}, {Op: "refresh", Session: "root", Name: "legal"}}
-	if !errors.Is(err, vfs.ErrAuthExpired) || !slices.Equal(creds.Calls(), want) {
-		t.Fatalf("open = %v after %+v, want ErrAuthExpired after one refresh", err, creds.Calls())
+	if !errors.Is(err, vfs.ErrAuthExpired) {
+		t.Fatalf("open = %v, want ErrAuthExpired", err)
 	}
 }

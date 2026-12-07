@@ -1,6 +1,7 @@
 package brain
 
 import (
+	"cmp"
 	"context"
 	"iter"
 	"time"
@@ -23,9 +24,38 @@ type Tree struct {
 	Object Object
 	// Parent is a part's record; nil for a record.
 	Parent *Object
-	// Parts are the record's parts by position; for a part, its record's,
-	// itself included.
+	// Parts are the record's parts the PartQuery picked, by PartKey; for a
+	// part, its record's, itself included.
 	Parts []Object
+	// Total is how many parts the PartQuery reaches before its Limit.
+	Total int
+}
+
+// PartQuery picks the parts GetTree reads with an object: the parts of its
+// record (the object, or a part's parent) that pass Filters, by PartKey.
+type PartQuery struct {
+	Filters FilterPlan
+	// After, when set, keeps the parts past this key.
+	After *PartKey
+	// Around, when positive and the object is a part, keeps the parts whose
+	// position is at most Around from the object's.
+	Around int
+	// Limit is the most parts read; not positive reads every part.
+	Limit int
+}
+
+// PartKey orders a record's parts: by position (none is 0), then id.
+type PartKey struct {
+	Position int       `json:"position"`
+	ID       uuid.UUID `json:"id"`
+}
+
+func (k PartKey) compare(o PartKey) int {
+	return cmp.Or(cmp.Compare(k.Position, o.Position), cmpUUID(k.ID, o.ID))
+}
+
+func (o Object) key() PartKey {
+	return PartKey{Position: o.position(), ID: o.ID}
 }
 
 // RecordSearch is one search over a store's records and their parts.
@@ -70,12 +100,11 @@ type Store interface {
 	// GetMany returns the objects for ids in the same order, omitting ids
 	// it cannot return.
 	GetMany(ctx context.Context, scope Scope, ids []uuid.UUID) ([]Object, error)
-	// GetTree returns the object id names with its family in one read: at
-	// most limit parts (every part when limit is not positive), and a
-	// part's record.
-	GetTree(ctx context.Context, scope Scope, id uuid.UUID, limit int) (Tree, error)
-	// GetByProperty returns a live object whose string property key is value.
-	GetByProperty(ctx context.Context, scope Scope, key, value string) (Object, error)
+	// GetTree returns the object id names with its family in one read: a
+	// part's record, and the parts q picks.
+	GetTree(ctx context.Context, scope Scope, id uuid.UUID, q PartQuery) (Tree, error)
+	// GetByPath returns a live object whose PropVFSPath property is path.
+	GetByPath(ctx context.Context, scope Scope, path string) (Object, error)
 
 	// Put stores obj, indexes its Text, and returns the stored object. An
 	// embedding failure fails the Put.
@@ -100,12 +129,14 @@ type Store interface {
 	Erase(ctx context.Context, scope Scope) ([]uuid.UUID, error)
 
 	// Search ranks records and parts (a part's hit carries ParentID) best
-	// first, at most q.Limit, over the channels the store chooses. An empty
-	// Query lists the records Filters match, newest first (no parts).
+	// first, at most q.Limit, over the channels the store chooses. A hit
+	// carries its title, and a part's its content. An empty Query lists the
+	// ids of the records Filters match, newest first (no parts).
 	Search(ctx context.Context, scope Scope, q RecordSearch) ([]ScoredID, error)
 
-	// ListKinds and PutKind are the durable kind registry: Engine reads it
-	// once (LoadKindsFromStore) and writes it from ApplyKinds and PersistKinds.
-	ListKinds(ctx context.Context) ([]ObjectKind, error)
-	PutKind(ctx context.Context, k ObjectKind) error
+	// ListKinds and PutKind are the durable kind registry: PersistKinds
+	// writes it, and a host passes what ListKinds returns, sorted by kind,
+	// to WithKinds.
+	ListKinds(ctx context.Context) ([]KindSpec, error)
+	PutKind(ctx context.Context, k KindSpec) error
 }

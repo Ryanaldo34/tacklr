@@ -10,10 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai"
@@ -166,9 +167,32 @@ func newHTTPModel(tb testing.TB, id string, respond Respond, count func(msgs []*
 	if usage == nil {
 		usage = contentTokens
 	}
-	srv := testhttp.New(tb, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		msgs, tools := decode(body)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		msgs, tools, err := decode(body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		for _, t := range tools {
+			if problem := strictProblem(t.Parameters); t.Strict && problem != "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{
+					"type": "invalid_request_error", "code": "invalid_function_parameters",
+					"message": fmt.Sprintf("Invalid schema for function '%s': In context=%s.", t.Name, problem),
+				}})
+				return
+			}
+		}
+		names := make([]string, len(tools))
+		for i, t := range tools {
+			names[i] = t.Name
+		}
 		if strings.HasSuffix(r.URL.Path, "/input_tokens") {
 			if count == nil {
 				http.NotFound(w, r)
@@ -188,7 +212,7 @@ func newHTTPModel(tb testing.TB, id string, respond Respond, count func(msgs []*
 		ch := make(chan Chunk, 8)
 		go func() {
 			defer close(ch)
-			respond(ctx, msgs, tools, ch)
+			respond(ctx, msgs, names, ch)
 		}()
 		started := false
 		send := func(ev wire.Event) {
@@ -218,7 +242,8 @@ func newHTTPModel(tb testing.TB, id string, respond Respond, count func(msgs []*
 		n, _ := usage(msgs)
 		send(wire.Event{Type: "response.completed", Response: wire.Response{Status: "completed", Usage: &wire.Usage{InputTokens: n, OutputTokens: 1}}})
 	}))
-	return openai.New(srv.Client()).WithApiKey("test-key").WithModel(id).WithURL(srv.URL)
+	tb.Cleanup(srv.Close)
+	return openai.New(srv.Client()).WithAPIKey("test-key").WithModel(id).WithURL(srv.URL)
 }
 
 // events are the Responses API events of c.
@@ -250,14 +275,50 @@ func events(c Chunk) []wire.Event {
 	return out
 }
 
+// strictProblem is why OpenAI refuses schema as a strict tool's: an object
+// (at the path it names) that allows other properties or does not require
+// each of its properties; empty when it takes it.
+func strictProblem(schema map[string]any) string {
+	var walk func(s map[string]any, path string) string
+	walk = func(s map[string]any, path string) string {
+		props, isObject := s["properties"].(map[string]any)
+		types, _ := s["type"].([]any)
+		if isObject || s["type"] == "object" || slices.Contains(types, any("object")) {
+			if s["additionalProperties"] != false {
+				return fmt.Sprintf("%s, 'additionalProperties' is required to be supplied and to be false", path)
+			}
+			required, _ := s["required"].([]any)
+			for name := range props {
+				if !slices.Contains(required, any(name)) {
+					return fmt.Sprintf("%s, 'required' is required to include every key in properties. Missing '%s'", path, name)
+				}
+			}
+		}
+		for name, p := range props {
+			if sub, _ := p.(map[string]any); sub != nil {
+				if problem := walk(sub, path+", 'properties', '"+name+"'"); problem != "" {
+					return problem
+				}
+			}
+		}
+		if items, _ := s["items"].(map[string]any); items != nil {
+			return walk(items, path+", 'items'")
+		}
+		return ""
+	}
+	return walk(schema, "()")
+}
+
 // decode is the conversation of a request body, its calls grouped into
-// one assistant message per run of them, and the names of its tools.
-func decode(body []byte) ([]*message.Message, []string) {
+// one assistant message per run of them, and its tools.
+func decode(body []byte) ([]*message.Message, []wire.Tool, error) {
 	var req struct {
 		Input []json.RawMessage `json:"input"`
 		Tools []wire.Tool       `json:"tools"`
 	}
-	_ = json.Unmarshal(body, &req)
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, nil, err
+	}
 	var msgs []*message.Message
 	var calls []message.ToolCall
 	flush := func() {
@@ -295,11 +356,7 @@ func decode(body []byte) ([]*message.Message, []string) {
 		}
 	}
 	flush()
-	names := make([]string, len(req.Tools))
-	for i, t := range req.Tools {
-		names[i] = t.Name
-	}
-	return msgs, names
+	return msgs, req.Tools, nil
 }
 
 // content is a message's content as a string, or as parts: their text

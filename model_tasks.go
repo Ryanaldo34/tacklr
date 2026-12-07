@@ -57,7 +57,7 @@ func (a *Harness) call(ctx context.Context, phase string, req model.Request, emi
 		)
 		var err error
 		reply, err = a.opts.Model.Invoke(ctx, req, emit)
-		span.End(err, telemetry.TokenUsage(reply.Usage))
+		span.End(err, reply.Usage)
 		return err
 	})
 	return reply, err
@@ -104,7 +104,8 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, []Keep) {
 	}
 	span.SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
 	span.End()
-	a.handoffs.Add(ctx, 1, metric.WithAttributes(
+	handoffs, _ := telemetry.Meter().Int64Counter("tacklr.context.handoff.total", metric.WithDescription("Context handoffs after plan progress"))
+	handoffs.Add(ctx, 1, metric.WithAttributes(
 		attribute.String(telemetry.LabelAgent, a.label),
 		attribute.String(telemetry.LabelOutcome, outcome),
 	))
@@ -125,7 +126,8 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, []Keep) {
 // prompt stay so the request prefix matches a normal turn;
 // tool_choice=none prevents calls.
 func (a *Harness) summarize(ctx context.Context, window []*message.Message, prefix int) (string, error) {
-	a.compressions.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelAgent, a.label)))
+	compressions, _ := telemetry.Meter().Int64Counter("tacklr.context.compress.total", metric.WithDescription("Context window compressions under pressure"))
+	compressions.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelAgent, a.label)))
 	reply, err := a.call(ctx, phaseCompress, a.request(slices.Concat(window, []*message.Message{{Role: message.RoleDeveloper, Content: summaryInstruction}}), prefix), nil)
 	if err != nil {
 		return "", fmt.Errorf("context compress stream failed: %w", err)

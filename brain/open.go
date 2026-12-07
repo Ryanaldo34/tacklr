@@ -2,7 +2,6 @@ package brain
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -13,8 +12,8 @@ import (
 // Opened is an object read in full: its content, its kind's fields (which
 // ones a search can filter on), and its first children.
 type Opened struct {
-	Object RichObject      `json:"object"`
-	Kind   *ObjectKindInfo `json:"kind,omitempty"`
+	Object RichObject `json:"object"`
+	Kind   *KindSpec  `json:"kind,omitempty"`
 	// Children are the first openChildren parts; MoreChildren reports more
 	// (Related lists them all).
 	Children     []RichObject `json:"children,omitempty"`
@@ -37,10 +36,7 @@ func (e *Engine) Resolve(ctx context.Context, scope Scope, ref string) (uuid.UUI
 	if !path.IsAbs(ref) {
 		return uuid.Nil, fmt.Errorf("%w: %q is neither a UUID nor a path", ErrInvalid, ref)
 	}
-	obj, err := e.store.GetByProperty(ctx, scope, PropVFSPath, path.Clean(ref))
-	if errors.Is(err, ErrNotFound) {
-		return uuid.Nil, fmt.Errorf("%w: no object has path %s", ErrNotFound, ref)
-	}
+	obj, err := e.store.GetByPath(ctx, scope, path.Clean(ref))
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -48,9 +44,7 @@ func (e *Engine) Resolve(ctx context.Context, scope Scope, ref string) (uuid.UUI
 }
 
 // Open reads the object id names in full under scope, with its first
-// children, in one store read. Kind fields come from the catalog; in open
-// mode, from the store's kind registry, which the engine reads once (kinds
-// persisted later show after a restart).
+// children, in one store read, with its kind when the kind is registered.
 func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (Opened, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return Opened{}, err
@@ -58,15 +52,14 @@ func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (Opened, e
 	if id == uuid.Nil {
 		return Opened{}, fmt.Errorf("%w: object id is required", ErrInvalid)
 	}
-	kinds, err := e.kinds(ctx)
+	tree, err := e.store.GetTree(ctx, scope, id, PartQuery{Limit: openChildren + 1})
 	if err != nil {
 		return Opened{}, err
 	}
-	tree, err := e.store.GetTree(ctx, scope, id, openChildren+1)
-	if err != nil {
-		return Opened{}, err
+	out := Opened{Object: tree.Object.Rich(true)}
+	if spec, ok := e.kinds[tree.Object.Kind]; ok {
+		out.Kind = &spec
 	}
-	out := Opened{Object: tree.Object.Rich(true), Kind: kinds(tree.Object.Kind)}
 	if !tree.Object.IsPart() {
 		out.MoreChildren = len(tree.Parts) > openChildren
 		for _, k := range tree.Parts[:min(len(tree.Parts), openChildren)] {
@@ -81,41 +74,6 @@ func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (Opened, e
 		return Opened{}, err
 	}
 	return out, nil
-}
-
-// kinds returns how Open documents a kind: from the catalog when kinds are
-// registered, else from the store's kind registry, read on first use. A
-// kind neither holds has none.
-func (e *Engine) kinds(ctx context.Context) (func(kind string) *ObjectKindInfo, error) {
-	if !e.catalog.Empty() {
-		return func(kind string) *ObjectKindInfo {
-			spec, ok := e.catalog.Get(kind)
-			if !ok {
-				return nil
-			}
-			return new(spec.Info())
-		}, nil
-	}
-	e.registry.Lock()
-	defer e.registry.Unlock()
-	if e.registry.kinds == nil {
-		rows, err := e.store.ListKinds(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("brain: kind registry: %w", err)
-		}
-		e.registry.kinds = make(map[string]ObjectKind, len(rows))
-		for _, k := range rows {
-			e.registry.kinds[k.Kind] = k
-		}
-	}
-	registry := e.registry.kinds
-	return func(kind string) *ObjectKindInfo {
-		k, ok := registry[kind]
-		if !ok {
-			return nil
-		}
-		return new(k.info())
-	}, nil
 }
 
 // Get returns the stored object id names under scope, as the store holds it

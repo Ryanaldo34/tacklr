@@ -37,19 +37,14 @@ type State struct {
 
 // Keep is a write to the agent's brain that a step asks for and the engine
 // makes once the step is logged: the messages that left the window (a
-// collapse or a handoff), kept as the session's messages for search, or a
-// model specialist's result, kept as an Episode. Its ID is the brain
-// record's, so making it twice writes the same record.
+// collapse or a handoff), kept as the session's messages for search. Its
+// ID is the brain record's, so making it twice writes the same record.
 type Keep struct {
 	ID uuid.UUID `json:"id"`
 	// Scope is the session's brain scope.
-	Scope   brain.Scope `json:"scope"`
-	Session string      `json:"session"`
-	// Messages are the messages that left the window, in order, for a
-	// Keep of messages.
-	Messages []brain.SessionMessage `json:"messages,omitempty"`
-	// Episode is the specialist's result, for a Keep of an Episode.
-	Episode string `json:"episode,omitempty"`
+	Scope    brain.Scope            `json:"scope"`
+	Session  string                 `json:"session"`
+	Messages []brain.SessionMessage `json:"messages"`
 }
 
 // The kinds of a State's rows.
@@ -76,7 +71,11 @@ const (
 func position(n int) string { return fmt.Sprintf("%08d", n) }
 
 // LoadState is the State whose rows are rows, in kind and key order, as
-// ledger.Store.State gives them.
+// ledger.Store.State gives them. It fails on a row it cannot decode, of a
+// kind it does not know, and on a message a model cannot read: one of no
+// known role, a tool message without the call it answers, or another
+// with one. A tool call whose result the window lacks is valid: a round's
+// calls get their results, or a cancelled one, when it commits.
 func LoadState(rows []session.Row) (State, error) {
 	s := State{Values: map[string]json.RawMessage{}, Permissions: map[string]session.PermissionOption{}, Rests: map[string]brain.Rest{}}
 	for _, r := range rows {
@@ -85,6 +84,13 @@ func LoadState(rows []session.Row) (State, error) {
 		case rowMessage:
 			m := new(message.Message)
 			err = json.Unmarshal(r.Value, m)
+			switch tool := m.Role == message.RoleTool; {
+			case err != nil:
+			case !tool && !slices.Contains([]message.Role{message.RoleUser, message.RoleAssistant, message.RoleReasoning, message.RoleSystem, message.RoleDeveloper}, m.Role):
+				err = fmt.Errorf("unsupported role %q", m.Role)
+			case tool != (m.ToolCallID != ""):
+				err = fmt.Errorf("a %s message with tool_call_id %q: a tool message has one, no other", m.Role, m.ToolCallID)
+			}
 			s.Window = append(s.Window, m)
 		case rowCount:
 			err = json.Unmarshal(r.Value, &s.Count)
@@ -110,9 +116,6 @@ func LoadState(rows []session.Row) (State, error) {
 		if err != nil {
 			return State{}, fmt.Errorf("state row %s %s: %w", r.Kind, r.Key, err)
 		}
-	}
-	if err := ValidateMessages(s.Window); err != nil {
-		return State{}, fmt.Errorf("state: invalid context window: %w", err)
 	}
 	return s, nil
 }

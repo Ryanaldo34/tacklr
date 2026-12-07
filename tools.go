@@ -52,6 +52,9 @@ type Tool struct {
 	middleware []Middleware
 	handler    func(ctx context.Context, args json.RawMessage, cc *CallContext) (string, error)
 	parameters map[string]any
+	// strict is whether parameters is a strict schema (schemaOf), which a
+	// provider may enforce.
+	strict bool
 }
 
 // Name is the tool's name, without its namespace.
@@ -72,11 +75,11 @@ func (t *Tool) qualifiedName() string {
 	return message.QualifiedName(t.namespace, t.name)
 }
 
-// def is the tool as a model request offers it. Its schema lists every
-// property as required, an optional one nullable, so a provider can
-// enforce it.
+// def is the tool as a model request offers it: strict when NewTool made
+// it a strict schema (schemaOf); an MCP server's schema is its own, and
+// never strict.
 func (t *Tool) def() model.ToolDef {
-	return model.ToolDef{Name: t.qualifiedName(), Description: t.description, Parameters: t.parameters, Strict: true}
+	return model.ToolDef{Name: t.qualifiedName(), Description: t.description, Parameters: t.parameters, Strict: t.strict}
 }
 
 type ToolConfig struct {
@@ -169,9 +172,10 @@ func NewTool(cfg ToolConfig) *Tool {
 		alone:       cfg.AllowParallel != nil && !*cfg.AllowParallel,
 		middleware:  slices.Clone(cfg.Middleware),
 		parameters:  map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false, "required": []string{}},
+		strict:      true,
 	}
 	if argsType != nil {
-		t.parameters = schemaOf(argsType, 0)
+		t.parameters, t.strict = schemaOf(argsType, 0)
 	}
 	handler := reflect.ValueOf(cfg.Handler)
 	t.handler = func(ctx context.Context, args json.RawMessage, cc *CallContext) (string, error) {
@@ -234,29 +238,36 @@ func (t *Tool) title(args string) string {
 	})
 }
 
-// schemaOf is the strict JSON Schema of rt: every property listed as
-// required, a pointer or omitempty field typed T|null, an embedded struct
-// flattened, a time a string and a []byte a base64 string, as
-// encoding/json gives them. A field's desc and enum tags give its
-// description and its choices; json:"-" leaves it out. A type nested past
-// depth 10 is a string.
-func schemaOf(rt reflect.Type, depth int) map[string]any {
+// schemaOf is the JSON Schema of rt, as encoding/json gives it, and
+// whether it is strict: every object's properties all required and no
+// other property allowed, which a provider's strict mode enforces. A
+// struct's fields are all required, a pointer or omitempty one nullable
+// (T|null); an embedded struct is flattened, a time is a string and a
+// []byte a base64 string. A field's desc and enum tags give its
+// description and its choices (enum); json:"-" leaves it out. A map, an
+// object of its values, and an interface, any value, have no strict
+// schema. A type nested past depth 10 is a string.
+func schemaOf(rt reflect.Type, depth int) (map[string]any, bool) {
 	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
 	}
 	switch {
 	case depth > 10 || rt == timeType:
-		return map[string]any{"type": "string"}
+		return map[string]any{"type": "string"}, true
 	case rt.Kind() == reflect.Slice && rt.Elem().Kind() == reflect.Uint8:
-		return map[string]any{"type": "string", "contentEncoding": "base64"}
+		return map[string]any{"type": "string", "contentEncoding": "base64"}, true
 	case rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array:
-		return map[string]any{"type": "array", "items": schemaOf(rt.Elem(), depth+1)}
+		items, strict := schemaOf(rt.Elem(), depth+1)
+		return map[string]any{"type": "array", "items": items}, strict
 	case rt.Kind() == reflect.Map:
-		return map[string]any{"type": "object", "additionalProperties": schemaOf(rt.Elem(), depth+1)}
+		values, _ := schemaOf(rt.Elem(), depth+1)
+		return map[string]any{"type": "object", "additionalProperties": values}, false
+	case rt.Kind() == reflect.Interface:
+		return map[string]any{}, false
 	case rt.Kind() != reflect.Struct:
-		return map[string]any{"type": jsonType(rt.Kind())}
+		return map[string]any{"type": jsonType(rt.Kind())}, true
 	}
-	properties, required := map[string]any{}, []string{}
+	properties, required, strict := map[string]any{}, []string{}, true
 	for _, f := range reflect.VisibleFields(rt) {
 		tag := f.Tag.Get("json")
 		name, opts, _ := strings.Cut(tag, ",")
@@ -266,20 +277,34 @@ func schemaOf(rt reflect.Type, depth int) map[string]any {
 		if name == "" {
 			name = f.Name
 		}
-		schema := schemaOf(f.Type, depth+1)
+		schema, ok := schemaOf(f.Type, depth+1)
+		strict = strict && ok
 		if desc := f.Tag.Get("desc"); desc != "" {
 			schema["description"] = desc
 		}
-		if enum := f.Tag.Get("enum"); enum != "" {
-			schema["enum"] = strings.Split(enum, ",")
+		if typ, ok := schema["type"]; ok && (f.Type.Kind() == reflect.Pointer || slices.Contains(strings.Split(opts, ","), "omitempty")) {
+			schema["type"] = []any{typ, "null"}
 		}
-		if f.Type.Kind() == reflect.Pointer || slices.Contains(strings.Split(opts, ","), "omitempty") {
-			schema["type"] = []any{schema["type"], "null"}
+		if values := f.Tag.Get("enum"); values != "" {
+			enum(schema, strings.Split(values, ","))
 		}
 		properties[name] = schema
 		required = append(required, name)
 	}
-	return map[string]any{"type": "object", "properties": properties, "additionalProperties": false, "required": required}
+	return map[string]any{"type": "object", "properties": properties, "additionalProperties": false, "required": required}, strict
+}
+
+// enum makes schema one of values, and of null too when schema is
+// nullable, so the choices fit its type.
+func enum(schema map[string]any, values []string) {
+	choices := make([]any, 0, len(values)+1)
+	for _, v := range values {
+		choices = append(choices, v)
+	}
+	if types, ok := schema["type"].([]any); ok && slices.Contains(types, any("null")) {
+		choices = append(choices, nil)
+	}
+	schema["enum"] = choices
 }
 
 // jsonType is the JSON type of a Go kind; any kind JSON has no number or

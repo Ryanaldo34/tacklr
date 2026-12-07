@@ -6,16 +6,36 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"os/exec"
+	"runtime/debug"
 	"slices"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/telemetry"
 
 	mcpjsonrpc "github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// The attributes of an MCP request's span.
+const (
+	attrMethod = "mcp.method.name"
+	attrServer = "tacklr.mcp.server"
+)
+
+// implementation is the client as it introduces itself to a server:
+// tacklr, at the version of its module the binary links.
+var implementation = func() *mcpsdk.Implementation {
+	info, _ := debug.ReadBuildInfo()
+	modules := append([]*debug.Module{&info.Main}, info.Deps...)
+	i := slices.IndexFunc(modules, func(m *debug.Module) bool { return m.Path == "github.com/ryanaldo34/tacklr" })
+	return &mcpsdk.Implementation{Name: "tacklr", Version: modules[i].Version}
+}()
 
 // client is a connection to one MCP server.
 type client struct {
@@ -38,13 +58,31 @@ func (c *client) connect(ctx context.Context, env []string) error {
 		cmd.Env = env
 		transport = &mcpsdk.CommandTransport{Command: cmd}
 	}
-	sdk := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "tacklr", Version: "v1.0.0"}, nil)
-	s, err := sdk.Connect(ctx, transport, nil)
-	if err != nil {
-		return c.fail("connect", err)
+	return c.traced(ctx, "initialize", "", func(ctx context.Context) error {
+		s, err := mcpsdk.NewClient(implementation, nil).Connect(ctx, transport, nil)
+		if err != nil {
+			return c.fail("connect", err)
+		}
+		c.session = s
+		return nil
+	})
+}
+
+// traced runs fn, request method of the server about target (a tool, or
+// none), in its client span.
+func (c *client) traced(ctx context.Context, method, target string, fn func(ctx context.Context) error) error {
+	attrs := []attribute.KeyValue{attribute.String(attrMethod, method), attribute.String(attrServer, c.config.Name)}
+	if target != "" {
+		attrs = append(attrs, attribute.String(telemetry.AttrGenAIToolName, target))
 	}
-	c.session = s
-	return nil
+	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanName(method, target), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
+	defer span.End()
+	err := fn(ctx)
+	if err != nil {
+		span.SetAttributes(attribute.String(telemetry.AttrErrorType, telemetry.ErrorClassOther))
+		span.SetStatus(codes.Error, telemetry.ErrorClassOther)
+	}
+	return err
 }
 
 // defaultMCPHostEnvironment are the host variables every stdio server gets.
@@ -76,33 +114,36 @@ func (m Client) environment(host []string, config session.MCPServer) []string {
 // or its structured result as JSON when it has no text. It fails for
 // arguments that are not a JSON object, a call that fails, and a tool
 // that reports an error, with its texts.
-func (c *client) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+func (c *client) callTool(ctx context.Context, name string, raw json.RawMessage) (text string, err error) {
 	op := fmt.Sprintf("call tool %q", name)
-	var args map[string]any
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return "", c.fail(op, fmt.Errorf("arguments are not a JSON object: %w", err))
+	err = c.traced(ctx, "tools/call", name, func(ctx context.Context) error {
+		var args map[string]any
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &args); err != nil {
+				return c.fail(op, fmt.Errorf("arguments are not a JSON object: %w", err))
+			}
 		}
-	}
-	res, err := c.session.CallTool(ctx, &mcpsdk.CallToolParams{Name: name, Arguments: args})
-	if err != nil {
-		return "", c.fail(op, err)
-	}
-	var texts []string
-	for _, content := range res.Content {
-		if tc, ok := content.(*mcpsdk.TextContent); ok {
-			texts = append(texts, tc.Text)
+		res, err := c.session.CallTool(ctx, &mcpsdk.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			return c.fail(op, err)
 		}
-	}
-	if res.IsError {
-		return "", c.fail(op, errors.New(strings.Join(texts, "; ")))
-	}
-	text := strings.Join(texts, "")
-	if text == "" && res.StructuredContent != nil {
-		b, _ := json.Marshal(res.StructuredContent)
-		text = string(b)
-	}
-	return text, nil
+		var texts []string
+		for _, content := range res.Content {
+			if tc, ok := content.(*mcpsdk.TextContent); ok {
+				texts = append(texts, tc.Text)
+			}
+		}
+		if res.IsError {
+			return c.fail(op, errors.New(strings.Join(texts, "; ")))
+		}
+		text = strings.Join(texts, "")
+		if text == "" && res.StructuredContent != nil {
+			b, _ := json.Marshal(res.StructuredContent)
+			text = string(b)
+		}
+		return nil
+	})
+	return text, err
 }
 
 // fail is err of operation op on the server: a JSON-RPC error with its
@@ -114,14 +155,9 @@ func (c *client) fail(op string, err error) error {
 	return fmt.Errorf("mcp server %q: %s: %w", c.config.Name, op, err)
 }
 
-// close ends the client's session. A server that does not allow the
-// session's DELETE (405) closed it.
+// close ends the client's session.
 func (c *client) close() error {
-	err := c.session.Close()
-	if httpErr, ok := errors.AsType[*httpError](err); ok && httpErr.Status == http.StatusMethodNotAllowed {
-		return nil
-	}
-	if err != nil {
+	if err := c.session.Close(); err != nil {
 		return c.fail("close", err)
 	}
 	return nil

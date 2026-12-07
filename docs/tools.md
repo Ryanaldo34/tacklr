@@ -34,7 +34,7 @@ Put the tool on `AgentOptions.Tools`. The closure is the tool's client for every
 | `AllowParallel` | Whether a call may run with the other calls of the same reply. Nil means yes. Set `new(false)` and a call in a reply with other calls fails without running, so the model makes it alone. The plan tools set it. |
 | `Handler` | The function. |
 
-The handler's optional parameters are a `context.Context`, an arguments struct, and a `*tacklr.CallContext`, in that order. It returns a string and an error.
+The handler's optional parameters are a `context.Context`, an arguments struct (or a pointer to one), and a `*tacklr.CallContext`, in that order. It returns `(T, error)`: a string result goes to the model as it is, any other type as its JSON.
 
 ## Arguments
 
@@ -51,18 +51,18 @@ type searchArgs struct {
 
 | Tag | Effect |
 |---|---|
-| `json:"name"` | The argument's name. `json:"-"` or `schema:"-"` leaves the field out. |
+| `json:"name"` | The argument's name. `json:"-"` leaves the field out. |
 | `desc:"..."` | The argument's description. |
 | `enum:"a,b"` | The values the argument may take. |
-| `omitempty` or a pointer | The argument is optional: the model can send `null` for it. |
+| `omitempty` or a pointer | The argument is optional: the model can send `null` for it (an `enum` takes `null` too). |
 
-Every other field is required. Embedded structs are flattened, and a `time.Time` is a string.
+Every other field is required. Embedded structs are flattened, a `time.Time` is a string and a `[]byte` a base64 string. The schema is strict, so the provider holds the model's arguments to it, unless the struct has a map or an interface field (`map[string]any`, `any`), which a strict schema cannot describe: the tool's schema is then sent as not strict. An MCP server's tools send their server's schema, never strict.
 
 ## Results and errors
 
 The string the handler returns is the tool's result, which goes into the context window with the call.
 
-- **An error** gives the model the error's text, and the model can try again.
+- **An error** gives the model the error's text, and the model can try again. A call that fails changes nothing: its state writes, plan changes, jobs, specialists and cancels are dropped. Only the user's always-allow or always-reject answer to its ask is kept, since it comes from the user.
 - **A correction** tells the model how to fix its call: `return "", tacklr.Correction(err, "Use a date in YYYY-MM-DD format.")`.
 - **A large result** stays whole when it fits. When a round is too large for the window, its largest results are cut, and the cut result tells the model to run a narrower command or query for the rest.
 - **Middleware.** An `After` can redact, shorten or rewrite every tool's result. See [Middleware](#middleware).

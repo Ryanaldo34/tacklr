@@ -112,8 +112,8 @@ func TestSideEffect_runsAgainOnTheKindsItRetriesUntilItsAttemptsRanOut(t *testin
 
 // TestSideEffect_failsItsCallWhateverTheToolReturns: a fatal error, a key
 // the run uses twice, a value JSON cannot hold and a record that does not
-// decode fail the call, and so does a fatal error in the log on a
-// rerun.
+// decode fail the call, and so do a fatal error in the log on a rerun
+// and an expiry that names no credential to renew.
 func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -140,6 +140,9 @@ func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 		"a record that does not decode": {&effectLog{recorded: map[string]tacklr.Effect{"charge": {Key: "charge", Value: []byte(`"x"`)}}}, func(cc *tacklr.CallContext) {
 			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 1, nil })
 		}, "its record is not a int"},
+		"an expiry that names no credential": {&effectLog{}, func(cc *tacklr.CallContext) {
+			_, _ = tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 0, mount.ErrAuthExpired })
+		}, "none can be renewed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -60,7 +60,6 @@ func tracedMCPServer(t *testing.T) (string, <-chan trace.TraceID) {
 		}
 		mcpHandler.ServeHTTP(w, r)
 	}))
-	// The session's harness keeps its MCP connection open after the test.
 	t.Cleanup(func() {
 		hs.CloseClientConnections()
 		hs.Close()
@@ -71,11 +70,12 @@ func tracedMCPServer(t *testing.T) (string, <-chan trace.TraceID) {
 // TestEngine_aTurnIsOneTraceThroughEverySystemItTouches: one prompt is one
 // trace from the span of the caller's prompt request to the answer: the
 // turn and its resume, which links the caller's resume request; each model
-// request and tool call; the MCP server the tool reached, which got the
-// trace; the specialist's turn in its own session; and the ledger's
+// request and tool call; the MCP server the tool reached, in its call's
+// span, which got the trace; the specialist's turn in its own session; and the ledger's
 // Postgres statements. Every span's parent is a span of the trace.
 func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	t.Parallel()
+	// Arrange
 	deploy := tacklr.NewTool(tacklr.ToolConfig{
 		Name: "deploy", Middleware: []tacklr.Middleware{tacklr.AskPermission},
 		Handler: func(context.Context) (string, error) { return "deployed", nil },
@@ -89,8 +89,6 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	say := func(ch chan<- openaitest.Chunk, text string) {
 		ch <- openaitest.Text(text)
 	}
-	// The agent deploys (it asks first), searches the knowledge base over
-	// MCP, and has the researcher look the answer up.
 	model := openaitest.HTTPModel(t, func(_ context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		last := msgs[len(msgs)-1]
 		switch {
@@ -131,7 +129,6 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessions := start(t, engine.Config{Agent: agent, Ledger: ledger, Addr: "proc"})
-	// Arrange
 	ctx := t.Context()
 	mcpURL, mcpTraces := tracedMCPServer(t)
 	id, err := sessions.CreateSession(ctx, engine.CreateSession{MCPServers: []session.MCPServer{{Type: session.MCPHTTP, Name: "kb", URL: mcpURL}}})
@@ -186,7 +183,7 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 			names[telemetry.OperationChat]++
 		}
 	}
-	for _, want := range []string{"prompt request", "invoke_agent releases", telemetry.OperationChat, "execute_tool deploy", "execute_tool search", "execute_tool spawn_specialist", "invoke_agent researcher", "execute_tool lookup"} {
+	for _, want := range []string{"prompt request", "invoke_agent releases", telemetry.OperationChat, "execute_tool deploy", "execute_tool search", "tools/call search", "execute_tool spawn_specialist", "invoke_agent researcher", "execute_tool lookup"} {
 		if names[want] == 0 {
 			t.Errorf("no %q span in the turn's trace; it has %v", want, names)
 		}

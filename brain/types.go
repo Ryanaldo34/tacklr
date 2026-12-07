@@ -1,7 +1,6 @@
 package brain
 
 import (
-	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -14,7 +13,7 @@ import (
 var (
 	// ErrNotFound is returned when an object is missing, soft-deleted, or outside scope.
 	ErrNotFound = errors.New("brain: object not found")
-	// ErrInvalid groups validation failures (empty query, missing args, frozen catalog).
+	// ErrInvalid groups validation failures (empty query, missing args, unknown kind).
 	ErrInvalid = errors.New("brain: invalid")
 	// ErrUnsupported groups missing backend capabilities (no writer, no graph, no listing).
 	ErrUnsupported = errors.New("brain: unsupported")
@@ -95,15 +94,6 @@ func (o Object) IsPart() bool {
 	return o.ParentID != nil
 }
 
-// ObjectKind documents a free-form kind for schema() discovery.
-type ObjectKind struct {
-	Kind             string
-	Description      string
-	IsPart           bool
-	IsParent         bool
-	FilterableFields json.RawMessage // JSON array from object_kinds.filterable_fields
-}
-
 // Evidence is a part that justified a parent hit during search.
 type Evidence struct {
 	PartID   uuid.UUID `json:"part_id"`
@@ -162,15 +152,6 @@ func (o Object) Rich(includeContent bool) RichObject {
 		r.Content = o.Content
 	}
 	return r
-}
-
-// ObjectKindInfo is the JSON form of ObjectKind for agents.
-type ObjectKindInfo struct {
-	Kind             string          `json:"kind"`
-	Description      string          `json:"description,omitempty"`
-	IsPart           bool            `json:"is_part"`
-	IsParent         bool            `json:"is_parent"`
-	FilterableFields json.RawMessage `json:"filterable_fields,omitempty"`
 }
 
 // StringMatch is equality or match-any for a well-known string field.

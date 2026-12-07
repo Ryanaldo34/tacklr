@@ -20,3 +20,16 @@ func TestEvent_onlyDeltasAndToolUpdatesAreLive(t *testing.T) {
 		t.Fatalf("live: delta %v, update %v, message %v; want true, true, false", delta, update, message)
 	}
 }
+
+// TestAsk_kindNamesWhatItAsks: an ask is a permission's or a question's.
+func TestAsk_kindNamesWhatItAsks(t *testing.T) {
+	t.Parallel()
+	// Act
+	permission := session.Ask{Permission: &session.PermissionAsk{Tool: "deploy"}}.Kind()
+	question := session.Ask{Question: &session.QuestionAsk{Text: "?"}}.Kind()
+
+	// Assert
+	if permission != "permission" || question != "question" {
+		t.Fatalf("kinds %q, %q; want permission, question", permission, question)
+	}
+}

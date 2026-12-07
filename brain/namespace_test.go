@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"encoding/json"
 	"errors"
 	"testing"
 
@@ -30,39 +29,6 @@ func TestParseNamespace_rejectsInvalid(t *testing.T) {
 	}
 	if err := (brain.Namespace{{Name: " org", Value: "acme"}}).Validate(); err == nil {
 		t.Error("a name with a leading space is valid, want an error")
-	}
-}
-
-// TestNamespace_roundTripsThroughJSONAndSQL: a namespace comes back equal from
-// JSON and from a SQL value; an empty or NULL column scans as empty, and a
-// column of another type fails.
-func TestNamespace_roundTripsThroughJSONAndSQL(t *testing.T) {
-	t.Parallel()
-	ns := storetest.Namespace(t, "org", "acme", "workspace", "west")
-	raw, err := json.Marshal(ns)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v, err := ns.Value()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var fromJSON, scanned, empty, null, wrong brain.Namespace
-	jsonErr := json.Unmarshal(raw, &fromJSON)
-	scanErr := scanned.Scan(v)
-	emptyErr := empty.Scan([]byte("[]"))
-	nullErr := null.Scan(nil)
-	wrongErr := wrong.Scan(42)
-
-	if jsonErr != nil || !fromJSON.Equal(ns) || scanErr != nil || !scanned.Equal(ns) {
-		t.Errorf("json %s = %v %v, scan = %v %v, want %v", raw, fromJSON, jsonErr, scanned, scanErr, ns)
-	}
-	if emptyErr != nil || !empty.Empty() || nullErr != nil || !null.Empty() {
-		t.Errorf("scan [] = %v %v, scan NULL = %v %v, want empty", empty, emptyErr, null, nullErr)
-	}
-	if wrongErr == nil {
-		t.Error("scan an int succeeded, want an error")
 	}
 }
 

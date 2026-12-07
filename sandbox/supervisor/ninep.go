@@ -38,6 +38,7 @@ var errnos = []struct {
 	{vfs.ErrReadOnly, linux.EROFS},
 	{vfs.ErrPermission, linux.EACCES},
 	{vfs.ErrExist, linux.EEXIST},
+	{vfs.ErrNotEmpty, linux.ENOTEMPTY},
 	{vfs.ErrIsDir, linux.EISDIR},
 	{vfs.ErrNotDir, linux.ENOTDIR},
 	{vfs.ErrTooLarge, linux.EFBIG},
@@ -107,7 +108,7 @@ type workspace struct {
 	expired chan struct{}
 
 	// mu guards files, paths, writers and lapsed, the folders whose
-	// credentials expired in the run.
+	// credentials expired in the run. A writer opens outside it.
 	mu      sync.Mutex
 	files   vfs.Files
 	paths   map[string]uint64
@@ -115,9 +116,11 @@ type workspace struct {
 	lapsed  []string
 }
 
-// writer is the open file that the writing fids of one path share.
+// writer is the open file that the writing fids of one path share: open
+// opens it once, for the first fid, and gives every fid its result. refs,
+// which mu guards, counts the fids.
 type writer struct {
-	file *vfs.OpenFile
+	open func() (*vfs.OpenFile, error)
 	refs int
 }
 
@@ -190,44 +193,54 @@ func (w *workspace) stat(p string) (vfs.FileInfo, error) {
 		return vfs.FileInfo{}, err
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if open := w.writers[p]; open != nil {
-		st.Size = open.file.Size()
+	open := w.writers[p]
+	w.mu.Unlock()
+	if open == nil {
+		return st, nil
+	}
+	if file, err := open.open(); err == nil {
+		st.Size = file.Size()
 	}
 	return st, nil
 }
 
-// openWriter opens the writer of p, or takes another reference on it.
-func (w *workspace) openWriter(p string, create bool) (*writer, error) {
+// openWriter takes a reference on the writer of p, which the first opens
+// with mode.
+func (w *workspace) openWriter(p string, mode vfs.OpenMode) (*vfs.OpenFile, error) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if open := w.writers[p]; open != nil {
-		open.refs++
-		return open, nil
+	open := w.writers[p]
+	if open == nil {
+		files, ctx := w.files, w.context()
+		open = &writer{open: sync.OnceValues(func() (*vfs.OpenFile, error) {
+			return files.Open(ctx, path.Join(workspaceRoot, p), mode)
+		})}
+		w.writers[p] = open
 	}
-	file, err := w.files.Open(w.context(), path.Join(workspaceRoot, p), vfs.OpenMode{Write: true, Create: create})
+	open.refs++
+	w.mu.Unlock()
+	file, err := open.open()
 	if err != nil {
+		_ = w.release(p)
 		return nil, err
 	}
-	open := &writer{file: file, refs: 1}
-	w.writers[p] = open
-	return open, nil
+	return file, nil
 }
 
-// release drops a reference on the writer of p. The last one writes the
-// file back.
-func (w *workspace) release(p string, open *writer) error {
+// release drops a reference on the writer of p. The last one closes its
+// file, which writes it back.
+func (w *workspace) release(p string) error {
 	w.mu.Lock()
+	open := w.writers[p]
 	open.refs--
 	last := open.refs == 0
 	if last {
 		delete(w.writers, p)
 	}
 	w.mu.Unlock()
-	if !last {
-		return nil
+	if file, err := open.open(); last && err == nil {
+		return file.Close(w.context())
 	}
-	return open.file.Close(w.context())
+	return nil
 }
 
 // node is one fid of /workspace: a path, and what the fid opened.
@@ -239,7 +252,7 @@ type node struct {
 	path string
 
 	read    *vfs.OpenFile
-	write   *writer
+	write   *vfs.OpenFile
 	entries []vfs.DirEntry
 }
 
@@ -294,17 +307,18 @@ func (n *node) GetAttr(req p9.AttrMask) (p9.QID, p9.AttrMask, p9.Attr, error) {
 }
 
 // SetAttr sets the size. It keeps the other attributes as they are: the
-// tree has no owners, modes or times to set.
+// tree has no owners, modes or times to set. A file that no fid writes
+// and that becomes empty is not read first.
 func (n *node) SetAttr(valid p9.SetAttrMask, attr p9.SetAttr) error {
 	if !valid.Size {
 		return nil
 	}
 	size := int64(min(attr.Size, vfs.MaxReadFileBytes+1)) //nolint:gosec // capped above MaxReadFileBytes
-	open, err := n.w.openWriter(n.path, false)
+	file, err := n.w.openWriter(n.path, vfs.OpenMode{Write: true, Truncate: size == 0})
 	if err != nil {
 		return n.w.errno(n.path, err)
 	}
-	return n.w.errno(n.path, errors.Join(open.file.Truncate(size), n.w.release(n.path, open)))
+	return n.w.errno(n.path, errors.Join(file.Truncate(size), n.w.release(n.path)))
 }
 
 func (n *node) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
@@ -319,7 +333,7 @@ func (n *node) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	case mode.Mode() == p9.ReadOnly:
 		n.read, err = n.w.tree().Open(n.w.context(), path.Join(workspaceRoot, n.path), vfs.OpenMode{})
 	default:
-		n.write, err = n.w.openWriter(n.path, false)
+		n.write, err = n.w.openWriter(n.path, vfs.OpenMode{Write: true})
 	}
 	return qid, 0, n.w.errno(n.path, err)
 }
@@ -328,12 +342,12 @@ func (n *node) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 func (n *node) ReadAt(p []byte, offset int64) (int, error) {
 	file := n.read
 	if n.write != nil {
-		file = n.write.file
+		file = n.write
 	}
 	if file == nil {
 		return 0, linux.EISDIR
 	}
-	count, err := file.ReadAt(p, offset)
+	count, err := file.ReadAt(n.w.context(), p, offset)
 	if errors.Is(err, io.EOF) {
 		return count, io.EOF
 	}
@@ -343,7 +357,7 @@ func (n *node) ReadAt(p []byte, offset int64) (int, error) {
 // WriteAt writes to the fid's writer: the p9 package refuses writes to a
 // fid that is not open for writing.
 func (n *node) WriteAt(p []byte, offset int64) (int, error) {
-	count, err := n.write.file.WriteAt(p, offset)
+	count, err := n.write.WriteAt(p, offset)
 	return count, n.w.errno(n.path, err)
 }
 
@@ -351,7 +365,7 @@ func (n *node) FSync() error {
 	if n.write == nil {
 		return nil
 	}
-	return n.w.errno(n.path, n.write.file.Sync(n.w.context()))
+	return n.w.errno(n.path, n.write.Sync(n.w.context()))
 }
 
 // Lock grants every lock: the guest is the only client of its workspace.
@@ -361,11 +375,11 @@ func (n *node) Lock(int, p9.LockType, p9.LockFlags, uint64, uint64, string) (p9.
 
 func (n *node) Create(name string, _ p9.OpenFlags, _ p9.FileMode, _ p9.UID, _ p9.GID) (p9.File, p9.QID, uint32, error) {
 	p := n.child(name)
-	open, err := n.w.openWriter(p, true)
+	file, err := n.w.openWriter(p, vfs.OpenMode{Write: true, Create: true})
 	if err != nil {
 		return nil, p9.QID{}, 0, n.w.errno(p, err)
 	}
-	return &node{w: n.w, path: p, write: open}, n.w.qid(p, false), 0, nil
+	return &node{w: n.w, path: p, write: file}, n.w.qid(p, false), 0, nil
 }
 
 func (n *node) Mkdir(name string, _ p9.FileMode, _ p9.UID, _ p9.GID) (p9.QID, error) {
@@ -404,7 +418,7 @@ func (n *node) Close() error {
 	case n.read != nil:
 		return n.w.errno(n.path, n.read.Close(n.w.context()))
 	case n.write != nil:
-		return n.w.errno(n.path, n.w.release(n.path, n.write))
+		return n.w.errno(n.path, n.w.release(n.path))
 	}
 	return nil
 }

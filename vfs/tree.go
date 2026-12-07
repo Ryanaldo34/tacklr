@@ -11,7 +11,7 @@ import (
 
 // Request is the session's user-owned folders and the source of their
 // credentials, for Root, the root of the session's tree. A member is bound
-// when a binding's Alias or Provider is its name; Tree gives a bound member
+// when a binding's Alias is its name; Tree gives a bound member
 // a TokenHolder of Credentials for Root, named by the member's name. It
 // holds no secret.
 type Request struct {
@@ -23,9 +23,8 @@ type Request struct {
 // OpenVFS builds a turn-scoped MountSession. Nil OpenVFS means no VFS.
 type OpenVFS func(ctx context.Context, sessionID string, req Request) (*MountSession, error)
 
-// WithCodecs opens the tree with codecs added to the text codec and the
-// codecs of the mounted backends' own types, for example vfs/adapters' Word
-// and Excel:
+// WithCodecs opens the tree with codecs added to the codecs of the
+// mounted backends' own types, for example vfs/adapters' Word and Excel:
 //
 //	vfs.Tree(members...).WithCodecs(adapters.Codecs()...)
 //
@@ -85,7 +84,7 @@ func Tree(members ...Member) OpenVFS {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ms := &MountSession{mounts: map[string]mountEntry{}, codecs: builtinCodecs}
+		ms := &MountSession{mounts: map[string]mountEntry{}, codecs: codecRegistry{}, sizes: map[string]textSize{}}
 		for _, m := range members {
 			if m.open == nil {
 				return nil, fmt.Errorf("vfs: At open is required")
@@ -98,9 +97,7 @@ func Tree(members ...Member) OpenVFS {
 			}
 			slot := Slot{Session: sessionID, Name: m.name}
 			readOnly := m.readOnly
-			if i := slices.IndexFunc(req.Bindings, func(b mount.Binding) bool {
-				return b.Alias() == m.name || strings.TrimSpace(b.Provider) == m.name
-			}); i >= 0 {
+			if i := slices.IndexFunc(req.Bindings, func(b mount.Binding) bool { return b.Alias() == m.name }); i >= 0 {
 				slot.Binding = req.Bindings[i]
 				slot.Token = &mount.TokenHolder{Credentials: req.Credentials, Session: req.Root, Name: m.name}
 				readOnly = !slot.Binding.Writable

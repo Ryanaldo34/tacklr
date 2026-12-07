@@ -12,7 +12,7 @@ import (
 
 // stream turns a Messages API event stream into a reply: text and
 // thinking stream as deltas, and each block is a message of the reply
-// when it stops.
+// when it stops. reason is a refusal's explanation.
 type stream struct {
 	emit  func(model.Delta)
 	reply model.Reply
@@ -21,16 +21,17 @@ type stream struct {
 	blocks map[int]*block
 	usage  usage
 	stop   string
-	reason string // the refusal's explanation
+	reason string
 }
 
-// block is a content block as it streams.
+// block is a content block as it streams; data is a redacted_thinking
+// block's ciphertext.
 type block struct {
 	kind      string
 	id, name  string
 	text      strings.Builder
 	signature string
-	data      string // a redacted_thinking block's ciphertext
+	data      string
 	input     strings.Builder
 }
 

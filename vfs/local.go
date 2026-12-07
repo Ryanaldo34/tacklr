@@ -79,7 +79,7 @@ func (p localProvider) Open(_ context.Context, name string) (f File, err error) 
 		if err != nil {
 			return errors.Join(err, osf.Close())
 		}
-		f = localFile{File: osf, info: localFileInfo(info, func() (io.ReaderAt, error) { return osf, nil })}
+		f = localFile{file: osf, info: localFileInfo(info, func() (io.ReaderAt, error) { return osf, nil })}
 		return nil
 	})
 	return f, err
@@ -182,6 +182,8 @@ func mapOSError(err error) error {
 		return nil
 	case errors.Is(err, fs.ErrNotExist):
 		return ErrNotExist
+	case errors.Is(err, syscall.ENOTEMPTY):
+		return ErrNotEmpty
 	case errors.Is(err, fs.ErrExist):
 		return ErrExist
 	case errors.Is(err, fs.ErrPermission):
@@ -201,11 +203,15 @@ func mapOSError(err error) error {
 
 // localFile is an open host file and its info at open.
 type localFile struct {
-	*os.File
+	file *os.File
 	info FileInfo
 }
 
+func (f localFile) ReadAt(_ context.Context, p []byte, off int64) (int, error) {
+	return f.file.ReadAt(p, off)
+}
 func (f localFile) Stat() FileInfo { return f.info }
+func (f localFile) Close() error   { return f.file.Close() }
 
 // Local opens providers under a fixed jail. Params: "subpath" (optional).
 // The jail stays in the closure; providers never expose host roots.

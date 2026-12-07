@@ -8,43 +8,31 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 )
 
 // TestInfer_aModelRequestRunsAgainAsModelRetrySays: a request the model
 // refused runs again after a backoff by default, and the reply of the next
-// is the round's; one ModelRetry runs once fails with the refusal; a
-// cancel during the backoff ends the request with the cancel.
+// is the round's; one ModelRetry runs once fails with the refusal.
 func TestInfer_aModelRequestRunsAgainAsModelRetrySays(t *testing.T) {
 	t.Parallel()
 	refused := openaitest.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)
 	for name, tc := range map[string]struct {
 		retry    tacklr.Retry
-		cancel   bool
 		want     error
 		requests int
 	}{
-		"by default":                {retry: tacklr.Retry{Backoff: time.Millisecond}, requests: 2},
-		"once":                      {retry: tacklr.Retry{Attempts: 1}, want: model.ErrModelRefused, requests: 1},
-		"a cancel during a backoff": {retry: tacklr.Retry{Backoff: time.Hour}, cancel: true, want: context.Canceled, requests: 1},
+		"by default": {retry: tacklr.Retry{Backoff: time.Millisecond}, requests: 2},
+		"once":       {retry: tacklr.Retry{Attempts: 1}, want: model.ErrModelRefused, requests: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			provider := &provider{replies: [][]openaitest.Chunk{{refused}, {openaitest.Text("back")}}}
-			model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, tools []string, ch chan<- openaitest.Chunk) {
-				if tc.cancel {
-					defer cancel()
-				}
-				provider.respond(ctx, msgs, tools, ch)
-			})
+			model, provider := scripted(t, []openaitest.Chunk{refused}, []openaitest.Chunk{openaitest.Text("back")})
 			h := harness(t, tacklr.AgentOptions{Model: model, ModelRetry: tc.retry, MaxWindowSize: 8192}, tacklr.Turn{ID: "retry"})
 			st := prompt(t, h, tacklr.State{}, "go")
 
-			round, _, _, err := h.Infer(ctx, st, newStream(t).out)
+			round, _, _, err := h.Infer(t.Context(), st, newStream(t).out)
 
 			if !errors.Is(err, tc.want) || len(provider.sent()) != tc.requests {
 				t.Fatalf("infer %v after %d requests; want %v after %d", err, len(provider.sent()), tc.want, tc.requests)
@@ -53,6 +41,25 @@ func TestInfer_aModelRequestRunsAgainAsModelRetrySays(t *testing.T) {
 				t.Fatalf("round %+v; want the second reply's", round)
 			}
 		})
+	}
+}
+
+// TestRetry_aCancelDuringABackoffEndsTheRun: a run whose context ends
+// while it waits to run again ends with the context's error, after the
+// one attempt.
+func TestRetry_aCancelDuringABackoffEndsTheRun(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	attempts := 0
+
+	err := tacklr.Retry{Attempts: 3, Backoff: time.Hour}.Run(ctx, func(context.Context) error {
+		attempts++
+		return tacklr.ErrNetwork
+	})
+
+	if !errors.Is(err, context.DeadlineExceeded) || attempts != 1 {
+		t.Fatalf("run %v after %d attempts; want the deadline after one", err, attempts)
 	}
 }
 

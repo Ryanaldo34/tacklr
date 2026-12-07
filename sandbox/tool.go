@@ -66,8 +66,9 @@ Returns stdout/stderr. A non-zero exit is still a successful tool result (exit=N
 
 // warmWorker is a session's worker, kept for the session's harness life:
 // its first run starts it on client for session and root, and later runs
-// reuse it. A run whose worker ended or failed drops it, so the next run
-// starts a new one; a *RunError keeps it. mu guards worker.
+// reuse it. A *RunError or a *mount.Expired keeps the worker; any other
+// error of a run closes and drops it, so the next run starts a new one.
+// mu guards worker.
 type warmWorker struct {
 	client        *Client
 	session, root string
@@ -91,7 +92,10 @@ func (w *warmWorker) run(ctx context.Context, script string, bindings []mount.Bi
 	stdout, stderr := &capped{left: &budget}, &capped{left: &budget}
 	code, err := w.worker.Run(ctx, script, bindings, stdout, stderr)
 	if err != nil {
-		if _, ran := errors.AsType[*RunError](err); !ran {
+		_, ran := errors.AsType[*RunError](err)
+		_, lapsed := errors.AsType[*mount.Expired](err)
+		if !ran && !lapsed {
+			w.worker.Close()
 			w.worker = nil
 		}
 		return "", err

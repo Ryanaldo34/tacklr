@@ -57,7 +57,9 @@ func (h *TokenHolder) Refresh(ctx context.Context, stale string) error {
 
 // replace returns the current credential once it is not stale: when it
 // still is, one caller fetches a new one (a Refresh of the stale one, or a
-// Get when there is none yet) and the others wait for it.
+// Get when there is none yet) and the others wait for it. A fetch that
+// ends because its caller's ctx ended fails only that caller: the others
+// fetch again.
 func (h *TokenHolder) replace(ctx context.Context, stale string, refresh bool) (Credential, error) {
 	h.mu.Lock()
 	for h.inFlight != nil {
@@ -104,6 +106,9 @@ func (h *TokenHolder) replace(ctx context.Context, stale string, refresh bool) (
 		h.cred = cred
 	}
 	h.err, h.inFlight = err, nil
+	if ctx.Err() != nil {
+		h.err = nil
+	}
 	close(done)
 	return h.cred, err
 }

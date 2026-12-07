@@ -1,192 +1,165 @@
 package vfs
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/ryanaldo34/tacklr/internal/google/docs"
 )
 
-// decodeDocsJSON is the rich document of a documents.get reply: every tab
-// and child tab in order, or the body of a document read without tabs.
-func decodeDocsJSON(virtualPath, mediaType string, data []byte) (Document, error) {
-	var d docs.Document
+// docsCodec decodes the JSON of the Docs API (documents.get with every
+// tab) to the HTML of a rich document: a section for each tab when it has
+// more than one, under its title or else its id.
+type docsCodec struct{}
+
+func (docsCodec) MediaTypes() []string { return []string{mimeGoogleDocument} }
+
+func (docsCodec) Decode(_ context.Context, data []byte) (string, error) {
+	var d struct{ Tabs []docsTab }
 	if err := json.Unmarshal(data, &d); err != nil {
-		return nil, err
+		return "", err
 	}
-	var blocks []Block
-	var tabs []DocTab
-	if len(d.Tabs) == 0 && d.Body != nil {
-		blocks = docsBlocks("", d.Body.Content, d.Lists, d.InlineObjects)
-	}
-	var walk func([]*docs.Tab)
-	walk = func(ts []*docs.Tab) {
+	var tabs []docsTab
+	var flatten func([]docsTab)
+	flatten = func(ts []docsTab) {
 		for _, t := range ts {
-			if t == nil {
-				continue
-			}
-			if dt := t.DocumentTab; dt != nil && dt.Body != nil {
-				var tab DocTab
-				if tp := t.TabProperties; tp != nil {
-					tab = DocTab{ID: tp.TabID, Title: tp.Title, Index: int(tp.Index)}
-				}
-				if tab.ID != "" || tab.Title != "" {
-					tabs = append(tabs, tab)
-				}
-				blocks = append(blocks, docsBlocks(tab.ID, dt.Body.Content, dt.Lists, dt.InlineObjects)...)
-			}
-			walk(t.ChildTabs)
+			tabs = append(tabs, t)
+			flatten(t.ChildTabs)
 		}
 	}
-	walk(d.Tabs)
-	return newRichDocument(virtualPath, mediaType, blocks, tabs), nil
+	flatten(d.Tabs)
+	var w RichText
+	for _, t := range tabs {
+		if len(tabs) > 1 {
+			w.Section(cmp.Or(t.TabProperties.Title, t.TabProperties.TabID))
+		}
+		t.DocumentTab.write(&w)
+	}
+	return w.String(), nil
 }
 
-// docsBlocks is the blocks of the structural elements of one tab: a table
-// as its TSV, a paragraph as a heading, list item or paragraph, and the
-// images it holds.
-func docsBlocks(tabID string, content []*docs.StructuralElement, lists map[string]docs.List, objs map[string]docs.InlineObject) []Block {
-	attrs := func() map[string]string {
-		if tabID == "" {
-			return map[string]string{}
-		}
-		return map[string]string{"tab_id": tabID}
+// docsTab is a tab of a document and its child tabs.
+type docsTab struct {
+	TabProperties struct{ Title, TabID string }
+	DocumentTab   docsBody
+	ChildTabs     []docsTab
+}
+
+// docsBody is the content of a tab, with the lists and images its
+// paragraphs name.
+type docsBody struct {
+	Body  struct{ Content []docsElement }
+	Lists map[string]struct {
+		ListProperties struct{ NestingLevels []struct{ GlyphType string } }
 	}
-	var out []Block
-	for _, el := range content {
+	InlineObjects map[string]struct {
+		InlineObjectProperties struct {
+			EmbeddedObject struct {
+				Title           string
+				ImageProperties struct{ ContentURI string }
+			}
+		}
+	}
+}
+
+// docsElement is a paragraph or a table.
+type docsElement struct {
+	Paragraph *docsParagraph
+	Table     *struct {
+		TableRows []struct {
+			TableCells []struct{ Content []docsElement }
+		}
+	}
+}
+
+// docsParagraph is a paragraph's text runs and images, its named style
+// and the list it is an item of.
+type docsParagraph struct {
+	Elements []struct {
+		TextRun *struct {
+			Content   string
+			TextStyle struct {
+				Bold, Italic, Strikethrough bool
+				Link                        struct{ URL string }
+			}
+		}
+		InlineObjectElement *struct{ InlineObjectID string }
+	}
+	ParagraphStyle struct{ NamedStyleType string }
+	Bullet         *struct {
+		ListID       string
+		NestingLevel int
+	}
+}
+
+// write writes the tab's content: a table with the first paragraph of
+// each cell, and a paragraph as a heading, a list item or a paragraph,
+// then its images.
+func (b docsBody) write(w *RichText) {
+	for _, el := range b.Body.Content {
 		switch {
-		case el == nil:
 		case el.Table != nil:
-			text, rows, cols := docsTable(el.Table)
-			b := Block{Kind: BlockKindTable, Text: text, Style: StyleMeta{Attributes: attrs()}}
-			b.Style.Attributes["rows"] = strconv.Itoa(rows)
-			b.Style.Attributes["cols"] = strconv.Itoa(cols)
-			out = append(out, b)
-		case el.Paragraph != nil:
-			out = append(out, docsParagraph(el.Paragraph, attrs, lists, objs)...)
-		}
-	}
-	return out
-}
-
-// docsTable is a table as TSV (the first paragraph of each cell), and its
-// rows and widest row.
-func docsTable(t *docs.Table) (text string, rows, cols int) {
-	var grid [][]string
-	for r, row := range t.TableRows {
-		if row == nil {
-			continue
-		}
-		for c, cell := range row.TableCells {
-			if cell == nil {
-				continue
-			}
-			first := ""
-			for _, el := range cell.Content {
-				if el != nil && el.Paragraph != nil {
-					first = docsParagraphText(el.Paragraph)
-					break
+			rows := make([][][]Run, len(el.Table.TableRows))
+			for r, row := range el.Table.TableRows {
+				rows[r] = make([][]Run, len(row.TableCells))
+				for c, cell := range row.TableCells {
+					if i := slices.IndexFunc(cell.Content, func(e docsElement) bool { return e.Paragraph != nil }); i >= 0 {
+						rows[r][c] = cell.Content[i].Paragraph.runs(false)
+					}
 				}
 			}
-			for len(grid) <= r {
-				grid = append(grid, nil)
-			}
-			for len(grid[r]) <= c {
-				grid[r] = append(grid[r], "")
-			}
-			grid[r][c] = cellSpacer.Replace(first)
-			cols = max(cols, c+1)
+			w.Table(rows)
+		case el.Paragraph != nil:
+			b.paragraph(w, el.Paragraph)
 		}
 	}
-	return encodeTSV(grid), len(grid), cols
 }
 
-// docsParagraph is a paragraph's block and then its images, or only its
-// images when it has no text.
-func docsParagraph(p *docs.Paragraph, attrs func() map[string]string, lists map[string]docs.List, objs map[string]docs.InlineObject) []Block {
-	text := docsParagraphText(p)
-	var images []Block
-	for _, e := range p.Elements {
-		if e == nil || e.InlineObjectElement == nil {
-			continue
-		}
-		img := Block{Kind: BlockKindImage, Style: StyleMeta{Attributes: attrs()}}
-		img.Style.Attributes["object_id"] = e.InlineObjectElement.InlineObjectID
-		if p := objs[e.InlineObjectElement.InlineObjectID].InlineObjectProperties; p != nil && p.EmbeddedObject != nil && p.EmbeddedObject.ImageProperties != nil {
-			img.Text = p.EmbeddedObject.Title
-			if uri := p.EmbeddedObject.ImageProperties.ContentURI; strings.HasPrefix(uri, "http://") || strings.HasPrefix(uri, "https://") {
-				img.Style.Attributes["content_uri"] = uri
-			}
-		}
-		images = append(images, img)
-	}
-	if len(images) > 0 && strings.TrimSpace(text) == "" {
-		return images
-	}
-	b := Block{Kind: BlockKindParagraph, Text: text, Style: StyleMeta{Attributes: attrs()}}
-	named := ""
-	if p.ParagraphStyle != nil {
-		named = p.ParagraphStyle.NamedStyleType
-	}
-	switch level, heading := strings.CutPrefix(named, "HEADING_"); {
+// paragraph writes p, a list item numbered when the glyph of its level
+// counts, and then its images.
+func (b docsBody) paragraph(w *RichText, p *docsParagraph) {
+	level, heading := strings.CutPrefix(p.ParagraphStyle.NamedStyleType, "HEADING_")
+	out := Paragraph{Runs: p.runs(heading)}
+	switch {
 	case p.Bullet != nil:
-		nesting := int(p.Bullet.NestingLevel)
-		b.Kind, b.Style.Level = BlockKindListItem, nesting+1
-		b.Style.Attributes["list_id"] = p.Bullet.ListID
-		b.Style.Attributes["list_type"] = "ul"
-		var levels []*docs.NestingLevel
-		if lp := lists[p.Bullet.ListID].ListProperties; lp != nil {
-			levels = lp.NestingLevels
-		}
-		ordered := func(i int) bool { return i < len(levels) && levels[i] != nil && glyphOrdered(levels[i].GlyphType) }
-		if ordered(nesting) || ordered(0) {
-			b.Style.Attributes["list_type"] = "ol"
+		out.List = p.Bullet.NestingLevel + 1
+		levels := b.Lists[p.Bullet.ListID].ListProperties.NestingLevels
+		if n := p.Bullet.NestingLevel; n >= 0 && n < len(levels) {
+			g := levels[n].GlyphType
+			out.Ordered = strings.Contains(g, "DECIMAL") || strings.Contains(g, "ALPHA") || strings.Contains(g, "ROMAN")
 		}
 	case heading:
-		n, _ := strconv.Atoi(level)
-		b.Kind, b.Style.Level = BlockKindHeading, min(max(n, 1), 6)
+		out.Heading, _ = strconv.Atoi(level)
 	}
-	return append([]Block{b}, images...)
-}
-
-func glyphOrdered(glyphType string) bool {
-	u := strings.ToUpper(glyphType)
-	return strings.Contains(u, "DECIMAL") || strings.Contains(u, "ALPHA") || strings.Contains(u, "ROMAN")
-}
-
-// docsParagraphText is the text of p's runs with their inline marks. A
-// heading's bold is its style, not a mark.
-func docsParagraphText(p *docs.Paragraph) string {
-	heading := p.ParagraphStyle != nil && strings.HasPrefix(p.ParagraphStyle.NamedStyleType, "HEADING_")
-	var runs []Run
+	if len(out.Runs) > 0 {
+		w.Paragraph(out)
+	}
 	for _, e := range p.Elements {
-		if e == nil || e.TextRun == nil {
+		if e.InlineObjectElement != nil {
+			obj := b.InlineObjects[e.InlineObjectElement.InlineObjectID].InlineObjectProperties.EmbeddedObject
+			w.Image(obj.Title, obj.ImageProperties.ContentURI)
+		}
+	}
+}
+
+// runs is the text runs of p with their marks. A heading's bold is its
+// style, not a mark.
+func (p *docsParagraph) runs(heading bool) []Run {
+	var out []Run
+	for _, e := range p.Elements {
+		if e.TextRun == nil || strings.TrimSuffix(e.TextRun.Content, "\n") == "" {
 			continue
 		}
-		text := strings.TrimSuffix(e.TextRun.Content, "\n")
-		if text == "" {
-			continue
-		}
-		marks := map[string]string{}
-		if st := e.TextRun.TextStyle; st != nil {
-			if st.Bold && !heading {
-				marks[MarkBold] = "true"
-			}
-			if st.Italic {
-				marks[MarkItalic] = "true"
-			}
-			if st.Strikethrough {
-				marks[MarkStrike] = "true"
-			}
-			if st.Link != nil && st.Link.URL != "" {
-				marks[MarkHref] = st.Link.URL
-			}
-		}
-		runs = append(runs, Run{Text: text, Marks: marks})
+		st := e.TextRun.TextStyle
+		out = append(out, Run{
+			Text:   strings.TrimSuffix(e.TextRun.Content, "\n"),
+			Bold:   st.Bold && !heading,
+			Italic: st.Italic,
+			Strike: st.Strikethrough,
+			Href:   st.Link.URL,
+		})
 	}
-	if len(runs) == 0 {
-		return ""
-	}
-	return FormatInline(mergeRuns(runs))
+	return out
 }

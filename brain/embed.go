@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"log/slog"
 	"slices"
 	"sync"
 
@@ -86,6 +87,16 @@ func (e Embedding) EmbedOne(ctx context.Context, text string) ([]float32, error)
 		return nil, err
 	}
 	return vecs[0], nil
+}
+
+// EmbedQuery embeds a search query. A query that does not embed is logged
+// and returns nil: the backend ranks it by its words alone.
+func (e Embedding) EmbedQuery(ctx context.Context, query string) []float32 {
+	vec, err := e.EmbedOne(ctx, query)
+	if err != nil {
+		slog.WarnContext(ctx, "query embed failed; searching text only", "error", err)
+	}
+	return vec
 }
 
 // TreePart is one part of a tree write as EmbedBatches hands it to a

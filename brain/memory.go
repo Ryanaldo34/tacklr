@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"iter"
-	"log/slog"
 	"maps"
 	"math"
 	"slices"
@@ -18,41 +17,30 @@ import (
 )
 
 // MemoryStore is an in-process Store for tests, fixtures and offline hosts.
-// It embeds with its own Embedding (none means lexical search only) and
-// fuses its channels by reciprocal rank.
+// It fuses its channels by reciprocal rank.
 type MemoryStore struct {
-	embedding Embedding
+	// Embedding embeds objects, parts and queries; set it before the first
+	// call. None means lexical search only.
+	Embedding Embedding
 	mu        sync.RWMutex
 	objects   map[uuid.UUID]Object
-	kinds     map[string]ObjectKind
+	kinds     map[string]KindSpec
 	treeRevs  map[uuid.UUID]int64
 }
 
-// MemoryOption configures NewMemoryStore.
-type MemoryOption func(*MemoryStore)
-
-// WithMemoryEmbedding sets how the store embeds objects, parts and queries.
-func WithMemoryEmbedding(e Embedding) MemoryOption {
-	return func(s *MemoryStore) { s.embedding = e }
-}
-
 // NewMemoryStore returns an empty memory-backed store.
-func NewMemoryStore(opts ...MemoryOption) *MemoryStore {
-	s := &MemoryStore{
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
 		objects:  make(map[uuid.UUID]Object),
-		kinds:    make(map[string]ObjectKind),
+		kinds:    make(map[string]KindSpec),
 		treeRevs: make(map[uuid.UUID]int64),
 	}
-	for _, opt := range opts {
-		opt(s)
-	}
-	return s
 }
 
 // Put implements Store. It embeds obj.Text before it takes the lock, and
 // clones maps and slices so callers cannot change the store through them.
 func (s *MemoryStore) Put(ctx context.Context, scope Scope, in Indexed) (Object, error) {
-	obj, err := s.embedding.Index(ctx, in)
+	obj, err := s.Embedding.Index(ctx, in)
 	if err != nil {
 		return Object{}, err
 	}
@@ -68,11 +56,11 @@ func (s *MemoryStore) Put(ctx context.Context, scope Scope, in Indexed) (Object,
 // embeds only new parts in batches, then commits under the lock, failing
 // with ErrConflict when another tree write committed first.
 func (s *MemoryStore) PutTree(ctx context.Context, scope Scope, parent Indexed, parts iter.Seq2[Indexed, error]) (Object, error) {
-	p, err := s.embedding.Index(ctx, parent)
+	p, err := s.Embedding.Index(ctx, parent)
 	if err != nil {
 		return Object{}, err
 	}
-	model := s.embedding.Model()
+	model := s.Embedding.Model()
 	s.mu.RLock()
 	rev := s.treeRevs[p.ID]
 	reusable := map[uuid.UUID]struct{}{}
@@ -84,7 +72,7 @@ func (s *MemoryStore) PutTree(ctx context.Context, scope Scope, parent Indexed, 
 	s.mu.RUnlock()
 	var staged []TreePart
 	var mu sync.Mutex
-	_, err = s.embedding.EmbedBatches(ctx, parts, func(id uuid.UUID) bool {
+	_, err = s.Embedding.EmbedBatches(ctx, parts, func(id uuid.UUID) bool {
 		_, ok := reusable[id]
 		return ok
 	}, func(_ context.Context, batch []TreePart) error {
@@ -203,7 +191,7 @@ func (s *MemoryStore) Erase(_ context.Context, scope Scope) ([]uuid.UUID, error)
 }
 
 // PutKind implements Store.
-func (s *MemoryStore) PutKind(_ context.Context, k ObjectKind) error {
+func (s *MemoryStore) PutKind(_ context.Context, k KindSpec) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.kinds[k.Kind] = k
@@ -244,20 +232,20 @@ func live(scope Scope, obj Object) bool {
 	return obj.DeletedAt == nil && scope.CanRead(obj)
 }
 
-// GetByProperty implements Store.
-func (s *MemoryStore) GetByProperty(_ context.Context, scope Scope, key, value string) (Object, error) {
+// GetByPath implements Store.
+func (s *MemoryStore) GetByPath(_ context.Context, scope Scope, path string) (Object, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, obj := range s.objects {
-		if got, ok := obj.Properties[key].(string); ok && got == value && live(scope, obj) {
+		if got, ok := obj.Properties[PropVFSPath].(string); ok && got == path && live(scope, obj) {
 			return obj.clone(), nil
 		}
 	}
-	return Object{}, fmt.Errorf("%w: %s=%s", ErrNotFound, key, value)
+	return Object{}, fmt.Errorf("%w: no object has path %s", ErrNotFound, path)
 }
 
 // GetTree implements Store.
-func (s *MemoryStore) GetTree(_ context.Context, scope Scope, id uuid.UUID, limit int) (Tree, error) {
+func (s *MemoryStore) GetTree(_ context.Context, scope Scope, id uuid.UUID, q PartQuery) (Tree, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	obj, err := s.getLocked(scope, id)
@@ -272,26 +260,21 @@ func (s *MemoryStore) GetTree(_ context.Context, scope Scope, id uuid.UUID, limi
 			t.Parent = &parent
 		}
 	}
-	t.Parts = s.partsLocked(scope, record, limit)
-	return t, nil
-}
-
-// partsLocked is record's live parts scope can read, by position, at most
-// limit (all when limit is not positive).
-func (s *MemoryStore) partsLocked(scope Scope, record uuid.UUID, limit int) []Object {
-	var out []Object
-	for _, obj := range s.objects {
-		if obj.ParentID != nil && *obj.ParentID == record && live(scope, obj) {
-			out = append(out, obj.clone())
+	for _, part := range s.objects {
+		switch {
+		case part.ParentID == nil || *part.ParentID != record || !live(scope, part) || !q.Filters.Match(part):
+		case obj.ParentID != nil && q.Around > 0 && max(part.position()-obj.position(), obj.position()-part.position()) > q.Around:
+		case q.After != nil && part.key().compare(*q.After) <= 0:
+		default:
+			t.Parts = append(t.Parts, part.clone())
 		}
 	}
-	slices.SortFunc(out, func(a, b Object) int {
-		return cmp.Or(cmp.Compare(a.position(), b.position()), cmpUUID(a.ID, b.ID))
-	})
-	if limit > 0 {
-		out = out[:min(len(out), limit)]
+	slices.SortFunc(t.Parts, func(a, b Object) int { return a.key().compare(b.key()) })
+	t.Total = len(t.Parts)
+	if q.Limit > 0 {
+		t.Parts = t.Parts[:min(len(t.Parts), q.Limit)]
 	}
-	return out
+	return t, nil
 }
 
 func (o Object) position() int {
@@ -302,17 +285,12 @@ func (o Object) position() int {
 }
 
 // ListKinds implements Store.
-func (s *MemoryStore) ListKinds(_ context.Context) ([]ObjectKind, error) {
+func (s *MemoryStore) ListKinds(_ context.Context) ([]KindSpec, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]ObjectKind, 0, len(s.kinds))
-	for _, k := range s.kinds {
-		out = append(out, k)
-	}
-	slices.SortFunc(out, func(a, b ObjectKind) int {
+	return slices.SortedFunc(maps.Values(s.kinds), func(a, b KindSpec) int {
 		return strings.Compare(a.Kind, b.Kind)
-	})
-	return out, nil
+	}), nil
 }
 
 // Search implements Store. It ranks records and parts by a
@@ -327,10 +305,7 @@ func (s *MemoryStore) Search(ctx context.Context, scope Scope, q RecordSearch) (
 	}
 	var vec []float32
 	if !q.Exact {
-		var err error
-		if vec, err = s.embedding.EmbedOne(ctx, q.Query); err != nil {
-			slog.WarnContext(ctx, "query embed failed; searching text only", "error", err)
-		}
+		vec = s.Embedding.EmbedQuery(ctx, q.Query)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -342,7 +317,7 @@ func (s *MemoryStore) Search(ctx context.Context, scope Scope, q RecordSearch) (
 	if q.Exact {
 		lists = append(lists, trigramScores(parts, q.Query))
 	} else if vec != nil {
-		lists = append(lists, vectorScores(parts, s.embedding.Model(), vec))
+		lists = append(lists, vectorScores(parts, s.Embedding.Model(), vec))
 	}
 	fused := Ranking{}.Fuse(q.Now, lists...)
 	if q.Exact {

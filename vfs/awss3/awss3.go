@@ -42,14 +42,11 @@ func (a API) Head(ctx context.Context, bucket, key string) (vfs.S3Object, error)
 
 // Get implements vfs.S3API.
 func (a API) Get(ctx context.Context, bucket, key string, off, n int64) (io.ReadCloser, error) {
-	in := &s3.GetObjectInput{
+	out, err := a.Client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
-	}
-	if r := httprange.Header(off, n); r != "" {
-		in.Range = aws.String(r)
-	}
-	out, err := a.Client.GetObject(ctx, in)
+		Range:  aws.String(httprange.Header(off, n)),
+	})
 	if err != nil {
 		return nil, mapS3Error(err)
 	}
@@ -77,13 +74,17 @@ func (a API) Delete(ctx context.Context, bucket, key string) error {
 }
 
 // List implements vfs.S3API with delimiter "/" for virtual directories.
-func (a API) List(ctx context.Context, bucket, prefix string) (keys []string, dirs []string, err error) {
-	pager := s3.NewListObjectsV2Paginator(a.Client, &s3.ListObjectsV2Input{
+func (a API) List(ctx context.Context, bucket, prefix string, limit int32) (keys []string, dirs []string, err error) {
+	in := &s3.ListObjectsV2Input{
 		Bucket:    aws.String(bucket),
 		Prefix:    aws.String(prefix),
 		Delimiter: aws.String("/"),
-	})
-	for pager.HasMorePages() {
+	}
+	if limit > 0 {
+		in.MaxKeys = &limit
+	}
+	pager := s3.NewListObjectsV2Paginator(a.Client, in)
+	for pager.HasMorePages() && (limit == 0 || len(keys)+len(dirs) < int(limit)) {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
 			return nil, nil, mapS3Error(err)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -16,7 +17,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/anthropic"
 	"github.com/ryanaldo34/tacklr/internal/provider"
-	"github.com/ryanaldo34/tacklr/internal/testhttp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/model"
 )
@@ -33,7 +33,7 @@ type api struct {
 func newAPI(t *testing.T, streams ...string) (*anthropic.Model, *api) {
 	t.Helper()
 	a := &api{streams: streams}
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/count_tokens") {
 			_, _ = io.WriteString(w, `{"input_tokens":7}`)
 			return
@@ -50,7 +50,8 @@ func newAPI(t *testing.T, streams ...string) (*anthropic.Model, *api) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, stream)
 	}))
-	return anthropic.New(srv.Client()).WithApiKey("key").WithModel("claude-opus-5-5").WithURL(srv.URL), a
+	t.Cleanup(srv.Close)
+	return anthropic.New(srv.Client()).WithAPIKey("key").WithModel("claude-opus-5-5").WithURL(srv.URL), a
 }
 
 // sse is a stream of events, each an event line and a data line.
@@ -138,7 +139,7 @@ func TestInvoke_requiresAKey(t *testing.T) {
 	_, _, invoked := invoke(t.Context(), m, hello())
 	_, counted := m.CountTokens(t.Context(), hello())
 
-	if !errors.Is(invoked, provider.ErrApiKeyNotSet) || !errors.Is(counted, provider.ErrApiKeyNotSet) {
+	if !errors.Is(invoked, provider.ErrAPIKeyNotSet) || !errors.Is(counted, provider.ErrAPIKeyNotSet) {
 		t.Fatalf("invoke = %v, count = %v; want no key set", invoked, counted)
 	}
 }
@@ -291,7 +292,7 @@ func TestInvoke_sendsToolsWithTheirSchemas(t *testing.T) {
 	}
 }
 
-func TestInvoke_aTurnWithoutToolCallsSendsToolChoiceNone(t *testing.T) {
+func TestInvoke_aRequestThatMustNotCallToolsSendsToolChoiceNone(t *testing.T) {
 	t.Parallel()
 	m, a := newAPI(t, textReply("a"))
 	body := sent(t.Context(), t, m, a, model.Request{ToolChoiceNone: true, Tools: []model.ToolDef{{Name: "get"}}, Messages: hello().Messages})
@@ -469,8 +470,9 @@ func TestInvoke_failuresAreTyped(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			srv := testhttp.New(t, tc.handler)
-			m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
+			srv := httptest.NewServer(tc.handler)
+			t.Cleanup(srv.Close)
+			m := anthropic.New(srv.Client()).WithAPIKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
 
 			_, _, err := invoke(t.Context(), m, hello())
 
@@ -485,13 +487,14 @@ func TestCountTokens_sendsTheRequestWithoutItsResponseSettings(t *testing.T) {
 	t.Parallel()
 	var path string
 	var body map[string]any
-	srv := testhttp.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		path = r.URL.Path
 		_ = json.Unmarshal(raw, &body)
 		_, _ = io.WriteString(w, `{"input_tokens":42}`)
 	}))
-	m := anthropic.New(srv.Client()).WithApiKey("k").WithModel("claude-opus-5-5").WithEffort("high").WithURL(srv.URL)
+	t.Cleanup(srv.Close)
+	m := anthropic.New(srv.Client()).WithAPIKey("k").WithModel("claude-opus-5-5").WithEffort("high").WithURL(srv.URL)
 
 	n, err := m.CountTokens(t.Context(), hello())
 

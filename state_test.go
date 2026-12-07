@@ -83,18 +83,21 @@ func TestRows_deleteWhatTheNextStateNoLongerHolds(t *testing.T) {
 	}
 }
 
-// TestLoadState_refusesRowsItCannotRead: a corrupt message or row, an
-// invalid window, or a row of a kind it does not know is not a State.
+// TestLoadState_refusesRowsItCannotRead: a corrupt message or row, a
+// message a model cannot read, or a row of a kind it does not know is not
+// a State.
 func TestLoadState_refusesRowsItCannotRead(t *testing.T) {
 	t.Parallel()
 	for name, row := range map[string]session.Row{
-		"a corrupt message":        {Kind: "message", Key: "00000000", Value: []byte("x")},
-		"an invalid window":        {Kind: "message", Key: "00000000", Value: []byte(`{"role":"nobody"}`)},
-		"a corrupt count":          {Kind: "count", Value: []byte("x")},
-		"a corrupt todo":           {Kind: "todo", Key: "00000000", Value: []byte("x")},
-		"a corrupt permission":     {Kind: "permission", Key: "gate", Value: []byte("x")},
-		"a corrupt rest":           {Kind: "rest", Key: "search", Value: []byte("x")},
-		"a row of an unknown kind": {Kind: "bogus", Value: []byte("x")},
+		"a corrupt message":          {Kind: "message", Key: "00000000", Value: []byte("x")},
+		"a message of no role":       {Kind: "message", Key: "00000000", Value: []byte(`{"role":"nobody"}`)},
+		"a user message with a call": {Kind: "message", Key: "00000000", Value: []byte(`{"role":"user","tool_call_id":"c1"}`)},
+		"a tool result of no call":   {Kind: "message", Key: "00000000", Value: []byte(`{"role":"tool","content":"x"}`)},
+		"a corrupt count":            {Kind: "count", Value: []byte("x")},
+		"a corrupt todo":             {Kind: "todo", Key: "00000000", Value: []byte("x")},
+		"a corrupt permission":       {Kind: "permission", Key: "gate", Value: []byte("x")},
+		"a corrupt rest":             {Kind: "rest", Key: "search", Value: []byte("x")},
+		"a row of an unknown kind":   {Kind: "bogus", Value: []byte("x")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -103,29 +106,6 @@ func TestLoadState_refusesRowsItCannotRead(t *testing.T) {
 
 			if err == nil {
 				t.Fatalf("rows with %s loaded", name)
-			}
-		})
-	}
-}
-
-// TestValidateMessages_refusesAMessageAModelCannotRead: a nil message, a
-// call result on a message that is not a tool's, a tool message with no
-// call, or an unknown role is not a valid window.
-func TestValidateMessages_refusesAMessageAModelCannotRead(t *testing.T) {
-	t.Parallel()
-	for name, m := range map[string]*message.Message{
-		"nil":                        nil,
-		"a user message with a call": {Role: message.RoleUser, ToolCallID: "c1"},
-		"a tool result of no call":   {Role: message.RoleTool, Content: "x"},
-		"an unknown role":            {Role: "nobody"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			err := tacklr.ValidateMessages([]*message.Message{m})
-
-			if err == nil {
-				t.Fatalf("%s is a valid window", name)
 			}
 		})
 	}

@@ -5,7 +5,7 @@
 // # Public surface
 //
 // Hosts build one Engine (NewEngine) over a Store, add a Graph with
-// WithGraph, and register kinds (ApplyKinds / WithKinds). The agent-facing
+// WithGraph, and register kinds with WithKinds. The agent-facing
 // operations are the five tools' methods: Search (and Next for more),
 // Open, Related, Save and Link. Hosts also use PutTree, SoftDelete,
 // PurgeDeleted, Erase, Get, Resolve and SaveSessionMessages. WithRelations
@@ -53,15 +53,18 @@
 //
 // Related returns a record's children (or a part's parent and nearby parts)
 // and, with a graph, the records its relations reach, each tagged with how
-// it is related. The graph filters the walk before it fills a page, and Next
-// continues the walk from a cursor, so every neighbor is reachable; Count
-// reports the totals. Search with Near ranks only the records a walk
+// it is related. The store reads a page of children at a time and the graph
+// filters the walk before it fills a page; Next continues each from a
+// cursor, so every child and neighbor is reachable; Count reports the
+// totals. Search with Near ranks only the records a walk
 // reaches. Open reads one object in full with its kind's fields.
 //
 // # Kind schemas (host migrations)
 //
-// Object kinds are host/user-defined for determinism. Register with ApplyKinds
-// (or WithKinds). Agent-defined kinds are out of scope. The tools take the
+// Object kinds are host/user-defined for determinism. Register them with
+// WithKinds; the catalog is fixed for the engine's life. PersistKinds (and
+// postgres.Store.Setup) keeps them in the store, and Store.ListKinds reads
+// them back for the next engine. Agent-defined kinds are out of scope. The tools take the
 // registered record kinds as a JSON-schema enum; errors on an unknown kind or
 // filter name the valid choices.
 //
@@ -113,8 +116,8 @@
 //	if err := store.Setup(ctx, specs...); err != nil { return err }
 //	client, err := helix.NewClient(helixURL)
 //	g, err := helixgraph.Open(ctx, client, helixgraph.Options{Dimension: 1536, EdgeRelations: []string{"about"}, Embedding: emb})
-//	eng, err := brain.NewEngine(store, brain.WithGraph(g))
-//	if err := eng.LoadKindsFromStore(ctx); err != nil { return err }
+//	kinds, err := store.ListKinds(ctx)
+//	eng, err := brain.NewEngine(store, brain.WithGraph(g), brain.WithKinds(kinds...))
 //
 // Integration tests need Docker (Testcontainers):
 //   - postgres.Store: pgvector/pgvector (internal/pgtest.Image)

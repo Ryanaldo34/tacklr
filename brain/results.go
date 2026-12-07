@@ -79,13 +79,15 @@ type Facets struct {
 const maxFacetValues = 5
 
 // Rest is the remainder of a Search or Related call: ranked ids, scores
-// and evidence, not rows, and for Related the cursor of its graph walk, so
-// it stays small. Next reads its next page from the store, continuing the
-// walk when the ids run out. It marshals to JSON, so a caller can keep it
+// and evidence, not rows, and for Related the cursors of a record's
+// children and of its graph walk, so it stays small. Next reads its next
+// page from the store, continuing the children, then the walk, when the
+// ids run out. It marshals to JSON, so a caller can keep it
 // across processes (the agent tools keep it in the session checkpoint).
 type Rest struct {
 	refs      []ref
 	filter    FilterPlan
+	parts     *partRest
 	walk      *walkRest
 	truncated bool
 }
@@ -120,16 +122,17 @@ func (r ref) key() string {
 type restJSON struct {
 	Refs      []ref      `json:"refs,omitempty"`
 	Filter    FilterPlan `json:"filter,omitempty"`
+	Parts     *partRest  `json:"parts,omitempty"`
 	Walk      *walkRest  `json:"walk,omitempty"`
 	Truncated bool       `json:"truncated,omitempty"`
 }
 
 // Empty reports whether r holds no results.
-func (r Rest) Empty() bool { return len(r.refs) == 0 && r.walk == nil }
+func (r Rest) Empty() bool { return len(r.refs) == 0 && r.parts == nil && r.walk == nil }
 
 // MarshalJSON implements json.Marshaler.
 func (r Rest) MarshalJSON() ([]byte, error) {
-	return json.Marshal(restJSON{Refs: r.refs, Filter: r.filter, Walk: r.walk, Truncated: r.truncated})
+	return json.Marshal(restJSON{Refs: r.refs, Filter: r.filter, Parts: r.parts, Walk: r.walk, Truncated: r.truncated})
 }
 
 // UnmarshalJSON implements json.Unmarshaler.
@@ -138,7 +141,7 @@ func (r *Rest) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &v); err != nil {
 		return err
 	}
-	r.refs, r.filter, r.walk, r.truncated = v.Refs, v.Filter, v.Walk, v.Truncated
+	r.refs, r.filter, r.parts, r.walk, r.truncated = v.Refs, v.Filter, v.Parts, v.Walk, v.Truncated
 	return nil
 }
 
@@ -151,13 +154,23 @@ func (e *Engine) Next(ctx context.Context, scope Scope, rest Rest, limit int) (P
 }
 
 // page reads results from the front of rest until it has limit of them or
-// rest runs out, asking the graph for the walk's next page when its ids run
-// out. A result whose row the scope cannot read, or a graph hit whose
-// stored row fails the filter, is skipped.
+// rest runs out. When its ids run out it reads the store's next page of
+// children, then asks the graph for the walk's next page. A result whose
+// row the scope cannot read, or a graph hit whose stored row fails the
+// filter, is skipped.
 func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (Page, Rest, error) {
 	var results Results
-	refs, walk, truncated := rest.refs, rest.walk, rest.truncated
-	for len(results) < limit && (len(refs) > 0 || walk != nil) {
+	refs, parts, walk, truncated := rest.refs, rest.parts, rest.walk, rest.truncated
+	for len(results) < limit && (len(refs) > 0 || parts != nil || walk != nil) {
+		if len(refs) == 0 && parts != nil {
+			n := limit - len(results)
+			t, err := e.store.GetTree(ctx, scope, parts.ID, PartQuery{Filters: rest.filter, After: &parts.After, Limit: n + 1})
+			if err != nil {
+				return Page{}, Rest{}, fmt.Errorf("brain: children of %s: %w", parts.ID, err)
+			}
+			refs, parts = childRefs(parts.ID, t.Parts, n)
+			continue
+		}
 		if len(refs) == 0 {
 			if e.graph == nil {
 				return Page{}, Rest{}, fmt.Errorf("%w: continuing a graph walk needs a graph", ErrUnsupported)
@@ -193,9 +206,9 @@ func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (P
 	return Page{
 		Results:   results,
 		Facets:    e.facets(results),
-		More:      len(refs) > 0 || walk != nil,
+		More:      len(refs) > 0 || parts != nil || walk != nil,
 		Truncated: truncated,
-	}, Rest{refs: refs, filter: rest.filter, walk: walk, truncated: truncated}, nil
+	}, Rest{refs: refs, filter: rest.filter, parts: parts, walk: walk, truncated: truncated}, nil
 }
 
 // read reads the rows of refs in one GetMany and builds their results in
@@ -250,7 +263,7 @@ func (e *Engine) facets(results Results) Facets {
 	f := Facets{Kinds: map[string]int{}, Properties: map[string]map[string]int{}}
 	for o := range results.Objects() {
 		f.Kinds[o.Kind]++
-		spec, registered := e.catalog.Get(o.Kind)
+		spec, registered := e.kinds[o.Kind]
 		for k, v := range o.Properties {
 			if registered {
 				if _, ok := spec.Field(k); !ok {
@@ -266,7 +279,7 @@ func (e *Engine) facets(results Results) Facets {
 			f.Properties[k][val]++
 		}
 	}
-	if e.catalog.Empty() {
+	if len(e.kinds) == 0 {
 		maps.DeleteFunc(f.Properties, func(_ string, vals map[string]int) bool { return len(vals) > maxFacetValues })
 	}
 	if len(f.Kinds) == 0 {

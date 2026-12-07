@@ -98,13 +98,12 @@ func listChildrenTool() *Tool {
 		Description: "Return the running jobs and specialists (id, name) without waiting: the specialists spawn_specialist started without blocking, and the jobs tools queued. A specialist waiting for user input still runs. Returns \"No jobs.\" when none run, otherwise a list. Finished results arrive as later messages; this call does not return those bodies.",
 		Category:    message.ToolCategoryExecute,
 		Handler: func(_ context.Context, cc *CallContext) (string, error) {
-			jobs := cc.jobs()
-			if len(jobs) == 0 {
+			if len(cc.in.Running) == 0 {
 				return "No jobs.", nil
 			}
 			var b strings.Builder
 			b.WriteString("Running jobs:\n")
-			for _, j := range jobs {
+			for _, j := range cc.in.Running {
 				fmt.Fprintf(&b, "- id=%s name=%s\n", j.ID, j.Name)
 			}
 			b.WriteString("Results arrive as later messages. Use cancel_child to stop a job.")

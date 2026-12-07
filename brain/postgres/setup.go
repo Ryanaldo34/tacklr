@@ -113,12 +113,12 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 CREATE TABLE IF NOT EXISTS object_kinds (
-	kind              text PRIMARY KEY,
-	description       text,
-	is_part           boolean NOT NULL DEFAULT false,
-	is_parent         boolean NOT NULL DEFAULT false,
-	filterable_fields jsonb NOT NULL DEFAULT '[]',
-	created_at        timestamptz NOT NULL DEFAULT now()
+	kind        text PRIMARY KEY,
+	description text NOT NULL DEFAULT '',
+	is_parent   boolean NOT NULL DEFAULT false,
+	is_part     boolean NOT NULL DEFAULT false,
+	fields      jsonb NOT NULL DEFAULT '[]',
+	created_at  timestamptz NOT NULL DEFAULT now()
 );
 
 -- Pages keep free space, and position is not indexed, so moving a reused
@@ -161,7 +161,8 @@ CREATE INDEX IF NOT EXISTS idx_objects_deleted ON objects (deleted_at) WHERE del
 CREATE INDEX IF NOT EXISTS idx_objects_embedding_hnsw ON objects
 	USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)
 	WHERE embedding IS NOT NULL AND deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_objects_fts ON objects USING GIN (search_tsv) WHERE deleted_at IS NULL AND parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_fts ON objects USING GIN (search_tsv) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_vfs_path ON objects (tenant, (properties->>'vfs_path')) WHERE deleted_at IS NULL AND properties->>'vfs_path' IS NOT NULL;
 
 -- Parts of tree writes in progress. Unlogged and without vector or text
 -- indexes: rows are written once, read once by the commit, and lost on a

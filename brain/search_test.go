@@ -149,7 +149,7 @@ func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 	for i := range 7 {
 		save(t, open, scope, brain.Object{Kind: "Note", Title: fmt.Sprint("renewal note ", i), Properties: map[string]any{"ref": uuid.NewString(), "tags": []any{"a"}}})
 	}
-	if err := storetest.Put(catalogStore, brain.Object{ID: uuid.New(), Kind: "Deal", Title: "renewal deal", Namespace: scope.Namespace, Properties: map[string]any{"stage": "lost", "color": "red"}}); err != nil {
+	if err := storetest.Put(ctx, catalogStore, brain.Object{ID: uuid.New(), Kind: "Deal", Title: "renewal deal", Namespace: scope.Namespace, Properties: map[string]any{"stage": "lost", "color": "red"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -238,7 +238,7 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	partsTree, err := store.GetTree(ctx, scope, contract.ID, 0)
+	partsTree, err := store.GetTree(ctx, scope, contract.ID, brain.PartQuery{})
 	parts := partsTree.Parts
 	if err != nil {
 		t.Fatal(err)
@@ -310,5 +310,53 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 		if !errors.Is(tc.err, brain.ErrInvalid) || !strings.Contains(tc.err.Error(), tc.want) {
 			t.Errorf("%s = %v, want ErrInvalid naming %q", name, tc.err, tc.want)
 		}
+	}
+}
+
+// TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs:
+// a graph hit whose stored row no longer passes the filter is dropped, a
+// page of links alone keeps its links, and a graph that indexes no relation
+// still serves objects.
+func TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := brain.NewMemoryStore()
+	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := brain.Scope{Namespace: tenant(t)}
+	deal := save(t, eng, scope, brain.Object{Kind: "Deal", Title: "acme renewal", Properties: map[string]any{"stage": "open"}})
+	person := save(t, eng, scope, brain.Object{Kind: "Person", Title: "Sam"})
+	link(t, eng, scope, deal.ID, person.ID, "about", "countersigned quarterly")
+	moved := deal
+	moved.Properties = map[string]any{"stage": "closed"}
+	if err := storetest.Put(ctx, store, moved); err != nil {
+		t.Fatal(err)
+	}
+	save(t, bare, scope, brain.Object{Kind: "Deal", Title: "acme renewal"})
+
+	stale, _, staleErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "open"})})
+	closed, _, closedErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal", Filters: storetest.Filter(t, map[string]any{"stage": "closed"})})
+	links, _, linksErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "countersigned quarterly"})
+	plain, _, plainErr := bare.Search(ctx, scope, brain.SearchRequest{Query: "acme renewal"})
+
+	if staleErr != nil || closedErr != nil || len(stale.Results) != 0 || !slices.Equal(idsOf(slices.Collect(closed.Results.Objects())), []uuid.UUID{deal.ID}) {
+		t.Errorf("stage open = %v %v, closed = %v %v, want only the stored stage to match", titlesOf(slices.Collect(stale.Results.Objects())), staleErr, titlesOf(slices.Collect(closed.Results.Objects())), closedErr)
+	}
+	var firstLink brain.LinkResult
+	for l := range links.Results.Links() {
+		firstLink = l
+		break
+	}
+	if linksErr != nil || len(links.Results) != 1 || firstLink.To.ID != person.ID {
+		t.Errorf("search a note = %+v %v, want the link", links.Results, linksErr)
+	}
+	if plainErr != nil || len(slices.Collect(plain.Results.Objects())) != 1 {
+		t.Errorf("search with a relationless graph = %v %v, want the deal", titlesOf(slices.Collect(plain.Results.Objects())), plainErr)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -101,9 +102,34 @@ func end(ctx context.Context, err error) {
 	span.End()
 }
 
-// operation is the statement's first keyword, such as SELECT.
+// operation is the statement's first keyword, such as SELECT; for one
+// with a WITH clause, the keyword of the statement its CTEs lead to.
 func operation(sql string) string {
-	keyword, _, _ := strings.Cut(strings.TrimSpace(sql), " ")
-	keyword, _, _ = strings.Cut(keyword, "\n")
-	return strings.ToUpper(keyword)
+	rest := strings.TrimSpace(sql)
+	if keyword(rest) == "WITH" {
+		depth := 0
+	cte:
+		for i, r := range rest {
+			switch r {
+			case '(':
+				depth++
+			case ')':
+				if depth--; depth > 0 {
+					continue
+				}
+				after := strings.TrimSpace(rest[i+1:])
+				if !strings.HasPrefix(after, ",") && keyword(after) != "AS" {
+					rest = after
+					break cte
+				}
+			}
+		}
+	}
+	return keyword(rest)
+}
+
+// keyword is the first word of sql, upper case, past any parentheses.
+func keyword(sql string) string {
+	words := strings.FieldsFunc(sql, func(r rune) bool { return r == '(' || unicode.IsSpace(r) })
+	return strings.ToUpper(strings.Join(words[:min(1, len(words))], ""))
 }

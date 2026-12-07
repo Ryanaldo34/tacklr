@@ -28,16 +28,18 @@ type Provider interface {
 	// Put writes data as the whole file.
 	Put(ctx context.Context, name string, data []byte) error
 	ReadDir(ctx context.Context, name string) ([]DirEntry, error)
+	// Remove removes a file or an empty directory. A directory with
+	// entries is ErrNotEmpty.
 	Remove(ctx context.Context, name string) error
 	MkdirAll(ctx context.Context, name string) error
 }
 
-// File is an open read handle. Read streams the file from its start, and
-// ReadAt reads at an offset without moving Read. Stat is the file as it
-// was opened.
+// File is an open read handle. ReadAt reads at an offset, io.EOF past
+// the end of the file as it was opened, and ctx bounds the I/O it does.
+// Stat is the file as it was opened.
 type File interface {
-	io.ReadCloser
-	io.ReaderAt
+	ReadAt(ctx context.Context, p []byte, off int64) (int, error)
+	Close() error
 	Stat() FileInfo
 }
 
@@ -47,7 +49,7 @@ type File interface {
 // Empty on directories. On files, providers must set it: a concrete type
 // (text/markdown, image/png, …) or application/octet-stream when unknown,
 // lowercase and without parameters (mediaTypeOf).
-// OpenDocument does not sniff; it only looks up a codec for this value.
+// ReadText does not sniff; it only looks up a codec for this value.
 type FileInfo struct {
 	Name      string
 	Size      int64
@@ -68,29 +70,38 @@ type DirEntry struct {
 
 // memFile is a File over bytes already read.
 type memFile struct {
-	*bytes.Reader
+	data []byte
 	info FileInfo
 }
 
+func (f memFile) ReadAt(_ context.Context, p []byte, off int64) (int, error) {
+	return bytes.NewReader(f.data).ReadAt(p, off)
+}
 func (f memFile) Stat() FileInfo { return f.info }
 func (memFile) Close() error     { return nil }
 
-// readAll reads r to its end, up to MaxReadFileBytes. size is what the
-// source reported (0 or less when it did not): over the cap, nothing is
-// read.
-func readAll(r io.Reader, size int64) ([]byte, error) {
+// readFile reads f whole, up to MaxReadFileBytes: the size it was opened
+// with, or less when it shrank since.
+func readFile(ctx context.Context, f File) ([]byte, error) {
+	size := f.Stat().Size
 	if size > MaxReadFileBytes {
 		return nil, errFileExceeds(MaxReadFileBytes)
 	}
-	var buf bytes.Buffer
-	buf.Grow(int(max(size, 0)))
-	if _, err := buf.ReadFrom(io.LimitReader(r, MaxReadFileBytes+1)); err != nil {
-		return nil, err
+	buf := make([]byte, size)
+	n, err := f.ReadAt(ctx, buf, 0)
+	if errors.Is(err, io.EOF) {
+		err = nil
 	}
-	if buf.Len() > MaxReadFileBytes {
-		return nil, errFileExceeds(MaxReadFileBytes)
+	return buf[:n], err
+}
+
+// readAll reads r to its end, up to MaxReadFileBytes.
+func readAll(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, MaxReadFileBytes+1))
+	if err == nil && len(data) > MaxReadFileBytes {
+		err = errFileExceeds(MaxReadFileBytes)
 	}
-	return buf.Bytes(), nil
+	return data, err
 }
 
 // mkdirs makes each missing directory of rel, a path under root, in turn

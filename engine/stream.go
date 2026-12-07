@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"sync"
 
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
@@ -18,10 +17,13 @@ const liveBuffer = 256
 
 // subscriber is one subscription's place in its session's stream: what the
 // session sent it that it has not passed on, in the order the session
-// emitted it. The session's mutex guards queue.
+// emitted it, and stop, which ends it with err. The session's stream
+// mutex guards queue and err.
 type subscriber struct {
 	queue []streamed
 	ready chan struct{}
+	stop  context.CancelFunc
+	err   error
 }
 
 // streamed is one item of a subscriber's queue: a delta, or the events the
@@ -43,8 +45,8 @@ func (sub *subscriber) signal() {
 // liveBuffer deltas behind misses it; the complete event it reads from the
 // log has the full text.
 func (s *sess) publish(ev session.Event) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stream.Lock()
+	defer s.stream.Unlock()
 	for sub := range s.subs {
 		if len(sub.queue) < liveBuffer {
 			sub.queue = append(sub.queue, streamed{delta: &ev})
@@ -53,9 +55,17 @@ func (s *sess) publish(ev session.Event) {
 	}
 }
 
-// logged tells the session's subscribers that the log has events through
-// its tail. Call it with s.mu held.
-func (s *sess) logged() {
+// logged keeps events, the event entries of an append, among the
+// session's recent ones, and tells its subscribers that the log has events
+// through the session's tail. Call it with s.mu held.
+func (s *sess) logged(events []ledger.Entry) {
+	s.stream.Lock()
+	defer s.stream.Unlock()
+	s.recent = append(s.recent, events...)
+	if drop := len(s.recent) - recentEvents; drop > 0 {
+		s.recentFrom = s.recent[drop-1].Seq + 1
+		s.recent = s.recent[drop:]
+	}
 	for sub := range s.subs {
 		if n := len(sub.queue); n > 0 && sub.queue[n-1].delta == nil {
 			sub.queue[n-1].upTo = s.tail
@@ -66,45 +76,64 @@ func (s *sess) logged() {
 	}
 }
 
+// endSubscribers ends the session's subscriptions with err: the session
+// stopped for good.
+func (s *sess) endSubscribers(err error) {
+	s.stream.Lock()
+	defer s.stream.Unlock()
+	for sub := range s.subs {
+		sub.err = err
+		sub.stop()
+	}
+}
+
 // Subscribe is the session's events after after, then each new one as the
 // session emits it: the events it logs, and the model's deltas between
-// them, which are never logged. A subscriber keeps the session in
-// memory. Only the session's owner streams it: it fails with
-// session.ErrNotFound, and with an *OwnerError.
+// them, which are never logged. A subscriber keeps the session in memory
+// until it closes, its ctx ends, the engine shuts down or the session is
+// gone. Only the
+// session's owner streams it: it fails with session.ErrNotFound, and with
+// an *OwnerError.
 func (e *Engine) Subscribe(ctx context.Context, id session.ID, after session.Seq) (*Subscription, error) {
 	s, err := e.client(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(e.ctx, cancel)
 	events := make(chan session.Event)
-	sub := &subscriber{ready: make(chan struct{}, 1)}
+	sub := &subscriber{ready: make(chan struct{}, 1), stop: cancel}
+	if s.tail > after {
+		sub.queue = []streamed{{upTo: s.tail}}
+	}
+	s.stream.Lock()
 	if s.subs == nil {
 		s.subs = map[*subscriber]struct{}{}
 	}
 	s.subs[sub] = struct{}{}
-	if s.tail > after {
-		sub.queue = []streamed{{upTo: s.tail}}
-	}
+	s.stream.Unlock()
 	s.mu.Unlock()
 	out := &Subscription{events: events, cancel: cancel}
-	go func() {
-		defer close(events)
+	e.wg.Go(func() {
+		defer cancel()
+		defer stop()
 		err := s.follow(ctx, sub, after, events)
-		s.mu.Lock()
+		s.stream.Lock()
 		delete(s.subs, sub)
+		out.err = cmp.Or(err, sub.err)
+		s.stream.Unlock()
+		s.mu.Lock()
 		s.evict()
 		s.mu.Unlock()
-		out.mu.Lock()
-		out.err = err
-		out.mu.Unlock()
-	}()
+		close(events)
+	})
 	return out, nil
 }
 
-// follow sends sub's queue to out until ctx ends: each delta, and the logged
-// events after after through each upTo, from the session's recent events or,
-// for those it no longer keeps, from the log.
+// follow sends sub's queue to out until ctx ends: each delta, and the
+// logged events after after through each upTo, from the session's recent
+// events or, for those it no longer keeps, from the log, recentEvents
+// entries at a time.
 func (s *sess) follow(ctx context.Context, sub *subscriber, after session.Seq, out chan<- session.Event) error {
 	send := func(ev session.Event) bool {
 		select {
@@ -115,10 +144,10 @@ func (s *sess) follow(ctx context.Context, sub *subscriber, after session.Seq, o
 		}
 	}
 	for {
-		s.mu.Lock()
-		queue, recent, from := sub.queue, s.recent[:len(s.recent):len(s.recent)], s.recentFrom
+		s.stream.Lock()
+		queue, recent, from := sub.queue, s.recent, s.recentFrom
 		sub.queue = nil
-		s.mu.Unlock()
+		s.stream.Unlock()
 		for _, it := range queue {
 			if it.delta != nil {
 				if !send(*it.delta) {
@@ -126,26 +155,32 @@ func (s *sess) follow(ctx context.Context, sub *subscriber, after session.Seq, o
 				}
 				continue
 			}
-			bySeq := func(en ledger.Entry, seq session.Seq) int { return cmp.Compare(en.Seq, seq) }
-			i, _ := slices.BinarySearchFunc(recent, after+1, bySeq)
-			j, _ := slices.BinarySearchFunc(recent, it.upTo+1, bySeq)
-			entries := recent[i:max(i, j)]
-			if after+1 < from {
-				var err error
-				if entries, err = s.e.cfg.Ledger.Read(ctx, s.id, after+1, it.upTo, kindEvent); err != nil {
-					return cmp.Or(ctx.Err(), err)
+			for after < it.upTo {
+				to := it.upTo
+				var entries []ledger.Entry
+				if after+1 >= from {
+					bySeq := func(en ledger.Entry, seq session.Seq) int { return cmp.Compare(en.Seq, seq) }
+					i, _ := slices.BinarySearchFunc(recent, after+1, bySeq)
+					j, _ := slices.BinarySearchFunc(recent, to+1, bySeq)
+					entries = recent[i:j]
+				} else {
+					to = min(to, after+recentEvents)
+					var err error
+					if entries, err = s.e.cfg.Ledger.Read(ctx, s.id, after+1, to, kindEvent); err != nil {
+						return cmp.Or(ctx.Err(), err)
+					}
 				}
+				for _, en := range entries {
+					var ev session.Event
+					if err := json.Unmarshal(en.Value, &ev); err != nil {
+						return fmt.Errorf("session %s event %d: %w", s.id, en.Seq, err)
+					}
+					if !send(ev) {
+						return nil
+					}
+				}
+				after = to
 			}
-			for _, en := range entries {
-				var ev session.Event
-				if err := json.Unmarshal(en.Value, &ev); err != nil {
-					return fmt.Errorf("session %s event %d: %w", s.id, en.Seq, err)
-				}
-				if !send(ev) {
-					return nil
-				}
-			}
-			after = max(after, it.upTo)
 		}
 		select {
 		case <-sub.ready:
@@ -159,22 +194,20 @@ func (s *sess) follow(ctx context.Context, sub *subscriber, after session.Seq, o
 type Subscription struct {
 	events <-chan session.Event
 	cancel context.CancelFunc
-	mu     sync.Mutex
 	err    error
 }
 
 // Events are the session's events; the channel closes when Close is
-// called or delivery stops.
+// called, the Subscribe context ends, the engine shuts down, or delivery
+// stops.
 func (s *Subscription) Events() <-chan session.Event { return s.events }
 
-// Err is why Events closed: nil when the subscriber closed it, else the
-// error that stopped delivery (a log read or decode failure). Call it after
-// Events closes.
-func (s *Subscription) Err() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.err
-}
+// Err is why Events closed: nil when the subscription was closed, its
+// context ended or the engine shut down, else the error that stopped
+// delivery (a log read or decode failure) or why the session is gone:
+// deleted, or no longer read from the ledger. Call it after Events
+// closes.
+func (s *Subscription) Err() error { return s.err }
 
 // Close stops the subscription.
 func (s *Subscription) Close() {

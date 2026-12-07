@@ -107,8 +107,9 @@ func NewClient(address string, config *tls.Config) *Client {
 
 // Start starts a worker for session, of the tree whose root is root,
 // whose credentials the supervisor's tree uses, and returns when it is
-// ready. The worker's /workspace is empty until its first run. ctx limits only the
-// wait. The worker lives until Close, or until it ends.
+// ready. The worker's /workspace is empty until its first run. ctx limits
+// only the wait, and its trace has the VM's boot. The worker lives until
+// Close, or until it ends.
 //
 // Start returns a *RefusedError if the supervisor refuses the worker, an
 // *ExitError if the worker ends before it is ready, and ctx.Err() if ctx
@@ -116,7 +117,7 @@ func NewClient(address string, config *tls.Config) *Client {
 func (c *Client) Start(ctx context.Context, session, root string) (*Worker, error) {
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	var open bytes.Buffer
-	_ = wire.Write(&open, wire.ClientMessage{Type: wire.TypeOpen, Session: session, Root: root})
+	_ = wire.Write(&open, wire.ClientMessage{Type: wire.TypeOpen, Session: session, Root: root, Trace: telemetry.Inject(ctx)})
 	requests, send := io.Pipe()
 	request := (&http.Request{
 		Method: http.MethodPost,
@@ -163,15 +164,15 @@ type Worker struct {
 // script's stdout and stderr go to stdout and stderr as they come, one
 // write at a time. Runs on one worker go one at a time.
 //
-// Run returns an error, and the worker stays up, if script and bindings
-// are larger than a frame (1 MiB). It returns a *mount.Expired naming the
-// credentials that lapsed during the run, the names of their folders,
-// which the supervisor stopped at the first; a *RunError if the worker's
-// runtime could not run the script or the tree could not open with
-// bindings; and an error that is ErrExited if the worker has ended or ends
-// first. A run cannot be stopped part way:
-// if ctx ends first, Run closes the worker and returns ctx.Err(). After any
-// error but a *RunError, the worker is closed.
+// Run returns an error if script and bindings are larger than a frame
+// (1 MiB); a *mount.Expired naming the credentials that lapsed during the
+// run, the names of their folders, which the supervisor stopped at the
+// first; and a *RunError if the worker's runtime could not run the script
+// or the tree could not open with bindings. After these, the worker stays
+// up. Run returns an error that is ErrExited if the worker has ended or
+// ends first. A run cannot be stopped part way: if ctx ends first, Run
+// closes the worker and returns ctx.Err(). After these, the worker is
+// closed.
 func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Binding, stdout, stderr io.Writer) (int, error) {
 	w.running.Lock()
 	defer w.running.Unlock()

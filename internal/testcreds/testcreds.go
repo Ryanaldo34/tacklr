@@ -54,7 +54,7 @@ func (s *Store) Fail(err error) {
 	s.err = err
 }
 
-// Hold makes every later call wait until release.
+// Hold makes every later call wait until release, or until its ctx ends.
 func (s *Store) Hold() (release func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -62,13 +62,18 @@ func (s *Store) Hold() (release func()) {
 	return sync.OnceFunc(func() { close(s.release) })
 }
 
-// wait waits for a Hold's release, and returns the error of Fail.
-func (s *Store) wait() error {
+// wait waits for a Hold's release, and returns the error of Fail, or
+// ctx's when it ends first.
+func (s *Store) wait(ctx context.Context) error {
 	s.mu.Lock()
 	release := s.release
 	s.mu.Unlock()
 	if release != nil {
-		<-release
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -83,8 +88,8 @@ func (s *Store) Calls() []Call {
 }
 
 // Get implements mount.Credentials.
-func (s *Store) Get(_ context.Context, session, name string) (mount.Credential, error) {
-	if err := s.wait(); err != nil {
+func (s *Store) Get(ctx context.Context, session, name string) (mount.Credential, error) {
+	if err := s.wait(ctx); err != nil {
 		return mount.Credential{}, err
 	}
 	s.mu.Lock()
@@ -98,8 +103,8 @@ func (s *Store) Get(_ context.Context, session, name string) (mount.Credential, 
 }
 
 // Refresh implements mount.Credentials.
-func (s *Store) Refresh(_ context.Context, session string, stale mount.Credential) (mount.Credential, error) {
-	if err := s.wait(); err != nil {
+func (s *Store) Refresh(ctx context.Context, session string, stale mount.Credential) (mount.Credential, error) {
+	if err := s.wait(ctx); err != nil {
 		return mount.Credential{}, err
 	}
 	s.mu.Lock()

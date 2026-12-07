@@ -225,7 +225,7 @@ func (e *Engine) prepare(obj Object) (Object, error) {
 	obj.UpdatedAt = now
 	obj.Kind = strings.TrimSpace(obj.Kind)
 	obj.Embedding, obj.EmbeddingModel = nil, ""
-	return obj, obj.Validate(e.catalog)
+	return obj, obj.Validate(e.kinds)
 }
 
 // IndexText joins non-empty title, summary, and content for corpus part embeds.
@@ -343,12 +343,12 @@ func (e *Engine) indexText(obj Object, parent *Object) string {
 	if parent != nil {
 		return obj.IndexTextWithParent(parent.Title)
 	}
-	spec, _ := e.catalog.Get(obj.Kind)
+	spec := e.kinds[obj.Kind]
 	return obj.EntityIndexText(spec)
 }
 
 // Validate checks an object against the kind catalog when non-empty.
-func (obj Object) Validate(cat *KindCatalog) error {
+func (obj Object) Validate(cat KindCatalog) error {
 	kind := strings.TrimSpace(obj.Kind)
 	if kind == "" {
 		return fmt.Errorf("brain: object kind is required")
@@ -356,10 +356,10 @@ func (obj Object) Validate(cat *KindCatalog) error {
 	if err := obj.Namespace.Validate(); err != nil {
 		return err
 	}
-	if cat == nil || cat.Empty() {
+	if len(cat) == 0 {
 		return nil
 	}
-	spec, ok := cat.Get(kind)
+	spec, ok := cat[kind]
 	if !ok {
 		return fmt.Errorf("brain: kind %q is not registered", kind)
 	}

@@ -8,10 +8,9 @@ import (
 )
 
 // Files is the POSIX view of a MountSession: the files that a shell sees.
-// A document with a projecting codec (Word, a Google Doc) reads as its
-// projected text and refuses writes. Every other file, text or not, reads
-// and writes as its bytes. The root lists the mounts, and refuses new
-// entries.
+// A document (a file with a codec: Word, a Google Doc) reads as its text
+// and refuses writes. Every other file, text or not, reads and writes as
+// its bytes. The root lists the mounts, and refuses new entries.
 type Files struct {
 	ms *MountSession
 }
@@ -29,22 +28,35 @@ type OpenMode struct {
 	Create bool
 	// Truncate empties the file. It implies Write.
 	Truncate bool
-	// Append makes every write go to the end of the file.
-	Append bool
+}
+
+// document reports whether a file of mediaType is a document.
+func (f Files) document(mediaType string) bool {
+	_, ok := f.ms.codecs[mediaType]
+	return ok
 }
 
 // Stat returns the file or directory at p. The size of a document is the
-// size of its projected text; any other file's is the backend's.
+// size of its text, which is decoded once for each Version of the file;
+// any other file's is the backend's.
 func (f Files) Stat(ctx context.Context, p string) (FileInfo, error) {
-	st, err := f.ms.Route(ctx, p).Stat(ctx)
-	if err != nil || st.IsDir || !f.ms.codecs.projected(st.MediaType) {
+	rt := f.ms.Route(ctx, p)
+	st, err := rt.Stat(ctx)
+	if err != nil || st.IsDir || !f.document(st.MediaType) {
 		return st, err
 	}
-	text, err := f.ms.Route(ctx, p).ReadText(ctx)
+	f.ms.mu.Lock()
+	known, ok := f.ms.sizes[rt.virtual()]
+	f.ms.mu.Unlock()
+	if ok && known.version == st.Version {
+		st.Size = known.size
+		return st, nil
+	}
+	text, err := rt.ReadText(ctx)
 	if err != nil {
 		return FileInfo{}, err
 	}
-	st.Size = int64(len(text.Text()))
+	st.Size = int64(len(text))
 	return st, nil
 }
 
@@ -64,51 +76,61 @@ func (f Files) Remove(ctx context.Context, p string) error {
 }
 
 // Rename moves the file at from to to: a copy, then a remove, so it also
-// moves a file from one mount to another. A document moves nowhere, and
-// nothing moves to a document's name.
+// moves a file from one mount to another. Only a file whose mount takes
+// changes moves, a document moves nowhere, and nothing moves to a
+// document's name.
 func (f Files) Rename(ctx context.Context, from, to string) error {
-	src, err := f.ms.Route(ctx, from).Open(ctx)
+	src := f.ms.Route(ctx, from)
+	if err := src.changeable(); err != nil {
+		return err
+	}
+	file, err := src.Open(ctx)
 	if err != nil {
 		return err
 	}
-	defer src.Close()
-	if f.ms.codecs.projected(src.Stat().MediaType) || f.ms.codecs.projected(mediaTypeOf("", to, nil)) {
+	defer file.Close()
+	if f.document(file.Stat().MediaType) || f.document(mediaTypeOf("", to, nil)) {
 		return ErrReadOnly
 	}
-	data, err := readAll(src, src.Stat().Size)
+	data, err := readFile(ctx, file)
 	if err != nil {
 		return err
 	}
 	if err := f.ms.Route(ctx, to).WriteFile(ctx, data); err != nil {
 		return err
 	}
-	return f.ms.Route(ctx, from).Remove(ctx)
+	return src.Remove(ctx)
 }
 
-// Open opens the file at p. A document opens read-only as its projected
-// text. Any other file opened to read reads from the backend at each
-// offset; opened to write, it is read whole (up to MaxReadFileBytes) and
-// written back on Sync and Close.
+// Open opens the file at p. A document opens read-only as its text. Any
+// other file opened to read reads from the backend at each offset; opened
+// to write, its mount must take changes, and it is read whole (up to
+// MaxReadFileBytes) and written back on Sync and Close.
 func (f Files) Open(ctx context.Context, p string, mode OpenMode) (*OpenFile, error) {
-	mode.Write = mode.Write || mode.Truncate || mode.Append
+	mode.Write = mode.Write || mode.Truncate
 	rt := f.ms.Route(ctx, p)
+	if mode.Write {
+		if err := rt.changeable(); err != nil {
+			return nil, err
+		}
+	}
 	file, err := rt.Open(ctx)
 	switch {
 	case errors.Is(err, ErrNotExist) && mode.Create:
-		if f.ms.codecs.projected(mediaTypeOf("", p, nil)) {
+		if f.document(mediaTypeOf("", p, nil)) {
 			return nil, ErrReadOnly
 		}
 		if err := rt.WriteFile(ctx, nil); err != nil {
 			return nil, err
 		}
-		return &OpenFile{ms: f.ms, path: p, append: mode.Append}, nil
+		return &OpenFile{ms: f.ms, path: p}, nil
 	case err != nil:
 		return nil, err
 	}
-	o := &OpenFile{ms: f.ms, path: p, append: mode.Append, dirty: mode.Truncate, readOnly: !mode.Write}
+	o := &OpenFile{ms: f.ms, path: p, dirty: mode.Truncate, readOnly: !mode.Write}
 	st := file.Stat()
 	switch {
-	case f.ms.codecs.projected(st.MediaType):
+	case f.document(st.MediaType):
 		defer file.Close()
 		if mode.Write {
 			return nil, ErrReadOnly
@@ -117,14 +139,14 @@ func (f Files) Open(ctx context.Context, p string, mode OpenMode) (*OpenFile, er
 		if err != nil {
 			return nil, err
 		}
-		o.body = []byte(text.Text())
+		o.body = []byte(text)
 	case !mode.Write:
 		o.bin = file
 	case mode.Truncate:
 		_ = file.Close()
 	default:
 		defer file.Close()
-		if o.body, err = readAll(file, st.Size); err != nil {
+		if o.body, err = readFile(ctx, file); err != nil {
 			return nil, err
 		}
 	}
@@ -142,30 +164,25 @@ type OpenFile struct {
 	body     []byte
 	bin      File
 	dirty    bool
-	append   bool
 	readOnly bool
 }
 
 // ReadAt reads len(p) bytes at off, and returns io.EOF after the end.
-func (o *OpenFile) ReadAt(p []byte, off int64) (int, error) {
+func (o *OpenFile) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.bin != nil {
-		return o.bin.ReadAt(p, off)
+		return o.bin.ReadAt(ctx, p, off)
 	}
 	return bytes.NewReader(o.body).ReadAt(p, off)
 }
 
-// WriteAt writes p at off, or at the end in append mode. The file may grow
-// up to MaxReadFileBytes.
+// WriteAt writes p at off. The file may grow up to MaxReadFileBytes.
 func (o *OpenFile) WriteAt(p []byte, off int64) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.readOnly {
 		return 0, ErrReadOnly
-	}
-	if o.append {
-		off = int64(len(o.body))
 	}
 	end := off + int64(len(p))
 	if off < 0 || end > MaxReadFileBytes {

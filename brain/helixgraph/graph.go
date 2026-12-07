@@ -24,7 +24,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -33,9 +32,13 @@ import (
 
 	"github.com/google/uuid"
 	helix "github.com/helixdb/helix-db/sdks/go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/internal/rest"
+	"github.com/ryanaldo34/tacklr/internal/httpstatus"
+	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // nodeLabel is the Helix node label for knowledge objects.
@@ -178,7 +181,7 @@ func poll(ctx context.Context, try func() (again bool, err error)) error {
 }
 
 // transient reports a failure that clears on its own: Helix not listening
-// yet, a reset connection, or a retryable status (rest.Retryable).
+// yet, a reset connection, or a retryable status (httpstatus.Retryable).
 func transient(err error) bool {
 	helixErr, ok := errors.AsType[*helix.HelixError](err)
 	if !ok {
@@ -188,7 +191,7 @@ func transient(err error) bool {
 	case helix.ErrorNetwork:
 		return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET)
 	case helix.ErrorRemote:
-		return rest.Retryable(helixErr.StatusCode)
+		return httpstatus.Retryable(helixErr.StatusCode)
 	}
 	return false
 }
@@ -206,7 +209,7 @@ func (g *Graph) createIndexes(ctx context.Context, indexes map[string]helix.Inde
 		names = append(names, name)
 	}
 	var receipts map[string]json.RawMessage
-	if err := g.exec(ctx, q.Returning(names...), &receipts, helix.WriterOnly()); err != nil {
+	if err := g.exec(ctx, "brain_create_indexes", q.Returning(names...), &receipts, helix.WriterOnly()); err != nil {
 		return err
 	}
 	for name, raw := range receipts {
@@ -227,7 +230,7 @@ func (g *Graph) createIndexes(ctx context.Context, indexes map[string]helix.Inde
 		var out struct {
 			Op json.RawMessage `json:"op"`
 		}
-		if err := g.exec(ctx, req, &out, helix.WriterOnly()); err != nil {
+		if err := g.exec(ctx, "brain_index_operation", req, &out, helix.WriterOnly()); err != nil {
 			return fmt.Errorf("index %s: %w", name, err)
 		}
 		status, err := helix.UnmarshalIndexOperationStatus(out.Op)
@@ -245,14 +248,23 @@ func (g *Graph) createIndexes(ctx context.Context, indexes map[string]helix.Inde
 	return nil
 }
 
-// exec runs req. Helix runs each request as one optimistic transaction, so
-// concurrent writers conflict; a conflicted request committed nothing, so
-// exec replays it until it lands or ctx ends.
-func (g *Graph) exec(ctx context.Context, req helix.Request, out any, opts ...helix.ExecOption) error {
-	return poll(ctx, func() (bool, error) {
+// exec runs req, the query named op, under one CLIENT span. Helix runs
+// each request as one optimistic transaction, so concurrent writers
+// conflict; a conflicted request committed nothing, so exec replays it
+// until it lands or ctx ends.
+func (g *Graph) exec(ctx context.Context, op string, req helix.Request, out any, opts ...helix.ExecOption) error {
+	ctx, span := telemetry.Tracer().Start(ctx, "helix "+op, trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.String("db.system.name", "helixdb"), attribute.String("db.operation.name", op)))
+	defer span.End()
+	err := poll(ctx, func() (bool, error) {
 		err := g.client.Exec(ctx, req, out, opts...)
 		return helix.IsConflict(err), err
 	})
+	if err != nil {
+		span.SetAttributes(attribute.String(telemetry.AttrErrorType, telemetry.ErrorType(err)))
+		span.SetStatus(codes.Error, "")
+	}
+	return err
 }
 
 // token is a fixed-length hex hash of an attr or principal, so no token
@@ -416,15 +428,15 @@ func (p *visiblePlan) rank(name string, index func(k helix.ParamRef) *helix.Trav
 	p.names = append(p.names, name, name+"_over", name+"_within")
 }
 
-// execPlan runs the plans, which share one request, and returns each
-// ranking's rows by its prefixed name.
-func execPlan[T any](ctx context.Context, g *Graph, plans ...*visiblePlan) (map[string][]T, error) {
+// execPlan runs the plans, which share one request (the query named op),
+// and returns each ranking's rows by its prefixed name.
+func execPlan[T any](ctx context.Context, g *Graph, op string, plans ...*visiblePlan) (map[string][]T, error) {
 	var names []string
 	for _, p := range plans {
 		names = append(names, p.names...)
 	}
 	var out map[string][]T
-	if err := g.exec(ctx, plans[len(plans)-1].q.Returning(names...), &out); err != nil {
+	if err := g.exec(ctx, op, plans[len(plans)-1].q.Returning(names...), &out); err != nil {
 		return nil, err
 	}
 	merged := make(map[string][]T, len(out))
@@ -468,7 +480,7 @@ func (g *Graph) Put(ctx context.Context, in brain.Indexed) error {
 		VarAsIf("updated", helix.VarNotEmpty("existing"), update.Count()).
 		VarAsIf("added", helix.VarEmpty("existing"), helix.G().AddN(nodeLabel, append(helix.Props{helix.Prop(propObjectID, oid)}, props...)).Count()).
 		Returning()
-	return g.exec(ctx, req, nil, helix.WriterOnly())
+	return g.exec(ctx, "brain_put_object", req, nil, helix.WriterOnly())
 }
 
 // propertyTokens is the token set of props' scalar values. A token names the
@@ -533,7 +545,7 @@ func (g *Graph) Remove(ctx context.Context, id uuid.UUID) error {
 	q := helix.WriteQuery("brain_remove_object")
 	oid := q.ParamString("object_id", id.String())
 	req := q.VarAs("dropped", helix.G().NWhere(helix.SourceEq(propObjectID, oid)).Drop().Count()).Returning()
-	return g.exec(ctx, req, nil, helix.WriterOnly())
+	return g.exec(ctx, "brain_remove_object", req, nil, helix.WriterOnly())
 }
 
 // Erase implements brain.Graph in one write: it drops every node the scope's
@@ -542,7 +554,7 @@ func (g *Graph) Erase(ctx context.Context, scope brain.Scope) error {
 	q := helix.WriteQuery("brain_erase")
 	covered := newScopeFilter(q.ParamString, brain.Scope{Namespace: scope.Namespace}).covered()
 	req := q.VarAs("dropped", helix.G().NWithLabelWhere(nodeLabel, covered).Drop().Count()).Returning()
-	return g.exec(ctx, req, nil, helix.WriterOnly())
+	return g.exec(ctx, "brain_erase", req, nil, helix.WriterOnly())
 }
 
 // Link implements brain.Graph: one write that drops any edge from→to with
@@ -570,7 +582,7 @@ func (g *Graph) Link(ctx context.Context, e brain.GraphEdge) error {
 	var out struct {
 		Added json.RawMessage `json:"added"`
 	}
-	if err := g.exec(ctx, req, &out, helix.WriterOnly()); err != nil {
+	if err := g.exec(ctx, "brain_add_edge", req, &out, helix.WriterOnly()); err != nil {
 		return err
 	}
 	var added int
@@ -588,7 +600,7 @@ func (g *Graph) Unlink(ctx context.Context, from, to uuid.UUID, rel string) erro
 		VarAs("to", helix.G().NWhere(helix.SourceEq(propObjectID, q.ParamString("to", to.String())))).
 		VarAs("dropped", helix.G().N(helix.NodeVar("from")).DropEdgeLabeled(helix.NodeVar("to"), rel).Count()).
 		Returning()
-	return g.exec(ctx, req, nil, helix.WriterOnly())
+	return g.exec(ctx, "brain_remove_edge", req, nil, helix.WriterOnly())
 }
 
 // edgeProps are an edge's metadata properties. Its times are Unix
@@ -681,7 +693,7 @@ func (g *Graph) FindObjects(ctx context.Context, sc brain.Scope, sq brain.Object
 			},
 			project("$distance")...)
 	}
-	out, err := execPlan[objectRow](ctx, g, p)
+	out, err := execPlan[objectRow](ctx, g, "brain_find_objects", p)
 	if err != nil {
 		return nil, err
 	}
@@ -717,17 +729,12 @@ func scoredIDs(rows []objectRow) []brain.ScoredID {
 	return out
 }
 
-// queryVector embeds a search query. A query that does not embed is
-// searched by its words alone.
+// queryVector embeds a search query when the graph has vector indexes.
 func (g *Graph) queryVector(ctx context.Context, query string) []float32 {
 	if !g.vectors {
 		return nil
 	}
-	vec, err := g.embedding.EmbedOne(ctx, query)
-	if err != nil {
-		slog.WarnContext(ctx, "query embed failed; searching text only", "error", err)
-	}
-	return vec
+	return g.embedding.EmbedQuery(ctx, query)
 }
 
 // FindLinks implements brain.Graph in one request, like FindObjects, over
@@ -778,7 +785,7 @@ func (g *Graph) FindLinks(ctx context.Context, sc brain.Scope, lq brain.LinkSear
 		}
 		plans[i], q = p, p.q
 	}
-	out, err := execPlan[edgeHitRow](ctx, g, plans...)
+	out, err := execPlan[edgeHitRow](ctx, g, "brain_find_links", plans...)
 	if err != nil {
 		return nil, err
 	}

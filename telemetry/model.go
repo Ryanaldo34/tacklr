@@ -8,8 +8,11 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/ryanaldo34/tacklr/model"
 )
 
 // ProviderStatus is HTTP metadata a provider error may carry. A model span
@@ -42,15 +45,6 @@ func ErrorType(err error) string {
 		return classed.ErrorClass()
 	}
 	return ErrorClassOther
-}
-
-// TokenUsage is provider-reported token consumption for one model invoke.
-type TokenUsage struct {
-	Input      int
-	Output     int
-	Reasoning  int
-	Cached     int
-	CacheWrite int
 }
 
 // ModelCall is the static identity of one model request's span: its
@@ -103,10 +97,11 @@ func identity(session, agent string) []attribute.KeyValue {
 }
 
 // End ends the chat span with its outcome and, on failure, error.type (a
-// closed class), the provider's HTTP status and error code; it records the
+// closed class), the provider's HTTP status and error code, and logs the
+// error's text (provider.failed) unless it was a cancel; it records the
 // provider-reported usage on the span and in the GenAI metrics. Call it
 // once.
-func (m *ModelSpan) End(err error, usage TokenUsage) {
+func (m *ModelSpan) End(err error, usage model.Usage) {
 	outcome, errType := OutcomeOK, ""
 	attrs := []attribute.KeyValue{}
 	if err != nil {
@@ -124,6 +119,9 @@ func (m *ModelSpan) End(err error, usage TokenUsage) {
 		}
 		m.span.RecordError(err)
 		m.span.SetStatus(codes.Error, errType)
+		if outcome == OutcomeError {
+			EmitEventSeverity(m.ctx, EventProviderFailed, log.SeverityError, attribute.String(EventAttrError, err.Error()))
+		}
 	}
 	for _, u := range []struct {
 		key string

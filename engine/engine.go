@@ -171,8 +171,10 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// Delete erases every session of root's tree: their logs and States.
-// Close a session before you delete it.
+// Delete erases every session of root's tree: their logs and States. Its
+// sessions in memory stop their jobs, their subscriptions end with
+// session.ErrNotFound, and they are forgotten; one that runs stops at its
+// next append. Close a session before you delete it.
 func (e *Engine) Delete(ctx context.Context, root session.ID) error {
 	if err := e.cfg.Ledger.Delete(ctx, root); err != nil {
 		return err
@@ -185,9 +187,8 @@ func (e *Engine) Delete(ctx context.Context, root session.ID) error {
 		if s.rec.Root == root {
 			e.drop(s)
 			s.stopJobs()
-			if !s.running {
-				s.closeHarness()
-			}
+			s.endSubscribers(fmt.Errorf("%w: session %s was deleted", session.ErrNotFound, s.id))
+			s.evict()
 		}
 		s.mu.Unlock()
 	}
@@ -243,7 +244,7 @@ func (e *Engine) client(ctx context.Context, id session.ID) (*sess, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.closed() {
+	if s.state.closed() {
 		s.evict()
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: session %s is closed", session.ErrNotFound, id)
@@ -338,7 +339,7 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 		}
 		rec.Root = parent.Root
 	}
-	ident := identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: req.Mounts}
+	ident := identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: AuthContext{Bindings: req.Mounts}.apply(nil)}
 	st := newState(id, ident, req.State)
 	st.AutoApprove, st.MCP = req.AutoApprove, req.MCPServers
 	if _, err := e.cfg.Ledger.Append(ctx, e.newSession(id, rec, st, nil)); err != nil {
@@ -457,18 +458,14 @@ func (e *Engine) state(ctx context.Context, id session.ID) (*sessionState, error
 			return nil, err
 		}
 	}
-	if st == nil || st.Phase == phaseClosed {
-		return nil, fmt.Errorf("%w: session %s", session.ErrNotFound, id)
+	if st == nil {
+		return nil, fmt.Errorf("%w: session %s has no state", session.ErrNotFound, id)
 	}
-	mail, err := e.cfg.Ledger.Read(ctx, id, st.TakenThrough+1, math.MaxInt64, kindWake)
-	if err != nil {
+	if st.Mail, err = mailbox(ctx, e.cfg.Ledger, id, st.TakenThrough, math.MaxInt64); err != nil {
 		return nil, err
 	}
-	for _, en := range mail {
-		var w wake
-		if decode(id, fmt.Sprintf("entry %d", en.Seq), en.Value, &w) == nil && w.Kind == wakeClose {
-			return nil, fmt.Errorf("%w: session %s is closed", session.ErrNotFound, id)
-		}
+	if st.closed() {
+		return nil, fmt.Errorf("%w: session %s is closed", session.ErrNotFound, id)
 	}
 	return st, nil
 }

@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
@@ -41,9 +40,7 @@ func (s *Store) Search(ctx context.Context, scope brain.Scope, q brain.RecordSea
 	channel(partLexicalSQL, query)
 	if q.Exact {
 		channel(partTrigramSQL, query)
-	} else if vec, err := s.embedding.EmbedOne(ctx, query); err != nil {
-		slog.WarnContext(ctx, "query embed failed; searching text only", "error", err)
-	} else if vec != nil {
+	} else if vec := s.embedding.EmbedQuery(ctx, query); vec != nil {
 		channel(partVectorSQL, vec, s.embedding.Model())
 	}
 	br := s.db.SendBatch(ctx, b)
@@ -79,8 +76,8 @@ func restrict(plan brain.FilterPlan, q brain.RecordSearch, start int) (string, [
 	return where, args
 }
 
-// listRecords is the records under scope that plan matches (among ids
-// when set), newest first.
+// listRecords is the ids of the records under scope that plan matches
+// (among ids when set), newest first.
 func (s *Store) listRecords(ctx context.Context, scope brain.Scope, plan brain.FilterPlan, ids []uuid.UUID, limit int) ([]brain.ScoredID, error) {
 	where, args := filterSQL(plan, func(column string) string { return "o." + column }, 5)
 	if len(ids) > 0 {
@@ -88,7 +85,10 @@ func (s *Store) listRecords(ctx context.Context, scope brain.Scope, plan brain.F
 		args = append(args, ids)
 	}
 	rows, _ := s.db.Query(ctx, fmt.Sprintf(listRecordsSQL, where), append(append([]any{limit}, scopeArgs(scope)...), args...)...)
-	hits, err := pgx.CollectRows(rows, scanHit)
+	hits, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (brain.ScoredID, error) {
+		var h brain.ScoredID
+		return h, row.Scan(&h.ID)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list records: %w", err)
 	}
@@ -98,7 +98,7 @@ func (s *Store) listRecords(ctx context.Context, scope brain.Scope, plan brain.F
 // listRecordsSQL takes the filters (%s); idx_objects_records_recent serves
 // its order.
 var listRecordsSQL = `
-	SELECT o.id, coalesce(o.title, ''), coalesce(o.content, ''), o.parent_id, o.position, o.updated_at, 0::float8
+	SELECT o.id
 	FROM objects o
 	WHERE o.deleted_at IS NULL AND o.parent_id IS NULL AND ` + readable("o.", 2) + `%s
 	ORDER BY o.updated_at DESC, o.id
@@ -111,6 +111,10 @@ func recordColumn(column string) string {
 	return "coalesce(par." + column + ", o." + column + ")"
 }
 
+// hitCols are the columns scanHit reads before the score. Only a part's
+// content is read: it is quoted as evidence.
+const hitCols = `o.id, coalesce(o.title, ''), CASE WHEN o.parent_id IS NULL THEN '' ELSE coalesce(o.content, '') END, o.parent_id, o.position, o.updated_at`
+
 // Every channel selects the columns scanHit reads. It takes its input as $1,
 // the limit as $2 and the scope as $3 to $5, the parent join (%[1]s) and the
 // filters (%[2]s).
@@ -118,7 +122,7 @@ var (
 	// ts_rank_cd with normalization 32 (rank / (rank + 1)) is below 1, so
 	// adding 1 when every term matches ranks those rows first.
 	partLexicalSQL = `
-		SELECT o.id, coalesce(o.title, ''), coalesce(o.content, ''), o.parent_id, o.position, o.updated_at,
+		SELECT ` + hitCols + `,
 		       ts_rank_cd(o.search_tsv, tacklr_web_terms($1, false), 32)
 		         + (o.search_tsv @@ tacklr_web_terms($1, true))::int AS score
 		FROM objects o%[1]s
@@ -128,7 +132,7 @@ var (
 		ORDER BY score DESC
 		LIMIT $2`
 	partTrigramSQL = `
-		SELECT o.id, coalesce(o.title, ''), coalesce(o.content, ''), o.parent_id, o.position, o.updated_at,
+		SELECT ` + hitCols + `,
 		       GREATEST(similarity(coalesce(o.title, ''), $1), word_similarity($1, coalesce(o.content, ''))) AS score
 		FROM objects o%[1]s
 		WHERE o.deleted_at IS NULL
@@ -142,7 +146,7 @@ var (
 	// A cosine distance of 1 or more is no likeness at all, so it is no hit.
 	// The model is $6.
 	partVectorSQL = `
-		SELECT o.id, coalesce(o.title, ''), coalesce(o.content, ''), o.parent_id, o.position, o.updated_at,
+		SELECT ` + hitCols + `,
 		       1 - (o.embedding <=> $1::real[]::vector) AS score
 		FROM objects o%[1]s
 		WHERE o.deleted_at IS NULL

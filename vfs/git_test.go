@@ -34,7 +34,6 @@ func mountGit(t *testing.T, sessionID string, repo vfs.GitRepo) *vfs.MountSessio
 // A deploy key clones a ref over SSH at the depth the repo asks for.
 func TestGit_sshKeyClonesRefAtDepth(t *testing.T) {
 	t.Parallel()
-	// Arrange
 	ctx := t.Context()
 	srv := testgit.Start(t, map[string]string{"docs/index.md": "# Site\n"})
 	repo := vfs.GitRepo{
@@ -45,12 +44,10 @@ func TestGit_sshKeyClonesRefAtDepth(t *testing.T) {
 		Dir:   t.TempDir(),
 	}
 
-	// Act
 	ms := mountGit(t, "s2", repo)
-	text, err := ms.Route(ctx, "/workspace/code/docs/index.md").ReadText(ctx)
+	text, err := ms.Route(ctx, "/workspace/code/docs/index.md").ReadFile(ctx)
 
-	// Assert
-	if err != nil || text.Text() != "# Site\n" {
+	if err != nil || string(text) != "# Site\n" {
 		t.Fatalf("index.md: %v", err)
 	}
 	if got := testgit.Run(t, filepath.Join(repo.Dir, "s2", "code"), "rev-parse", "--is-shallow-repository"); got != "true" {

@@ -129,11 +129,13 @@ func encode(v any) json.RawMessage {
 // results of its calls open the next user turn. A result whose call is
 // not in the turn before it is dropped: the API rejects it. The text of
 // the developer message that ends the cacheable prefix (msgs[prefix-1],
-// the plan document) is a cache breakpoint.
+// the plan document) is a cache breakpoint. calls are the tool_use ids of
+// the last assistant turn, and results how many tool_result blocks open
+// the last user turn: a result goes before any other block of its turn.
 func turns(msgs []*message.Message, prefix int) []turn {
 	var out []turn
-	calls := map[string]bool{} // tool_use ids of the last assistant turn
-	results := 0               // tool_result blocks that open the last user turn
+	calls := map[string]bool{}
+	results := 0
 	add := func(role string, block json.RawMessage) {
 		if len(out) == 0 || out[len(out)-1].Role != role {
 			out = append(out, turn{Role: role})
@@ -148,7 +150,6 @@ func turns(msgs []*message.Message, prefix int) []turn {
 		if len(out) == 0 || out[len(out)-1].Role != "user" {
 			add("user", block)
 		} else {
-			// Results come before any other block of the turn.
 			last := &out[len(out)-1]
 			last.Content = append(last.Content[:results], append([]json.RawMessage{block}, last.Content[results:]...)...)
 		}

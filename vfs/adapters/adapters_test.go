@@ -3,13 +3,11 @@ package adapters
 import (
 	"archive/zip"
 	"bytes"
-	"context"
 	"errors"
 	"hash/crc32"
 	"io"
 	"maps"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/vfs"
@@ -57,12 +55,12 @@ func rawZip(t *testing.T, parts ...rawPart) []byte {
 	return buf.Bytes()
 }
 
-// TestDOCX_marksListMissingAndBadZip: a Word heading, its run marks, a bold
-// run and a list item decode. A style with no value
-// is a paragraph, and text outside a run is not read. Bytes that are not a
-// zip, a zip without the document part, a part with an unknown method or a
-// bad checksum, and a part that is not XML fail.
-func TestDOCX_marksListMissingAndBadZip(t *testing.T) {
+// TestDOCX_readsHeadingsListsAndMarksAndRefusesBadPackages: a Word
+// heading, its run marks, a list item, a paragraph and a bold run read as
+// HTML, and text outside a run does not. Bytes that are not a zip, a part
+// with an unknown method, a bad checksum or a size past the cap, and a
+// part that is not XML fail.
+func TestDOCX_readsHeadingsListsAndMarksAndRefusesBadPackages(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	input := zipOf(t, "word/document.xml", `<w:document xmlns:w="x"><w:body>
@@ -73,43 +71,25 @@ func TestDOCX_marksListMissingAndBadZip(t *testing.T) {
 <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Bold</w:t></w:r></w:p>
 </w:body></w:document>`)
 
-	doc, err := (DOCX{}).DecodeBlocks(ctx, "/x.docx", DOCXMediaType, input)
+	text, err := DOCX{}.Decode(ctx, input)
 
-	if err != nil || len(doc) != 4 {
-		t.Fatalf("decode = %#v %v", doc, err)
+	want := "<html><body>\n<h2><s><em>Hi\t\n</em></s></h2>\n<ul>\n<li>Item</li>\n</ul>\n<p>Plain</p>\n<p><strong>Bold</strong></p>\n</body></html>"
+	if err != nil || text != want {
+		t.Fatalf("decode = %v\n%s\nwant\n%s", err, text, want)
 	}
-	if doc[0].Kind != vfs.BlockKindHeading || doc[0].Style.Level != 2 || doc[1].Kind != vfs.BlockKindListItem || doc[1].Text != "Item" ||
-		doc[2].Kind != vfs.BlockKindParagraph || doc[2].Text != "Plain" {
-		t.Fatalf("blocks = %#v, want a level-2 heading, a list item and a paragraph", doc)
-	}
-	if bold := doc[3]; bold.Text != "**Bold**" || bold.Runs[0].Marks[vfs.MarkBold] != "true" {
-		t.Fatalf("bold paragraph = %#v, want a bold run", bold)
-	}
-	for name, data := range map[string][]byte{
-		"bytes that are not a zip":          []byte("not-zip"),
-		"a zip without the document":        zipOf(t, "nope.xml", "<x/>"),
-		"a document with an unknown method": rawZip(t, rawPart{name: "word/document.xml", body: "<x/>", method: 99}),
-		"a document with a bad checksum":    rawZip(t, rawPart{name: "word/document.xml", body: "<x/>", crc: 1}),
-		"a document that is not XML":        zipOf(t, "word/document.xml", "<not"),
-		"a text that is not XML":            zipOf(t, "word/document.xml", "<w:p><w:r><w:t>a<b></w:t></w:r></w:p>"),
+	for name, c := range map[string]struct {
+		data []byte
+		want error
+	}{
+		"bytes that are not a zip":          {[]byte("not-zip"), nil},
+		"a document with an unknown method": {rawZip(t, rawPart{name: "word/document.xml", body: "<x/>", method: 99}), zip.ErrAlgorithm},
+		"a document with a bad checksum":    {rawZip(t, rawPart{name: "word/document.xml", body: "<x/>", crc: 1}), zip.ErrChecksum},
+		"a document past the cap":           {rawZip(t, rawPart{name: "word/document.xml", body: "<x/>", size: vfs.MaxReadFileBytes + 1}), vfs.ErrTooLarge},
+		"a document that is not XML":        {zipOf(t, "word/document.xml", "<w:p><w:r><w:t>a<b></w:t></w:r></w:p>"), nil},
 	} {
-		if _, err := (DOCX{}).DecodeBlocks(ctx, "/x.docx", DOCXMediaType, data); err == nil {
-			t.Errorf("%s: want a decode error", name)
+		if _, err := (DOCX{}).Decode(ctx, c.data); err == nil || c.want != nil && !errors.Is(err, c.want) {
+			t.Errorf("%s: err = %v, want %v", name, err, c.want)
 		}
-	}
-}
-
-// TestCodecs_canceledContext: the Word and Excel codecs refuse a canceled
-// context.
-func TestCodecs_canceledContext(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := (DOCX{}).DecodeBlocks(ctx, "/x.docx", DOCXMediaType, []byte("PK")); err == nil {
-		t.Fatal("docx decode")
-	}
-	if _, _, err := (XLSX{}).DecodeSheets(ctx, "/x.xlsx", XLSXMediaType, nil); !errors.Is(err, context.Canceled) {
-		t.Fatalf("xlsx decode: %v", err)
 	}
 }
 
@@ -124,10 +104,10 @@ var budgetWorkbook = map[string]string{
 	"xl/sharedStrings.xml":       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4"><si><t>Amount</t></si><si><t>computed</t></si><si><t xml:space="preserve"> edge </t></si><si><t>x</t></si></sst>`,
 }
 
-// TestMountSession_readsAWorkbookAndKeepsHTMLAsText: a mounted Excel
-// workbook reads as a grid, and HTML at a .html path or a
-// path with no extension stays HTML text.
-func TestMountSession_readsAWorkbookAndKeepsHTMLAsText(t *testing.T) {
+// TestMountSession_readsAWorkbookAsTextAndHTMLAsBytes: a mounted Excel
+// workbook reads as its text, and HTML at a .html path or a path with no
+// extension is HTML bytes.
+func TestMountSession_readsAWorkbookAsTextAndHTMLAsBytes(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	ms, err := vfs.Tree(vfs.At("work", vfs.Local(t.TempDir()))).WithCodecs(Codecs()...)(ctx, "xlsx-read", vfs.Request{})
@@ -147,46 +127,15 @@ func TestMountSession_readsAWorkbookAndKeepsHTMLAsText(t *testing.T) {
 
 	got, err := ms.Route(ctx, "/workspace/work/Budget.xlsx").ReadText(ctx)
 
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, ok := vfs.AsGrid(got)
-	if !ok {
-		t.Fatalf("type %T", got)
-	}
-	if b1 := g.Sheets()[0].Cells[0][1]; b1.Display() != "42" {
-		t.Fatalf("B1 = %+v", b1)
+	if want := "# Sheet: Budget\nAmount\t42\t\n=A1+1\t7\t\nAmount\tcomputed\t edge \n# Sheet: Sheet2\nx"; err != nil || got != want {
+		t.Fatalf("workbook = %v\n%s\nwant\n%s", err, got, want)
 	}
 	for _, p := range []string{"/workspace/work/notes.html", "/workspace/work/SPIKE"} {
 		st, statErr := ms.Route(ctx, p).Stat(ctx)
-		text, textErr := ms.Route(ctx, p).ReadText(ctx)
-		if statErr != nil || st.MediaType != "text/html" || textErr != nil || text.Text() != html {
-			t.Fatalf("%s: Stat = %+v %v, text = %v %v", p, st, statErr, text, textErr)
+		data, readErr := ms.Route(ctx, p).ReadFile(ctx)
+		if statErr != nil || st.MediaType != "text/html" || readErr != nil || string(data) != html {
+			t.Fatalf("%s: Stat = %+v %v, read = %q %v", p, st, statErr, data, readErr)
 		}
-	}
-}
-
-// TestXLSX_readsUsedRangeAndFormulas: the Excel codec reads a workbook's
-// sheets, values, formulas, computed values, and strings with edge spaces
-// (a string used twice).
-func TestXLSX_readsUsedRangeAndFormulas(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	xlsx := vfs.TabularCodec{Types: []string{XLSXMediaType}, Normalizer: XLSX{}}
-
-	doc, decodeErr := xlsx.Decode(ctx, "/work/Budget.xlsx", XLSXMediaType, xlsxOf(t, budgetWorkbook))
-
-	if decodeErr != nil {
-		t.Fatalf("decode %v", decodeErr)
-	}
-	td, _ := vfs.AsGrid(doc)
-	sh := td.Sheets()[0]
-	if len(td.Sheets()) != 2 || sh.Title != "Budget" || td.Sheets()[1].Title != "Sheet2" || sh.Rows != 3 || sh.Cols != 3 {
-		t.Fatalf("sheets = %+v", td.Sheets())
-	}
-	got := []string{sh.Cells[0][1].Input, sh.Cells[1][0].Input, sh.Cells[2][0].Input, sh.Cells[2][1].Input, sh.Cells[2][2].Input}
-	if want := []string{"42", "=A1+1", "Amount", "computed", " edge "}; !slices.Equal(got, want) {
-		t.Fatalf("inputs = %q, want %q", got, want)
 	}
 }
 
@@ -211,22 +160,18 @@ func xlsxSheet(t *testing.T, sheet string) []byte {
 	return xlsxOf(t, map[string]string{"xl/workbook.xml": xlsxWorkbook, "xl/_rels/workbook.xml.rels": xlsxRels, "xl/worksheets/sheet1.xml": sheet})
 }
 
-// TestXLSX_decodeSheetsVariants: the Excel normalizer reads a workbook with
-// no shared strings, inline strings, booleans and pretty XML. It
-// drops a cell with no reference or a range reference, skips a sheet with
-// no relationship, numbers a sheet with no sheetId by its place, and gives
-// one Sheet1 when no sheet is left. It refuses
-// bytes past MaxReadFileBytes, a missing workbook, parts that are not XML,
-// a part with an unknown method or a header size past the cap, and a cell
-// past MaxSheetCells.
-func TestXLSX_decodeSheetsVariants(t *testing.T) {
+// TestXLSX_readsWorkbookVariantsAndRefusesBadOnes: the Excel codec reads a
+// workbook with no shared strings, inline strings, booleans and pretty
+// XML, drops a cell with no reference or a range reference, and skips a
+// sheet with no relationship. It refuses a part that is not XML, a part
+// with an unknown method, and a cell past MaxSheetCells.
+func TestXLSX_readsWorkbookVariantsAndRefusesBadOnes(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name    string
 		data    []byte
 		want    string
 		wantErr error
-		errMsg  string
 	}{
 		{
 			name: "inline strings, booleans and pretty XML",
@@ -238,62 +183,40 @@ func TestXLSX_decodeSheetsVariants(t *testing.T) {
 <c r="C1" t="b"><v>0</v></c>
 <c><v>no ref</v></c>
 <c r="A1:B1"><v>range</v></c>
+<c r="D1" t="s"><v>7</v></c>
 </row>
 </sheetData>
 </worksheet>`),
-			want: "S#1:hi|TRUE|FALSE",
+			want: "# Sheet: S\nhi\tTRUE\tFALSE",
 		},
 		{
-			name: "a sheet with no relationship and a sheet with no sheetId",
+			name: "a sheet with no relationship",
 			data: xlsxOf(t, map[string]string{
 				"xl/workbook.xml":            `<workbook><sheets><sheet name="Gone" r:id="rX"/><sheet name="S" r:id="rId1"/></sheets></workbook>`,
 				"xl/_rels/workbook.xml.rels": xlsxRels,
 				"xl/worksheets/sheet1.xml":   `<worksheet><sheetData/></worksheet>`,
 			}),
-			want: "S#2:",
+			want: "# Sheet: S",
 		},
-		{
-			name: "no sheet left",
-			data: xlsxOf(t, map[string]string{"xl/workbook.xml": `<workbook><sheets/></workbook>`}),
-			want: "Sheet1#1:",
-		},
-		{name: "bytes past the cap", data: make([]byte, vfs.MaxReadFileBytes+1), wantErr: vfs.ErrTooLarge},
-		{name: "a missing workbook", data: xlsxOf(t, map[string]string{"x.xml": "<x/>"}), errMsg: "missing workbook.xml"},
-		{name: "a workbook that is not XML", data: xlsxOf(t, map[string]string{"xl/workbook.xml": "<a"}), errMsg: "xlsx workbook"},
-		{name: "relationships that are not XML", data: xlsxOf(t, map[string]string{"xl/workbook.xml": xlsxWorkbook, "xl/_rels/workbook.xml.rels": "<a"}), errMsg: "xlsx rels"},
-		{name: "shared strings that are not XML", data: xlsxOf(t, map[string]string{"xl/workbook.xml": xlsxWorkbook, "xl/sharedStrings.xml": "<a"}), errMsg: "xlsx sharedStrings"},
-		{name: "a sheet that is not XML", data: xlsxSheet(t, "<a"), errMsg: "xlsx sheet"},
+		{name: "a workbook that is not XML", data: xlsxOf(t, map[string]string{"xl/workbook.xml": "<a"})},
+		{name: "a sheet that is not XML", data: xlsxSheet(t, "<a")},
+		{name: "bytes that are not a zip", data: []byte("not-zip")},
 		{name: "a part with an unknown method", data: rawZip(t, rawPart{name: "xl/workbook.xml", body: xlsxWorkbook, method: 99}), wantErr: zip.ErrAlgorithm},
-		{name: "a part with a header size past the cap", data: rawZip(t, rawPart{name: "xl/workbook.xml", body: xlsxWorkbook, size: vfs.MaxReadFileBytes + 1}), wantErr: vfs.ErrTooLarge},
 		{name: "a cell past MaxSheetCells", data: xlsxSheet(t, `<worksheet><sheetData><row><c r="A200001"><v>1</v></c></row></sheetData></worksheet>`), wantErr: vfs.ErrTooLarge},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			sheets, _, err := (XLSX{}).DecodeSheets(t.Context(), "/x.xlsx", XLSXMediaType, tc.data)
+			text, err := XLSX{}.Decode(t.Context(), tc.data)
 
 			switch {
-			case tc.wantErr != nil:
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			case tc.want != "":
+				if err != nil || text != tc.want {
+					t.Fatalf("text = %q %v, want %q", text, err, tc.want)
 				}
-			case tc.errMsg != "":
-				if err == nil || !strings.Contains(err.Error(), tc.errMsg) {
-					t.Fatalf("err = %v, want %q", err, tc.errMsg)
-				}
-			case err != nil:
-				t.Fatal(err)
-			default:
-				var cells []string
-				for _, row := range sheets[0].Cells {
-					for _, c := range row {
-						cells = append(cells, c.Input)
-					}
-				}
-				if got := sheets[0].Title + "#" + sheets[0].ID + ":" + strings.Join(cells, "|"); len(sheets) != 1 || got != tc.want {
-					t.Fatalf("sheets = %q (%d), want %q", got, len(sheets), tc.want)
-				}
+			case err == nil || tc.wantErr != nil && !errors.Is(err, tc.wantErr):
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
 		})
 	}

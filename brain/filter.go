@@ -93,15 +93,15 @@ func decodeFilterTime(key string, val any) (time.Time, error) {
 // every kind named must be registered, and a property filter needs kinds
 // that each define the field with the value's type. Every failure wraps
 // ErrInvalid.
-func (f Filter) Plan(cat *KindCatalog) (FilterPlan, error) {
-	closed := cat != nil && !cat.Empty()
+func (f Filter) Plan(cat KindCatalog) (FilterPlan, error) {
+	closed := len(cat) > 0
 	var specs []KindSpec
 	var plan FilterPlan
 	for _, name := range f.Kind.values() {
 		if !closed {
 			break
 		}
-		spec, ok := cat.Get(name)
+		spec, ok := cat[name]
 		if !ok {
 			return nil, fmt.Errorf("%w: unknown kind %q; kinds: %s", ErrInvalid, name, strings.Join(cat.RecordKinds(), ", "))
 		}

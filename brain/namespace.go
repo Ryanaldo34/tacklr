@@ -1,8 +1,6 @@
 package brain
 
 import (
-	"database/sql/driver"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -151,27 +149,4 @@ func ParseNamespace(nameValues ...string) (Namespace, error) {
 		return nil, err
 	}
 	return ns, nil
-}
-
-// Value implements driver.Valuer (jsonb array of {name,value}, as text).
-func (n Namespace) Value() (driver.Value, error) {
-	b, err := json.Marshal(n)
-	return string(b), err
-}
-
-// Scan implements sql.Scanner.
-func (n *Namespace) Scan(src any) error {
-	var b []byte
-	switch v := src.(type) {
-	case []byte:
-		b = v
-	case string:
-		b = []byte(v)
-	case nil:
-		*n = nil
-		return nil
-	default:
-		return fmt.Errorf("brain: cannot scan %T into Namespace", src)
-	}
-	return json.Unmarshal(b, n)
 }

@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"syscall"
@@ -52,7 +53,7 @@ func boot() error {
 		return fmt.Errorf("connect the control port: %w", err)
 	}
 	defer control.Close()
-	return worker.Serve(control, worker.Runner{
+	return worker.Serve(context.Background(), control, worker.Runner{
 		Bash:       "/bin/bash",
 		Dir:        "/workspace",
 		Credential: &syscall.Credential{Uid: wire.GuestUID, Gid: wire.GuestGID, Groups: []uint32{}},

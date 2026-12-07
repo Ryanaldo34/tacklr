@@ -150,7 +150,7 @@ func RunGraph(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brai
 
 		all, notes, byName, cut := counts(walk, brain.Filter{}), counts(walk, brain.Filter{Kind: brain.StringMatch{Eq: "Note"}}), counts(named, brain.Filter{}), counts(narrow, brain.Filter{})
 		whole, part := reach(walk), reach(narrow)
-		near := scoredIDs(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, IDs: []uuid.UUID{b1, d2}, Limit: 10}))
+		near := IDs(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, IDs: []uuid.UUID{b1, d2}, Limit: 10}))
 
 		wantAll := brain.Counts{Total: 4, ByRelation: map[string]int{"references": 4, "depends_on": 1}}
 		for name, page := range map[string]brain.NeighborPage{"every relation": all, "named relations": byName} {
@@ -254,7 +254,7 @@ func RunGraph(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brai
 		put(t, g, brain.Object{ID: a, Kind: "Document", Title: "node", Namespace: ns}, newWord)
 		edges := neighbors(t, g, ns, a, "references")
 		text := func(word string) []uuid.UUID {
-			return scoredIDs(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, Limit: 10}))
+			return IDs(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, Limit: 10}))
 		}
 
 		if len(edges) != 1 || edges[0].ObjectID != b || edges[0].Meta.Note != "kept" {
@@ -283,7 +283,7 @@ func RunGraph(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brai
 		link(t, g, ns, open, mid, EdgeSearchLabel, brain.EdgeMeta{Note: "a " + word + " note vecb"})
 		scope := func(principals []string) brain.Scope { return brain.Scope{Namespace: ns, Principals: principals} }
 		objects := func(principals []string, filters brain.Filter, limit int) []uuid.UUID {
-			return scoredIDs(findObjects(t, g, scope(principals), brain.ObjectSearch{Query: word + " veca", Filters: plan(t, filters), Limit: limit}))
+			return IDs(findObjects(t, g, scope(principals), brain.ObjectSearch{Query: word + " veca", Filters: plan(t, filters), Limit: limit}))
 		}
 		edges := func(principals []string, limit int) [][2]uuid.UUID {
 			hits, err := g.FindLinks(ctx, scope(principals), brain.LinkSearch{RelationType: EdgeSearchLabel, Query: word + " veca", Limit: limit})
@@ -338,7 +338,7 @@ func RunGraph(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brai
 		team := append(tenant.Clone(), brain.Attr{Name: "team", Value: "x"})
 		id := put(t, g, brain.Object{Kind: "Document", Namespace: team, Readers: []string{"group:legal"}}, word)
 		found := func(ns brain.Namespace, principals ...string) bool {
-			return slices.Equal(scoredIDs(findObjects(t, g, brain.Scope{Namespace: ns, Principals: principals}, brain.ObjectSearch{Query: word, Limit: 10})), []uuid.UUID{id})
+			return slices.Equal(IDs(findObjects(t, g, brain.Scope{Namespace: ns, Principals: principals}, brain.ObjectSearch{Query: word, Limit: 10})), []uuid.UUID{id})
 		}
 		again := func(ns brain.Namespace, readers ...string) {
 			put(t, g, brain.Object{ID: id, Kind: "Document", Namespace: ns, Readers: readers}, word)
@@ -372,7 +372,7 @@ func RunGraph(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brai
 			if kind != "" {
 				f.Kind = brain.StringMatch{Eq: kind}
 			}
-			return scoredIDs(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: query, Filters: plan(t, f), Limit: limit}))
+			return IDs(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: query, Filters: plan(t, f), Limit: limit}))
 		}
 
 		cases := map[string]struct{ got, want []uuid.UUID }{
@@ -402,7 +402,7 @@ func RunGraph(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brai
 		}}, word)
 		lost := put(t, g, brain.Object{Kind: "Deal", Title: "globex", Namespace: ns, Properties: map[string]any{"stage": "lost", "amount": 7.0}}, word+" "+word)
 		filtered := func(f brain.Filter, limit int) []uuid.UUID {
-			return sortedIDs(scoredIDs(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, Filters: plan(t, f), Limit: limit})))
+			return sortedIDs(IDs(findObjects(t, g, brain.Scope{Namespace: ns}, brain.ObjectSearch{Query: word, Filters: plan(t, f), Limit: limit})))
 		}
 		prop := func(key string, pf brain.PropFilter) brain.Filter {
 			return brain.Filter{Props: map[string]brain.PropFilter{key: pf}}
@@ -509,8 +509,8 @@ func RunGraph(t *testing.T, newGraph func(t *testing.T, emb brain.Embedder) brai
 
 		first := g.Erase(ctx, brain.Scope{Namespace: team})
 		again := g.Erase(ctx, brain.Scope{Namespace: team})
-		left := scoredIDs(findObjects(t, g, brain.Scope{Namespace: tenant, Principals: []string{"legal"}}, brain.ObjectSearch{Query: word, Limit: 10}))
-		farLeft := scoredIDs(findObjects(t, g, brain.Scope{Namespace: elsewhere}, brain.ObjectSearch{Query: word, Limit: 10}))
+		left := IDs(findObjects(t, g, brain.Scope{Namespace: tenant, Principals: []string{"legal"}}, brain.ObjectSearch{Query: word, Limit: 10}))
+		farLeft := IDs(findObjects(t, g, brain.Scope{Namespace: elsewhere}, brain.ObjectSearch{Query: word, Limit: 10}))
 		edges := neighbors(t, g, tenant, kept, "references")
 
 		if first != nil || again != nil {

@@ -59,7 +59,7 @@ func New(client *http.Client) *Model {
 	return &Model{httpClient: provider.NewClient(client), baseURL: "https://api.openai.com/v1"}
 }
 
-func (s *Model) WithApiKey(key string) *Model {
+func (s *Model) WithAPIKey(key string) *Model {
 	s.apiKey = key
 	return s
 }
@@ -86,10 +86,11 @@ func (s *Model) WithProviderOnly(slugs ...string) *Model {
 	return s
 }
 
+// WithReasoningLevel sets the reasoning effort ("low", "medium", "high").
+// A level with no summary set asks for the "auto" summary, so the
+// reasoning streams as reasoning deltas.
 func (s *Model) WithReasoningLevel(level string) *Model {
 	s.reasoning = level
-	// Default summary so Azure OpenAI / OpenAI stream thought deltas as
-	// response.reasoning_summary_text.delta (a reasoning Delta).
 	if level != "" && s.reasoningSummary == "" {
 		s.reasoningSummary = "auto"
 	}

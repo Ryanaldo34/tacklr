@@ -2,7 +2,9 @@ package tacklr_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -32,6 +34,47 @@ func TestCallContext_aStateValueJSONCannotHoldIsTheToolsError(t *testing.T) {
 
 	if !strings.Contains(got, `state "fn"`) {
 		t.Fatalf("keep = %q, want the value's key named", got)
+	}
+}
+
+// TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer: a round
+// commits each done call's writes, its deletes too; a call that fails
+// leaves no write, job or run, only the always-answer its user gave.
+func TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	edit := tacklr.NewTool(tacklr.ToolConfig{Name: "edit", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		cc.StateDelete("old")
+		return "edited", cc.StateSet("new", 1)
+	}})
+	doomed := tacklr.NewTool(tacklr.ToolConfig{Name: "doomed", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		if err := cc.StateSet("lost", 1); err != nil {
+			return "", err
+		}
+		if _, err := cc.Queue("job", func(context.Context, *tacklr.JobContext) (string, error) { return "", nil }); err != nil {
+			return "", err
+		}
+		return "", errors.New("broke")
+	}})
+	model, _ := scripted(t)
+	h := harness(t, tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{edit, doomed}}, tacklr.Turn{ID: "s"})
+	st := prompt(t, h, tacklr.State{Values: map[string]json.RawMessage{"old": json.RawMessage(`1`)}}, "go")
+	edits, doom := tacklr.CallIn{Tool: call("e", "edit", "{}")}, answered(tacklr.CallIn{Tool: call("d", "doomed", "{}")}, session.Answer{Option: session.AllowAlways})
+
+	// Act
+	done := run(t, h.ToolRunner, st, edits)
+	failed, runs, err := h.RunCall(t.Context(), st, nil, doom, (&effectLog{}).effects(), newStream(t).out)
+	next, _ := commit(t, h, st, tacklr.CommitIn{Round: &tacklr.Round{
+		Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{edits.Tool, doom.Tool}}},
+		Calls:    []tacklr.Call{{In: edits, Out: done}, {In: doom, Out: failed}},
+	}})
+
+	// Assert
+	if err != nil || text(failed) != "doomed: broke" || len(runs) != 0 {
+		t.Fatalf("failed call %q %v with %d job runs; want it failed with no job", text(failed), err, len(runs))
+	}
+	if !maps.EqualFunc(next.Values, map[string]json.RawMessage{"new": json.RawMessage(`1`)}, slices.Equal) || !maps.Equal(next.Permissions, map[string]session.PermissionOption{"doomed": session.AllowAlways}) {
+		t.Fatalf("state %s, permissions %v; want the done call's writes and the user's answer", next.Values, next.Permissions)
 	}
 }
 

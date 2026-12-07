@@ -3,7 +3,6 @@ package postgres_test
 import (
 	"context"
 	"errors"
-	"iter"
 	"strings"
 	"sync"
 	"testing"
@@ -62,7 +61,7 @@ func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T)
 			store, pool := testDBWith(t, postgres.Options{StatementTimeout: tc.timeout})
 			scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a")}
 			doc := brain.Object{ID: uuid.New(), Kind: "Document", Namespace: scope.Namespace}
-			if err := storetest.Put(store, doc); err != nil {
+			if err := storetest.Put(t.Context(), store, doc); err != nil {
 				t.Fatal(err)
 			}
 			holder, err := pool.Begin(t.Context())
@@ -190,13 +189,13 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 	wg.Wait()
 	resized := newStore(5).Setup(ctx)
 	store := newStore(3)
-	kind, kindErr := storetest.Kind(ctx, store, "Deal")
+	kinds, kindErr := store.ListKinds(ctx)
 
 	if err := errors.Join(errs...); err != nil {
 		t.Fatalf("setups that waited for the lock: %v", err)
 	}
-	if kindErr != nil || kind.Description != "sales" || !kind.IsParent {
-		t.Errorf("kind after setup = %+v %v, want Deal", kind, kindErr)
+	if kindErr != nil || len(kinds) != 1 || kinds[0].Description != "sales" || !kinds[0].IsParent || kinds[0].Fields == nil {
+		t.Errorf("kinds after setup = %+v %v, want Deal", kinds, kindErr)
 	}
 	if resized == nil || !strings.Contains(resized.Error(), "EmbeddingDim") {
 		t.Errorf("setup with a new dimension = %v, want the EmbeddingDim error", resized)
@@ -260,9 +259,6 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	if err != nil || !first.More {
 		t.Fatalf("first page = %+v %v, want more", first, err)
 	}
-	if _, err := eng.Open(ctx, scope, ids[0]); err != nil {
-		t.Fatal(err)
-	}
 	fresh, err := brain.NewEngine(store)
 	if err != nil {
 		t.Fatal(err)
@@ -274,11 +270,9 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 
 	errs := map[string]error{
 		"soft delete":         store.SoftDelete(ctx, scope, id, time.Now()),
-		"put kind":            store.PutKind(ctx, brain.ObjectKind{Kind: "Document"}),
+		"persist kinds":       brain.PersistKinds(ctx, store, brain.KindSpec{Kind: "Document"}),
 		"record":              store.Record(ctx, brain.AuditEvent{Op: brain.AuditRead, Namespace: ns}),
 		"setup":               store.Setup(ctx),
-		"apply kinds":         eng.ApplyKinds(ctx, brain.KindSpec{Kind: "Document", IsParent: true}),
-		"load kinds":          fresh.LoadKindsFromStore(ctx),
 		"engine erase":        fresh.Erase(ctx, scope),
 		"engine save session": eng.SaveSessionMessages(ctx, ns, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
 	}
@@ -286,13 +280,12 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	_, errs["put tree"] = store.PutTree(ctx, scope, doc, nil)
 	_, errs["get"] = store.Get(ctx, session, id)
 	_, errs["get many"] = store.GetMany(ctx, session, []uuid.UUID{id})
-	_, errs["get tree"] = store.GetTree(ctx, scope, id, 0)
+	_, errs["get tree"] = store.GetTree(ctx, scope, id, brain.PartQuery{})
 	_, errs["purge deleted"] = store.PurgeDeleted(ctx, scope, time.Now())
 	_, errs["erase"] = store.Erase(ctx, scope)
 	_, errs["list kinds"] = store.ListKinds(ctx)
-	_, errs["get by property"] = store.GetByProperty(ctx, scope, "path", "/a")
+	_, errs["get by path"] = store.GetByPath(ctx, scope, "/a")
 	_, errs["search"] = store.Search(ctx, scope, brain.RecordSearch{Query: "q", Limit: 5})
-	_, errs["open's kind registry"] = fresh.Open(ctx, scope, id)
 	_, _, errs["next page"] = eng.Next(ctx, scope, firstRest, 1)
 	_, _, errs["engine search"] = eng.Search(ctx, session, brain.SearchRequest{Query: "shared"})
 	_, _, errs["related"] = eng.Related(ctx, scope, brain.RelatedRequest{ID: id})
@@ -319,12 +312,17 @@ func TestStore_searchRanksByTheWordsTheWayAReaderExpects(t *testing.T) {
 	store, _ := testDB(t)
 	ns := storetest.Namespace(t, "org", "fts")
 	doc := brain.Object{ID: uuid.New(), Kind: "Document", Title: "Guide", Namespace: ns}
-	titleHit := chunk(doc, "zymurgy", "shipping notes "+strings.Repeat("filler ", 100), 0)
-	bodyHit := chunk(doc, "weekly", "zymurgy", 1)
-	both := chunk(doc, "alphaonlyterm betaonlyterm", "paired", 2)
-	onlyA, onlyB := chunk(doc, "notes", "alphaonlyterm", 3), chunk(doc, "notes", "betaonlyterm", 4)
-	deep := chunk(doc, "long", strings.Repeat("padding word ", 80)+"grace window", 5)
-	if _, err := store.PutTree(ctx, brain.Scope{Namespace: ns}, brain.Indexed{Object: doc}, indexedParts(titleHit, bodyHit, both, onlyA, onlyB, deep)); err != nil {
+	chunk := func(title, content string, position int) brain.Indexed {
+		c := storetest.Chunk(doc, content, position)
+		c.Title = title
+		return c
+	}
+	titleHit := chunk("zymurgy", "shipping notes "+strings.Repeat("filler ", 100), 0)
+	bodyHit := chunk("weekly", "zymurgy", 1)
+	both := chunk("alphaonlyterm betaonlyterm", "paired", 2)
+	onlyA, onlyB := chunk("notes", "alphaonlyterm", 3), chunk("notes", "betaonlyterm", 4)
+	deep := chunk("long", strings.Repeat("padding word ", 80)+"grace window", 5)
+	if _, err := store.PutTree(ctx, brain.Scope{Namespace: ns}, brain.Indexed{Object: doc}, storetest.Parts(titleHit, bodyHit, both, onlyA, onlyB, deep)); err != nil {
 		t.Fatal(err)
 	}
 	search := func(query string, exact bool) []brain.ScoredID {
@@ -340,39 +338,12 @@ func TestStore_searchRanksByTheWordsTheWayAReaderExpects(t *testing.T) {
 	phrase := search("grace window", true)
 
 	if len(zymurgy) != 2 || zymurgy[0].ID != titleHit.ID || zymurgy[1].ID != bodyHit.ID {
-		t.Errorf("a title hit and a body hit = %v, want the title hit first", hitIDs(zymurgy))
+		t.Errorf("a title hit and a body hit = %v, want the title hit first", storetest.IDs(zymurgy))
 	}
 	if len(terms) != 3 || terms[0].ID != both.ID {
-		t.Errorf("two terms = %v, want the part holding both first, then each part holding one", hitIDs(terms))
+		t.Errorf("two terms = %v, want the part holding both first, then each part holding one", storetest.IDs(terms))
 	}
 	if len(phrase) == 0 || phrase[0].ID != deep.ID {
-		t.Errorf("exact search for a phrase deep in a long body = %v, want that part", hitIDs(phrase))
+		t.Errorf("exact search for a phrase deep in a long body = %v, want that part", storetest.IDs(phrase))
 	}
-}
-
-// chunk is a part of parent, indexed by its content, as Engine hands it to
-// PutTree.
-func chunk(parent brain.Object, title, content string, position int) brain.Indexed {
-	return brain.Indexed{Object: brain.Object{
-		ID: uuid.New(), Kind: "Chunk", Title: title, Content: content, Namespace: parent.Namespace,
-		ParentID: &parent.ID, Position: new(position),
-	}, Text: content}
-}
-
-func indexedParts(in ...brain.Indexed) iter.Seq2[brain.Indexed, error] {
-	return func(yield func(brain.Indexed, error) bool) {
-		for _, p := range in {
-			if !yield(p, nil) {
-				return
-			}
-		}
-	}
-}
-
-func hitIDs(hits []brain.ScoredID) []uuid.UUID {
-	out := make([]uuid.UUID, len(hits))
-	for i, h := range hits {
-		out[i] = h.ID
-	}
-	return out
 }

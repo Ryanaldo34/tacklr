@@ -6,51 +6,33 @@ import (
 	"io"
 	"slices"
 	"sync"
+
+	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // readAhead is the least ReadAt fetches per range request, so sequential
 // offset reads (the 9P server) cost one request per window instead of one per call.
 const readAhead = 1 << 20
 
-// fetchRange opens n bytes of a remote object from off. n < 0 opens the
-// whole object (off is 0); callers never pass n == 0.
+// fetchRange opens n bytes (n > 0) of a remote object from off.
 type fetchRange func(ctx context.Context, off, n int64) (io.ReadCloser, error)
 
-// remoteFile is a read handle on a remote object. Read streams one body,
-// opened on the first call. ReadAt serves offset reads from a read-ahead
-// window filled by range requests and does not move the Read position.
-// The 9P server may call ReadAt from several goroutines, so mu guards all state.
+// remoteFile is a read handle on a remote object. ReadAt serves offset
+// reads from a read-ahead window filled by range requests, each in a
+// tacklr.vfs.read_range span. The 9P server may call ReadAt from several
+// goroutines, so mu guards the window.
 type remoteFile struct {
-	ctx   context.Context
 	info  FileInfo
 	fetch fetchRange
 
 	mu     sync.Mutex
-	body   io.ReadCloser
 	win    []byte
 	winOff int64
 }
 
-func newRemoteFile(ctx context.Context, info FileInfo, fetch fetchRange) *remoteFile {
-	return &remoteFile{ctx: ctx, info: info, fetch: fetch}
-}
-
 func (f *remoteFile) Stat() FileInfo { return f.info }
 
-func (f *remoteFile) Read(p []byte) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.body == nil {
-		body, err := f.fetch(f.ctx, 0, -1)
-		if err != nil {
-			return 0, err
-		}
-		f.body = body
-	}
-	return f.body.Read(p)
-}
-
-func (f *remoteFile) ReadAt(p []byte, off int64) (int, error) {
+func (f *remoteFile) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, fmt.Errorf("vfs: negative offset %d", off)
 	}
@@ -63,7 +45,7 @@ func (f *remoteFile) ReadAt(p []byte, off int64) (int, error) {
 			return n, io.EOF
 		}
 		if at < f.winOff || at >= f.winOff+int64(len(f.win)) {
-			if err := f.fill(at, int64(len(p)-n)); err != nil {
+			if err := f.fill(ctx, at, int64(len(p)-n)); err != nil {
 				return n, err
 			}
 		}
@@ -74,10 +56,12 @@ func (f *remoteFile) ReadAt(p []byte, off int64) (int, error) {
 
 // fill replaces the window with at least want bytes (and at least
 // readAhead) from off, capped at the end of the object.
-func (f *remoteFile) fill(off, want int64) error {
+func (f *remoteFile) fill(ctx context.Context, off, want int64) (err error) {
+	ctx, span := telemetry.Tracer().Start(ctx, spanPrefix+"read_range")
+	defer func() { endSpan(span, err) }()
 	size := min(max(want, readAhead), f.info.Size-off)
 	f.win = f.win[:0]
-	body, err := f.fetch(f.ctx, off, size)
+	body, err := f.fetch(ctx, off, size)
 	if err != nil {
 		return err
 	}
@@ -90,11 +74,4 @@ func (f *remoteFile) fill(off, want int64) error {
 	return nil
 }
 
-func (f *remoteFile) Close() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.body == nil {
-		return nil
-	}
-	return f.body.Close()
-}
+func (*remoteFile) Close() error { return nil }

@@ -40,7 +40,7 @@ defer sessions.Shutdown(ctx)
 |---|---|
 | `ledger.Store` | Each session's log, and its State (its context window, plan, state, permission answers and search cursors) as rows the log's steps change. A step writes only the rows it changed, and `State` reads the State as of any entry. One `Append` writes a step's entry with the sessions it creates and the wakes it sends others, all of it or none. `ledger/postgres` keeps it in Postgres, and `ledger/memory` in the process, for tests. |
 
-To use your own database, implement the interfaces, and run the shared contract tests in `ledger/ledgertest`.
+To use your own database, implement `ledger.Store`, and run the shared contract tests in `ledger/ledgertest`.
 
 ## Credentials
 
@@ -62,8 +62,8 @@ Clients send no tokens:
 
 | Field | Carries |
 |---|---|
-| `CreateSession.Mounts` | Recipes for the user's folders: provider, name, and folder ids. |
-| `Prompt.Auth`, `Resume.Auth` | Folders to add or drop. |
+| `CreateSession.Mounts` | The user's folders, one per name: provider, name, and folder ids. |
+| `Prompt.Auth`, `Resume.Auth` (`engine.AuthContext`) | Folders to add, replace by name, or drop by name or provider. |
 | `CreateSession.MCPServers`, `Prompt.MCPServers` | MCP servers; a server's `Credential` names the header or variable that gets its token. |
 
 A tool reads a credential in a side effect (`Attempt.Credential`, see [Tools](tools.md#side-effects)), the sandbox supervisor reads the folders' from its own `Credentials` (see [Workspace](workspace.md#users-own-folders)), and the harness reads an MCP server's when it connects. Your own service credentials stay in the sources and tools you build.
@@ -79,17 +79,17 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 ## Prompts, cancel, and close
 
 - **A prompt during a turn** waits in the session's mailbox. It enters the window between rounds, never between a tool call and its result, and the running turn answers it.
-- **`Prompt.Auth` and `Prompt.State`** apply at once. New MCP servers apply when the harness is built next.
+- **`Prompt.Auth`** applies from the session's next step, and **`Prompt.State`** with its next commit: a new turn's first one, or the one that commits a prompt that steers a running turn. New MCP servers apply when the harness is built next.
 - **`Prompt.AutoApprove`**, when set, turns the session's auto-approve on or off at once, for the calls the session runs after it; `CreateSession.AutoApprove` sets it for a new session. Middleware made with `tacklr.UnlessAutoApprove` runs calls without asking while it is on (see [Tools](tools.md#middleware)). The session's log keeps it, so it outlives a restart; `Status.AutoApprove` reports it. A child session does not inherit it.
 - **`Cancel`** stops the turn and the session's jobs and specialists, and drops queued prompts. A commit that is running finishes first. The session stays open for the next prompt.
-- **A subscriber that leaves** cancels nothing. The turn goes on, and a new `Subscribe` follows it again, from a sequence or from now.
+- **A subscriber that leaves** cancels nothing. The turn goes on, and a new `Subscribe` follows it again, from a sequence or from now. A subscription ends when the engine shuts down, and with an error (`Subscription.Err`) when its session is deleted or can no longer be read from the ledger.
 - **`Close`** waits for the running turn, then ends the session: the step that ends it stops its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
 
 ## Specialists and jobs
 
 A specialist is a **child session** that runs one of the agent's `Specialists`, with its own model, instructions and tools, and a log of its own at `{parent}/j/{specialist}/{unique}`, an id made once when it starts and logged with it. The model starts one with `spawn_specialist`.
 
-- **Blocking** (`block`, the default): the call waits for the child, and the child's output is the call's result. The result is also saved as an `Episode` in the agent's brain.
+- **Blocking** (`block`, the default): the call waits for the child, and the child's output is the call's result. The result is delivered to the parent, and logged for durability.
 - **Not blocking**: the call returns at once. When the child ends, its result enters the parent's window as a new message.
 - **Fork** (`fork`): the child starts from a copy of the parent's context window and user state as of the spawning step, created in the same write as the step, so the parent's log alone gives the child's start. It does not get the parent's plan or the user's permission answers. Without `fork` it starts from its task alone.
 - **A child that fails** does not fail the parent. The parent gets the failure as the child's result.
@@ -104,7 +104,7 @@ Jobs and specialists end the same way: the end of one no call waits on enters th
 
 A model request, or a count of its tokens, that fails with `tacklr.ErrNetwork` (a transport failure, or an upstream 408, 429, or 5xx) or a model refusal runs again after a backoff, up to 3 times: `AgentOptions.ModelRetry` changes this (see [Models](models.md#errors)). A tool's error is its call's result; a tool runs its own retries in its side effects (see [Side effects](tools.md#side-effects)).
 
-A step that fails on the ledger or the secret storage is not the step's failure: the session's run stops, waits, reads its log again and goes on, until the store is back. A job whose side effect or end the ledger refuses runs again the same way, from its records.
+A step that fails on the ledger or a brain write is not the step's failure: the session's run stops, waits, reads its log again and goes on, until the store is back. A job whose side effect or end the ledger refuses runs again the same way, from its records.
 
 A step can run more than once before its entry is appended, for example when the process dies. Model requests and commits change nothing outside the session. A tool call runs again from the top, but each of its side effects that ended returns its logged outcome instead of running again, and one that was retrying goes on with the attempts it has left. Wrap every external effect of a tool in `tacklr.SideEffect`, and pass the key it gets to an API that takes an idempotency key.
 

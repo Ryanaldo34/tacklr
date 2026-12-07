@@ -49,11 +49,7 @@ func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (
 	if err != nil {
 		return Page{}, Rest{}, err
 	}
-	plan, err := req.Filters.Plan(e.catalog)
-	if err != nil {
-		return Page{}, Rest{}, err
-	}
-	tree, err := e.store.GetTree(ctx, scope, req.ID, 0)
+	plan, err := req.Filters.Plan(e.kinds)
 	if err != nil {
 		return Page{}, Rest{}, err
 	}
@@ -61,20 +57,29 @@ func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (
 	rest := Rest{filter: plan}
 	var counts *Counts
 	if children {
-		rest.refs = e.containment(tree, plan)
-		counts = containmentCounts(rest.refs)
+		if rest.refs, rest.parts, counts, err = e.containment(ctx, scope, req.ID, plan, limit); err != nil {
+			return Page{}, Rest{}, err
+		}
+	} else if _, err := e.store.Get(ctx, scope, req.ID); err != nil {
+		return Page{}, Rest{}, err
 	}
 	if e.graph != nil && (len(req.Relations) == 0 || len(walk.Relations) > 0) {
-		first, err := e.graph.Neighborhood(ctx, scope, e.walkQuery(walk, plan, limit, req.Count))
-		switch {
-		case err == nil:
-			rest.refs = append(rest.refs, neighborRefs(first.Neighbors)...)
-			rest.walk, rest.truncated = walk.after(first), first.Truncated
-			counts = counts.add(first.Counts)
-		case children:
-			slog.WarnContext(ctx, "graph walk failed; returning children only", "error", err)
-		default:
-			return Page{}, Rest{}, fmt.Errorf("brain: graph walk: %w", err)
+		rest.walk = walk
+		if req.Count || rest.parts == nil {
+			first, err := e.graph.Neighborhood(ctx, scope, e.walkQuery(walk, plan, limit, req.Count))
+			switch {
+			case err == nil:
+				counts = counts.add(first.Counts)
+				if rest.parts == nil {
+					rest.refs = append(rest.refs, neighborRefs(first.Neighbors)...)
+					rest.walk, rest.truncated = walk.after(first), first.Truncated
+				}
+			case children:
+				slog.WarnContext(ctx, "graph walk failed; returning children only", "error", err)
+				rest.walk = nil
+			default:
+				return Page{}, Rest{}, fmt.Errorf("brain: graph walk: %w", err)
+			}
 		}
 	}
 	page, rest, err := e.page(ctx, scope, rest, limit)
@@ -114,40 +119,57 @@ func (e *Engine) walkFrom(id uuid.UUID, rels []string, dir string, depth int, ed
 	return w, children, nil
 }
 
-// containment is a record's children, or a part's parent and the other
-// parts within SiblingRadius of it, that pass plan.
-func (e *Engine) containment(t Tree, plan FilterPlan) []ref {
-	var refs []ref
-	add := func(o Object, rel string) {
-		if plan.Match(o) {
-			refs = append(refs, ref{ID: o.ID, Relation: &Relation{Type: rel}})
-		}
+// containment reads id's containment that passes plan in one store read: a
+// record's first children, with the cursor to the rest when there are
+// more, or a part's parent and the parts within SiblingRadius positions of
+// it; and counts all of it.
+func (e *Engine) containment(ctx context.Context, scope Scope, id uuid.UUID, plan FilterPlan, limit int) ([]ref, *partRest, *Counts, error) {
+	n := max(limit, 2*e.cfg.SiblingRadius+1)
+	t, err := e.store.GetTree(ctx, scope, id, PartQuery{Filters: plan, Around: e.cfg.SiblingRadius, Limit: n + 1})
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	if !t.Object.IsPart() {
-		for _, part := range t.Parts {
-			add(part, RelationChild)
-		}
-		return refs
+		refs, parts := childRefs(id, t.Parts, n)
+		return refs, parts, &Counts{Total: t.Total, ByRelation: map[string]int{RelationChild: t.Total}}, nil
 	}
-	if t.Parent != nil {
+	var refs []ref
+	c := &Counts{ByRelation: map[string]int{}}
+	add := func(o Object, rel string) {
+		refs = append(refs, ref{ID: o.ID, Relation: &Relation{Type: rel}})
+		c.Total++
+		c.ByRelation[rel]++
+	}
+	if t.Parent != nil && plan.Match(*t.Parent) {
 		add(*t.Parent, RelationParent)
 	}
-	i := slices.IndexFunc(t.Parts, func(o Object) bool { return o.ID == t.Object.ID })
-	for _, sib := range t.Parts[max(0, i-e.cfg.SiblingRadius):min(len(t.Parts), i+e.cfg.SiblingRadius+1)] {
-		if sib.ID != t.Object.ID {
+	for _, sib := range t.Parts {
+		if sib.ID != id {
 			add(sib, RelationSibling)
 		}
 	}
-	return refs
+	return refs, nil, c, nil
 }
 
-// containmentCounts counts refs by their relation.
-func containmentCounts(refs []ref) *Counts {
-	c := &Counts{Total: len(refs), ByRelation: map[string]int{}}
-	for _, r := range refs {
-		c.ByRelation[r.Relation.Type]++
+// childRefs are the refs of the first n of parts, a page of record's
+// children, and the cursor after them when parts holds more.
+func childRefs(record uuid.UUID, parts []Object, n int) ([]ref, *partRest) {
+	page := parts[:min(n, len(parts))]
+	refs := make([]ref, len(page))
+	for i, p := range page {
+		refs[i] = ref{ID: p.ID, Relation: &Relation{Type: RelationChild}}
 	}
-	return c
+	if len(parts) <= n {
+		return refs, nil
+	}
+	return refs, &partRest{ID: record, After: page[n-1].key()}
+}
+
+// partRest is the rest of a record's children that Next continues: the
+// record and the key of the last child read.
+type partRest struct {
+	ID    uuid.UUID `json:"id"`
+	After PartKey   `json:"after"`
 }
 
 // add is c with more's counts added; either may be nil.

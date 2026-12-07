@@ -114,7 +114,7 @@ func TestSearch_retriesOnTheOpenWebWhenTheDomainFilterFails(t *testing.T) {
 	}{
 		"no hits":                {func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"results":[]}`)) }, 0, []string{"Open web hit", "retried on the open web"}},
 		"a filter exa rejects":   {func(w http.ResponseWriter) { http.Error(w, "bad domains", http.StatusBadRequest) }, 0, []string{"Open web hit", "retried on the open web"}},
-		"a retry that fails too": {func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"results":[]}`)) }, http.StatusUnauthorized, []string{"web_search: ", "status 401"}},
+		"a retry that fails too": {func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"results":[]}`)) }, http.StatusUnauthorized, []string{"web_search: ", "HTTP 401"}},
 	} {
 		client := exaAt(t, func(w http.ResponseWriter, r *http.Request) {
 			var req SearchRequest
@@ -140,10 +140,10 @@ func TestSearch_retriesOnTheOpenWebWhenTheDomainFilterFails(t *testing.T) {
 }
 
 // TestExa_mapsProviderFailuresToToolErrors: a request Exa rejects asks
-// the model for a correction, a provider that is down, fails or limits the
-// rate is ErrNetwork, one that refuses the key or answers what does not
-// decode is ErrFailed, and a client with no key keeps its own error. A
-// failure says its body, cut to a short length, or else its status.
+// the model for a correction, a provider that is down or fails is
+// ErrNetwork, one that refuses the key or answers what does not decode is
+// ErrFailed, and a client with no key keeps its own error. A failure says
+// its body, or else its status.
 func TestExa_mapsProviderFailuresToToolErrors(t *testing.T) {
 	t.Parallel()
 	answering := func(status int, body string) *Exa {
@@ -161,12 +161,10 @@ func TestExa_mapsProviderFailuresToToolErrors(t *testing.T) {
 		want   string
 	}{
 		"a request exa rejects":           {answering(http.StatusBadRequest, `{"error":"bad query"}`), tacklr.ErrCorrection, "Simplify the query"},
-		"a refused key":                   {answering(http.StatusUnauthorized, "no"), tacklr.ErrFailed, "status 401: no"},
-		"a rate limit":                    {answering(http.StatusTooManyRequests, `{"error":"rate limited"}`), tacklr.ErrNetwork, "search provider failed"},
+		"a refused key":                   {answering(http.StatusUnauthorized, "no"), tacklr.ErrFailed, "HTTP 401: no"},
 		"a provider that does not answer": {down, tacklr.ErrNetwork, "connection refused"},
 		"a response that is not json":     {answering(http.StatusOK, "not-json"), tacklr.ErrFailed, "search provider failed"},
-		"a failure with no body":          {answering(http.StatusInternalServerError, ""), tacklr.ErrNetwork, "status 500: Internal Server Error"},
-		"a long failure":                  {answering(http.StatusBadGateway, strings.Repeat("x", 600)), tacklr.ErrNetwork, "status 502: " + strings.Repeat("x", 512) + "…"},
+		"a failure with no body":          {answering(http.StatusInternalServerError, ""), tacklr.ErrNetwork, "HTTP 500: Internal Server Error"},
 		"a client with no key":            {NewExa(""), nil, "API key is required"},
 	} {
 		_, err := tc.client.Search(t.Context(), SearchRequest{Query: "census ACS"})
@@ -220,7 +218,7 @@ func TestWebTools_failOnArgumentsTheyCannotSendAndOnProviderErrors(t *testing.T)
 		"no query":         {"web_search", `{"query":"  "}`, "web_search: query is required"},
 		"no urls":          {"web_fetch", `{}`, "web_fetch: at least one http(s) url is required"},
 		"too many urls":    {"web_fetch", `{"urls":["https://a","https://b","https://c","https://d","https://e","https://f"]}`, "web_fetch: at most 5"},
-		"a provider error": {"web_fetch", `{"urls":["https://example.gov/code"]}`, "status 401"},
+		"a provider error": {"web_fetch", `{"urls":["https://example.gov/code"]}`, "HTTP 401"},
 	} {
 		got := run(t, refused, tc.tool, tc.args)
 

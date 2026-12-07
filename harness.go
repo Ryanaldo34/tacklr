@@ -14,8 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/metric"
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/message"
@@ -44,14 +42,13 @@ type Harness struct {
 	mcpClose    func()
 	// cannotCount is set once the model's CountTokens said it cannot
 	// count: requests are then sized from the window's count alone.
-	cannotCount            atomic.Bool
-	handoffs, compressions metric.Int64Counter
+	cannotCount atomic.Bool
 }
 
 // newHarness is the harness of runner's session with opts and the skills'
 // catalog: it computes the request prefix once.
-func newHarness(runner *ToolRunner, opts AgentOptions, scope brain.Scope, catalog []skills.Summary, handoffs, compressions metric.Int64Counter) *Harness {
-	h := &Harness{ToolRunner: runner, opts: opts, scope: scope, prompt: systemPrompt(opts, catalog), handoffs: handoffs, compressions: compressions}
+func newHarness(runner *ToolRunner, opts AgentOptions, scope brain.Scope, catalog []skills.Summary) *Harness {
+	h := &Harness{ToolRunner: runner, opts: opts, scope: scope, prompt: systemPrompt(opts, catalog)}
 	sum := sha256.New()
 	_, _ = io.WriteString(sum, h.prompt)
 	h.prefixSize = len(h.prompt)
@@ -107,13 +104,8 @@ func (a *Harness) commitRound(ctx context.Context, st State, round []*message.Me
 		next, keeps := a.handoff(ctx, st.withWindow(slices.Concat(st.Window, round), st.Count))
 		return next, keeps, nil
 	}
-	next, err := installPlan(st.withWindow(slices.Concat(st.Window, round), st.Count))
-	attrs, severity := []attribute.KeyValue{attribute.Int("todos", len(st.Todos)), attribute.Int(eventAttrOpenTodos, openTodos(st.Todos))}, log.SeverityInfo
-	if err != nil {
-		attrs, severity = append(attrs, attribute.String(telemetry.EventAttrError, err.Error())), log.SeverityError
-	}
-	telemetry.EmitEventSeverity(ctx, "plan.installed", severity, attrs...)
-	return next, nil, err
+	telemetry.EmitEvent(ctx, "plan.installed", attribute.Int("todos", len(st.Todos)), attribute.Int(eventAttrOpenTodos, openTodos(st.Todos)))
+	return st.withWindow([]*message.Message{slices.Concat(st.Window, round)[0], planDocument(st.Document)}, TokenCount{}), nil, nil
 }
 
 // systemPrompt is the system prompt of a session of opts with the skills'
@@ -340,32 +332,6 @@ func (a *Harness) messageEvent(m *message.Message) session.Event {
 	return ev
 }
 
-// KindEpisode is the kind a blocking specialist's result is kept as, so
-// later sessions in the namespace can find it.
-const KindEpisode = "Episode"
-
-// EpisodeKinds are SDK-owned kinds. Hosts with a non-empty catalog pass
-// them to ApplyKinds.
-func EpisodeKinds() []brain.KindSpec {
-	return []brain.KindSpec{{
-		Kind:        KindEpisode,
-		Description: "A specialist's result from earlier work. Not a curated durable record.",
-		IsParent:    true,
-		Fields:      []brain.FieldSpec{{Name: "session_id", Type: brain.FieldTypeString}},
-	}}
-}
-
-// keepSpecialistResult is the brain write that keeps a blocking
-// specialist's result as an Episode under the session's namespace; none
-// without a brain or a result.
-func (a *Harness) keepSpecialistResult(output string) []Keep {
-	output = strings.TrimSpace(output)
-	if a.opts.Brain == nil || output == "" {
-		return nil
-	}
-	return []Keep{{ID: uuid.New(), Scope: brain.Scope{Namespace: a.scope.Namespace.Clone(), Principals: a.scope.Principals}, Session: a.turn.ID, Episode: output}}
-}
-
 // Commit is the Commit step: it applies in to st (host state, then a
 // round: each done call's state writes in call order, then the round's
 // messages; then each user message as a round of its own) and returns the
@@ -404,12 +370,10 @@ func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(s
 
 // commitReplyRound commits a reply and its calls' results to st, applying
 // each done call's writes in call order. A call without its result is
-// cancelled. A specialist's result a call waited on is kept as an
-// Episode.
+// cancelled.
 func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit func(session.Event)) (State, []Keep, error) {
 	msgs := slices.Clone(r.Messages)
 	effect := effectNone
-	var keeps []Keep
 	for _, c := range r.Calls {
 		if !c.Out.Done() {
 			msgs = append(msgs, a.result(func(session.Event) {}, c.In.Tool, cancelled, true))
@@ -420,13 +384,9 @@ func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit
 			emit(session.Event{Type: session.EventPlanUpdate, Data: encode(st.Todos)})
 			effect = max(effect, plan.Effect)
 		}
-		if end := c.In.JobEnd; end != nil && !end.Failed {
-			keeps = append(keeps, a.keepSpecialistResult(end.Output)...)
-		}
 		msgs = append(msgs, c.Out.Result)
 	}
-	st, more, err := a.commitRound(ctx, st, msgs, effect, r.InputTokens)
-	return st, append(keeps, more...), err
+	return a.commitRound(ctx, st, msgs, effect, r.InputTokens)
 }
 
 // Infer is the Infer step: one model request on st's window, whose reply

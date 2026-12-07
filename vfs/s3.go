@@ -18,31 +18,32 @@ import (
 // Hosts pass awss3.API{Client: c} (package vfs/awss3) or their own adapter.
 type S3API interface {
 	Head(ctx context.Context, bucket, key string) (S3Object, error)
-	// Get opens n bytes of the object from off. n < 0 opens the whole
-	// object (off is 0); n is never 0.
+	// Get opens n bytes (n > 0) of the object from off.
 	Get(ctx context.Context, bucket, key string, off, n int64) (io.ReadCloser, error)
 	Put(ctx context.Context, bucket, key string, body []byte) error
 	Delete(ctx context.Context, bucket, key string) error
-	// List returns object keys and "directory" prefixes under prefix (delimiter "/").
-	// prefix should end with "/" when listing a directory, or be the full key prefix.
-	List(ctx context.Context, bucket, prefix string) (keys []string, dirs []string, err error)
+	// List returns the object keys and "directory" prefixes under prefix
+	// (delimiter "/"), in key order: all of them when limit is 0, else at
+	// least the first limit, or all when there are fewer.
+	List(ctx context.Context, bucket, prefix string, limit int32) (keys []string, dirs []string, err error)
 }
 
-// S3Object is the metadata Head returns for one object.
+// S3Object is the metadata Head returns for one object. ContentType is
+// empty when the object has none, and ETag changes whenever the object's
+// content changes.
 type S3Object struct {
 	Size        int64
 	ModTime     time.Time
-	ContentType string // empty if unknown
-	// ETag changes whenever the object's content changes.
-	ETag string
+	ContentType string
+	ETag        string
 }
 
-// s3Provider mounts a bucket (+ optional key prefix). Unexported fields keep
-// credentials and pool handles off the public surface.
+// s3Provider mounts a bucket under a key prefix with no leading or
+// trailing slash (empty: the whole bucket).
 type s3Provider struct {
 	api    S3API
 	bucket string
-	prefix string // no leading or trailing slash; may be empty
+	prefix string
 }
 
 // keyOf is the key of a clean relative name. The mount root's key is the
@@ -84,7 +85,7 @@ func (p s3Provider) Stat(ctx context.Context, name string) (FileInfo, error) {
 	if !errors.Is(err, ErrNotExist) {
 		return FileInfo{}, err
 	}
-	keys, dirs, err := p.api.List(ctx, p.bucket, key+"/")
+	keys, dirs, err := p.api.List(ctx, p.bucket, key+"/", 1)
 	if err != nil {
 		return FileInfo{}, err
 	}
@@ -109,16 +110,16 @@ func (p s3Provider) Open(ctx context.Context, name string) (File, error) {
 		return nil, fmt.Errorf("%w: %s", ErrIsDir, name)
 	}
 	key := p.keyOf(name)
-	return newRemoteFile(ctx, fi, func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
+	return &remoteFile{info: fi, fetch: func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
 		return p.api.Get(ctx, p.bucket, key, off, n)
-	}), nil
+	}}, nil
 }
 
 // ReadDir implements Provider. It lists first, and stats only a prefix
 // with nothing under it, which is a file, a missing path or an empty root.
 func (p s3Provider) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
 	prefix := dirPrefix(p.keyOf(name))
-	keys, dirs, err := p.api.List(ctx, p.bucket, prefix)
+	keys, dirs, err := p.api.List(ctx, p.bucket, prefix, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +142,7 @@ func (p s3Provider) ReadDir(ctx context.Context, name string) ([]DirEntry, error
 }
 
 // Remove implements Provider: an object, or a directory with nothing under
-// it but its marker.
+// it but its marker. The first two keys under it tell.
 func (p s3Provider) Remove(ctx context.Context, name string) error {
 	st, err := p.Stat(ctx, name)
 	if err != nil {
@@ -151,12 +152,12 @@ func (p s3Provider) Remove(ctx context.Context, name string) error {
 	if !st.IsDir {
 		return p.api.Delete(ctx, p.bucket, key)
 	}
-	keys, dirs, err := p.api.List(ctx, p.bucket, key+"/")
+	keys, dirs, err := p.api.List(ctx, p.bucket, key+"/", 2)
 	if err != nil {
 		return err
 	}
 	if len(dirs) > 0 || slices.ContainsFunc(keys, func(k string) bool { return k != key+"/" }) {
-		return fmt.Errorf("vfs: directory not empty")
+		return ErrNotEmpty
 	}
 	return p.api.Delete(ctx, p.bucket, key+"/")
 }

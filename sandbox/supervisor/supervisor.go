@@ -18,8 +18,9 @@
 // folders take their tokens from the supervisor's own Config.Credentials
 // (each get and refresh a span in the trace the run carries),
 // for the root of the session's tree the client names, and refresh them
-// in place, so a run
-// goes on through an expiry; no token travels on the stream. A 9P request
+// in place, so a run goes on through an expiry; no token travels on the
+// stream. A VM's boot is a span in the trace that open carries, and each
+// run, and each open of the tree, a span in the run's. A 9P request
 // whose folder's credentials lapsed fails with EKEYEXPIRED: the
 // supervisor stops the run, and its done names the folders.
 //
@@ -51,9 +52,15 @@ import (
 	"time"
 
 	"github.com/hugelgupf/p9/p9"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/telemetry/credtrace"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -153,7 +160,7 @@ func New(config Config) (*Supervisor, error) {
 	serverTLS := config.TLS.Clone()
 	serverTLS.MinVersion = tls.VersionTLS13
 	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
-	config.Credentials = telemetry.Credentials(config.Credentials)
+	config.Credentials = credtrace.Credentials(config.Credentials)
 	return &Supervisor{config: config, machine: m, tls: serverTLS}, nil
 }
 
@@ -200,24 +207,22 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	stream := http.NewResponseController(w)
 	_ = stream.Flush()
-	var sends sync.Mutex
 	send := func(m wire.Frame[wire.ClientMessage]) {
-		sends.Lock()
-		defer sends.Unlock()
 		if wire.WriteFrame(w, m) == nil {
 			_ = stream.Flush()
 		}
 	}
+	session, root := open.Message.Session, open.Message.Root
+	ctx, span := telemetry.Tracer().Start(telemetry.Carrier(open.Message.Trace).Context(r.Context()), spanBoot, trace.WithAttributes(attribute.String(telemetry.AttrGenAIConversationID, session)))
 	vm, kill := context.WithCancel(r.Context())
 	defer kill()
 	p, err := startProcess(vm, s.machine)
 	if err != nil {
+		endSpan(ctx, span, err)
 		send(control(wire.ClientMessage{Type: wire.TypeRefused, Status: http.StatusInternalServerError, Error: "the worker could not start"}))
 		return
 	}
-	session, root := open.Message.Session, open.Message.Root
-	empty, _ := vfs.Tree()(context.Background(), session, vfs.Request{})
-	ws := newWorkspace(r.Context(), vfs.NewFiles(empty))
+	ws := newWorkspace(r.Context(), vfs.NewFiles(new(vfs.MountSession)))
 	boot, booted := context.WithTimeout(p.ended, s.config.BootTimeout)
 	defer booted()
 	served := make(chan struct{})
@@ -233,13 +238,13 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		p.close()
 	}()
 	guest, err := accept(boot, p.control)
+	endSpan(ctx, span, err)
 	if err != nil {
 		kill()
 		<-p.ended.Done()
 		send(control(wire.ClientMessage{Type: wire.TypeExit, Exit: p.status}))
 		return
 	}
-	defer guest.Close()
 	relay{
 		client: r.Body,
 		send:   send,
@@ -250,6 +255,7 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		open: func(ctx context.Context, bindings []mount.Binding) (*vfs.MountSession, error) {
 			return s.config.Workspace(ctx, session, vfs.Request{Bindings: bindings, Credentials: s.config.Credentials, Root: root})
 		},
+		session:     session,
 		stopTimeout: s.config.StopTimeout,
 	}.run(r.Context())
 }
@@ -260,35 +266,54 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 // bindings. stopTimeout is the time a guest that closed its connection
 // has to power off.
 type relay struct {
-	client      io.Reader
+	client      io.ReadCloser
 	send        func(wire.Frame[wire.ClientMessage])
 	guest       net.Conn
 	vm          *process
 	kill        context.CancelFunc
 	ws          *workspace
 	open        func(ctx context.Context, bindings []mount.Binding) (*vfs.MountSession, error)
+	session     string
 	stopTimeout time.Duration
 }
 
 // run moves frames between the client and the guest until the client's
 // stream ends or breaks the protocol, or the VM, which ends with ctx, the
-// stream's, ends, which it sends the exit of. A guest that breaks the protocol is
-// killed, and one that closes its connection is killed at the stop
-// timeout. A run opens the tree again, in the run's trace, when its
-// bindings differ from the last that opened it; a tree that cannot open
-// is the run's done, with its error. The first lapsed credential of a run
-// stops it, and the run's done names the folders whose credentials lapsed.
+// stream's, ends, which it sends the exit of. A guest that breaks the
+// protocol is killed, and one that closes its connection is killed at the
+// stop timeout. Each run is a span in the trace the run carries, and so
+// is an open of the tree: a run opens it again when its bindings differ
+// from the last that opened it, and a tree that cannot open is the run's
+// done, with its error. The first lapsed credential of a run stops it, and
+// the run's done names the folders whose credentials lapsed. run closes
+// both links and waits for their reads before it returns.
 func (l relay) run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
+	var reads sync.WaitGroup
+	defer reads.Wait()
+	defer l.client.Close()
+	defer l.guest.Close()
 	defer cancel()
-	client := receive[wire.ClientMessage](ctx, l.client)
-	guest := receive[wire.GuestMessage](ctx, l.guest)
+	client := receive[wire.ClientMessage](ctx, &reads, l.client)
+	guest := receive[wire.GuestMessage](ctx, &reads, l.guest)
 	var stopping <-chan struct{}
 	endGrace := context.CancelFunc(func() {})
 	defer func() { endGrace() }()
 	var stream protocol
 	var opened bool
 	var bindings []mount.Binding
+	runCtx, runSpan := ctx, trace.Span(noop.Span{})
+	defer func() {
+		runSpan.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeCancelled))
+		runSpan.End()
+	}()
+	done := func(m wire.ClientMessage) {
+		m.Type, m.Expired = wire.TypeDone, l.ws.takeExpired()
+		runSpan.SetAttributes(attribute.String(telemetry.AttrOutcome, runOutcome(m)))
+		telemetry.EmitEvent(runCtx, eventRunDone, attribute.Int(eventAttrCode, m.Code), attribute.String(telemetry.EventAttrError, m.Error), attribute.StringSlice(eventAttrExpired, m.Expired))
+		runSpan.End()
+		l.send(control(m))
+	}
 	for {
 		select {
 		case c := <-client:
@@ -296,18 +321,20 @@ func (l relay) run(ctx context.Context) {
 				return
 			}
 			run := c.frame.Message
-			runCtx := telemetry.Carrier(run.Trace).Context(ctx)
+			runCtx, runSpan = telemetry.Tracer().Start(telemetry.Carrier(run.Trace).Context(ctx), spanRun, trace.WithAttributes(attribute.String(telemetry.AttrGenAIConversationID, l.session)))
 			l.ws.inRun(runCtx)
 			if !opened || !reflect.DeepEqual(run.Bindings, bindings) {
-				ms, err := l.open(runCtx, run.Bindings)
+				openCtx, span := telemetry.Tracer().Start(runCtx, spanOpenTree)
+				ms, err := l.open(openCtx, run.Bindings)
+				endSpan(openCtx, span, err)
 				if err != nil {
-					l.send(control(wire.ClientMessage{Type: wire.TypeDone, Code: -1, Error: "the workspace could not open: " + err.Error()}))
+					stream.done()
+					done(wire.ClientMessage{Code: -1, Error: "the workspace could not open: " + err.Error()})
 					continue
 				}
 				l.ws.serve(vfs.NewFiles(ms))
 				opened, bindings = true, run.Bindings
 			}
-			stream.running = true
 			_ = wire.Write(l.guest, wire.GuestMessage{Type: wire.TypeRun, Script: run.Script})
 		case g := <-guest:
 			if errors.Is(g.err, io.EOF) {
@@ -328,7 +355,7 @@ func (l relay) run(ctx context.Context) {
 			case m.Type == wire.TypeReady:
 				l.send(control(wire.ClientMessage{Type: wire.TypeReady}))
 			default:
-				l.send(control(wire.ClientMessage{Type: wire.TypeDone, Code: m.Code, Error: m.Error, Expired: l.ws.takeExpired()}))
+				done(wire.ClientMessage{Code: m.Code, Error: m.Error})
 			}
 		case <-l.ws.expired:
 			if stream.running {
@@ -344,17 +371,20 @@ func (l relay) run(ctx context.Context) {
 	}
 }
 
-// protocol is what each side of one worker's stream may send now. The
-// client sends a run when none goes on. The guest sends ready once and
-// first, then the output and done of the run that goes on.
+// protocol is what each side of one worker's stream may send now, and
+// where the stream is. The client sends a run when none goes on. The
+// guest sends ready once and first, then the output and done of the run
+// that goes on.
 type protocol struct {
 	ready   bool
 	running bool
 }
 
-// fromClient reports whether the client may send f now.
+// fromClient reports whether the client may send f now, and records a run.
 func (p *protocol) fromClient(f wire.Frame[wire.ClientMessage]) bool {
-	return f.Kind == wire.KindControl && f.Message.Type == wire.TypeRun && !p.running
+	ok := f.Kind == wire.KindControl && f.Message.Type == wire.TypeRun && !p.running
+	p.running = p.running || ok
+	return ok
 }
 
 // fromGuest reports whether the guest may send f now, and records it.
@@ -366,10 +396,50 @@ func (p *protocol) fromGuest(f wire.Frame[wire.GuestMessage]) bool {
 		p.ready = true
 		return true
 	case f.Message.Type == wire.TypeDone && p.running:
-		p.running = false
+		p.done()
 		return true
 	}
 	return false
+}
+
+// done ends the run that goes on.
+func (p *protocol) done() {
+	p.running = false
+}
+
+// The spans of a worker, the events of their logs, and the attributes of
+// the events.
+const (
+	spanBoot         = "tacklr.sandbox.boot"
+	spanRun          = "tacklr.sandbox.run"
+	spanOpenTree     = "tacklr.sandbox.open_tree"
+	eventFailed      = "sandbox.failed"
+	eventRunDone     = "sandbox.run.done"
+	eventAttrCode    = "code"
+	eventAttrExpired = "expired"
+)
+
+// endSpan ends span with its outcome, and logs err when it is not nil.
+func endSpan(ctx context.Context, span trace.Span, err error) {
+	defer span.End()
+	if err == nil {
+		span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeOK))
+		return
+	}
+	span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeError))
+	span.SetStatus(codes.Error, telemetry.OutcomeError)
+	telemetry.EmitEventSeverity(ctx, eventFailed, log.SeverityWarn, attribute.String(telemetry.EventAttrError, err.Error()))
+}
+
+// runOutcome is the outcome of the run whose done is m.
+func runOutcome(m wire.ClientMessage) string {
+	switch {
+	case len(m.Expired) > 0:
+		return telemetry.OutcomeExpired
+	case m.Error != "":
+		return telemetry.OutcomeError
+	}
+	return telemetry.OutcomeOK
 }
 
 // control is m as a frame.
@@ -384,11 +454,11 @@ type received[M wire.Message] struct {
 	err   error
 }
 
-// receive reads frames from r and sends each result on the channel. It
-// stops after the first error, or when ctx ends.
-func receive[M wire.Message](ctx context.Context, r io.Reader) <-chan received[M] {
+// receive reads frames from r in a goroutine of reads and sends each
+// result on the channel. It stops after the first error, or when ctx ends.
+func receive[M wire.Message](ctx context.Context, reads *sync.WaitGroup, r io.Reader) <-chan received[M] {
 	results := make(chan received[M])
-	go func() {
+	reads.Go(func() {
 		for {
 			f, err := wire.Read[M](r)
 			select {
@@ -400,6 +470,6 @@ func receive[M wire.Message](ctx context.Context, r io.Reader) <-chan received[M
 				return
 			}
 		}
-	}()
+	})
 	return results
 }
