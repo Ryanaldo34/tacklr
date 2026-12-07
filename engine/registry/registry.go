@@ -35,15 +35,23 @@ import (
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
+// ErrLost is a unit of work the bundle did not take or did not finish: it
+// did not attach in time, it reset the stream, the connection was lost, or
+// its registration hung up or takes no new work. Every error of Open that
+// does not come from its context, and every error of Recv, is ErrLost; the
+// work runs again on a new stream.
+var ErrLost = errors.New("registry: the bundle is lost")
+
 // ErrRetired is the error of Open on a registration that takes no new
 // work: a newer one replaced it, or it hung up.
-var ErrRetired = errors.New("registry: the registration takes no new work")
+var ErrRetired = fmt.Errorf("%w: the registration takes no new work", ErrLost)
 
 var (
-	errNoAttach = errors.New("registry: the bundle did not attach in time")
-	errHungUp   = errors.New("registry: the registration hung up")
-	errReset    = errors.New("registry: the bundle reset the stream")
+	errNoAttach = fmt.Errorf("%w: the bundle did not attach in time", ErrLost)
+	errHungUp   = fmt.Errorf("%w: the registration hung up", ErrLost)
+	errReset    = fmt.Errorf("%w: the bundle reset the stream", ErrLost)
 	errClosed   = errors.New("registry: the stream is closed")
+	errAborted  = errors.New("registry: the engine reset the stream")
 )
 
 // The store and graph kinds the engine opens a brain on.
@@ -189,7 +197,8 @@ func (r *Registration) Open(ctx context.Context, endpoint bundle.Endpoint) (*Str
 }
 
 // Stream is a stream the bundle attached to. It ends when Close closes
-// it, and is reset when the bundle resets it or its registration hangs up.
+// it, and is reset when Reset resets it, the bundle resets it or its
+// registration hangs up.
 type Stream struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -216,14 +225,22 @@ func (s *Stream) Send(e bundle.Envelope) error {
 	}
 }
 
-// Recv reads the stream's next envelope from the bundle. It returns io.EOF
-// when the bundle closed its side.
+// Recv reads the stream's next envelope from the bundle. Its errors are
+// ErrLost, io.EOF among them when the bundle closed its side.
 func (s *Stream) Recv() (bundle.Envelope, error) {
-	return bundle.Read(s.body)
+	e, err := bundle.Read(s.body)
+	if err != nil {
+		return e, fmt.Errorf("%w: %w", ErrLost, err)
+	}
+	return e, nil
 }
 
 // Close ends the stream.
 func (s *Stream) Close() { s.cancel(errClosed) }
+
+// Reset resets the stream: the bundle's side of it ends with an error, and
+// its handler's context with it.
+func (s *Stream) Reset() { s.cancel(errAborted) }
 
 // register serves one control stream: it checks the register, answers
 // it, installs the registration and sends its notifications until the

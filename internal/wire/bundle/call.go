@@ -1,0 +1,183 @@
+package bundle
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/ryanaldo34/tacklr/vfs/mount"
+)
+
+// The frame types of a call stream. The engine sends open, a notification,
+// once the bundle attached; the bundle answers opened, or refused when it
+// does not have the call's tool. Then the bundle sends
+// hook requests, update notifications and end, which the engine answers
+// with a result whose body is Logged once the call's outcome is logged.
+// The jobs the call queued then run on the stream: their frames carry their
+// key, and each ends with job.end. The engine cancels one job with a
+// job.cancel notification, and all of them with a stream reset.
+const (
+	TypeOpen        = "open"
+	TypeOpened      = "opened"
+	TypeRefused     = "refused"
+	TypeEnd         = "end"
+	TypeUpdate      = "update"
+	TypeStateGet    = "state.get"
+	TypeStateSet    = "state.set"
+	TypeStateDelete = "state.delete"
+	TypeEffectBegin = "effect.begin"
+	TypeEffectEnd   = "effect.end"
+	TypeEffectFail  = "effect.fail"
+	TypeJobQueue    = "job.queue"
+	TypeJobEnd      = "job.end"
+	TypeJobCancel   = "job.cancel"
+)
+
+// Mode is how a call stream runs its tool: ModeRun runs a call, and
+// ModeReplay runs a call whose outcome is logged again, to get back the
+// jobs it queued that a restart or a lost stream stopped.
+type Mode string
+
+const (
+	ModeRun    Mode = "run"
+	ModeReplay Mode = "replay"
+)
+
+// Open is the body of open: the session the stream is bound to, the call,
+// and the deadline of its run when its tool has a timeout.
+type Open struct {
+	Mode     Mode       `json:"mode"`
+	Session  Session    `json:"session"`
+	Call     Call       `json:"call"`
+	Deadline *time.Time `json:"deadline,omitempty"`
+}
+
+// Session is the session a call runs in: its id, the root of its tree,
+// whose credentials it uses, its parent, its agent and specialist, its
+// auto-approve, and the turn's mounts, which hold no secret.
+type Session struct {
+	ID          string          `json:"id"`
+	Root        string          `json:"root"`
+	Parent      string          `json:"parent,omitempty"`
+	Agent       string          `json:"agent"`
+	Specialist  string          `json:"specialist,omitempty"`
+	AutoApprove bool            `json:"auto_approve,omitempty"`
+	Mounts      []mount.Binding `json:"mounts,omitempty"`
+}
+
+// Call is the model's call of a tool.
+type Call struct {
+	ID        string `json:"id"`
+	Tool      string `json:"tool"`
+	Namespace string `json:"namespace,omitempty"`
+	Arguments string `json:"arguments"`
+}
+
+// RefusedTool is the reason of a refused open whose tool the bundle does
+// not have.
+const RefusedTool = "tool"
+
+// Refused is the body of refused: why the bundle does not run the call.
+type Refused struct {
+	Reason string `json:"reason"`
+}
+
+// End is the body of end and job.end: the run's output, or its error.
+type End struct {
+	Output string `json:"output,omitempty"`
+	Error  *Error `json:"error,omitempty"`
+}
+
+// Logged is the engine's answer to end: the keys of the jobs the call
+// queued, which run on the stream from now on.
+type Logged struct {
+	Start []string `json:"start"`
+}
+
+// Key is the body of state.get, state.delete and job.queue.
+type Key struct {
+	Key string `json:"key"`
+}
+
+// Value is the result of state.get.
+type Value struct {
+	Found bool            `json:"found"`
+	Value json.RawMessage `json:"value,omitempty"`
+}
+
+// StateSet is the body of state.set.
+type StateSet struct {
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
+}
+
+// EffectBegin is the body of effect.begin: the side effect's key and how it
+// runs again when an attempt fails.
+type EffectBegin struct {
+	Key   string `json:"key"`
+	Retry Retry  `json:"retry"`
+}
+
+// EffectStart is the result of effect.begin: the record of a side effect
+// that ended before, or Go to run it.
+type EffectStart struct {
+	Record *Record `json:"record,omitempty"`
+	Go     *Go     `json:"go,omitempty"`
+}
+
+// Record is a side effect's logged end: its value, or its error.
+type Record struct {
+	Value json.RawMessage `json:"value,omitempty"`
+	Error *Error          `json:"error,omitempty"`
+}
+
+// Go says how the bundle runs a side effect's attempts: StableKey is the
+// key every rerun gives it, TimeoutMS bounds each attempt, and Refresh says
+// whether an attempt whose credentials expired refreshes them.
+type Go struct {
+	StableKey string `json:"stable_key"`
+	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	Refresh   bool   `json:"refresh,omitempty"`
+}
+
+// EffectEnd is the body of effect.end: the value a side effect ended with.
+type EffectEnd struct {
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
+}
+
+// EffectFail is the body of effect.fail: the error an attempt failed with,
+// by its kind, and the credentials that lapsed in it.
+type EffectFail struct {
+	Key     string   `json:"key"`
+	Kind    string   `json:"kind"`
+	Text    string   `json:"text"`
+	Expired []string `json:"expired,omitempty"`
+}
+
+// The verdicts of effect.fail.
+const (
+	VerdictRetry    = "retry"
+	VerdictTerminal = "terminal"
+	VerdictFatal    = "fatal"
+	VerdictStop     = "stop"
+)
+
+// Verdict is the result of effect.fail: run the next attempt, end with
+// Error (terminal, or fatal to the call), or stop with the attempt's own
+// error. The engine waits the backoff before it answers retry.
+type Verdict struct {
+	Verdict string `json:"verdict"`
+	Error   *Error `json:"error,omitempty"`
+}
+
+// Update is the body of update.
+type Update struct {
+	Message string `json:"message"`
+}
+
+// Queued is the result of job.queue: the job's id, and whether it ended
+// already.
+type Queued struct {
+	ID    string `json:"id"`
+	Ended bool   `json:"ended,omitempty"`
+}

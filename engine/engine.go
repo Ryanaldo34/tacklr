@@ -47,6 +47,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -74,6 +75,11 @@ type Config struct {
 	// doubles after each further failure, up to 30 seconds. Zero waits a
 	// second.
 	Backoff time.Duration
+	// Registry is where bundles register (registry.Server, which the host
+	// serves): a session of the agent also runs the tools of the active
+	// registration's default agent, each call in the bundle, and its steps
+	// wait for a registration while there is none. Nil: no bundle.
+	Registry *registry.Server
 }
 
 // maxToolCalls bounds how many tool calls of one reply run at once.

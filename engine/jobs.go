@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -52,17 +54,19 @@ func (s *sess) lost() []jobRef {
 	return out
 }
 
-// resume runs again the jobs a restart stopped (lost): the tool of each
-// one's call runs again (tacklr.Harness.Replay) and gives back the job's
-// run, which starts. A job the tool did not queue again, and each one
-// when the session's harness cannot be built, runs to fail with why.
-func (r *run) resume() {
+// resume runs again the jobs a restart or a lost bundle stream stopped
+// (lost): the tool of each one's call runs again (tacklr.Harness.Replay)
+// and gives back the job's run, which starts. A job the tool did not queue
+// again, and each one when the session's harness cannot be built, runs to
+// fail with why. It fails with registry.ErrLost when a replay's bundle was
+// lost, which stops the run: the next one resumes them.
+func (r *run) resume() error {
 	s := r.s
 	s.mu.Lock()
 	lost := s.lost()
 	s.mu.Unlock()
 	if len(lost) == 0 {
-		return
+		return nil
 	}
 	calls := map[string]message.ToolCall{}
 	for _, j := range lost {
@@ -76,7 +80,12 @@ func (r *run) resume() {
 			s.mu.Lock()
 			recorded := maps.Clone(s.records[effectScope{Call: id}])
 			s.mu.Unlock()
-			maps.Copy(runs, h.Replay(ctx, r.st, bindings, call, recorded))
+			replayed, err := h.Replay(ctx, r.st, bindings, call, recorded)
+			if err != nil {
+				slog.Warn("the bundle's stream was lost while its jobs replayed; they replay again", "area", telemetry.AreaRuntime, "session", s.id, "call", id, "error", err)
+				return err
+			}
+			maps.Copy(runs, replayed)
 		}
 	}
 	s.mu.Lock()
@@ -85,12 +94,13 @@ func (r *run) resume() {
 		run := runs[string(j.ID)]
 		if run == nil {
 			why := cmp.Or(err, fmt.Errorf("job %s did not run again after a restart: the tool of call %s did not queue %q when it ran again. A tool must queue each of its jobs, with the same key, on every run", j.ID, j.Call.ID, j.Name))
-			run = func(context.Context, tacklr.Effects, func(session.Event)) (string, error) {
-				return "", why
+			run = func(_ context.Context, _ tacklr.Effects, _ func(session.Event), end func(string, error) error) error {
+				return end("", why)
 			}
 		}
 		s.startJob(j, run)
 	}
+	return nil
 }
 
 // startJob runs job ref with run in the background, in the span of the
@@ -119,11 +129,12 @@ func (s *sess) startJob(ref jobRef, run tacklr.JobRun) {
 }
 
 // runJob is one run of job ref: run, on the job's side effects as the
-// session's log holds them, then its end (endJob). A cancel ends it with
-// nothing logged. A job whose credentials lapsed (a *credential.Expired
-// naming them) logs its lapse to the session, and waits for them: the
-// session runs it again once they are renewed. It fails with the ledger's
-// error.
+// session's log holds them, which ends the job: its end (endJob). A cancel
+// ends it with nothing logged. A job whose credentials lapsed (a
+// *credential.Expired naming them) logs its lapse to the session, and
+// waits for them: the session runs it again once they are renewed. A job
+// whose bundle stream was lost runs in no goroutine: the session runs it
+// again (resume). It fails with the ledger's error.
 func (s *sess) runJob(ctx context.Context, ref jobRef, run tacklr.JobRun) error {
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -139,24 +150,35 @@ func (s *sess) runJob(ctx context.Context, ref jobRef, run tacklr.JobRun) error 
 		return nil
 	})
 	s.mu.Unlock()
-	out, err := run(ctx, effects, s.publish)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
+	err := run(ctx, effects, s.publish, func(out string, err error) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		outcome := telemetry.OutcomeOK
+		exp, lapsed := errors.AsType[*credential.Expired](err)
+		switch {
+		case lapsed:
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
+			return s.wakeFromJob(ctx, ref, wake{Kind: wakeLapsed, Job: tacklr.JobEnd{Job: tacklr.Job{ID: string(ref.ID), Name: ref.Name}}, Expired: exp, Trace: telemetry.Inject(ctx)})
+		case err != nil:
+			outcome = telemetry.OutcomeError
+			trace.SpanFromContext(ctx).SetStatus(codes.Error, err.Error())
+		}
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
+		return s.endJob(ctx, ref, out, err)
+	})
+	if errors.Is(err, registry.ErrLost) {
+		slog.Warn("the bundle's job stream was lost; the job runs again", "area", telemetry.AreaRuntime, "session", s.id, "call", ref.Call.ID, "job", ref.ID, "error", err)
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeLost))
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.jobs, ref.ID)
+		s.startLocked()
+		return nil
 	}
-	outcome := telemetry.OutcomeOK
-	exp, lapsed := errors.AsType[*credential.Expired](err)
-	switch {
-	case lapsed:
-		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
-		return s.wakeFromJob(ctx, ref, wake{Kind: wakeLapsed, Job: tacklr.JobEnd{Job: tacklr.Job{ID: string(ref.ID), Name: ref.Name}}, Expired: exp, Trace: telemetry.Inject(ctx)})
-	case err != nil:
-		outcome = telemetry.OutcomeError
-		trace.SpanFromContext(ctx).SetStatus(codes.Error, err.Error())
-	}
-	trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
-	return s.endJob(ctx, ref, out, err)
+	return err
 }
 
 // endJob logs the end of job ref, its output or err, as the record of its

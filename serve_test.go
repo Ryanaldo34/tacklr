@@ -17,6 +17,8 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/faultproxy"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
 	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
+	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/session"
 )
 
 // link is an engine's registry served over TLS 1.3 and HTTP/2 with
@@ -303,4 +305,148 @@ func TestATicketDoesNotAttachAfterTheAttachTimeout(t *testing.T) {
 
 	require.ErrorContains(t, openErr, "did not attach in time")
 	require.Equal(t, bundle.TypeViolation, expired.Type)
+}
+
+func TestServeRefusesABundleTheEngineWouldRefuseWithEveryFailure(t *testing.T) {
+	// Arrange
+	save := NewTool(ToolConfig{Name: "save", Handler: func() (string, error) { return "", nil }})
+	b := Bundle{Name: "acme", Tools: []*Tool{save}, Agents: []BundleAgent{{Name: "support", Model: "main", Tools: []string{"save"}}}}
+
+	// Act
+	err := Serve(t.Context(), Link{}, b)
+
+	// Assert
+	require.ErrorIs(t, err, ErrInvalid)
+	require.ErrorContains(t, err, "tool save has a built-in's name")
+	require.ErrorContains(t, err, `agents[0]: model "main" is none of models`)
+}
+
+// peer registers testManifest's bundle with an engine and runs handle on
+// each stream the engine opens, and is a runner of the bundle's tools for
+// session s1, as its agent's harness has them.
+func peer(t *testing.T, handle workHandler) *ToolRunner {
+	t.Helper()
+	l := startEngine(t, registry.Config{})
+	return peerVia(t, l, l.url.String(), handle)
+}
+
+// peerVia is peer with l's engine, which the bundle reaches at url.
+func peerVia(t *testing.T, l link, url string, handle workHandler) *ToolRunner {
+	t.Helper()
+	manifest, secrets := testManifest("1")
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(ctx, Link{URL: url, TLS: l.client, Backoff: time.Millisecond}, manifest, secrets, handle)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-served
+	})
+	reg, err := l.registry.Current(t.Context())
+	require.NoError(t, err)
+	return NewToolRunner(Turn{ID: "s1"}, "support", bundleTools(reg, bundle.Session{ID: "s1", Root: "s1"}))
+}
+
+// lookup runs a call of the bundle's lookup tool with r, and is its
+// outcome and Logged.
+func lookup(t *testing.T, r *ToolRunner) (CallOut, Logged) {
+	t.Helper()
+	effects := Effects{Record: func(context.Context, Effect) error { return nil }}
+	out, logged, err := r.RunCall(t.Context(), State{}, nil, CallIn{Tool: message.ToolCall{ID: "c1", Name: "lookup", Arguments: "{}"}}, effects, func(session.Event) {})
+	require.NoError(t, err)
+	return out, logged
+}
+
+func TestACallOfAToolTheBundleDoesNotHaveIsTheUnknownToolCorrection(t *testing.T) {
+	// Arrange
+	r := peer(t, func(ctx context.Context, _ bundle.Work, s *bundleStream) { serveCall(ctx, nil, nil, s) })
+
+	// Act
+	out, _ := lookup(t, r)
+
+	// Assert
+	require.Equal(t, "lookup: "+errNoTool.Error(), out.Result.Content)
+}
+
+func TestABundleThatBreaksTheCallProtocolFailsTheCall(t *testing.T) {
+	// Arrange
+	answers := make(chan bundle.Envelope, 2)
+	r := peer(t, func(_ context.Context, _ bundle.Work, s *bundleStream) {
+		if _, err := s.Recv(); err != nil {
+			return
+		}
+		bad := bundle.New(bundle.TypeStateGet, nil, "not a key")
+		bad.ID = 1
+		_ = s.Send(bad)
+		if e, err := s.Recv(); err == nil {
+			answers <- e
+		}
+		_ = s.Send(bundle.New("teleport", nil, struct{}{}))
+		if e, err := s.Recv(); err == nil {
+			answers <- e
+		}
+	})
+
+	// Act
+	out, _ := lookup(t, r)
+
+	// Assert
+	require.Contains(t, out.Result.Content, `protocol violation: a call cannot send "teleport"`)
+	require.Equal(t, bundle.TypeError, (<-answers).Type)
+	require.Equal(t, bundle.TypeViolation, (<-answers).Type)
+}
+
+func TestABundleThatBreaksTheProtocolInAJobFailsTheJob(t *testing.T) {
+	// Arrange
+	violation := make(chan bundle.Envelope, 1)
+	r := peer(t, func(_ context.Context, _ bundle.Work, s *bundleStream) {
+		request := func(typ string, body any, id uint64) {
+			e := bundle.New(typ, nil, body)
+			e.ID = id
+			_ = s.Send(e)
+			_, _ = s.Recv()
+		}
+		if _, err := s.Recv(); err != nil {
+			return
+		}
+		request(bundle.TypeJobQueue, bundle.Key{Key: "ci"}, 1)
+		request(bundle.TypeEnd, bundle.End{Output: "queued"}, 2)
+		bad := bundle.New("teleport", nil, struct{}{})
+		bad.Job = "ci"
+		_ = s.Send(bad)
+		if e, err := s.Recv(); err == nil {
+			violation <- e
+		}
+	})
+	out, logged := lookup(t, r)
+	run := logged(true)[out.Queued[0].ID]
+
+	// Act
+	var ended error
+	err := run(t.Context(), Effects{}, func(session.Event) {}, func(_ string, err error) error {
+		ended = err
+		return nil
+	})
+
+	// Assert
+	require.NoError(t, err)
+	require.ErrorContains(t, ended, `protocol violation: job ci cannot send "teleport"`)
+	require.Equal(t, bundle.TypeViolation, (<-violation).Type)
+}
+
+func TestACallWhoseBundleDoesNotAttachIsLost(t *testing.T) {
+	// Arrange
+	l := startEngine(t, registry.Config{AttachTimeout: 50 * time.Millisecond})
+	p := l.proxy(t)
+	p.Set(faultproxy.Rule{Match: func(r *http.Request) bool { return r.URL.Path == bundle.EndpointCall.Path() }, Fault: faultproxy.Answer(http.StatusServiceUnavailable, "attach refused")})
+	r := peerVia(t, l, p.URL(), func(context.Context, bundle.Work, *bundleStream) {})
+	effects := Effects{Record: func(context.Context, Effect) error { return nil }}
+
+	// Act
+	_, logged, err := r.RunCall(t.Context(), State{}, nil, CallIn{Tool: message.ToolCall{ID: "c1", Name: "lookup", Arguments: "{}"}}, effects, func(session.Event) {})
+
+	// Assert
+	require.ErrorIs(t, err, registry.ErrLost)
+	require.Empty(t, logged(false))
 }

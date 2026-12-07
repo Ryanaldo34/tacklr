@@ -67,8 +67,9 @@ func TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer(t *testing.T) {
 	edits, doom := tacklr.CallIn{Tool: call("e", "edit", "{}")}, answered(tacklr.CallIn{Tool: call("d", "doomed", "{}")}, session.Answer{Option: session.AllowAlways})
 
 	// Act
-	done, doneRuns, doneErr := h.RunCall(t.Context(), st, nil, edits, (&effectLog{}).effects(), newStream(t).out)
-	failed, failedRuns, err := h.RunCall(t.Context(), st, nil, doom, (&effectLog{}).effects(), newStream(t).out)
+	done, doneLogged, doneErr := h.RunCall(t.Context(), st, nil, edits, (&effectLog{}).effects(), newStream(t).out)
+	failed, failedLogged, err := h.RunCall(t.Context(), st, nil, doom, (&effectLog{}).effects(), newStream(t).out)
+	doneRuns, failedRuns := doneLogged(true), failedLogged(true)
 	next, _ := commit(t, h, st, tacklr.CommitIn{Round: &tacklr.Round{
 		Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{edits.Tool, doom.Tool}}},
 		Calls:    []tacklr.Call{{In: edits, Out: done}, {In: doom, Out: failed}},

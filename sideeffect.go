@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
 )
 
 // Effect is the record of one side effect of a call, by its key: the
@@ -180,33 +181,29 @@ func (r *credentialRun) refresh(ctx context.Context, err error, done map[string]
 // them as KindAuthExpired says.
 func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx context.Context, at Attempt) (T, error)) (T, error) {
 	var v T
-	cc := rc.run()
-	rec, err := cc.beginEffect(key)
+	r := rc.run()
+	start, err := r.begin(key, retry)
 	switch {
 	case err != nil:
 		return v, err
-	case rec.Err != nil:
-		return v, rec.Err
-	case rec.Value != nil:
-		if err := json.Unmarshal(rec.Value, &v); err != nil {
-			return v, cc.fail(fmt.Errorf("side effect %q: its record is not a %T: %w", key, v, err))
+	case start.Ended != nil && start.Ended.Err != nil:
+		return v, start.Ended.Err
+	case start.Ended != nil:
+		if err := json.Unmarshal(start.Ended.Value, &v); err != nil {
+			return v, r.fail(fmt.Errorf("side effect %q: its record is not a %T: %w", key, v, err))
 		}
 		return v, nil
-	case cc.replay:
-		return v, fmt.Errorf("%w: side effect %q of call %s has no record to replay. A tool must run the same side effects on every run", ErrInvalid, key, cc.callID)
 	}
-	stable := cc.scope + "/" + key
-	run := &credentialRun{creds: cc.creds, session: cc.root, fresh: map[string]credential.Credential{}}
-	refreshes := slices.Contains(retry.retryOn(), KindAuthExpired)
-	err = retry.loop(cc.ctx, rec.Failed, func(ctx context.Context) error {
+	run := &credentialRun{creds: r.creds, session: r.root, fresh: map[string]credential.Credential{}}
+	err = Retry{Timeout: start.Timeout}.loop(r.ctx, start.Failed, func(ctx context.Context) error {
 		done := map[string]bool{}
 		for {
 			run.mu.Lock()
 			run.read = map[string]credential.Credential{}
 			run.mu.Unlock()
 			var err error
-			v, err = fn(ctx, Attempt{Key: stable, run: run})
-			if err == nil || !refreshes || KindOf(err) != KindAuthExpired {
+			v, err = fn(ctx, Attempt{Key: start.Stable, run: run})
+			if err == nil || !start.Refresh || KindOf(err) != KindAuthExpired {
 				return err
 			}
 			if err := run.refresh(ctx, err, done); err != nil {
@@ -214,16 +211,7 @@ func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx conte
 			}
 		}
 	}, func(failed int, err error) (time.Duration, error) {
-		rec, wait, recErr := cc.failEffect(cc.ctx, key, retry, failed, KindOf(err), err.Error())
-		switch {
-		case recErr != nil:
-			return 0, recErr
-		case rec.Err != nil:
-			return 0, rec.Err
-		case rec.Failed == 0:
-			return 0, err
-		}
-		return wait, nil
+		return r.failed(key, retry, failed, err)
 	})
 	if err != nil {
 		var zero T
@@ -231,58 +219,121 @@ func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx conte
 	}
 	raw, err := json.Marshal(v)
 	if err != nil {
-		return v, cc.fail(fmt.Errorf("side effect %q: its value cannot be logged: %w", key, err))
+		return v, r.fail(fmt.Errorf("side effect %q: its value cannot be logged: %w", key, err))
 	}
-	return v, cc.effects.Record(cc.ctx, Effect{Key: key, Value: raw})
+	return v, r.ended(key, raw)
+}
+
+// effectStart is how a side effect of a run starts: Ended is its record
+// when it ended before; else Failed is how many of its attempts failed
+// before, Stable its key across reruns, Timeout bounds each attempt and
+// Refresh says whether an attempt whose credentials expired refreshes
+// them.
+type effectStart struct {
+	Ended   *Effect
+	Failed  int
+	Stable  string
+	Timeout time.Duration
+	Refresh bool
+}
+
+// begin starts side effect key of the run under retry: through its
+// bundle's engine for a run in a bundle (effect.begin), else startEffect.
+func (r *runContext) begin(key string, retry Retry) (effectStart, error) {
+	if r.hooks != nil {
+		return r.hooks.begin(r, key, retry)
+	}
+	return r.startEffect(key, retry)
+}
+
+// failed is what follows the failed-th failed attempt of side effect key
+// under retry, which failed with err: the wait before the next attempt, or
+// the error that ends the side effect (then). Its engine decides it for a
+// run in a bundle (effect.fail), and failEffect for any other.
+func (r *runContext) failed(key string, retry Retry, failed int, err error) (time.Duration, error) {
+	if r.hooks != nil {
+		return r.hooks.fail(r, key, err)
+	}
+	v, wait, ended, recErr := r.failEffect(r.ctx, key, retry, failed, KindOf(err), err.Error())
+	if recErr != nil {
+		return 0, recErr
+	}
+	return v.then(wait, ended, err)
+}
+
+// ended logs raw as the value side effect key ended with: through its
+// bundle's engine for a run in a bundle (effect.end), else with Record.
+func (r *runContext) ended(key string, raw json.RawMessage) error {
+	if r.hooks != nil {
+		return r.hooks.request(r.ctx, r.job, bundle.TypeEffectEnd, bundle.EffectEnd{Key: key, Value: raw}, new(struct{}))
+	}
+	return r.effects.Record(r.ctx, Effect{Key: key, Value: raw})
+}
+
+// startEffect starts side effect key of the run under retry (beginEffect):
+// its record once it ended, else how its attempts run. A run that replays
+// fails with ErrInvalid for a key with no record, without running it.
+func (r *runContext) startEffect(key string, retry Retry) (effectStart, error) {
+	rec, err := r.beginEffect(key)
+	running := rec.Value == nil && rec.Err == nil
+	switch {
+	case err != nil:
+		return effectStart{}, err
+	case !running:
+		return effectStart{Ended: &rec}, nil
+	case r.replay:
+		return effectStart{}, fmt.Errorf("%w: side effect %q of call %s has no record to replay. A tool must run the same side effects on every run", ErrInvalid, key, r.callID)
+	}
+	return effectStart{Failed: rec.Failed, Stable: r.scope + "/" + key, Timeout: retry.Timeout, Refresh: slices.Contains(retry.retryOn(), KindAuthExpired)}, nil
 }
 
 // beginEffect starts side effect key of the run: its record, which has
 // its outcome once it ended, or how many of its attempts failed. A key
 // the run used already fails the run, and so does a fatal outcome.
-func (cc *runContext) beginEffect(key string) (Effect, error) {
-	cc.mu.Lock()
-	used := cc.used[key]
-	if cc.used == nil {
-		cc.used = map[string]bool{}
+func (r *runContext) beginEffect(key string) (Effect, error) {
+	r.mu.Lock()
+	used := r.used[key]
+	if r.used == nil {
+		r.used = map[string]bool{}
 	}
-	cc.used[key] = true
-	cc.mu.Unlock()
+	r.used[key] = true
+	r.mu.Unlock()
 	if used {
-		return Effect{}, cc.fail(fmt.Errorf("%w: side effect %q ran twice in one run of call %s. Give each side effect of a call its own key", ErrInvalid, key, cc.callID))
+		return Effect{}, r.fail(fmt.Errorf("%w: side effect %q ran twice in one run of call %s. Give each side effect of a call its own key", ErrInvalid, key, r.callID))
 	}
-	rec, ok := cc.effects.Recorded[key]
+	rec, ok := r.effects.Recorded[key]
 	if !ok {
 		rec.Key = key
 	}
 	if rec.Err != nil && rec.Err.Fatal {
-		_ = cc.fail(rec.Err)
+		_ = r.fail(rec.Err)
 	}
 	return rec, nil
 }
 
 // failEffect is what follows the failed-th failed attempt of side effect
-// key under retry, whose error was of kind with text: the record it
-// logged and the backoff before its next attempt. The record has Failed
-// for an attempt that runs again, and Err for the error that ends the
-// side effect, which a fatal one fails the call with; it has neither for
-// an end nothing logs (a cancel, credentials that lapsed). It fails with
-// Record's error.
-func (cc *runContext) failEffect(ctx context.Context, key string, retry Retry, failed int, kind ErrorKind, text string) (Effect, time.Duration, error) {
+// key under retry, whose error was of kind with text: the verdict, the
+// backoff before the next attempt when it runs again, and the error that
+// ends the side effect when it runs no more (terminal or fatal). It logs
+// the attempt's record, with Failed for one that runs again and the error
+// for one that ends; a stop (a cancel, credentials that lapsed) logs
+// nothing. A fatal one fails the run. It fails with Record's error.
+func (r *runContext) failEffect(ctx context.Context, key string, retry Retry, failed int, kind ErrorKind, text string) (verdict, time.Duration, *EffectError, error) {
 	v, wait := retry.next(failed, kind)
 	rec := Effect{Key: key}
 	switch v {
 	case verdictStop:
-		return rec, 0, nil
+		return v, 0, nil, nil
 	case verdictRetry:
 		rec.Failed = failed
 	default:
 		rec.Err = &EffectError{Text: text, Kind: kind, Fatal: v == verdictFatal}
 	}
-	if err := cc.effects.Record(ctx, rec); err != nil {
-		return Effect{}, 0, err
+	if err := r.effects.Record(ctx, rec); err != nil {
+		return v, 0, nil, err
 	}
 	if v == verdictFatal {
-		_ = cc.fail(rec.Err)
+		_ = r.fail(rec.Err)
 	}
-	return rec, wait, nil
+	return v, wait, rec.Err, nil
 }

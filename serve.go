@@ -18,6 +18,8 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
@@ -46,6 +48,95 @@ type Link struct {
 	// its registration hung up or could not be made; it doubles after each
 	// further failure, up to 30 seconds. Zero waits a second.
 	Backoff time.Duration
+}
+
+// Bundle is what a bundle serves its engine (Serve): its name and version,
+// the model profiles its agents run on, its tools, its agents, and the
+// source of its users' credentials, which its tools read in process
+// (Attempt.Credential).
+type Bundle struct {
+	Name, Version string
+	Models        []ModelProfile
+	Tools         []*Tool
+	Agents        []BundleAgent
+	// Credentials is the bundle's source of its users' credentials, by the
+	// id of a session tree's root. Nil has none: a side effect that reads
+	// one finds it expired.
+	Credentials credential.Credentials
+}
+
+// ModelProfile is a model the bundle's agents run on, by Name: the
+// provider of Kind (anthropic or openai) at Endpoint with APIKey, the
+// provider's model id, and its context window in tokens (zero: the
+// model's).
+type ModelProfile struct {
+	Name, Kind, Endpoint, APIKey, Model string
+	Window                              int
+}
+
+// BundleAgent is an agent of a bundle: the model profile it runs on, the
+// qualified names of the bundle's tools it calls, and whether it is the
+// agent a session runs when it names none.
+type BundleAgent struct {
+	Name    string
+	Default bool
+	Model   string
+	Tools   []string
+}
+
+// Serve registers b with the engine at link and runs the calls of b's
+// tools the engine sends, until ctx ends: each in the bundle's process,
+// with its state, side effects and jobs as the engine's hooks. When the
+// registration hangs up, or cannot be made, it waits link's backoff and
+// registers again. It returns ctx's error when ctx ends, an error that is
+// ErrInvalid listing every failure for a b the engine would refuse, or
+// that it refused, and ErrReplaced once a newer registration replaced this
+// one and its calls ended.
+func Serve(ctx context.Context, link Link, b Bundle) error {
+	manifest, secrets, err := b.manifest()
+	if err != nil {
+		return err
+	}
+	tools := map[string]*Tool{}
+	for _, t := range b.Tools {
+		tools[t.qualifiedName()] = t
+	}
+	return serve(ctx, link, manifest, secrets, func(ctx context.Context, work bundle.Work, s *bundleStream) {
+		if work.Endpoint == bundle.EndpointCall {
+			serveCall(ctx, tools, b.Credentials, s)
+		}
+	})
+}
+
+// manifest is b's manifest and secrets. It fails with ErrInvalid listing
+// every failure the engine would refuse b for, and a tool named as a
+// built-in.
+func (b Bundle) manifest() (bundle.Manifest, bundle.Secrets, error) {
+	m := bundle.Manifest{Bundle: bundle.Info{Name: b.Name, Version: b.Version}}
+	s := bundle.Secrets{Providers: map[string]bundle.Provider{}}
+	for _, p := range b.Models {
+		m.Models = append(m.Models, bundle.Model{Name: p.Name, Provider: p.Name, Model: p.Model, Window: p.Window})
+		s.Providers[p.Name] = bundle.Provider{Kind: p.Kind, Endpoint: p.Endpoint, APIKey: p.APIKey}
+	}
+	builtin := builtins.Load().Tools
+	var errs []error
+	for _, t := range b.Tools {
+		if _, ok := builtin[t.qualifiedName()]; ok {
+			errs = append(errs, fmt.Errorf("tool %s has a built-in's name: disable the built-in and name yours apart", t.qualifiedName()))
+		}
+		m.Tools = append(m.Tools, bundle.Tool{
+			Name: t.name, Namespace: t.namespace, Title: t.displayName, Description: t.description,
+			Category: string(t.category), Access: accessNames(t.access), TimeoutMS: ms(t.timeout),
+			Parallel: !t.alone, Strict: t.strict, Schema: t.parameters,
+		})
+	}
+	for _, a := range b.Agents {
+		m.Agents = append(m.Agents, bundle.Agent{Name: a.Name, Default: a.Default, Model: a.Model, Tools: a.Tools})
+	}
+	if err := errors.Join(append(errs, bundle.Validate(m, s))...); err != nil {
+		return m, s, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	return m, s, nil
 }
 
 // workHandler runs a stream the engine asked for with work, once the

@@ -169,13 +169,13 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	r := tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", []*tacklr.Tool{build, doomed})
 	calls, jobLog := &effectLog{}, &effectLog{}
 
-	out, runs, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
-	output, jobErr := runs["jobs/c1/compile"](t.Context(), jobLog.effects(), newStream(t).out)
-	replayed := r.Replay(t.Context(), tacklr.State{}, nil, call("c1", "build", "{}"), calls.recorded)
-	gone := r.Replay(t.Context(), tacklr.State{}, nil, call("c3", "removed", "{}"), calls.recorded)
-	unrecorded := r.Replay(t.Context(), tacklr.State{}, nil, call("c4", "build", "{}"), nil)
-	_, doomedRuns, _ := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c5", "doomed", "{}")}, (&effectLog{}).effects(), newStream(t).out)
-	_, fatalErr := doomedRuns["jobs/c5/charge"](t.Context(), (&effectLog{}).effects(), newStream(t).out)
+	out, logged, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
+	output, jobErr := runJob(t, logged(true)["jobs/c1/compile"], jobLog)
+	replayed, _ := r.Replay(t.Context(), tacklr.State{}, nil, call("c1", "build", "{}"), calls.recorded)
+	gone, _ := r.Replay(t.Context(), tacklr.State{}, nil, call("c3", "removed", "{}"), calls.recorded)
+	unrecorded, _ := r.Replay(t.Context(), tacklr.State{}, nil, call("c4", "build", "{}"), nil)
+	_, doomedLogged, _ := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c5", "doomed", "{}")}, (&effectLog{}).effects(), newStream(t).out)
+	_, fatalErr := runJob(t, doomedLogged(true)["jobs/c5/charge"], &effectLog{})
 
 	if err != nil || text(out) != "started jobs/c1/compile" || !slices.Equal(out.Queued, []tacklr.Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
 		t.Fatalf("call %+v %v; want the job's id at once", out, err)
@@ -186,10 +186,21 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	if got := []string{<-keys, <-keys}; !slices.Equal(got, []string{"jobs/c1/make", "jobs/c1/compile/make"}) || len(calls.recorded) != 1 || len(jobLog.recorded) != 1 {
 		t.Fatalf("side effect keys %v, logged %v and %v; want the call's and the job's apart", got, calls.recorded, jobLog.recorded)
 	}
-	if _, ok := replayed["jobs/c1/compile"]; !ok || len(replayed) != 1 || gone != nil || unrecorded != nil {
+	if _, ok := replayed["jobs/c1/compile"]; !ok || len(replayed) != 1 || gone != nil || len(unrecorded) != 0 {
 		t.Fatalf("replayed %v, of a removed tool %v, without records %v; want the job's run again, then none", replayed, gone, unrecorded)
 	}
 	if !errors.Is(fatalErr, tacklr.ErrFailed) {
 		t.Fatalf("job with a fatal side effect: %v; want it failed with it", fatalErr)
 	}
+}
+
+// runJob runs a job's run with the side effects log holds, and returns how
+// it ended.
+func runJob(t *testing.T, run tacklr.JobRun, log *effectLog) (output string, err error) {
+	t.Helper()
+	_ = run(t.Context(), log.effects(), newStream(t).out, func(out string, end error) error {
+		output, err = out, end
+		return nil
+	})
+	return output, err
 }

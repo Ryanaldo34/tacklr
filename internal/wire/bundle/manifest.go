@@ -44,11 +44,16 @@ type Model struct {
 
 // Retry is how a failed operation runs again: at most Attempts times,
 // waiting BackoffMS after the first failure and doubling up to
-// MaxBackoffMS.
+// MaxBackoffMS, each attempt bounded by TimeoutMS. RetryOn are the error
+// kinds that run it again and FailOn the ones that fail a side effect's
+// call; absent is the default, and an empty list is none.
 type Retry struct {
-	Attempts     int `json:"attempts,omitempty"`
-	BackoffMS    int `json:"backoff_ms,omitempty"`
-	MaxBackoffMS int `json:"max_backoff_ms,omitempty"`
+	Attempts     int      `json:"attempts,omitempty"`
+	BackoffMS    int      `json:"backoff_ms,omitempty"`
+	MaxBackoffMS int      `json:"max_backoff_ms,omitempty"`
+	TimeoutMS    int      `json:"timeout_ms,omitempty"`
+	RetryOn      []string `json:"retry_on,omitzero"`
+	FailOn       []string `json:"fail_on,omitzero"`
 }
 
 // Tool is one tool the bundle serves, a built-in or the user's. Builtin
@@ -71,6 +76,12 @@ type Tool struct {
 
 // QualifiedName is the name the model calls the tool by.
 func (t Tool) QualifiedName() string { return message.QualifiedName(t.Namespace, t.Name) }
+
+// DefaultAgent is the agent a session runs when it names none: the one
+// marked default, else the first.
+func (m Manifest) DefaultAgent() Agent {
+	return m.Agents[max(slices.IndexFunc(m.Agents, func(a Agent) bool { return a.Default }), 0)]
+}
 
 // Middleware says whether the engine asks the bundle to run middleware
 // before and after a tool's calls.

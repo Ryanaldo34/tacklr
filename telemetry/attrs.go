@@ -126,6 +126,9 @@ const (
 	// OutcomeInterrupted is a turn the user interrupted, which waits for a
 	// prompt to resume it.
 	OutcomeInterrupted = "interrupted"
+	// OutcomeLost is a tool call whose bundle was lost before it ended:
+	// it runs again on a new stream.
+	OutcomeLost = "lost"
 	// OutcomeRegistered, OutcomeRefused, OutcomeReplaced and OutcomeHangup
 	// are how a bundle registration went: installed, refused as invalid,
 	// replaced by a newer one, or ended by its control stream ending.

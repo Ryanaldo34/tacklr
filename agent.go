@@ -10,6 +10,8 @@ import (
 
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
@@ -88,8 +90,9 @@ type AgentOptions struct {
 // Turn is the session a harness runs the agent for.
 type Turn struct {
 	// ID is the session's id, and Root the id of the root of its tree:
-	// the session whose credentials it uses (empty: ID).
-	ID, Root string
+	// the session whose credentials it uses (empty: ID); Parent is the
+	// session that started it, if any.
+	ID, Root, Parent string
 	// Specialist is the specialist the session runs, by name; empty runs
 	// the agent itself.
 	Specialist string
@@ -99,6 +102,10 @@ type Turn struct {
 	// effects read them (Attempt.Credential), and an MCP server with a
 	// Credential connects with its own. Nil has none.
 	Credentials credential.Credentials
+	// Bundle is the registration whose bundle serves the tools of its
+	// default agent, which the session runs besides the agent's own; a
+	// specialist's session runs none of them. Nil: no bundle.
+	Bundle *registry.Registration
 }
 
 // Agent is AgentOptions checked and built once, for every session a
@@ -264,7 +271,11 @@ func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 	for i, spec := range opts.Specialists {
 		names[i] = spec.Name
 	}
-	runner := NewToolRunner(turn, a.Label(turn.Specialist), a.tools(opts, scope, turn.ID), names...)
+	label, tools := a.Label(turn.Specialist), a.tools(opts, scope, turn.ID)
+	if turn.Bundle != nil && turn.Specialist == "" {
+		tools = append(tools, bundleTools(turn.Bundle, bundle.Session{ID: turn.ID, Root: cmp.Or(turn.Root, turn.ID), Parent: turn.Parent})...)
+	}
+	runner := NewToolRunner(turn, label, tools, names...)
 	mcpTools, mcpClose, err := connectMCP(ctx, opts, runner.turn)
 	if err != nil {
 		return nil, err

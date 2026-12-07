@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -90,19 +91,21 @@ func (r *ToolRunner) failure(emit func(session.Event), tc message.ToolCall, err 
 // user first, and runs again with the answer (in.Answer). The outcome is
 // how the run ended: the call's result, its ask, or the specialist it
 // waits on, with the instruction its middleware gave it, and what it
-// writes, starts, queues and stops; and the runs of the jobs it queued,
-// by id, which the runtime starts once the outcome is logged. A call that
-// fails did none of it: its outcome keeps only the user's always-answer
-// (a permission write), which comes from the user, not the tool. It
-// changes no State: Commit applies the writes once the call is done. A
-// call whose ctx the user interrupted (ErrInterrupted) fails with it,
-// without running when it was interrupted before it ran. It fails only
-// with credential.ErrExpired, for a tool that ended with the user's
-// credentials lapsed: the call has no outcome.
-func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, effects Effects, emit func(session.Event)) (CallOut, map[string]JobRun, error) {
+// writes, starts, queues and stops; and its Logged, which the runtime
+// calls once it logged the outcome, or will not, for the runs of the jobs
+// it queued. A call that fails did none of it: its outcome keeps only the
+// user's always-answer (a permission write), which comes from the user,
+// not the tool. It changes no State: Commit applies the writes once the
+// call is done. A call whose ctx the user interrupted (ErrInterrupted)
+// fails with it, without running when it was interrupted before it ran.
+// It fails, and the call has no outcome, with credential.ErrExpired for a
+// tool that ended with the user's credentials lapsed, and with
+// registry.ErrLost for a bundle tool whose bundle was lost: the call runs
+// again on a new stream.
+func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, effects Effects, emit func(session.Event)) (CallOut, Logged, error) {
 	tc := in.Tool
 	if end := in.JobEnd; end != nil {
-		return CallOut{Result: r.result(emit, tc, end.Output, end.Failed)}, nil, nil
+		return CallOut{Result: r.result(emit, tc, end.Output, end.Failed)}, noJobs, nil
 	}
 	toolType := telemetry.ToolTypeFunction
 	if tc.Namespace != "" {
@@ -133,10 +136,13 @@ func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Bin
 	switch {
 	case errors.Is(err, credential.ErrExpired):
 		span.End(telemetry.OutcomeExpired, err, attrs...)
-		return CallOut{}, nil, err
+		return CallOut{}, cc.logged(nil), err
+	case errors.Is(err, registry.ErrLost):
+		span.End(telemetry.OutcomeLost, err, attrs...)
+		return CallOut{}, cc.logged(nil), err
 	case err != nil:
 		span.End(telemetry.OutcomeError, err, attrs...)
-		return CallOut{Result: r.failure(emit, tc, err), Instruction: out.Instruction, Writes: callWrites{Permissions: out.Writes.Permissions}}, nil, nil
+		return CallOut{Result: r.failure(emit, tc, err), Instruction: out.Instruction, Writes: callWrites{Permissions: out.Writes.Permissions}}, cc.logged(nil), nil
 	case out.Ask != nil:
 		out.Ask.CallID = tc.ID
 		parks, _ := telemetry.Meter().Int64Counter("tacklr.park.total", metric.WithDescription("Tool calls that asked their user, by the kind of ask"))
@@ -148,8 +154,12 @@ func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Bin
 		span.End(telemetry.OutcomeOK, nil, attrs...)
 		out.Result = r.result(emit, tc, output, false)
 	}
-	return out, cc.runs, nil
+	return out, cc.logged(out.Queued), nil
 }
+
+// errNoTool is the correction of a call to a tool the agent does not
+// have, or whose bundle refused it.
+var errNoTool = Correctionf(ErrNotFound, "not found. That is not a registered tool. Use a name from the available tools")
 
 // interrupted is ErrInterrupted once the user interrupted ctx, else nil.
 func interrupted(ctx context.Context) error {
@@ -170,22 +180,25 @@ func (r *ToolRunner) callContext(ctx context.Context, in CallIn, st State, bindi
 	}
 }
 
-// Replay runs the tool of the call tc again, after a restart stopped jobs
-// it queued (CallContext.Queue), on st with the turn's bindings and the
-// records of the call's side effects as the session's log holds them:
-// each side effect returns its record, one without a record fails with
-// ErrInvalid without running, and the tool's result, writes and events
-// are dropped. It is the runs of the jobs the tool queued, by id; none for
-// a tool the agent no longer has.
-func (r *ToolRunner) Replay(ctx context.Context, st State, bindings []mount.Binding, tc message.ToolCall, recorded map[string]Effect) map[string]JobRun {
+// Replay runs the tool of the call tc again, after a restart or a lost
+// bundle stream stopped jobs it queued (CallContext.Queue), on st with the
+// turn's bindings and the records of the call's side effects as the
+// session's log holds them: each side effect returns its record, one
+// without a record fails with ErrInvalid without running, and the tool's
+// result, writes and events are dropped. It is the runs of the jobs the
+// tool queued, by id; none for a tool the agent no longer has. It fails
+// with registry.ErrLost when a bundle tool's bundle was lost.
+func (r *ToolRunner) Replay(ctx context.Context, st State, bindings []mount.Binding, tc message.ToolCall, recorded map[string]Effect) (map[string]JobRun, error) {
 	tool := r.findTool(tc)
 	if tool == nil {
-		return nil
+		return nil, nil
 	}
 	cc := r.callContext(ctx, CallIn{Tool: tc}, st, bindings, Effects{Recorded: recorded}, func(session.Event) {})
 	cc.replay = true
-	_, _ = tool.handler(ctx, []byte(tc.Arguments), cc)
-	return cc.runs
+	if _, err := tool.handler(ctx, []byte(tc.Arguments), cc); errors.Is(err, registry.ErrLost) {
+		return nil, err
+	}
+	return cc.logged(cc.out.Queued)(true), nil
 }
 
 // runTool runs cc's call of tool once the harness's rules and the tool's
@@ -203,7 +216,7 @@ func (r *ToolRunner) runTool(ctx context.Context, tool *Tool, cc *CallContext) (
 	tc := cc.in.Tool
 	switch {
 	case tool == nil:
-		return "", false, Correctionf(ErrNotFound, "not found. That is not a registered tool. Use a name from the available tools")
+		return "", false, errNoTool
 	case r.turn.Specialist == "" && tool.access.Allows(WritePermission) && len(cc.st.Todos) == 0:
 		return "", false, Correctionf(ErrInvalid, "write tools are locked until create_plan establishes a todo list")
 	}

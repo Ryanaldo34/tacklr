@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/wire/bundle"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
@@ -45,6 +46,10 @@ const (
 	// KindRefused is model.ErrModelRefused: a content filter often
 	// clears.
 	KindRefused ErrorKind = "refused"
+	// KindInvalid is ErrInvalid: a bad request.
+	KindInvalid ErrorKind = "invalid"
+	// KindNotFound is ErrNotFound.
+	KindNotFound ErrorKind = "not_found"
 	// KindOther is any other error.
 	KindOther ErrorKind = "other"
 )
@@ -63,6 +68,8 @@ var kinds = []sentinel{
 	{KindFailed, ErrFailed},
 	{KindNetwork, ErrNetwork},
 	{KindRefused, model.ErrModelRefused},
+	{KindInvalid, ErrInvalid},
+	{KindNotFound, ErrNotFound},
 }
 
 // KindOf is err's kind: that of the first of the kinds' sentinels it is,
@@ -103,7 +110,7 @@ type Retry struct {
 }
 
 // verdict is what follows a failed attempt.
-type verdict uint8
+type verdict int
 
 const (
 	// verdictRetry runs the work again after a backoff.
@@ -116,6 +123,22 @@ const (
 	// cancel, or the user's credentials expired.
 	verdictStop
 )
+
+// verdicts are the verdicts' names on the bundle link.
+var verdicts = [...]string{verdictRetry: bundle.VerdictRetry, verdictTerminal: bundle.VerdictTerminal, verdictFatal: bundle.VerdictFatal, verdictStop: bundle.VerdictStop}
+
+// then is what an attempt loop does after v: wait before the next attempt,
+// end with ended (terminal or fatal), or end with err, the attempt's own
+// error (stop).
+func (v verdict) then(wait time.Duration, ended *EffectError, err error) (time.Duration, error) {
+	switch v {
+	case verdictRetry:
+		return wait, nil
+	case verdictStop:
+		return 0, err
+	}
+	return 0, ended
+}
 
 // retryOn is RetryOn, or its default.
 func (r Retry) retryOn() []ErrorKind {
@@ -186,14 +209,18 @@ func (r Retry) loop(ctx context.Context, failed int, attempt func(ctx context.Co
 			return end
 		}
 		slog.WarnContext(ctx, "attempt failed, running again", "area", telemetry.AreaHarness, "failed", failed, "backoff", wait, "error", err)
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return ctx.Err()
-		case <-t.C:
+		if err := sleep(ctx, wait); err != nil {
+			return err
 		}
 	}
+}
+
+// sleep waits d, or until ctx ends: then it returns ctx's error.
+func sleep(ctx context.Context, d time.Duration) error {
+	waited, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	<-waited.Done()
+	return ctx.Err()
 }
 
 // Run runs attempt until it succeeds, or until an error that does not

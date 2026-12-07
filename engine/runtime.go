@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -220,13 +221,14 @@ func (r *run) carryOut() error {
 }
 
 // take reports whether the state can take from its mailbox. With block
-// and none there, the run suspends: the turn's span ends, and the session
-// leaves memory once nothing keeps it (sess.evict); take reports false.
+// and none there, the run suspends unless a job was lost meanwhile: the
+// turn's span ends, and the session leaves memory once nothing keeps it
+// (sess.evict); take reports false.
 func (r *run) take(block bool) bool {
 	s := r.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !block || len(s.state.Mail) > 0 {
+	if !block || len(s.state.Mail) > 0 || len(s.lost()) > 0 {
 		return true
 	}
 	r.endTurn(s.state.outcome(), s.state.Err)
@@ -289,21 +291,30 @@ func (r *run) emitter(b *buffer) func(session.Event) {
 }
 
 // harness is the session's harness, in the session's tree with the
-// host's Credentials, and the turn's mounts. The session keeps its
-// harness while it is in memory: it is built again only once its MCP
-// servers changed.
+// host's Credentials and the active registration's bundle, and the turn's
+// mounts. It waits for a registration while the engine has a Registry and
+// none is active. The session keeps its harness while it is in memory: it
+// is built again only once its MCP servers or the active registration
+// changed.
 func (r *run) harness(ctx context.Context) (*tacklr.Harness, []mount.Binding, error) {
 	s := r.s
+	var reg *registry.Registration
+	if r.e.cfg.Registry != nil {
+		var err error
+		if reg, err = r.e.cfg.Registry.Current(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
 	s.mu.Lock()
-	servers, bindings := s.state.MCP, s.state.Mounts
+	servers, bindings, parent := s.state.MCP, s.state.Mounts, s.state.Parent
 	s.mu.Unlock()
-	if s.h == nil || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
+	if s.h == nil || reg != s.reg || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
 		s.closeHarness()
-		h, err := r.e.agent.Harness(ctx, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Specialist: s.state.Specialist, MCP: servers, Credentials: r.e.cfg.Credentials})
+		h, err := r.e.agent.Harness(ctx, tacklr.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Specialist: s.state.Specialist, MCP: servers, Credentials: r.e.cfg.Credentials, Bundle: reg})
 		if err != nil {
 			return nil, nil, err
 		}
-		s.h, s.mcp = h, servers
+		s.h, s.mcp, s.reg = h, servers, reg
 	}
 	return s.h, bindings, nil
 }
@@ -419,7 +430,9 @@ func (r *run) steps() (err error) {
 		s.mu.Unlock()
 	}
 	for {
-		r.resume()
+		if err := r.resume(); err != nil {
+			return err
+		}
 		req := r.s.state.Next
 		var in input
 		var stop error
@@ -537,25 +550,38 @@ func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.
 // the jobs it queued. A call the user interrupted is logged with its
 // interrupted result. It fails for a call whose step stopped meanwhile,
 // which reports why, not what its tool returned, and for one whose run
-// failed, which runs again with its step and fails the same way.
+// failed, which runs again with its step and fails the same way; a call
+// whose bundle was lost stops the step, which runs again from its log.
 func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.Binding, in tacklr.CallIn) error {
 	s := r.s
 	s.mu.Lock()
 	effects := s.sideEffects(effectScope{Call: in.Tool.ID}, r.appendCall)
 	s.mu.Unlock()
 	var b buffer
-	out, runs, err := h.RunCall(ctx, r.st, bindings, in, effects, r.emitter(&b))
+	out, logged, err := h.RunCall(ctx, r.st, bindings, in, effects, r.emitter(&b))
 	if err := cmp.Or(stopped(ctx), err); err != nil {
+		logged(false)
+		if errors.Is(err, registry.ErrLost) {
+			slog.Warn("the bundle's call stream was lost; the step runs again", "area", telemetry.AreaRuntime, "session", s.id, "call", in.Tool.ID, "error", err)
+			s.mu.Lock()
+			s.stepCancel(err)
+			s.mu.Unlock()
+		}
 		return err
 	}
 	c := tacklr.Call{In: in, Out: out}
 	entry := ledger.Entry{Kind: kindCall, Changes: []session.RowChange{{Row: session.Row{Kind: rowCall, Key: in.Tool.ID, Value: encode(c)}}}}
-	return r.appendCall(ctx, append(b.take(), entry), func() {
-		r.done[in.Tool.ID] = c
-		for _, j := range out.Queued {
-			s.startJob(jobRef{ID: session.ID(j.ID), Name: j.Name, Kind: jobQueued, Call: &in.Tool}, runs[j.ID])
-		}
-	})
+	if err := r.appendCall(ctx, append(b.take(), entry), func() { r.done[in.Tool.ID] = c }); err != nil {
+		logged(false)
+		return err
+	}
+	runs := logged(true)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, j := range out.Queued {
+		s.startJob(jobRef{ID: session.ID(j.ID), Name: j.Name, Kind: jobQueued, Call: &in.Tool}, runs[j.ID])
+	}
+	return nil
 }
 
 // appendCall appends entries of a call, then runs appended, under s.mu.

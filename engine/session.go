@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -59,11 +60,13 @@ type sess struct {
 	records map[effectScope]map[string]tacklr.Effect
 	// jobs stop the jobs of the session that run in this process, by id.
 	jobs map[session.ID]context.CancelFunc
-	// h is the session's harness, and mcp the MCP servers it connected.
-	// Its run builds and uses it, again when the session's servers
-	// change; it closes when the session leaves memory.
+	// h is the session's harness, mcp the MCP servers it connected and
+	// reg the registration whose bundle serves its bundle tools. Its run
+	// builds and uses it, again when the session's servers or the active
+	// registration change; it closes when the session leaves memory.
 	h   *tacklr.Harness
 	mcp []session.MCPServer
+	reg *registry.Registration
 
 	// stream guards the session's subscribers, their queues and its
 	// recent events apart from mu, so a delta never waits on the ledger.
@@ -325,7 +328,7 @@ func (s *sess) loop() {
 			}
 		}
 		err := s.runOnce()
-		if err != nil {
+		if err != nil && !errors.Is(err, registry.ErrLost) {
 			slog.Error("session run stopped", "area", telemetry.AreaRuntime, "session", s.id, "error", err)
 		}
 		return err
