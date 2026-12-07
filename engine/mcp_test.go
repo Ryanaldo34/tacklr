@@ -13,7 +13,6 @@ import (
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
@@ -62,13 +61,13 @@ func TestEngine_aSessionKeepsItsMCPConnectionUntilItsServersChange(t *testing.T)
 		return openaitest.Calls(message.ToolCall{ID: "s" + openaitest.LastMessage(msgs).Content, Name: "search", Namespace: "kb", Arguments: `{}`})
 	})
 	e, _ := hosted(t, model, tacklr.AgentHost{})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	server := session.MCPServer{Type: session.MCPHTTP, Name: "kb", URL: url}
 	moved := server
 	moved.Headers = []session.MCPHeader{{Name: "X-Tenant", Value: "b"}}
 	promptWith := func(text string, servers []session.MCPServer) []session.Event {
 		return turn(t, e, id, func() error {
-			return e.Prompt(t.Context(), id, engine.Prompt{Text: text, MCPServers: servers})
+			return e.Prompt(t.Context(), id, session.Prompt{Text: text, MCPServers: servers})
 		})
 	}
 

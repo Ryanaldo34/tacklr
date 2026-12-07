@@ -29,15 +29,19 @@ type KnowledgeScope struct {
 
 // Authorization is a request of the engine's host API that an agent
 // host's Authorize decides: its caller, the action it takes (create,
-// prompt, resume, interrupt, close, delete, status or subscribe), the
-// session it names and the root of that session's tree.
+// prompt, resume, interrupt, close, delete, renewed, status, jobs, head,
+// events, subscribe or ingest), the session it names and the root of that
+// session's tree, and for an ingest the namespace that narrows the agent
+// host's knowledge namespace the file is kept in.
 type Authorization struct {
 	Caller                AuthCaller
 	Action, Session, Root string
+	Namespace             brain.Namespace
 }
 
 // AuthCaller is who calls the engine's host API: the subject of its
-// verified identity, and its claims.
+// verified identity and its claims, which the engine's gateway verified,
+// or the subject of its client certificate.
 type AuthCaller struct {
 	Subject string
 	Claims  map[string]any
@@ -85,7 +89,7 @@ func (b AgentHost) hostHooks(creds credential.Credentials) map[string]hookFunc {
 	if b.Authorize != nil {
 		hooks[agenthost.TypeAuthorize] = func(ctx context.Context, e agenthost.Envelope) (any, error) {
 			return hookOf(e, func(r agenthost.Authorize) (any, error) {
-				d, err := b.Authorize(ctx, Authorization{Caller: AuthCaller(r.Caller), Action: r.Action, Session: r.Session, Root: r.Root})
+				d, err := b.Authorize(ctx, Authorization{Caller: AuthCaller(r.Caller), Action: r.Action, Session: r.Session, Root: r.Root, Namespace: r.Namespace})
 				return agenthost.Decision(d), err
 			})
 		}
@@ -179,4 +183,15 @@ func TurnScope(ctx context.Context, reg *registry.Registration, turn Turn) (brai
 	var got agenthost.ScopeOf
 	err := hostHook(ctx, reg, agenthost.TypeScope, agenthost.ScopeRequest{Session: turn.ID, Root: turn.Root, Agent: turn.Agent, Specialist: turn.Specialist}, &got)
 	return brain.Scope{Namespace: got.Namespace, Principals: got.Principals}, err
+}
+
+// HostAuthorize is what the authorize hook of reg's agent host decides of
+// a: allowed for an agent host with none. It fails with the hook's error.
+func HostAuthorize(ctx context.Context, reg *registry.Registration, a Authorization) (Decision, error) {
+	if !reg.Manifest.HostHooks.Authorize {
+		return Decision{Allow: true}, nil
+	}
+	var got agenthost.Decision
+	err := hostHook(ctx, reg, agenthost.TypeAuthorize, agenthost.Authorize{Caller: agenthost.Caller(a.Caller), Action: a.Action, Session: a.Session, Root: a.Root, Namespace: a.Namespace}, &got)
+	return Decision(got), err
 }

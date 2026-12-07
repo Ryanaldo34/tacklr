@@ -48,8 +48,8 @@ err := tacklr.Serve(ctx, tacklr.Link{URL: "https://engine:8443", TLS: clientTLS}
 `Serve` registers again after a lost connection, and a newer registration replaces the active one. Your backend then creates a session and prompts it:
 
 ```go
-id, err := sessions.CreateSession(ctx, engine.CreateSession{}) // the default agent; engine.ErrUnavailable until a host registers
-err = sessions.Prompt(ctx, id, engine.Prompt{Text: "Where is order 1042?"})
+id, err := sessions.CreateSession(ctx, session.Create{}) // the default agent; engine.ErrUnavailable until a host registers
+err = sessions.Prompt(ctx, id, session.Prompt{Text: "Where is order 1042?"})
 ```
 
 A session's steps wait while no agent host is registered, and go on once one is.
@@ -79,9 +79,9 @@ The model asks the user itself, with the built-in `ask_user` tool: a question an
 func answer(ctx context.Context, sessions *engine.Engine, id session.ID, ev session.Event) error {
 	if ev.Ask.Question != nil && len(ev.Ask.Question.Choices) > 0 {
 		choice := 0
-		return sessions.Resume(ctx, id, engine.Resume{CallID: ev.Ask.CallID, Answer: session.Answer{Choice: &choice}})
+		return sessions.Resume(ctx, id, session.Resume{CallID: ev.Ask.CallID, Answer: session.Answer{Choice: &choice}})
 	}
-	return sessions.Resume(ctx, id, engine.Resume{CallID: ev.Ask.CallID, Answer: session.Answer{Text: "next Tuesday"}})
+	return sessions.Resume(ctx, id, session.Resume{CallID: ev.Ask.CallID, Answer: session.Answer{Text: "next Tuesday"}})
 }
 ```
 

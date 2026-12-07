@@ -78,7 +78,7 @@ The string the handler returns is the tool's result, which goes into the context
 | `Bindings()` | The turn's mounts, the same ones the workspace gets. They hold no secret: a tool reads a token in a side effect (`Attempt.Credential`). |
 | `Plan()` | The session's todos as this call sees them. |
 | `EmitUpdate(text)` | Sends progress to the clients that listen. Progress is not stored. |
-| `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. A call reads its own writes first. Values are stored as JSON, so `StateGet` returns what JSON decodes (a struct comes back as a `map[string]any`). The host sets initial values with `CreateSession.State`, and later with `Prompt.State` or `Resume.State`. |
+| `StateGet`, `StateSet`, `StateDelete` | Read and write the session's key-value state. A call reads its own writes first. Values are stored as JSON, so `StateGet` returns what JSON decodes (a struct comes back as a `map[string]any`). The host sets initial values with `session.Create.State`, and later with `Prompt.State` or `Resume.State`. |
 | `Queue(key, fn)` | Queues a job: a long-running side effect that runs in the background. See [Jobs](#jobs). |
 
 ## Side effects
@@ -220,7 +220,7 @@ noProd := tacklr.Middleware{Before: func(_ context.Context, call tacklr.ToolInvo
 }}
 ```
 
-The session's auto-approve is off until `CreateSession.AutoApprove` or `Prompt.AutoApprove` turns it on. See [Sessions](session.md).
+The session's auto-approve is off until `session.Create.AutoApprove` or `Prompt.AutoApprove` turns it on. See [Sessions](session.md).
 
 The harness's own rules come before middleware: a call to a tool that does not exist is a correction, `ask_user` asks its question, and a tool with write access (`ToolWriteAccess`) runs only after the agent has made a plan with `create_plan`. You cannot turn the plan rule off. Specialists skip it.
 
@@ -252,7 +252,7 @@ host.MCP = []tacklr.HostedMCP{{
 host.Agents[0].MCP = []string{"github"}
 ```
 
-The engine connects them, not the agent host. Each server's tools are namespaced by its name (`github__create_issue`), and each call is one side effect that runs again as `Retry` says (nil: once). A server connects when the session's harness is built. Your backend can also name servers for a session, in `CreateSession.MCPServers` or `Prompt.MCPServers`.
+The engine connects them, not the agent host. Each server's tools are namespaced by its name (`github__create_issue`), and each call is one side effect that runs again as `Retry` says (nil: once). A server connects when the session's harness is built. Your backend can also name servers for a session, in `session.Create.MCPServers` or `Prompt.MCPServers`.
 
 A session's server holds no secret; an agent host's server's static `Headers` are secrets, which stay in the registration. Name the header that gets a user token in `Credential` (`Authorization` gets `Bearer <token>`). When the harness connects, the engine asks the agent host's credentials hook (`AgentHost.Credentials`) for the credential `mcp:<server>` (`session.MCPCredential`) for the root of the session's tree, and puts its token there; a server whose credential the agent host fails to give is not connected yet, and its step runs again, and one the user does not have, or an agent host with no `Credentials`, makes the session wait for `mcp:<server>`. The session's log holds the servers as they are, and the harness keeps the connection for the session's life, and connects again when a prompt changes the servers. A server that is not valid fails the request with `tacklr.ErrInvalid`. Servers are remote only: each has an http(s) `URL`, over streamable HTTP (`session.MCPHTTP`, the default) or SSE (`session.MCPSSE`).
 

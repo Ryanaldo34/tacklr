@@ -26,7 +26,7 @@ func engineOf(t *testing.T, provider string, tools ...*tacklr.Tool) *engine.Engi
 	return e
 }
 
-func create(t *testing.T, e *engine.Engine, req engine.CreateSession) session.ID {
+func create(t *testing.T, e *engine.Engine, req session.Create) session.ID {
 	t.Helper()
 	id, err := e.CreateSession(t.Context(), req)
 	if err != nil {
@@ -64,7 +64,7 @@ func turn(t *testing.T, e *engine.Engine, id session.ID, wake func() error) []se
 // prompt is a turn of the prompt text.
 func prompt(t *testing.T, e *engine.Engine, id session.ID, text string) []session.Event {
 	t.Helper()
-	return turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{Text: text}) })
+	return turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{Text: text}) })
 }
 
 // untilEnd reads sub until the turn completes, parks or fails, and returns
@@ -121,24 +121,24 @@ func TestEngine_anInterruptStopsAHangingToolAndAHangingModelRequest(t *testing.T
 	})
 	e := engineOf(t, model, block)
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-blocking
 
 	// Act
-	parkErr := e.Interrupt(ctx, id, engine.Interrupt{})
+	parkErr := e.Interrupt(ctx, id, session.Interrupt{})
 	var parkedEvents []session.Event
 	until(t, sub, func(ev session.Event) bool {
 		parkedEvents = append(parkedEvents, ev)
 		return ev.Type == session.EventInterrupted
 	})
 	parked, statusErr := e.Status(ctx, id)
-	resumeErr := e.Prompt(ctx, id, engine.Prompt{Text: "think"})
+	resumeErr := e.Prompt(ctx, id, session.Prompt{Text: "think"})
 	<-thinking
-	cancelErr := e.Interrupt(ctx, id, engine.Interrupt{Cancel: true})
+	cancelErr := e.Interrupt(ctx, id, session.Interrupt{Cancel: true})
 	end := last(untilEnd(t, sub))
 
 	// Assert
@@ -184,15 +184,15 @@ func TestEngine_aQueuedPromptWaitsForTheToolsAndAnInterruptingOneStopsThem(t *te
 			})
 			e := engineOf(t, model, slow)
 			ctx := t.Context()
-			id := create(t, e, engine.CreateSession{})
+			id := create(t, e, session.Create{})
 			sub := subscribe(t, e, id)
-			if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+			if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 				t.Fatal(err)
 			}
 			<-started
 
 			// Act
-			steerErr := e.Prompt(ctx, id, engine.Prompt{Text: "now", Interrupt: c.interrupt})
+			steerErr := e.Prompt(ctx, id, session.Prompt{Text: "now", Interrupt: c.interrupt})
 			close(release)
 			end := untilEnd(t, sub)
 
@@ -213,10 +213,10 @@ func TestEngine_aPromptTheModelCannotReadFailsItsTurn(t *testing.T) {
 	image := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{{
 		Type: message.ContentTypeInputImage, FileData: &message.FileData{MIMEType: "image/png"},
 	}}}
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
-	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{UserMessage: image}) }))
+	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{UserMessage: image}) }))
 
 	// Assert
 	if end.Type != session.EventError || !strings.Contains(end.Content, "an image needs a URL") {
@@ -258,11 +258,11 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials(t 
 	b := researching(nil, []string{"whoami"}, whoami)
 	b.Credentials = creds
 	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, b)
-	id := create(t, e, engine.CreateSession{})
-	auth := engine.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
+	id := create(t, e, session.Create{})
+	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
 
 	// Act
-	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, engine.Prompt{Text: "go", Auth: auth}) }))
+	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{Text: "go", Auth: auth}) }))
 	children, err := L.Children(t.Context(), id)
 
 	// Assert
@@ -283,9 +283,9 @@ func TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff(t *testing.T) {
 	deploy := tacklr.NewTool(tacklr.ToolConfig{Name: "deploy", Middleware: []tacklr.Middleware{tacklr.UnlessAutoApprove(tacklr.AskPermission)}, Handler: func(context.Context) (string, error) { return "deployed", nil }})
 	e := engineOf(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("deploy", `{}`)), deploy)
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	auto := func(on *bool) []session.Event {
-		return turn(t, e, id, func() error { return e.Prompt(ctx, id, engine.Prompt{Text: "ship", AutoApprove: on}) })
+		return turn(t, e, id, func() error { return e.Prompt(ctx, id, session.Prompt{Text: "ship", AutoApprove: on}) })
 	}
 
 	// Act
@@ -312,18 +312,18 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 	// Arrange
 	e := engineOf(t, openaitest.ScriptedURL(t, nil))
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	server := session.MCPServer{Name: "remote", Type: session.MCPHTTP, URL: "http://127.0.0.1:1/mcp"}
 
 	// Act
-	_, nobody := e.CreateSession(ctx, engine.CreateSession{Specialist: "nobody"})
-	_, billing := e.CreateSession(ctx, engine.CreateSession{Agent: "billing"})
+	_, nobody := e.CreateSession(ctx, session.Create{Specialist: "nobody"})
+	_, billing := e.CreateSession(ctx, session.Create{Agent: "billing"})
 	invalid := map[string]error{
-		"a prompt's MCP servers":        e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: []session.MCPServer{server, server}}),
-		"a prompt's server with no URL": e.Prompt(ctx, id, engine.Prompt{Text: "x", MCPServers: []session.MCPServer{{Name: "bare", Type: session.MCPHTTP}}}),
-		"a prompt's state with no key":  e.Prompt(ctx, id, engine.Prompt{Text: "x", State: map[string]any{"": 1}}),
-		"a resume's bad state":          e.Resume(ctx, id, engine.Resume{State: map[string]any{"f": func() {}}}),
-		"an answer to no ask":           e.Resume(ctx, id, engine.Resume{CallID: "nope", Answer: session.Answer{Text: "x"}}),
+		"a prompt's MCP servers":        e.Prompt(ctx, id, session.Prompt{Text: "x", MCPServers: []session.MCPServer{server, server}}),
+		"a prompt's server with no URL": e.Prompt(ctx, id, session.Prompt{Text: "x", MCPServers: []session.MCPServer{{Name: "bare", Type: session.MCPHTTP}}}),
+		"a prompt's state with no key":  e.Prompt(ctx, id, session.Prompt{Text: "x", State: map[string]any{"": 1}}),
+		"a resume's bad state":          e.Resume(ctx, id, session.Resume{State: map[string]any{"f": func() {}}}),
+		"an answer to no ask":           e.Resume(ctx, id, session.Resume{CallID: "nope", Answer: session.Answer{Text: "x"}}),
 		"a renewal naming nothing":      e.Renewed(ctx, id),
 	}
 
@@ -348,7 +348,7 @@ func TestEngine_aCallThatLapsesNamingNoCredentialFailsTheTurn(t *testing.T) {
 		return "", credential.ErrExpired
 	}})
 	e := engineOf(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("open", `{}`)), open)
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	end := last(prompt(t, e, id, "go"))

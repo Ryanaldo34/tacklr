@@ -116,6 +116,7 @@ func (s *sess) load(ctx context.Context) error {
 			var e callEffect
 			err = decode(s.id, what, row.Value, &e)
 			records[e.effectScope] = tacklr.KeepEffect(records[e.effectScope], e.Effect)
+		case rowCreate:
 		default:
 			own = append(own, row)
 		}

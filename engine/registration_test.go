@@ -110,7 +110,7 @@ func TestEngine_anAgentHostsBrainIsBuiltFromItsSecrets(t *testing.T) {
 		return openaitest.Text("done")
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Agents: librarians, Knowledge: k})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	got := results(prompt(t, e, id, "go"))
@@ -135,7 +135,7 @@ func TestEngine_aReRegistrationKeepsTheBrainItsConfigSharesAndReplacesOneItChang
 	l := link(t)
 	l.serve(t, provider, tacklr.AgentHost{Agents: librarians, Knowledge: notes(first)})
 	e := start(t, engine.Config{Ledger: memory.New(), Registry: l.registry, Addr: "proc"})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	prompt(t, e, id, "save alpha")
 
 	// Act
@@ -163,14 +163,14 @@ func TestEngine_aStepWaitsForAnAgentHost(t *testing.T) {
 	l := link(t)
 	hangUp := l.serve(t, provider, tacklr.AgentHost{})
 	e := start(t, engine.Config{Ledger: memory.New(), Registry: l.registry, Addr: "proc"})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	prompt(t, e, id, "hi")
 	reg := l.registry.Active()
 	hangUp()
 	<-reg.Done()
-	_, unavailable := e.CreateSession(t.Context(), engine.CreateSession{})
+	_, unavailable := e.CreateSession(t.Context(), session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "again"}); err != nil {
+	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "again"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -237,9 +237,9 @@ func TestEngine_aStepWhoseRegistrationCannotBeBuiltWaitsForOneThatCanAndNoSecret
 			l := link(t)
 			l.serve(t, provider, broken)
 			e := start(t, engine.Config{Ledger: L, Registry: l.registry, Addr: "proc"})
-			id := create(t, e, engine.CreateSession{})
+			id := create(t, e, session.Create{})
 			sub := subscribe(t, e, id)
-			if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "save alpha"}); err != nil {
+			if err := e.Prompt(t.Context(), id, session.Prompt{Text: "save alpha"}); err != nil {
 				t.Fatal(err)
 			}
 			<-logs.logged(fmt.Sprintf("session=%s reason=build", id))
@@ -300,7 +300,7 @@ func TestEngine_aSessionOfAnAgentItsAgentHostDroppedFailsItsTurnUntilOneHasIt(t 
 	l := link(t)
 	l.serve(t, provider, with)
 	e := start(t, engine.Config{Ledger: memory.New(), Registry: l.registry, Addr: "proc"})
-	id := create(t, e, engine.CreateSession{Agent: "billing"})
+	id := create(t, e, session.Create{Agent: "billing"})
 
 	// Act
 	l.serve(t, provider, without)
@@ -333,7 +333,7 @@ func TestEngine_aModelProfilesRetryIsHowItsRequestsRunAgain(t *testing.T) {
 	e, _ := hosted(t, "", tacklr.AgentHost{Models: []tacklr.ModelProfile{
 		{Name: "main", Kind: "openai", Endpoint: provider, APIKey: "sk-test", Model: "gpt-4o", Window: 8192, Retry: &tacklr.Retry{Attempts: 1}},
 	}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	end := last(prompt(t, e, id, "go"))
@@ -373,7 +373,7 @@ func TestEngine_aModelProfilesSettingsReachItsProvidersRequests(t *testing.T) {
 	e, _ := hosted(t, "", tacklr.AgentHost{Models: []tacklr.ModelProfile{
 		{Name: "main", Kind: "openai", Endpoint: provider.URL, APIKey: "sk-test", Model: "gpt-5", Window: 8192, ReasoningLevel: "high"},
 	}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	end := last(prompt(t, e, id, "go"))
@@ -410,9 +410,9 @@ func TestEngine_aBuildThatHangsEndsOnceANewerRegistrationReplacesIts(t *testing.
 	l := link(t)
 	l.serve(t, provider, tacklr.AgentHost{Agents: librarians, Knowledge: hanging})
 	e := start(t, engine.Config{Ledger: memory.New(), Registry: l.registry, Addr: "proc"})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "save alpha"}); err != nil {
+	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "save alpha"}); err != nil {
 		t.Fatal(err)
 	}
 	<-asked

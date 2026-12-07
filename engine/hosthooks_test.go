@@ -73,9 +73,9 @@ func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *t
 	L := memory.New()
 	e, _ := hostedWith(t, engine.Config{Ledger: L}, searchesKB(t), tacklr.AgentHost{Credentials: creds})
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go", MCPServers: kb(url)}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go", MCPServers: kb(url)}); err != nil {
 		t.Fatal(err)
 	}
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
@@ -143,11 +143,11 @@ func TestHostHooks_anAgentHostWithoutCredentialsHasEveryCredentialExpired(t *tes
 	// Arrange
 	e, _ := hosted(t, searchesKB(t), tacklr.AgentHost{})
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
 
 	// Act
-	err := e.Prompt(ctx, id, engine.Prompt{Text: "go", MCPServers: kb("http://127.0.0.1:1/mcp")})
+	err := e.Prompt(ctx, id, session.Prompt{Text: "go", MCPServers: kb("http://127.0.0.1:1/mcp")})
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
 	st, stErr := e.Status(ctx, id)
 
@@ -189,11 +189,11 @@ func TestHostHooks_aHostHookThatFailsRunsItsStepAgain(t *testing.T) {
 	e, _ := hosted(t, searchesKB(t), tacklr.AgentHost{Credentials: creds, Scope: scope, Knowledge: &tacklr.Knowledge{
 		Store: tacklr.KnowledgeBackend{Kind: "memory"}, Namespace: brain.Namespace{{Name: "org", Value: "acme"}},
 	}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := turn(t, e, id, func() error {
-		return e.Prompt(t.Context(), id, engine.Prompt{Text: "go", MCPServers: kb(mcpServer(t, func(*http.Request, []byte) {}))})
+		return e.Prompt(t.Context(), id, session.Prompt{Text: "go", MCPServers: kb(mcpServer(t, func(*http.Request, []byte) {}))})
 	})
 
 	// Assert
@@ -239,10 +239,10 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	creds := testcreds.New(credential.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "stale"})
 	e, _ := hosted(t, m, tacklr.AgentHost{Credentials: creds, Sandbox: &tacklr.Sandbox{Supervisors: supervisors}})
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	auth := engine.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}}
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go", Auth: auth}); err != nil {
+	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}}
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go", Auth: auth}); err != nil {
 		t.Fatal(err)
 	}
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
@@ -334,9 +334,9 @@ func TestHostHooks_aTurnKeepsTheScopeItsFirstStepAsked(t *testing.T) {
 		Kinds: brain.KindCatalog{"note": {Kind: "note", Description: "A note."}}, WriteKinds: []string{"note"},
 	}})
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-recalling

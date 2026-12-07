@@ -115,7 +115,7 @@ func (r *run) write(in input) error {
 			ended = &out
 		case out.Start != nil:
 			ident := identity{Agent: next.Agent, Specialist: out.Start.Name, Parent: s.id, Mounts: next.Mounts, Task: true}
-			task := wake{Kind: wakePrompt, Prompt: Prompt{Text: out.Start.Task}, Trace: s.span}
+			task := wake{Kind: wakePrompt, Prompt: session.Prompt{Text: out.Start.Task}, Trace: s.span}
 			var rows []session.RowChange
 			if out.Start.Fork {
 				rows = tacklr.Rows(tacklr.State{}, r.st.Fork())
@@ -125,7 +125,7 @@ func (r *run) write(in input) error {
 		case out.Cancel != nil && out.Cancel.Kind == jobQueued:
 			stops = append(stops, out.Cancel.ID)
 		case out.Cancel != nil:
-			sends[out.Cancel.ID] = append(sends[out.Cancel.ID], wake{Kind: wakeInterrupt, Interrupt: Interrupt{Cancel: true, StopJobs: true}})
+			sends[out.Cancel.ID] = append(sends[out.Cancel.ID], wake{Kind: wakeInterrupt, Interrupt: session.Interrupt{Cancel: true, StopJobs: true}})
 		case out.Deliver != nil:
 			sends[next.Parent] = append(sends[next.Parent], wake{Kind: wakeJob, Job: *out.Deliver})
 		case out.Root != nil:

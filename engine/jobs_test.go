@@ -89,9 +89,9 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 	})
 	e, _ := hosted(t, model, researching([]string{"start"}, nil, starter))
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-running
@@ -209,8 +209,8 @@ func TestEngine_aJobGoesOnAfterARestart(t *testing.T) {
 			provider, b := r.host(t, true)
 			first, _ := hostedWith(t, engine.Config{Ledger: L}, provider, b)
 			ctx := t.Context()
-			id := create(t, first, engine.CreateSession{})
-			if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+			id := create(t, first, session.Create{})
+			if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 				t.Fatal(err)
 			}
 			<-r.linking
@@ -280,7 +280,7 @@ func TestEngine_cancelChildStopsAJobAndASpecialist(t *testing.T) {
 		}
 	})
 	e, _ := hosted(t, model, researching([]string{"watch"}, nil, watch))
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	end := last(prompt(t, e, id, "go"))
@@ -302,7 +302,9 @@ func stateAt(t *testing.T, L ledger.Store, id session.ID, seq session.Seq) tackl
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows = slices.DeleteFunc(rows, func(r session.Row) bool { return slices.Contains([]string{"engine", "span", "call", "effect"}, r.Kind) })
+	rows = slices.DeleteFunc(rows, func(r session.Row) bool {
+		return slices.Contains([]string{"engine", "span", "call", "effect", "create"}, r.Kind)
+	})
 	st, err := tacklr.LoadState(rows)
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +343,7 @@ func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T
 	L := memory.New()
 	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, researching(nil, nil))
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{State: map[string]any{"tier": "pro"}})
+	id := create(t, e, session.Create{State: map[string]any{"tier": "pro"}})
 
 	// Act
 	end := last(prompt(t, e, id, "go"))
@@ -388,7 +390,7 @@ func TestEngine_oneRenewalResumesEveryWaitOfTheTree(t *testing.T) {
 	for name, renew := range map[string]func(*engine.Engine, context.Context, session.ID) error{
 		"the host's renewal": func(e *engine.Engine, ctx context.Context, id session.ID) error { return e.Renewed(ctx, id, "crm") },
 		"a prompt": func(e *engine.Engine, ctx context.Context, id session.ID) error {
-			return e.Prompt(ctx, id, engine.Prompt{Text: "again"})
+			return e.Prompt(ctx, id, session.Prompt{Text: "again"})
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -440,9 +442,9 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	b.Credentials = creds
 	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, b)
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	expired, answered := false, false
@@ -473,10 +475,10 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 
 	// Assert
 	crm := &credential.Expired{Credentials: []string{"crm"}}
-	if waitingErr != nil || lookingErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, crm) || !reflect.DeepEqual(looking.Expired, crm) {
+	if waitingErr != nil || lookingErr != nil || waiting.State != session.Running || !reflect.DeepEqual(waiting.Expired, crm) || !reflect.DeepEqual(looking.Expired, crm) {
 		t.Fatalf("the waiting root %+v %v, specialist %+v %v; want both running, waiting for crm", waiting, waitingErr, looking, lookingErr)
 	}
-	if renewErr != nil || end.Type != session.EventComplete || rootErr != nil || specialistErr != nil || root.State != engine.Complete || specialist.State != engine.Complete {
+	if renewErr != nil || end.Type != session.EventComplete || rootErr != nil || specialistErr != nil || root.State != session.Complete || specialist.State != session.Complete {
 		t.Fatalf("renewed %v, then %+v, root %+v %v, specialist %+v %v; want the whole tree complete", renewErr, end, root, rootErr, specialist, specialistErr)
 	}
 	for who, name := range []string{"the specialist", "the job"} {

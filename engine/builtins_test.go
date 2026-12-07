@@ -72,7 +72,7 @@ func TestAgentHost_theKnowledgeToolsWorkTheSessionsScope(t *testing.T) {
 		Store: tacklr.KnowledgeBackend{Kind: "memory"}, Graph: &tacklr.KnowledgeBackend{Kind: "memory"},
 		Namespace: acme, Kinds: brain.KindCatalog{"note": {Kind: "note", Description: "A note."}}, WriteKinds: []string{"note"},
 	}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -121,7 +121,7 @@ func TestAgentHost_runCommandRunsOnTheSessionsWorkerAndARerunReturnsItsRecord(t 
 	cert, key := ca.ClientPEM(t)
 	supervisors := []tacklr.SandboxSupervisor{{Address: sandboxtest.Start(t, ca, supervisor.Config{}), CA: ca.PEM(), Cert: cert, Key: key}}
 	e, _ := hostedWith(t, engine.Config{Ledger: store}, m, tacklr.AgentHost{Sandbox: &tacklr.Sandbox{Supervisors: supervisors}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -168,7 +168,7 @@ func TestAgentHost_writeToolsRunOnceThePlanExists(t *testing.T) {
 		return openaitest.Text("done")
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{mutate}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -268,7 +268,7 @@ func TestAgentHost_aKnowledgeRequestTheBrainCannotServeFailsItsCall(t *testing.T
 				k.Graph = &tacklr.KnowledgeBackend{Kind: "memory"}
 			}
 			e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{probe}, Agents: []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", Tools: []string{"probe"}, BuiltinsDisabled: []string{"plan"}}}, Knowledge: k})
-			id := create(t, e, engine.CreateSession{})
+			id := create(t, e, session.Create{})
 
 			// Act
 			got := results(prompt(t, e, id, "go"))

@@ -39,6 +39,10 @@ const (
 
 // Event is one thing a session did, for its subscribers.
 type Event struct {
+	// Seq is the entry of a logged event in its session's log, set as it
+	// is read from the log: a subscriber that reconnects after it misses
+	// none. A live event has none.
+	Seq       Seq                `json:"seq,omitempty"`
 	Type      EventType          `json:"type"`
 	MessageID string             `json:"messageId,omitempty"`
 	Content   string             `json:"content,omitempty"`

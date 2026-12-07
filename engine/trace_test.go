@@ -144,7 +144,7 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 			}
 		}
 	})
-	id, err := sessions.CreateSession(ctx, engine.CreateSession{MCPServers: []session.MCPServer{{Type: session.MCPHTTP, Name: "kb", URL: mcpURL}}})
+	id, err := sessions.CreateSession(ctx, session.Create{MCPServers: []session.MCPServer{{Type: session.MCPHTTP, Name: "kb", URL: mcpURL}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,13 +165,13 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 
 	// Act
 	promptCtx, promptSpan := telemetry.Tracer().Start(caller, "prompt request")
-	if err := sessions.Prompt(promptCtx, id, engine.Prompt{Text: "ship it"}); err != nil {
+	if err := sessions.Prompt(promptCtx, id, session.Prompt{Text: "ship it"}); err != nil {
 		t.Fatal(err)
 	}
 	promptSpan.End()
 	asked := next(t, sub, session.EventAsk)
 	resumeCtx, resumeSpan := telemetry.Tracer().Start(caller, "resume request")
-	if err := sessions.Resume(resumeCtx, id, engine.Resume{CallID: asked.Ask.CallID, Answer: session.Answer{Option: session.AllowOnce}}); err != nil {
+	if err := sessions.Resume(resumeCtx, id, session.Resume{CallID: asked.Ask.CallID, Answer: session.Answer{Option: session.AllowOnce}}); err != nil {
 		t.Fatal(err)
 	}
 	resumeSpan.End()

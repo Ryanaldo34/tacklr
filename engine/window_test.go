@@ -8,7 +8,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/internal/pgtest"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
@@ -41,7 +40,7 @@ func TestEngine_whatAStepKeepsIsSavedOnceItIsLogged(t *testing.T) {
 	e, _ := hosted(t, model, tacklr.AgentHost{Tools: []*tacklr.Tool{lookup}, Knowledge: &tacklr.Knowledge{
 		Store: tacklr.KnowledgeBackend{Kind: "memory"}, Namespace: brain.Namespace{{Name: "org", Value: "acme"}},
 	}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	end := last(prompt(t, e, id, "go"))
@@ -92,8 +91,8 @@ func TestEngine_aCloseForgetsWhatTheSessionKeptBeforeItIsTold(t *testing.T) {
 		until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
 		return err
 	}
-	worked := create(t, e, engine.CreateSession{})
-	fresh := create(t, e, engine.CreateSession{})
+	worked := create(t, e, session.Create{})
+	fresh := create(t, e, session.Create{})
 	end := last(prompt(t, e, worked, "go"))
 	before := kept(worked)
 

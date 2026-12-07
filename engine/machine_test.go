@@ -71,7 +71,7 @@ func (p *probe) settle() *probe {
 }
 
 func said(text string) wake {
-	return wake{Kind: wakePrompt, Prompt: Prompt{Text: text}}
+	return wake{Kind: wakePrompt, Prompt: session.Prompt{Text: text}}
 }
 
 // asking is a session whose turn asks the model for its reply.
@@ -104,7 +104,7 @@ func TestAdvance_aResumeWithoutAnAnswerBringsItsMountsAndState(t *testing.T) {
 		return mount.Binding{Provider: provider, Params: map[string]string{mount.ParamName: alias, mount.ParamFolderID: id}}
 	}
 	st := newState("s", identity{Mounts: []mount.Binding{folder("gdrive", "docs", "fld-0"), folder("local", "scratch", "")}}, nil)
-	auth := wake{Kind: wakeResume, Resume: Resume{Auth: AuthContext{Drop: []string{"local"}, Bindings: []mount.Binding{
+	auth := wake{Kind: wakeResume, Resume: session.Resume{Auth: session.AuthContext{Drop: []string{"local"}, Bindings: []mount.Binding{
 		folder("gdrive", "docs", "fld-1"), {Provider: "gdrive"}, folder("msgraph", "drive", "fld-2"),
 	}}, State: map[string]any{"k": "v"}}}
 
@@ -126,9 +126,9 @@ func TestAdvance_aResumeWithoutAnAnswerBringsItsMountsAndState(t *testing.T) {
 // a running turn, and a cancel ends any turn.
 func TestAdvance_anInterruptDoesWhatTheTurnsPhaseSays(t *testing.T) {
 	t.Parallel()
-	steer := wake{Kind: wakePrompt, Prompt: Prompt{Text: "now", Interrupt: true}}
+	steer := wake{Kind: wakePrompt, Prompt: session.Prompt{Text: "now", Interrupt: true}}
 	park := wake{Kind: wakeInterrupt}
-	cancel := wake{Kind: wakeInterrupt, Interrupt: Interrupt{Cancel: true}}
+	cancel := wake{Kind: wakeInterrupt, Interrupt: session.Interrupt{Cancel: true}}
 	phases := map[string](func(wake) *probe){
 		"running": func(w wake) *probe {
 			return asking().post(w).feed(input{Err: tacklr.ErrInterrupted}, input{})
@@ -197,7 +197,7 @@ func TestAdvance_anInterruptDoesWhatTheTurnsPhaseSays(t *testing.T) {
 func TestAdvance_aSteerCommitsItsPromptAfterTheCallsItInterrupted(t *testing.T) {
 	t.Parallel()
 	// Act
-	p := asking().feed(reply("c1"), parked("c1")).post(wake{Kind: wakePrompt, Prompt: Prompt{Text: "now", Interrupt: true}}).feed(input{})
+	p := asking().feed(reply("c1"), parked("c1")).post(wake{Kind: wakePrompt, Prompt: session.Prompt{Text: "now", Interrupt: true}}).feed(input{})
 
 	// Assert
 	commit := p.st.Next.Commit
@@ -215,7 +215,7 @@ func TestAdvance_stopJobsStopsTheSessionsJobsAndSpecialists(t *testing.T) {
 	idle.Jobs = []jobRef{{ID: "j1", Kind: jobQueued}, {ID: "sp1", Kind: jobSpecialist}}
 
 	// Act
-	p := drive(idle, wake{Kind: wakeInterrupt, Interrupt: Interrupt{StopJobs: true}}).feed(input{})
+	p := drive(idle, wake{Kind: wakeInterrupt, Interrupt: session.Interrupt{StopJobs: true}}).feed(input{})
 
 	// Assert
 	if !reflect.DeepEqual(p.cancels, []session.ID{"j1", "sp1"}) || len(p.st.Jobs) != 0 {
@@ -250,7 +250,7 @@ func TestAdvance_aStepWhoseHarnessLapsedRunsAgainOnceRenewed(t *testing.T) {
 	t.Parallel()
 	lapsed := input{Err: &credential.Expired{Credentials: []string{"mcp:kb"}}}
 	renewed := wake{Kind: wakeRenewed, Renewed: []string{"mcp:kb"}}
-	steer := wake{Kind: wakePrompt, Prompt: Prompt{Text: "now", Interrupt: true}}
+	steer := wake{Kind: wakePrompt, Prompt: session.Prompt{Text: "now", Interrupt: true}}
 	cases := map[string]struct {
 		at    func() *probe
 		renew wake

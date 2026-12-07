@@ -79,7 +79,15 @@ func (a *Authority) ServerConfig(t *testing.T) *tls.Config {
 // a client certificate from issuer.
 func ClientConfig(t *testing.T, trust, issuer *Authority) *tls.Config {
 	t.Helper()
+	return NamedClientConfig(t, trust, issuer, "")
+}
+
+// NamedClientConfig is ClientConfig with a client certificate whose
+// subject's common name is name.
+func NamedClientConfig(t *testing.T, trust, issuer *Authority, name string) *tls.Config {
+	t.Helper()
 	certificate := issuer.issue(t, &x509.Certificate{
+		Subject:     pkix.Name{CommonName: name},
 		URIs:        []*url.URL{{Scheme: "spiffe", Host: "tacklr.test", Path: "/runtime"}},
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	})

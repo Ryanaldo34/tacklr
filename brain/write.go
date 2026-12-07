@@ -318,7 +318,7 @@ func (e *Engine) indexText(obj Object, parent *Object) string {
 func (obj Object) Validate(cat KindCatalog) error {
 	kind := obj.Kind
 	if kind == "" {
-		return fmt.Errorf("brain: object kind is required")
+		return fmt.Errorf("%w: object kind is required", ErrInvalid)
 	}
 	if err := obj.Namespace.Validate(); err != nil {
 		return err
@@ -328,21 +328,21 @@ func (obj Object) Validate(cat KindCatalog) error {
 	}
 	spec, ok := cat[kind]
 	if !ok {
-		return fmt.Errorf("brain: kind %q is not registered", kind)
+		return fmt.Errorf("%w: kind %q is not registered", ErrInvalid, kind)
 	}
 	hasParent := obj.ParentID != nil
 	switch {
 	case spec.IsParent && !spec.IsPart && hasParent:
-		return fmt.Errorf("brain: kind %q is a parent kind and must not have parent_id", spec.Kind)
+		return fmt.Errorf("%w: kind %q is a parent kind and must not have parent_id", ErrInvalid, spec.Kind)
 	case spec.IsPart && !spec.IsParent && !hasParent:
-		return fmt.Errorf("brain: kind %q is a part kind and requires parent_id", spec.Kind)
+		return fmt.Errorf("%w: kind %q is a part kind and requires parent_id", ErrInvalid, spec.Kind)
 	}
 	props := obj.Properties
 	byName := make(map[string]FieldSpec, len(spec.Fields))
 	for _, f := range spec.Fields {
 		byName[f.Name] = f
 		if f.Required && props[f.Name] == nil {
-			return fmt.Errorf("brain: required property %q is missing", f.Name)
+			return fmt.Errorf("%w: required property %q is missing", ErrInvalid, f.Name)
 		}
 	}
 	for name, v := range props {
@@ -354,13 +354,13 @@ func (obj Object) Validate(cat KindCatalog) error {
 			if name == PropVFSPath {
 				continue
 			}
-			return fmt.Errorf("brain: property %q is not defined on kind %q", name, spec.Kind)
+			return fmt.Errorf("%w: property %q is not defined on kind %q", ErrInvalid, name, spec.Kind)
 		}
 		if err := checkFieldValue(v, f.Type); err != nil {
-			return fmt.Errorf("brain: property %q: %w", name, err)
+			return fmt.Errorf("%w: property %q: %w", ErrInvalid, name, err)
 		}
 		if s, ok := v.(string); ok && len(f.Enum) > 0 && !slices.Contains(f.Enum, s) {
-			return fmt.Errorf("brain: property %q: value %q is not in enum", name, s)
+			return fmt.Errorf("%w: property %q: value %q is not in enum", ErrInvalid, name, s)
 		}
 	}
 	return nil

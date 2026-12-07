@@ -64,7 +64,7 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 		Specialists: []tacklr.HostedSpecialist{{Name: "quick", Model: "main"}},
 	})
 	ctx := t.Context()
-	id, err := e.CreateSession(ctx, engine.CreateSession{})
+	id, err := e.CreateSession(ctx, session.Create{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	results := map[string]string{}
@@ -85,7 +85,7 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 	quickID, _, _ := strings.Cut(strings.TrimPrefix(results["sp1"], "Specialist "), " ")
 	<-buildStarted
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventDelivered && ev.Job == quickID })
-	promptEnded := e.Prompt(ctx, session.ID(quickID), engine.Prompt{Text: "more"})
+	promptEnded := e.Prompt(ctx, session.ID(quickID), session.Prompt{Text: "more"})
 
 	// Act
 	closeErr := e.Close(ctx, id)
@@ -112,11 +112,11 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	cfg := engine.Config{Ledger: memory.New(), Addr: "proc-a"}
 	e, l := hostedWith(t, cfg, openaitest.ScriptedURL(t, func([]*message.Message) openaitest.Chunk { return openaitest.Text("hi") }), tacklr.AgentHost{})
 	ctx := t.Context()
-	root, err := e.CreateSession(ctx, engine.CreateSession{})
+	root, err := e.CreateSession(ctx, session.Create{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	child, err := e.CreateSession(ctx, engine.CreateSession{Parent: root})
+	child, err := e.CreateSession(ctx, session.Create{Parent: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	}
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
 	_, closed := e.Status(ctx, root)
-	promptErr := e.Prompt(ctx, root, engine.Prompt{Text: "more"})
+	promptErr := e.Prompt(ctx, root, session.Prompt{Text: "more"})
 	again := e.Close(ctx, root)
 	cfg.Addr, cfg.Registry = "proc-b", l.registry
 	other := start(t, cfg)
@@ -140,12 +140,12 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	for range sub.Events() {
 	}
 	_, childErr := other.Status(ctx, child)
-	_, orphan := e.CreateSession(ctx, engine.CreateSession{Parent: "nope"})
+	_, orphan := e.CreateSession(ctx, session.Create{Parent: "nope"})
 	_, subscribe := e.Subscribe(ctx, "nope", 0)
 	_, jobs := e.Jobs(ctx, "nope")
 	_, status := e.Status(ctx, "nope")
 	unknown := map[string]error{
-		"a close": e.Close(ctx, "nope"), "a renewal": e.Renewed(ctx, "nope", "crm"), "a prompt": e.Prompt(ctx, "nope", engine.Prompt{Text: "hi"}),
+		"a close": e.Close(ctx, "nope"), "a renewal": e.Renewed(ctx, "nope", "crm"), "a prompt": e.Prompt(ctx, "nope", session.Prompt{Text: "hi"}),
 		"a status": status, "a subscribe": subscribe, "its jobs": jobs, "a child of it": orphan,
 	}
 
@@ -166,8 +166,9 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 // TestEngine_aLogItCannotReadIsNotRun: a session whose log the engine did
 // not write is not run: Recover names it, and a prompt, a status and a
 // subscriber fail with the decode error of its state, a wake in its
-// mailbox, a row of its State or an event; a log with no state is not
-// found.
+// mailbox, a row of its State or an event, and so does a page of its
+// events; a log with no state is not found, nor are the events of a
+// session that is not there.
 func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -204,10 +205,12 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 	}
 	for range sub.Events() {
 	}
+	_, eventsErr := e.Events(ctx, "event", 0, 0)
 	unreadable := map[string]error{
+		"a page of its events":  eventsErr,
 		"a status of its state": stateStatus, "a status of its mailbox": wakeStatus,
-		"a prompt of its state": e.Prompt(ctx, "state", engine.Prompt{Text: "go"}), "a prompt of its mailbox": e.Prompt(ctx, "wake", engine.Prompt{Text: "go"}),
-		"a prompt of its State": e.Prompt(ctx, "row", engine.Prompt{Text: "go"}), "a subscriber": sub.Err(),
+		"a prompt of its state": e.Prompt(ctx, "state", session.Prompt{Text: "go"}), "a prompt of its mailbox": e.Prompt(ctx, "wake", session.Prompt{Text: "go"}),
+		"a prompt of its State": e.Prompt(ctx, "row", session.Prompt{Text: "go"}), "a subscriber": sub.Err(),
 	}
 
 	// Assert
@@ -221,7 +224,8 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 			t.Errorf("recover: %v; want it to name session %s", recoverErr, id)
 		}
 	}
-	if !errors.Is(emptyStatus, session.ErrNotFound) || !errors.Is(e.Prompt(ctx, "empty", engine.Prompt{Text: "go"}), session.ErrNotFound) {
+	_, noEvents := e.Events(ctx, "nobody", 0, 0)
+	if !errors.Is(emptyStatus, session.ErrNotFound) || !errors.Is(e.Prompt(ctx, "empty", session.Prompt{Text: "go"}), session.ErrNotFound) || !errors.Is(noEvents, session.ErrNotFound) {
 		t.Fatalf("a log with no state: status %v; want not found", emptyStatus)
 	}
 }
@@ -240,11 +244,11 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsContextEnds(t *testing.T) {
 	}})
 	e, _ := hosted(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("stuck", `{}`)), tacklr.AgentHost{Tools: []*tacklr.Tool{stuck}})
 	ctx := t.Context()
-	id, err := e.CreateSession(ctx, engine.CreateSession{})
+	id, err := e.CreateSession(ctx, session.Create{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-started
@@ -254,7 +258,7 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsContextEnds(t *testing.T) {
 	// Act
 	err = e.Shutdown(ended)
 	close(hold)
-	promptErr := e.Prompt(ctx, id, engine.Prompt{Text: "more"})
+	promptErr := e.Prompt(ctx, id, session.Prompt{Text: "more"})
 
 	// Assert
 	if !errors.Is(err, context.Canceled) || promptErr == nil || !strings.Contains(promptErr.Error(), "shut down") {

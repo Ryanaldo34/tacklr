@@ -66,12 +66,12 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	})
 	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, tacklr.AgentHost{Tools: []*tacklr.Tool{w.tool, mark, note}})
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub, err := e.Subscribe(ctx, id, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-w.started
@@ -91,15 +91,15 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	<-w.thrice
 	<-logs.logged(fmt.Sprintf("job=%s/m1/mark", id))
 	<-logs.logged(fmt.Sprintf("job=%s/n1/note", id))
-	steer := e.Prompt(ctx, id, engine.Prompt{Text: "steer"})
-	_, refused := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
+	steer := e.Prompt(ctx, id, session.Prompt{Text: "steer"})
+	_, refused := e.CreateSession(ctx, session.Create{ID: "late"})
 	restore()
 	<-marked
 	<-noted
 	end := last(untilEnd(t, sub))
 	st, stErr := e.Status(ctx, id)
-	late, lateErr := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
-	_, again := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
+	late, lateErr := e.CreateSession(ctx, session.Create{ID: "late"})
+	_, again := e.CreateSession(ctx, session.Create{ID: "late"})
 
 	// Assert
 	if steer == nil || refused == nil {
@@ -130,19 +130,19 @@ func TestEngine_aLedgerThatFailsFailsItsReadsAndWrites(t *testing.T) {
 	L, pool, schema := pgLedger(t)
 	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, nil), tacklr.AgentHost{})
 	ctx := t.Context()
-	stopped, watched, idle := create(t, e, engine.CreateSession{SessionID: "stopped"}), create(t, e, engine.CreateSession{}), create(t, e, engine.CreateSession{})
+	stopped, watched, idle := create(t, e, session.Create{ID: "stopped"}), create(t, e, session.Create{}), create(t, e, session.Create{})
 	stoppedSub := subscribe(t, e, stopped)
 	subscribe(t, e, watched)
 	refuse(t, pool, schema, "steps", "session_id = 'stopped' AND kind = 'step'")
 
 	// Act
-	if err := e.Prompt(ctx, stopped, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, stopped, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	exec(t, pool, "ALTER TABLE "+schema+".ledger_rows RENAME TO gone_rows")
 	for range stoppedSub.Events() {
 	}
-	promptErr := e.Prompt(ctx, idle, engine.Prompt{Text: "go"})
+	promptErr := e.Prompt(ctx, idle, session.Prompt{Text: "go"})
 	exec(t, pool, "ALTER TABLE "+schema+".gone_rows RENAME TO ledger_rows")
 	exec(t, pool, "ALTER TABLE "+schema+".ledger_entries RENAME TO gone_entries")
 	_, statusErr := e.Status(ctx, watched)
@@ -184,7 +184,7 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	cfg := engine.Config{Ledger: memory.New(), Addr: "proc-a"}
 	first, l := hostedWith(t, cfg, caller(t, "none", &requests), tacklr.AgentHost{})
 	ctx := t.Context()
-	id, err := first.CreateSession(ctx, engine.CreateSession{})
+	id, err := first.CreateSession(ctx, session.Create{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,11 +194,11 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	// Act
 	st, statusErr := second.Status(ctx, id)
 	_, headErr := second.Head(ctx, id)
-	_, child := second.CreateSession(ctx, engine.CreateSession{Parent: id})
-	driven := map[string]error{"a prompt": second.Prompt(ctx, id, engine.Prompt{Text: "hi"}), "a child": child}
+	_, child := second.CreateSession(ctx, session.Create{Parent: id})
+	driven := map[string]error{"a prompt": second.Prompt(ctx, id, session.Prompt{Text: "hi"}), "a child": child}
 
 	// Assert
-	if statusErr != nil || headErr != nil || st.State != engine.Running {
+	if statusErr != nil || headErr != nil || st.State != session.Running {
 		t.Fatalf("status %+v %v, head %v; want the session read", st, statusErr, headErr)
 	}
 	for name, err := range driven {

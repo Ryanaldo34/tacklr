@@ -120,7 +120,7 @@ const (
 type starting struct {
 	Kind  wakeKind
 	User  *message.Message
-	Auth  AuthContext
+	Auth  session.AuthContext
 	State map[string]any
 	Link  telemetry.Carrier
 }
@@ -168,7 +168,7 @@ type sessionState struct {
 	// Result is how the last turn ended: its answer, or its failure's
 	// text.
 	Result   string           `json:"result,omitempty"`
-	Terminal State            `json:"terminal,omitempty"`
+	Terminal session.State    `json:"terminal,omitempty"`
 	Err      *session.Failure `json:"err,omitempty"`
 	// Jobs are the session's running jobs and specialists, in start
 	// order: the one record of their lifecycle.
@@ -235,12 +235,12 @@ type jobRef struct {
 }
 
 // status is the session's status as the state holds it.
-func (t *sessionState) status() Status {
-	st := Status{
+func (t *sessionState) status() session.Status {
+	st := session.Status{
 		ID:          t.SessionID,
 		Parent:      t.Parent,
 		Specialist:  t.Specialist,
-		State:       Running,
+		State:       session.Running,
 		Result:      t.Result,
 		Asks:        t.Round.Asks(),
 		Expired:     t.expired(),
@@ -289,7 +289,7 @@ func (t *sessionState) outcome() string {
 		return telemetry.OutcomeInterrupted
 	case t.Phase == phaseClosed || t.Err != nil && t.Err.Kind == session.FailCancelled:
 		return telemetry.OutcomeCancelled
-	case t.Terminal == Failed:
+	case t.Terminal == session.Failed:
 		return telemetry.OutcomeError
 	}
 	return telemetry.OutcomeOK
@@ -385,7 +385,7 @@ func (t *stepper) between() request {
 		t.Ended = true
 		t.emit(session.Event{Type: session.EventEnded})
 		if t.Task {
-			end := tacklr.JobEnd{Job: tacklr.Job{ID: string(t.SessionID), Name: t.Specialist}, Output: t.Result, Failed: t.Terminal == Failed}
+			end := tacklr.JobEnd{Job: tacklr.Job{ID: string(t.SessionID), Name: t.Specialist}, Output: t.Result, Failed: t.Terminal == session.Failed}
 			t.outs = append(t.outs, output{Deliver: &end})
 		}
 	}
@@ -484,7 +484,7 @@ func (t *stepper) apply(w wake) request {
 		if err := t.Round.Answer(r.CallID, r.Answer); err == nil && (t.Phase == phaseParked || t.Phase == phaseInterrupted) {
 			return t.begin(starting{Kind: wakeResume, Auth: r.Auth, State: r.State, Link: w.Trace})
 		}
-		t.Mounts = r.Auth.apply(t.Mounts)
+		t.Mounts = r.Auth.Apply(t.Mounts)
 		t.queueState(r.State)
 	case wakeClose:
 		running := t.Phase == phaseRunning
@@ -559,7 +559,7 @@ func (t *stepper) begin(s starting) request {
 	t.outs = append(t.outs, output{Begin: &s})
 	t.AskScope = true
 	t.queueState(s.State)
-	t.Mounts = s.Auth.apply(t.Mounts)
+	t.Mounts = s.Auth.Apply(t.Mounts)
 	t.Terminal, t.Err, t.Result, t.Finished = "", nil, "", false
 	t.Phase = phaseRunning
 	var first tacklr.CommitIn
@@ -608,7 +608,7 @@ func (t *stepper) check() request {
 		t.Inbox = nil
 		return t.commit(tacklr.CommitIn{Users: users}, commitInbox)
 	case t.Finished && len(t.Jobs) == 0:
-		t.Terminal = Complete
+		t.Terminal = session.Complete
 		t.emit(session.Event{Type: session.EventComplete})
 		return t.endTurn()
 	case t.Finished:
@@ -655,7 +655,7 @@ func (t *stepper) failed(err error) request {
 // fail ends the turn with f, which is its result. A cancel also drops
 // what was queued for the turn: the inbox and the host state.
 func (t *stepper) fail(f *session.Failure) request {
-	t.Err, t.Result, t.Terminal = f, f.Text, Failed
+	t.Err, t.Result, t.Terminal = f, f.Text, session.Failed
 	if f.Kind == session.FailCancelled {
 		t.Inbox, t.HostState = nil, nil
 	}
@@ -746,9 +746,9 @@ func (t *stepper) cancelJobs() {
 }
 
 // steer queues a prompt onto the turn, with its mounts and state.
-func (t *stepper) steer(p Prompt) {
+func (t *stepper) steer(p session.Prompt) {
 	t.Inbox = append(t.Inbox, userMessage(p))
-	t.Mounts = p.Auth.apply(t.Mounts)
+	t.Mounts = p.Auth.Apply(t.Mounts)
 	t.queueState(p.State)
 }
 
@@ -765,7 +765,7 @@ func (t *stepper) queueState(hostState map[string]any) {
 }
 
 // userMessage is the prompt's text, or the host's own user message.
-func userMessage(p Prompt) *message.Message {
+func userMessage(p session.Prompt) *message.Message {
 	if p.UserMessage != nil {
 		return p.UserMessage
 	}

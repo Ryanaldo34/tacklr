@@ -166,7 +166,7 @@ func TestAgentHost_aCallsOutputWritesAndUpdatesReachTheSession(t *testing.T) {
 		return openaitest.Text("done")
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{store, doom, read}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -204,9 +204,9 @@ func TestAgentHost_aSideEffectsRecordReturnsOnTheRerunAfterItsStreamIsLost(t *te
 		return openaitest.Text("done")
 	})
 	e, l := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{charge}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-recorded
@@ -262,7 +262,7 @@ func TestAgentHost_theEngineDecidesWhatFollowsAFailedAttempt(t *testing.T) {
 		return openaitest.Text("done")
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{charge}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -302,9 +302,9 @@ func TestAgentHost_aCallWhoseCredentialsLapsedWaitsForTheirRenewal(t *testing.T)
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{sync}, Credentials: creds})
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
@@ -349,15 +349,15 @@ func TestAgentHost_anInterruptCancelsTheHandlerAndFailsTheCall(t *testing.T) {
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{block}})
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	retrying := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventRetrying })
 
 	// Act
-	interruptErr := e.Interrupt(ctx, id, engine.Interrupt{})
+	interruptErr := e.Interrupt(ctx, id, session.Interrupt{})
 	var evs []session.Event
 	until(t, sub, func(ev session.Event) bool {
 		evs = append(evs, ev)
@@ -391,7 +391,7 @@ func TestAgentHost_aCallPastItsToolsTimeoutIsACorrection(t *testing.T) {
 		return openaitest.Text("done")
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{slow}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -459,7 +459,7 @@ func TestAgentHost_aQueuedJobRunsOnItsCallsStreamAndItsEndArrives(t *testing.T) 
 	b := &building{}
 	m := waitsForTheJob(t)
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -481,9 +481,9 @@ func TestAgentHost_aJobWhoseStreamIsLostRunsAgainWithItsRecords(t *testing.T) {
 	// Arrange
 	b := &building{hang: true, making: make(chan struct{})}
 	e, l := hosted(t, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-b.making
@@ -526,15 +526,15 @@ func TestAgentHost_stoppingTheJobsCancelsEachJobInTheAgentHost(t *testing.T) {
 	})
 	e, _ := hosted(t, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{build}})
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	id := create(t, e, session.Create{})
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-running
 	<-running
 
 	// Act
-	err := e.Interrupt(ctx, id, engine.Interrupt{StopJobs: true})
+	err := e.Interrupt(ctx, id, session.Interrupt{StopJobs: true})
 	got := []string{<-stopped, <-stopped}
 
 	// Assert
@@ -564,7 +564,7 @@ func TestAgentHost_aSideEffectKeyUsedTwiceFailsTheCall(t *testing.T) {
 		return openaitest.Text("done")
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{twice}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -586,9 +586,9 @@ func TestAgentHost_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords(t *testin
 	restore := refuse(t, pool, schema, "job_end", "kind = 'wake' AND convert_from(value, 'UTF8') LIKE '%built%'")
 	b := &building{again: make(chan struct{})}
 	e, _ := hostedWith(t, engine.Config{Ledger: store}, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-b.again
@@ -639,12 +639,12 @@ func TestAgentHost_middlewareInTheAgentHostDecidesWhatACallDoes(t *testing.T) {
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{deploy, drop, wipe}})
 	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{State: map[string]any{"tier": "free"}})
+	id := create(t, e, session.Create{State: map[string]any{"tier": "free"}})
 	asked := prompt(t, e, id, "go")
 
 	// Act
 	answered := turn(t, e, id, func() error {
-		return e.Resume(ctx, id, engine.Resume{CallID: "d1", Answer: session.Answer{Option: session.AllowAlways}})
+		return e.Resume(ctx, id, session.Resume{CallID: "d1", Answer: session.Answer{Option: session.AllowAlways}})
 	})
 	again := prompt(t, e, id, "again")
 
@@ -687,7 +687,7 @@ func TestAgentHost_anAgentConnectsTheAgentHostsMCPServersWithTheirSecretHeaders(
 	})
 	agents := []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", MCP: []string{"kb"}}}
 	e, _ := hosted(t, m, tacklr.AgentHost{MCP: []tacklr.HostedMCP{kb}, Agents: agents})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -729,12 +729,12 @@ func TestAgentHost_anAskParksTheCallWhichRunsAgainWithTheAnswer(t *testing.T) {
 		return openaitest.Text("done")
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{pick}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 	asked := prompt(t, e, id, "go")
 
 	// Act
 	evs := turn(t, e, id, func() error {
-		return e.Resume(t.Context(), id, engine.Resume{CallID: "p1", Answer: session.Answer{Choice: new(1)}})
+		return e.Resume(t.Context(), id, session.Resume{CallID: "p1", Answer: session.Answer{Choice: new(1)}})
 	})
 
 	// Assert
@@ -782,7 +782,7 @@ func TestAgentHost_anAgentHostToolSetsThePlanWhoseEffectsApplyToTheWindow(t *tes
 		return openaitest.Text("done")
 	})
 	e, _ := hosted(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{plan, advance}})
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	evs := prompt(t, e, id, "go")
@@ -863,7 +863,7 @@ func TestAgentHost_anAgentHostToolSpawnsSpecialistsThatRunTheAgentHostsTools(t *
 		Specialists: []tacklr.HostedSpecialist{{Name: "researcher", Model: "main", Instructions: "Research.", Tools: []string{"dig", "hang"}}},
 	}
 	e, _ := hosted(t, m, b)
-	id := create(t, e, engine.CreateSession{})
+	id := create(t, e, session.Create{})
 
 	// Act
 	blocking := prompt(t, e, id, "go")

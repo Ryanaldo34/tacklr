@@ -43,6 +43,10 @@ const (
 	// round or with a running job (a callEffect), keyed by effectScope.key;
 	// a step's entry deletes those of the calls that are neither.
 	rowEffect = "effect"
+	// rowCreate is the request that created the session (a
+	// session.Create), which a host's create of a session that exists is
+	// compared with; a specialist a call started has none.
+	rowCreate = "create"
 )
 
 // effectScope is whose side effects records are: a call's, or with Job

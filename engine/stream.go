@@ -170,8 +170,8 @@ func (s *sess) follow(ctx context.Context, sub *subscriber, after session.Seq, o
 					}
 				}
 				for _, en := range entries {
-					var ev session.Event
-					if err := decode(s.id, fmt.Sprintf("entry %d", en.Seq), en.Value, &ev); err != nil {
+					ev, err := eventOf(s.id, en)
+					if err != nil {
 						return err
 					}
 					if !send(ev) {
@@ -211,4 +211,13 @@ func (s *Subscription) Err() error { return s.err }
 // Close stops the subscription.
 func (s *Subscription) Close() {
 	s.cancel()
+}
+
+// eventOf is the event of en, an event entry of session id's log, with
+// its Seq.
+func eventOf(id session.ID, en ledger.Entry) (session.Event, error) {
+	var ev session.Event
+	err := decode(id, fmt.Sprintf("entry %d", en.Seq), en.Value, &ev)
+	ev.Seq = en.Seq
+	return ev, err
 }

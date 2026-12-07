@@ -166,9 +166,9 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	L := memory.New()
 	first, _ := hostedWith(t, engine.Config{Ledger: L}, model, tacklr.AgentHost{Tools: tools(true)})
 	ctx := t.Context()
-	id := create(t, first, engine.CreateSession{})
+	id := create(t, first, session.Create{})
 	sub := subscribe(t, first, id)
-	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-paying
@@ -222,8 +222,8 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	L := memory.New()
 	first, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), tacklr.AgentHost{Tools: []*tacklr.Tool{slow}})
 	ctx := t.Context()
-	id := create(t, first, engine.CreateSession{})
-	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	id := create(t, first, session.Create{})
+	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-started
@@ -233,7 +233,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 
 	// Act
 	second, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), tacklr.AgentHost{Tools: []*tacklr.Tool{slow}})
-	cancelErr := second.Interrupt(ctx, id, engine.Interrupt{Cancel: true})
+	cancelErr := second.Interrupt(ctx, id, session.Interrupt{Cancel: true})
 	sub, err := second.Subscribe(ctx, id, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 		Tools:  []*tacklr.Tool{echo},
 	})
 	ctx := t.Context()
-	id, err := e.CreateSession(ctx, engine.CreateSession{})
+	id, err := e.CreateSession(ctx, session.Create{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	}
 
 	// Act
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	followed := results(early)
@@ -315,7 +315,7 @@ func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
 		ch <- openaitest.Text("hel", "lo")
 	})
 	e, _ := hosted(t, model, tacklr.AgentHost{})
-	id, err := e.CreateSession(t.Context(), engine.CreateSession{})
+	id, err := e.CreateSession(t.Context(), session.Create{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
 	}
 
 	// Act
-	if err := e.Prompt(t.Context(), id, engine.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	var got []string

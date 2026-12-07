@@ -47,6 +47,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/ledger"
@@ -336,7 +337,7 @@ func check(servers []session.MCPServer, state map[string]any) error {
 // specialist its agent host does not have, with tacklr.ErrInvalid for a
 // request it cannot run (check), with session.ErrExists for an id that is
 // taken, and with an *OwnerError for a parent another process owns.
-func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.ID, error) {
+func (e *Engine) CreateSession(ctx context.Context, req session.Create) (session.ID, error) {
 	if err := check(req.MCPServers, req.State); err != nil {
 		return "", err
 	}
@@ -348,7 +349,7 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", tacklr.ErrNotFound, err)
 	}
-	id := cmp.Or(req.SessionID, session.ID(uuid.NewString()))
+	id := cmp.Or(req.ID, session.ID(uuid.NewString()))
 	rec := ledger.Session{Root: id, Parent: req.Parent}
 	if req.Parent != "" {
 		parent, err := e.own(ctx, req.Parent)
@@ -359,10 +360,12 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 		parent.evict()
 		parent.mu.Unlock()
 	}
-	ident := identity{Agent: agent.Name, Specialist: req.Specialist, Parent: req.Parent, Mounts: AuthContext{Bindings: req.Mounts}.apply(nil)}
+	ident := identity{Agent: agent.Name, Specialist: req.Specialist, Parent: req.Parent, Mounts: session.AuthContext{Bindings: req.Mounts}.Apply(nil)}
 	st := newState(id, ident, req.State)
 	st.AutoApprove, st.MCP = req.AutoApprove, req.MCPServers
-	if _, err := e.cfg.Ledger.Append(ctx, e.newSession(id, rec, st, nil)); err != nil {
+	req.ID = id
+	created := []session.RowChange{{Row: session.Row{Kind: rowCreate, Value: encode(req)}}}
+	if _, err := e.cfg.Ledger.Append(ctx, e.newSession(id, rec, st, created)); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -375,7 +378,7 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 // Prompt.Interrupt, at once (Interrupt). Its MCP servers apply from the
 // session's next step. A session that waits for credentials and takes it
 // queued runs the step that lapsed again.
-func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
+func (e *Engine) Prompt(ctx context.Context, id session.ID, p session.Prompt) error {
 	if err := check(p.MCPServers, p.State); err != nil {
 		return err
 	}
@@ -387,7 +390,7 @@ func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
 // the step that lapsed again. It fails with tacklr.ErrInvalid for an
 // answer to no call that waits on its user, or one that does not answer
 // its ask (tacklr.Round.Asked).
-func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
+func (e *Engine) Resume(ctx context.Context, id session.ID, r session.Resume) error {
 	if err := check(nil, r.State); err != nil {
 		return err
 	}
@@ -422,7 +425,7 @@ func (e *Engine) Renewed(ctx context.Context, id session.ID, names ...string) er
 // (Status.Interrupted), and the next Prompt resumes it. i.StopJobs stops
 // the session's jobs and specialists. The session stays open. It fails as
 // Prompt does.
-func (e *Engine) Interrupt(ctx context.Context, id session.ID, i Interrupt) error {
+func (e *Engine) Interrupt(ctx context.Context, id session.ID, i session.Interrupt) error {
 	return e.send(ctx, id, wake{Kind: wakeInterrupt, Interrupt: i})
 }
 
@@ -458,10 +461,10 @@ func (e *Engine) Close(ctx context.Context, id session.ID) error {
 // as the ledger has it now, wherever it runs. It fails with
 // session.ErrNotFound, also for a closed session, and with a decode error
 // for a log the engine did not write.
-func (e *Engine) Status(ctx context.Context, id session.ID) (Status, error) {
+func (e *Engine) Status(ctx context.Context, id session.ID) (session.Status, error) {
 	st, err := e.state(ctx, id)
 	if err != nil {
-		return Status{}, err
+		return session.Status{}, err
 	}
 	return st.status(), nil
 }
@@ -510,4 +513,83 @@ func (e *Engine) state(ctx context.Context, id session.ID) (*sessionState, error
 func (e *Engine) Head(ctx context.Context, id session.ID) (session.Seq, error) {
 	rec, err := e.cfg.Ledger.Session(ctx, id)
 	return rec.Tail, err
+}
+
+// Created is the request that created session id, as the ledger has it:
+// none for a specialist a call started. It fails with
+// session.ErrNotFound.
+func (e *Engine) Created(ctx context.Context, id session.ID) (session.Create, error) {
+	rows, err := e.cfg.Ledger.State(ctx, id, math.MaxInt64, rowCreate)
+	var req session.Create
+	for _, row := range rows {
+		err = decode(id, "row "+row.Kind, row.Value, &req)
+	}
+	return req, err
+}
+
+// Root is the root of the tree of session id, as the ledger has it now.
+// It fails with session.ErrNotFound.
+func (e *Engine) Root(ctx context.Context, id session.ID) (session.ID, error) {
+	rec, err := e.cfg.Ledger.Session(ctx, id)
+	return rec.Root, err
+}
+
+// Events is a page of the session's logged events after after, as the
+// ledger has them now: those of its entries through after+limit, at most
+// recentEvents entries (limit zero or more: recentEvents). It fails with
+// session.ErrNotFound, and with a decode error for a log the engine did
+// not write.
+func (e *Engine) Events(ctx context.Context, id session.ID, after session.Seq, limit int) (session.EventPage, error) {
+	rec, err := e.cfg.Ledger.Session(ctx, id)
+	if err != nil {
+		return session.EventPage{}, err
+	}
+	if limit <= 0 || limit > recentEvents {
+		limit = recentEvents
+	}
+	page := session.EventPage{Events: []session.Event{}, Through: max(after, min(rec.Tail, after+session.Seq(limit)))}
+	page.More = page.Through < rec.Tail
+	entries, err := e.cfg.Ledger.Read(ctx, id, after+1, page.Through, kindEvent)
+	for _, en := range entries {
+		ev, err := eventOf(id, en)
+		if err != nil {
+			return session.EventPage{}, err
+		}
+		page.Events = append(page.Events, ev)
+	}
+	return page, err
+}
+
+// Ingest puts f, a workspace file's record and its parts, in the brain of
+// the active registration's agent host, in its knowledge namespace
+// narrowed by f.Namespace (brain.Engine.PutFile). It returns the record.
+// It fails with ErrUnavailable while no agent host is registered, with
+// tacklr.ErrInvalid for an agent host with no knowledge, and with the
+// brain's errors.
+func (e *Engine) Ingest(ctx context.Context, f brain.File) (brain.Object, error) {
+	reg := e.cfg.Registry.Active()
+	if reg == nil {
+		return brain.Object{}, ErrUnavailable
+	}
+	k := reg.Manifest.Knowledge
+	if k == nil {
+		return brain.Object{}, fmt.Errorf("%w: agent host %s has no knowledge", tacklr.ErrInvalid, reg.Manifest.AgentHost.Name)
+	}
+	built, err := e.live.registered(ctx, reg)
+	if err != nil {
+		return brain.Object{}, err
+	}
+	return built.Brain.PutFile(ctx, brain.Scope{Namespace: k.Namespace, Principals: k.Principals}, f)
+}
+
+// Authorize is what the authorize hook of the active registration's agent
+// host decides of a, a request of the host API: allowed for an agent host
+// with none. It fails with ErrUnavailable while no agent host is
+// registered, and with the hook's error.
+func (e *Engine) Authorize(ctx context.Context, a tacklr.Authorization) (tacklr.Decision, error) {
+	reg := e.cfg.Registry.Active()
+	if reg == nil {
+		return tacklr.Decision{}, ErrUnavailable
+	}
+	return tacklr.HostAuthorize(ctx, reg, a)
 }

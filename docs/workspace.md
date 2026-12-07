@@ -42,12 +42,12 @@ A member's option: `.ReadOnly()` refuses writes. A member with a binding in the 
 
 Google Drive and Microsoft 365 folders belong to the user. Your backend holds the user's tokens: it runs OAuth (or takes the user's delegated token from your identity provider) and keeps the tokens in its own store. Tacklr is not an OAuth client, and never stores a token.
 
-A binding names the folder, and holds no secret. Send bindings in `engine.Prompt.Auth` (or `engine.Resume.Auth`):
+A binding names the folder, and holds no secret. Send bindings in `session.Prompt.Auth` (or `session.Resume.Auth`):
 
 ```go
-err := sessions.Prompt(ctx, id, engine.Prompt{
+err := sessions.Prompt(ctx, id, session.Prompt{
 	Text: "Summarize the spec",
-	Auth: engine.AuthContext{Bindings: []mount.Binding{{
+	Auth: session.AuthContext{Bindings: []mount.Binding{{
 		Provider: mount.ProviderGoogleDrive,
 		Params:   map[string]string{mount.ParamName: "drive", mount.ParamFolderID: folderID},
 	}}},

@@ -60,12 +60,15 @@ type ScopeOf struct {
 }
 
 // Authorize is the body of authorize: whether the caller of the engine's
-// host API may take Action on the session of the tree whose root is Root.
+// host API may take Action on the session of the tree whose root is Root,
+// or, for an ingest, keep a file in the knowledge namespace narrowed by
+// Namespace.
 type Authorize struct {
-	Caller  Caller `json:"caller"`
-	Action  string `json:"action"`
-	Session string `json:"session,omitempty"`
-	Root    string `json:"root,omitempty"`
+	Caller    Caller          `json:"caller"`
+	Action    string          `json:"action"`
+	Session   string          `json:"session,omitempty"`
+	Root      string          `json:"root,omitempty"`
+	Namespace brain.Namespace `json:"namespace,omitempty"`
 }
 
 // Caller is who calls the engine's host API: the subject of its verified
