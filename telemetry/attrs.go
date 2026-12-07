@@ -116,6 +116,9 @@ const (
 	OutcomeCancelled = "cancelled"
 	OutcomeParked    = "parked"
 	OutcomeExpired   = "expired"
+	// OutcomeInterrupted is a turn the user interrupted, which waits for a
+	// prompt to resume it.
+	OutcomeInterrupted = "interrupted"
 )
 
 // Metric names. The model's are the semantic conventions'

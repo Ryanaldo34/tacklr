@@ -133,8 +133,8 @@ In production the engine keeps its logs in Postgres, and your backend serves you
 
 ```go
 // ledgerpg is github.com/ryanaldo34/tacklr/ledger/postgres. tokens is your
-// store of your users' tokens, as a mount.Credentials (see Sessions in production).
-func runtime(ctx context.Context, pool *pgxpool.Pool, tokens mount.Credentials, agent tacklr.AgentOptions) (*engine.Engine, error) {
+// store of your users' tokens, as a credential.Credentials (see Sessions in production).
+func runtime(ctx context.Context, pool *pgxpool.Pool, tokens credential.Credentials, agent tacklr.AgentOptions) (*engine.Engine, error) {
 	ledger, err := ledgerpg.New(pool, ledgerpg.Options{})
 	if err == nil {
 		err = ledger.Setup(ctx) // creates the tables that do not exist

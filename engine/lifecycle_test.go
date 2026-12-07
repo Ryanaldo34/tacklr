@@ -14,6 +14,7 @@ import (
 	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
+	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
@@ -21,15 +22,19 @@ import (
 
 // TestNew_refusesAConfigWithoutALedgerAnAddressOrAnAgentItCanRun: an
 // engine needs a ledger, its own address, and an agent that passes its
-// checks at boot.
+// checks at boot: an MCP server that names a credential needs the host's
+// Credentials.
 func TestNew_refusesAConfigWithoutALedgerAnAddressOrAnAgentItCanRun(t *testing.T) {
 	t.Parallel()
 	agent := tacklr.AgentOptions{Model: openaitest.ScriptedModel(t, nil), MaxWindowSize: 8192}
 	full := engine.Config{Agent: agent, Ledger: memory.New(), Addr: "proc"}
+	credentialed := agent
+	credentialed.MCP, credentialed.MCPConfigs = mcp.Client{}, []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: "http://127.0.0.1:1/mcp", Credential: "Authorization"}}
 	for name, cfg := range map[string]engine.Config{
 		"no ledger":  {Agent: agent, Addr: full.Addr},
 		"no address": {Agent: agent, Ledger: full.Ledger},
 		"no model":   {Ledger: full.Ledger, Addr: full.Addr},
+		"an MCP server's credential and no Credentials": {Agent: credentialed, Ledger: full.Ledger, Addr: full.Addr},
 	} {
 		if _, err := engine.New(t.Context(), cfg); err == nil {
 			t.Errorf("an engine with %s was made", name)
@@ -169,7 +174,7 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	_, jobs := e.Jobs(ctx, "nope")
 	_, status := e.Status(ctx, "nope")
 	unknown := map[string]error{
-		"a close": e.Close(ctx, "nope"), "a renewal": e.Renewed(ctx, "nope"), "a prompt": e.Prompt(ctx, "nope", engine.Prompt{Text: "hi"}),
+		"a close": e.Close(ctx, "nope"), "a renewal": e.Renewed(ctx, "nope", "crm"), "a prompt": e.Prompt(ctx, "nope", engine.Prompt{Text: "hi"}),
 		"a status": status, "a subscribe": subscribe, "its jobs": jobs, "a child of it": orphan,
 	}
 

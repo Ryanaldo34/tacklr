@@ -32,12 +32,12 @@ flowchart TB
 
 | Span | Kind | Where | Static attributes | At its end |
 |------|------|-------|-------------------|------------|
-| `invoke_agent {agent}` | INTERNAL | The engine's run of the session | `gen_ai.operation.name` invoke_agent, `gen_ai.agent.name`, `gen_ai.conversation.id`, `tacklr.turn.kind`, `tacklr.session.parent` | `tacklr.outcome` (ok, parked, expired, cancelled, error, stopped: its run stopped on the ledger, a brain write or a shutdown), `error.type` |
+| `invoke_agent {agent}` | INTERNAL | The engine's run of the session | `gen_ai.operation.name` invoke_agent, `gen_ai.agent.name`, `gen_ai.conversation.id`, `tacklr.turn.kind`, `tacklr.session.parent` | `tacklr.outcome` (ok, parked, expired, interrupted, cancelled (a cancel or a close), error, stopped: its run stopped on the ledger, a brain write or a shutdown), `error.type` |
 | `chat {model}` | CLIENT | Step | `gen_ai.operation.name` chat, `gen_ai.provider.name`, `gen_ai.request.model`, `tacklr.model.phase` | `gen_ai.usage.*`, `error.type`, `http.response.status_code`, `tacklr.error.code` |
 | `execute_tool {tool}` | INTERNAL | Step | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `tacklr.tool.namespace` | `tacklr.outcome`, `error.type`, `tacklr.tool.instruction` (run, ask, deny: what its middleware decided), `tacklr.tool.rewritten` (an `After` changed its result) |
 | `run_job {tool}` | INTERNAL | A job a call queued, in the span of the turn that queued it or ran it again | `gen_ai.conversation.id`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `tacklr.job.key` | `tacklr.outcome` (ok, error, cancelled) |
 | `tacklr.context.handoff` | INTERNAL | Step | the session and agent | `tacklr.outcome` (ok, fallback: the model wrote no hand-off, so it was built from the plan) |
-| `get_credential` | INTERNAL | A read of a user's credential from the host's `mount.Credentials`: a side effect's, an MCP server's connect, or a sandbox folder's on the supervisor, in the span of the work that reads it | | `tacklr.credential.provider`, `tacklr.outcome` (ok, expired: the user has none, error) |
+| `get_credential` | INTERNAL | A read of a user's credential from the host's `credential.Credentials`: a side effect's, an MCP server's connect, or a sandbox folder's on the supervisor, in the span of the work that reads it | | `tacklr.credential.provider`, `tacklr.outcome` (ok, expired: the user has none, error) |
 | `refresh_credential` | INTERNAL | A refresh of one: a side effect's whose credential expired, or a sandbox folder's, in place, during a run | `tacklr.credential.provider` | `tacklr.outcome` (ok, expired: the user must reconnect, error) |
 | `tacklr.sandbox.boot` | INTERNAL | The supervisor's boot of a microVM for a session, in the trace of the call that started the worker | `gen_ai.conversation.id` | the span's status |
 | `tacklr.sandbox.run` | INTERNAL | One script's run in the microVM, in the trace of the tool call that sent it | `gen_ai.conversation.id` | the span's status |
@@ -46,7 +46,7 @@ flowchart TB
 | `{method}` | CLIENT | A REST call to Drive, Docs, Sheets, Microsoft Graph or Exa | `http.request.method`, `server.address` | `error.type` (the HTTP status) |
 | `helix {op}` | CLIENT | A query to HelixDB | `db.system.name` helixdb, `db.operation.name` | the span's status |
 
-The span of your backend's call is the turn's parent: the turn's `invoke_agent` span is its child. A turn that parks ends its `invoke_agent` span with outcome `parked`, and one that waits for the user's credentials with outcome `expired`. The resume is a second `invoke_agent` span in the same trace, with a link to the span of the `Resume` call that answered it. A tool call that asks its user ends its `execute_tool` span with outcome `parked`, and one whose user credentials expired with outcome `expired`.
+The span of your backend's call is the turn's parent: the turn's `invoke_agent` span is its child. A turn that parks ends its `invoke_agent` span with outcome `parked`, one that waits for the user's credentials with outcome `expired`, and one the user interrupted with outcome `interrupted`; the prompt that resumes it starts a second span in the same trace. The resume is a second `invoke_agent` span in the same trace, with a link to the span of the `Resume` call that answered it. A tool call that asks its user ends its `execute_tool` span with outcome `parked`, and one whose user credentials expired with outcome `expired`.
 
 The other spans are Postgres's and MCP's (below). A token is never in a span or a log. A step has no span of its own: its model requests and tool calls are its spans.
 
@@ -54,7 +54,7 @@ The other spans are Postgres's and MCP's (below). A token is never in a span or 
 
 | Hop | What carries the trace |
 |-----|------------------------|
-| Your backend → session | The engine writes the context of each call (`Prompt`, `Resume`, `Cancel`, `Close`, `Renewed`) into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it |
+| Your backend → session | The engine writes the context of each call (`Prompt`, `Resume`, `Interrupt`, `Close`, `Renewed`) into the wake it logs. Call it with the context of your request's span, or extract the caller's `traceparent` into it |
 | Turn → its steps | The engine logs the context of the turn's span with the step that starts it, so it outlives a park and a crash. Each step runs in the turn's span; a run that stops ends the turn's span as `stopped`, and the run that goes on with the turn starts a `continue` span linked to it |
 | Turn → specialist | The child's first wake, its task, carries the turn's context, and starts the child's turn in it |
 | Turn → job | The job's `run_job` span starts in the turn's span; its end, a wake to the session, carries the job's context |
@@ -120,4 +120,4 @@ The engine records a turn's metrics with its span: a turn a run goes on with aft
 
 ## For contributors
 
-Package `telemetry` depends only on the OpenTelemetry API and package `model`. `telemetry/credtrace` wraps a host's `mount.Credentials` in the `get_credential` and `refresh_credential` spans. `telemetry/export` installs the SDK and the exporters in a program. Start the model and tool spans with the package's starters (`StartModelSpan` with a `ModelCall`, `StartToolSpan` with a `Tool`, ended with the outcome the harness decides), which take the session and the agent as fields, and carry a trace across a boundary with `telemetry.Inject` and `Carrier.Context`. `TestEngine_aTurnIsOneTraceThroughEverySystemItTouches` in `engine` checks the whole trace.
+Package `telemetry` depends only on the OpenTelemetry API and package `model`. `telemetry/credtrace` wraps a host's `credential.Credentials` in the `get_credential` and `refresh_credential` spans. `telemetry/export` installs the SDK and the exporters in a program. Start the model and tool spans with the package's starters (`StartModelSpan` with a `ModelCall`, `StartToolSpan` with a `Tool`, ended with the outcome the harness decides), which take the session and the agent as fields, and carry a trace across a boundary with `telemetry.Inject` and `Carrier.Context`. `TestEngine_aTurnIsOneTraceThroughEverySystemItTouches` in `engine` checks the whole trace.

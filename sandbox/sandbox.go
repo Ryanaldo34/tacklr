@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -165,7 +166,7 @@ type Worker struct {
 // write at a time. Runs on one worker go one at a time.
 //
 // Run returns an error if script and bindings are larger than a frame
-// (1 MiB); a *mount.Expired naming the credentials that lapsed during the
+// (1 MiB); a *credential.Expired naming the credentials that lapsed during the
 // run, the names of their folders, which the supervisor stopped at the
 // first; and a *RunError if the worker's runtime could not run the script
 // or the tree could not open with bindings. After these, the worker stays
@@ -187,7 +188,7 @@ func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Bindin
 	}
 	switch {
 	case len(done.Expired) > 0:
-		return -1, &mount.Expired{Credentials: done.Expired}
+		return -1, &credential.Expired{Credentials: done.Expired}
 	case done.Error != "":
 		return -1, &RunError{Message: done.Error}
 	}

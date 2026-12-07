@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -28,7 +29,7 @@ type runCommandArgs struct {
 // them, with tokens from its own Credentials for the root of the
 // session's tree, which it refreshes in place during a run. A call whose
 // script hit a folder whose credentials lapsed ends with a
-// *mount.Expired naming them, and its session waits until the host
+// *credential.Expired naming them, and its session waits until the host
 // renews them. Each run is one side effect (tacklr.SideEffect) that never
 // runs again on its own, since its script may have written to the
 // workspace: a call that runs again after a crash gets the logged output
@@ -66,7 +67,7 @@ Returns stdout/stderr. A non-zero exit is still a successful tool result (exit=N
 
 // warmWorker is a session's worker, kept for the session's harness life:
 // its first run starts it on client for session and root, and later runs
-// reuse it. A *RunError or a *mount.Expired keeps the worker; any other
+// reuse it. A *RunError or a *credential.Expired keeps the worker; any other
 // error of a run closes and drops it, so the next run starts a new one.
 // mu guards worker.
 type warmWorker struct {
@@ -93,7 +94,7 @@ func (w *warmWorker) run(ctx context.Context, script string, bindings []mount.Bi
 	code, err := w.worker.Run(ctx, script, bindings, stdout, stderr)
 	if err != nil {
 		_, ran := errors.AsType[*RunError](err)
-		_, lapsed := errors.AsType[*mount.Expired](err)
+		_, lapsed := errors.AsType[*credential.Expired](err)
 		if !ran && !lapsed {
 			w.worker.Close()
 			w.worker = nil

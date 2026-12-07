@@ -3,14 +3,13 @@ package engine_test
 import (
 	"context"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
@@ -103,33 +102,110 @@ func results(evs []session.Event) []string {
 	return out
 }
 
-// TestEngine_aCancelStopsTheStepThatRuns: a cancel stops the tool that
-// runs, and the turn fails as cancelled.
-func TestEngine_aCancelStopsTheStepThatRuns(t *testing.T) {
+// TestEngine_anInterruptStopsAHangingToolAndAHangingModelRequest: an
+// interrupt stops the tool that hangs, whose call ends interrupted, and
+// parks the turn as interrupted; the next prompt resumes it, and a
+// cancel stops the model request that then hangs and ends the turn as
+// cancelled.
+func TestEngine_anInterruptStopsAHangingToolAndAHangingModelRequest(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	started := make(chan struct{})
+	blocking, thinking := make(chan struct{}), make(chan struct{})
 	block := tacklr.NewTool(tacklr.ToolConfig{Name: "block", Handler: func(ctx context.Context) (string, error) {
-		close(started)
+		close(blocking)
 		<-ctx.Done()
 		return "", ctx.Err()
 	}})
-	e := engineOf(t, agent(openaitest.ScriptedModel(t, openaitest.CallThenAnswer("block", `{}`)), block))
+	model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+		if openaitest.LastMessage(msgs).Content == "go" {
+			ch <- openaitest.Calls(openaitest.Call("b1", "block", `{}`))
+			return
+		}
+		close(thinking)
+		<-ctx.Done()
+	})
+	e := engineOf(t, agent(model, block))
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
+	sub := subscribe(t, e, id)
+	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	<-blocking
 
 	// Act
-	end := last(turn(t, e, id, func() error {
-		if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
-			return err
-		}
-		<-started
-		return e.Cancel(ctx, id)
-	}))
+	parkErr := e.Interrupt(ctx, id, engine.Interrupt{})
+	var parkedEvents []session.Event
+	until(t, sub, func(ev session.Event) bool {
+		parkedEvents = append(parkedEvents, ev)
+		return ev.Type == session.EventInterrupted
+	})
+	parked, statusErr := e.Status(ctx, id)
+	resumeErr := e.Prompt(ctx, id, engine.Prompt{Text: "think"})
+	<-thinking
+	cancelErr := e.Interrupt(ctx, id, engine.Interrupt{Cancel: true})
+	end := last(untilEnd(t, sub))
 
 	// Assert
-	if failKind(end) != session.FailCancelled {
-		t.Fatalf("the turn ended %+v; want it failed as cancelled", end)
+	if parkErr != nil || statusErr != nil || !parked.Interrupted || !slices.Equal(results(parkedEvents), []string{"block: interrupted by the user"}) {
+		t.Fatalf("interrupt %v, status %+v %v, results %q; want the call interrupted and the turn parked as interrupted", parkErr, parked, statusErr, results(parkedEvents))
+	}
+	if resumeErr != nil || cancelErr != nil || failKind(end) != session.FailCancelled {
+		t.Fatalf("resume %v, cancel %v, end %+v; want the resumed turn cancelled", resumeErr, cancelErr, end)
+	}
+}
+
+// TestEngine_aQueuedPromptWaitsForTheToolsAndAnInterruptingOneStopsThem:
+// a prompt sent while a tool runs steers the turn once the tool ended; one
+// sent with Interrupt ends the tool's call interrupted and steers the
+// turn at once.
+func TestEngine_aQueuedPromptWaitsForTheToolsAndAnInterruptingOneStopsThem(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		interrupt bool
+		want      string
+	}{
+		"queued":       {false, "done: slow-ok"},
+		"interrupting": {true, "done: slow: interrupted by the user"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// Arrange
+			started, release := make(chan struct{}), make(chan struct{})
+			slow := tacklr.NewTool(tacklr.ToolConfig{Name: "slow", Handler: func(ctx context.Context) (string, error) {
+				close(started)
+				select {
+				case <-release:
+					return "slow-ok", nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}})
+			model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
+				if openaitest.LastMessage(msgs).Content == "go" {
+					return openaitest.Calls(openaitest.Call("c1", "slow", `{}`))
+				}
+				return openaitest.Text("done: " + strings.Join(openaitest.ToolResults(msgs), ", "))
+			})
+			e := engineOf(t, agent(model, slow))
+			ctx := t.Context()
+			id := create(t, e, engine.CreateSession{})
+			sub := subscribe(t, e, id)
+			if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
+				t.Fatal(err)
+			}
+			<-started
+
+			// Act
+			steerErr := e.Prompt(ctx, id, engine.Prompt{Text: "now", Interrupt: c.interrupt})
+			close(release)
+			end := untilEnd(t, sub)
+
+			// Assert
+			if steerErr != nil || last(end).Type != session.EventComplete || !slices.ContainsFunc(end, func(ev session.Event) bool { return ev.Type == session.EventMessage && ev.Content == c.want }) {
+				t.Fatalf("steer %v, then %+v; want the turn answered %q", steerErr, end, c.want)
+			}
+		})
 	}
 }
 
@@ -193,7 +269,7 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials(t 
 	})
 	a := agent(model)
 	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{whoami}}}
-	creds := testcreds.New(mount.Credential{Name: "crm", Token: "tok"})
+	creds := testcreds.New(credential.Credential{Name: "crm", Token: "tok"})
 	L := memory.New()
 	e := start(t, engine.Config{Agent: a, Ledger: L, Credentials: creds, Addr: "proc"})
 	id := create(t, e, engine.CreateSession{})
@@ -243,8 +319,8 @@ func TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff(t *testing.T) {
 
 // TestEngine_refusesABadRequest: a specialist the agent does not have,
 // MCP servers an agent with no MCP client cannot reach, state with an
-// empty key or that JSON cannot hold, and an answer to no ask are
-// invalid.
+// empty key or that JSON cannot hold, an answer to no ask, and a renewal
+// that names no credential are invalid.
 func TestEngine_refusesABadRequest(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -261,6 +337,7 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 		"a prompt's state with no key":  e.Prompt(ctx, id, engine.Prompt{Text: "x", State: map[string]any{"": 1}}),
 		"a resume's bad state":          e.Resume(ctx, id, engine.Resume{State: map[string]any{"f": func() {}}}),
 		"an answer to no ask":           e.Resume(ctx, id, engine.Resume{CallID: "nope", Answer: session.Answer{Text: "x"}}),
+		"a renewal naming nothing":      e.Renewed(ctx, id),
 	}
 
 	// Assert
@@ -271,34 +348,23 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 	}
 }
 
-// TestEngine_aCallThatLapsesNamingNoCredentialWaitsForAnyRenewal: a tool
-// that ends with the user's credentials expired, naming none, makes its
-// session wait for any renewal, which runs the call again.
-func TestEngine_aCallThatLapsesNamingNoCredentialWaitsForAnyRenewal(t *testing.T) {
+// TestEngine_aCallThatLapsesNamingNoCredentialFailsTheTurn: an expiry
+// that names no credential has nothing to wait for: the turn fails with
+// it.
+func TestEngine_aCallThatLapsesNamingNoCredentialFailsTheTurn(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	var opens atomic.Int32
 	open := tacklr.NewTool(tacklr.ToolConfig{Name: "open", Handler: func(context.Context) (string, error) {
-		if opens.Add(1) == 1 {
-			return "", mount.ErrAuthExpired
-		}
-		return "opened", nil
+		return "", credential.ErrExpired
 	}})
 	e := engineOf(t, agent(openaitest.ScriptedModel(t, openaitest.CallThenAnswer("open", `{}`)), open))
-	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
-	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	expired := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
 
 	// Act
-	renewErr := e.Renewed(ctx, id, "crm")
-	end := untilEnd(t, sub)
+	end := last(prompt(t, e, id, "go"))
 
 	// Assert
-	if !reflect.DeepEqual(expired.Expired, &mount.Expired{}) || renewErr != nil || last(end).Type != session.EventComplete || !slices.Contains(results(end), "opened") {
-		t.Fatalf("expired %+v, renewed %v, then %+v; want the call run again and the turn complete", expired.Expired, renewErr, end)
+	if end.Type != session.EventError || end.Content != credential.ErrExpired.Error() {
+		t.Fatalf("the turn ended %+v; want it failed with the unnamed expiry", end)
 	}
 }

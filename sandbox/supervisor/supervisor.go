@@ -57,6 +57,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/telemetry/credtrace"
@@ -110,7 +111,7 @@ type Config struct {
 	Workspace vfs.OpenVFS
 	// Credentials is the host's source of its users' credentials, by the
 	// root of the session's tree a client names. Nil has none.
-	Credentials mount.Credentials
+	Credentials credential.Credentials
 	// BootTimeout is the time a VM has to boot and connect. After it, the
 	// supervisor kills the VM. Zero is 10 seconds.
 	BootTimeout time.Duration

@@ -9,11 +9,11 @@ import (
 	"slices"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // phase is where a session is between its wakes.
@@ -32,6 +32,9 @@ const (
 	// that lapsed (Expired): a wake that renews them runs the calls that
 	// stopped on them again.
 	phaseExpired phase = "expired"
+	// phaseInterrupted is a session whose turn the user interrupted: a
+	// prompt resumes it, steered by the prompt.
+	phaseInterrupted phase = "interrupted"
 	// phaseClosed is a session that was closed: it takes no more turns.
 	phaseClosed phase = "closed"
 )
@@ -41,7 +44,8 @@ type requestKind string
 
 const (
 	// reqTake takes wakes from the mailbox, in Seq order: between turns
-	// the oldest one; while a turn runs every one up to its first cancel.
+	// the oldest one; while a turn runs every one up to its first that
+	// interrupts.
 	// With Block, a run that finds none suspends.
 	reqTake requestKind = "take"
 	// reqCommit commits a round or prompts into the window.
@@ -143,7 +147,7 @@ type sessionState struct {
 	Finished bool `json:"finished,omitempty"`
 	// Expired is the user credentials the turn waits for in
 	// phaseExpired.
-	Expired *mount.Expired `json:"expired,omitempty"`
+	Expired *credential.Expired `json:"expired,omitempty"`
 	// MCP are the session's own MCP servers: its creator's, or the last
 	// prompt's that named some.
 	MCP []session.MCPServer `json:"mcp,omitempty"`
@@ -167,9 +171,6 @@ type sessionState struct {
 	Next request `json:"next"`
 	// For is what the commit it waits on is for.
 	For commitFor `json:"for,omitempty"`
-	// Held is the close the session took while its turn ran: it applies
-	// it once the turn ends or parks.
-	Held []wake `json:"held,omitempty"`
 	// TakenThrough is the Seq of the last wake the session took: its
 	// mailbox is the wakes after it.
 	TakenThrough session.Seq `json:"takenThrough,omitempty"`
@@ -189,10 +190,9 @@ func newState(id session.ID, ident identity, hostState map[string]any) *sessionS
 }
 
 // closed reports whether the session was delivered a close: it closed,
-// holds one, or has one in its mailbox. Clients no longer find it.
+// or has one in its mailbox. Clients no longer find it.
 func (t *sessionState) closed() bool {
-	isClose := func(w wake) bool { return w.Kind == wakeClose }
-	return t.Phase == phaseClosed || slices.ContainsFunc(t.Held, isClose) || slices.ContainsFunc(t.Mail, func(q queued) bool { return isClose(q.Wake) })
+	return t.Phase == phaseClosed || slices.ContainsFunc(t.Mail, func(q queued) bool { return q.Wake.Kind == wakeClose })
 }
 
 // clone is a copy of the state as its log has it, with its mailbox, for a
@@ -217,11 +217,11 @@ const (
 // restart (tacklr.Harness.Replay); its Name is its key. Expired is the
 // credentials a job waits for once they lapsed in it.
 type jobRef struct {
-	ID      session.ID        `json:"id"`
-	Name    string            `json:"name"`
-	Kind    jobKind           `json:"kind"`
-	Call    *message.ToolCall `json:"call,omitempty"`
-	Expired *mount.Expired    `json:"expired,omitempty"`
+	ID      session.ID          `json:"id"`
+	Name    string              `json:"name"`
+	Kind    jobKind             `json:"kind"`
+	Call    *message.ToolCall   `json:"call,omitempty"`
+	Expired *credential.Expired `json:"expired,omitempty"`
 }
 
 // status is the session's status as the state holds it.
@@ -234,6 +234,7 @@ func (t *sessionState) status() Status {
 		Result:      t.Result,
 		Asks:        t.Round.Asks(),
 		Expired:     t.expired(),
+		Interrupted: t.Phase == phaseInterrupted,
 		AutoApprove: t.AutoApprove,
 	}
 	if t.Terminal != "" {
@@ -244,8 +245,8 @@ func (t *sessionState) status() Status {
 
 // expired is the credentials the session waits for: its turn's, and its
 // jobs', each once; nil when it waits for none.
-func (t *sessionState) expired() *mount.Expired {
-	var all []*mount.Expired
+func (t *sessionState) expired() *credential.Expired {
+	var all []*credential.Expired
 	if t.Phase == phaseExpired {
 		all = append(all, t.Expired)
 	}
@@ -257,7 +258,7 @@ func (t *sessionState) expired() *mount.Expired {
 	if len(all) == 0 {
 		return nil
 	}
-	out := &mount.Expired{}
+	out := &credential.Expired{}
 	for _, e := range all {
 		out.Credentials = append(out.Credentials, e.Credentials...)
 	}
@@ -267,14 +268,16 @@ func (t *sessionState) expired() *mount.Expired {
 }
 
 // outcome is how the last turn ended, for its span: parked, waiting for
-// credentials, cancelled, failed, or ok.
+// credentials, interrupted, cancelled (a close cancels it), failed, or ok.
 func (t *sessionState) outcome() string {
 	switch {
 	case t.Phase == phaseParked:
 		return telemetry.OutcomeParked
 	case t.Phase == phaseExpired:
 		return telemetry.OutcomeExpired
-	case t.Err != nil && t.Err.Kind == session.FailCancelled:
+	case t.Phase == phaseInterrupted:
+		return telemetry.OutcomeInterrupted
+	case t.Phase == phaseClosed || t.Err != nil && t.Err.Kind == session.FailCancelled:
 		return telemetry.OutcomeCancelled
 	case t.Terminal == Failed:
 		return telemetry.OutcomeError
@@ -321,18 +324,17 @@ func (t *stepper) step(in input) request {
 		return t.loop()
 	case reqTools:
 		t.record(in.Calls)
-		if errors.Is(in.Err, tacklr.ErrAuthExpired) {
-			return t.lapse(in.Err)
+		if exp, ok := errors.AsType[*credential.Expired](in.Err); ok {
+			return t.lapse(exp)
 		}
 		if in.Err != nil {
 			return t.failed(in.Err)
 		}
 		return t.loop()
 	}
-	running := t.Phase == phaseRunning
 	n := len(t.Mail)
-	switch i := slices.IndexFunc(t.Mail, func(q queued) bool { return q.Wake.Kind == wakeCancel }); {
-	case !running:
+	switch i := slices.IndexFunc(t.Mail, func(q queued) bool { return q.Wake.interrupts() }); {
+	case t.Phase != phaseRunning:
 		n = min(n, 1)
 	case i >= 0:
 		n = i + 1
@@ -341,40 +343,25 @@ func (t *stepper) step(in input) request {
 	if t.Mail = t.Mail[n:]; n > 0 {
 		t.TakenThrough = taken[n-1].Seq
 	}
-	if !running {
-		return t.apply(taken[0].Wake)
-	}
-	cancelled := false
+	var next request
 	for _, q := range taken {
-		switch w := q.Wake; w.Kind {
-		case wakeClose:
-			t.Held = append(t.Held, w)
-		default:
-			cancelled = cancelled || w.Kind == wakeCancel
-			t.apply(w)
-		}
+		next = t.apply(q.Wake)
 	}
 	switch {
-	case cancelled:
-		return t.fail(failure(context.Canceled))
+	case next.Kind != "":
+		return next
 	case t.Round != nil:
 		return t.loop()
 	}
 	return t.check()
 }
 
-// between is the session between its turns: it applies the wakes it
-// held while its turn ran; it ends once it is closed, or once its task's
-// turn ended and is not parked, stopping its jobs and specialists, and an
+// between is the session between its turns: it ends once it is closed,
+// or once its task's turn ended, stopping its jobs and specialists, and an
 // ended specialist's session tells its parent how it ended. Else it waits
 // for a wake.
 func (t *stepper) between() request {
-	if len(t.Held) > 0 {
-		w := t.Held[0]
-		t.Held = t.Held[1:]
-		return t.apply(w)
-	}
-	if !t.Ended && (t.Phase == phaseClosed || t.Task && t.Terminal != "" && t.Phase != phaseParked) {
+	if !t.Ended && (t.Phase == phaseClosed || t.Task && t.Terminal != "") {
 		t.cancelJobs()
 		t.Ended = true
 		t.emit(session.Event{Type: session.EventEnded})
@@ -387,81 +374,108 @@ func (t *stepper) between() request {
 }
 
 // apply is what a wake does, by the session's phase: the one place that
-// decides it.
+// decides it. A wake that interrupts (wake.interrupts) stopped the step
+// that ran, whose calls ended interrupted; one that stops jobs
+// (wake.stopsJobs) stops the session's jobs and specialists first.
 //
 //   - A job's or a specialist's end is its waiting call's result or,
 //     for one no call waits on, an inbox message.
-//   - A cancel stops the session's jobs and specialists; it fails a parked turn or one
-//     that waits for credentials, and the running turn once the wakes
-//     taken with it are applied.
-//   - A prompt sets the session's auto-approve when it brings one, and
-//     steers a running or parked turn; otherwise it starts a turn.
+//   - A cancel fails the turn as cancelled, in any phase but between
+//     turns, and drops what was queued for it.
+//   - A plain interrupt parks the running turn as interrupted; a turn
+//     that does not run has nothing to stop.
+//   - A prompt sets the session's auto-approve when it brings one. It
+//     starts a turn between turns, resumes an interrupted one, and
+//     steers a running one. It steers a parked turn, or one that waits
+//     for credentials, too, unless it interrupts: then the calls the
+//     turn waits on end interrupted, and the turn runs on with it.
 //   - A resume gives its answer to the call that asks for it, and runs a
-//     parked turn on with it; its mounts and state apply in any phase.
+//     parked or interrupted turn on with it; its mounts and state apply
+//     in any phase.
 //   - A job's lapse makes the job wait for its credentials.
 //   - A prompt, a resume, and the host's renewal of what a waiting turn's
 //     step or a job stopped on run that step or job again (renews), and
 //     renew the rest of the session's tree (renewTree).
-//   - A close closes the session and cleans up after it. A running turn
-//     holds it until it ends or parks.
+//   - A close closes the session at once, ends its running turn, and
+//     cleans up after it.
 //   - An ended session takes only a close, and a closed one nothing.
 func (t *stepper) apply(w wake) request {
 	if t.Phase == phaseClosed || t.Ended && w.Kind != wakeClose {
 		return t.between()
 	}
-	renewed := w.Kind == wakeRenewed || t.Phase == phaseExpired && renews(w, t.Expired)
+	names := w.Renewed
+	if w.Kind != wakeRenewed && t.Phase == phaseExpired && renews(w, t.Expired) {
+		names = slices.Clone(t.Expired.Credentials)
+	}
 	for i, j := range t.Jobs {
 		if j.Expired != nil && renews(w, j.Expired) {
-			t.Jobs[i].Expired, renewed = nil, true
+			t.Jobs[i].Expired = nil
+			if w.Kind != wakeRenewed {
+				names = append(names, j.Expired.Credentials...)
+			}
 		}
 	}
-	if renewed {
+	if w.Kind == wakeRenewed || len(names) > 0 {
 		t.emit(session.Event{Type: session.EventRenewed})
-		t.renewTree(w)
+		t.renewTree(w, names)
+	}
+	if w.stopsJobs() {
+		t.cancelJobs()
 	}
 	switch w.Kind {
 	case wakeJob:
 		t.jobEnded(w.Job)
-	case wakeCancel:
-		t.emit(session.Event{Type: session.EventCancelled})
-		switch t.Phase {
-		case phaseRunning:
-			return request{}
-		case phaseParked, phaseExpired:
-			return t.fail(failure(context.Canceled))
+	case wakeInterrupt:
+		switch {
+		case w.Interrupt.Cancel:
+			t.emit(session.Event{Type: session.EventCancelled})
+			if t.Phase != phaseIdle {
+				return t.fail(failure(context.Canceled))
+			}
+		case t.Phase == phaseRunning:
+			t.Phase = phaseInterrupted
+			t.emit(session.Event{Type: session.EventInterrupted})
+			return t.endTurn()
 		}
-		t.cancel()
 	case wakeLapsed:
 		if i := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return string(j.ID) == w.Job.ID }); i >= 0 {
 			t.Jobs[i].Expired = w.Expired
 			t.emit(session.Event{Type: session.EventExpired, Expired: w.Expired})
 		}
 	case wakePrompt:
-		if p := w.Prompt.AutoApprove; p != nil {
-			t.AutoApprove = *p
+		p := w.Prompt
+		if p.AutoApprove != nil {
+			t.AutoApprove = *p.AutoApprove
 		}
-		if w.Prompt.MCPServers != nil {
-			t.MCP = w.Prompt.MCPServers
+		if p.MCPServers != nil {
+			t.MCP = p.MCPServers
 		}
-		if t.Phase != phaseIdle {
-			t.steer(w.Prompt)
-			break
+		start := starting{Kind: wakePrompt, User: userMessage(p), Auth: p.Auth, State: p.State, Link: w.Trace}
+		switch {
+		case t.Phase == phaseIdle:
+			t.Trace, start.Link = w.Trace, nil
+			return t.begin(start)
+		case t.Phase == phaseInterrupted || p.Interrupt && t.Phase != phaseRunning:
+			t.Expired = nil
+			return t.begin(start)
 		}
-		t.Trace = w.Trace
-		return t.begin(starting{Kind: wakePrompt, User: userMessage(w.Prompt), Auth: w.Prompt.Auth, State: w.Prompt.State})
+		t.steer(p)
 	case wakeResume:
 		r := w.Resume
-		if err := t.Round.Answer(r.CallID, r.Answer); err == nil && t.Phase == phaseParked {
+		if err := t.Round.Answer(r.CallID, r.Answer); err == nil && (t.Phase == phaseParked || t.Phase == phaseInterrupted) {
 			return t.begin(starting{Kind: wakeResume, Auth: r.Auth, State: r.State, Link: w.Trace})
 		}
 		t.Mounts = r.Auth.apply(t.Mounts)
 		t.queueState(r.State)
 	case wakeClose:
+		running := t.Phase == phaseRunning
 		t.Phase = phaseClosed
-		t.cancelJobs()
 		t.emit(session.Event{Type: session.EventClosed})
 		t.outs = append(t.outs, output{Children: &wake{Kind: wakeClose}})
 		t.Writes = append(t.Writes, brainWrite{Forget: true})
+		if running {
+			return t.endTurn()
+		}
 	}
 	switch {
 	case t.Phase == phaseExpired && renews(w, t.Expired):
@@ -472,12 +486,13 @@ func (t *stepper) apply(w wake) request {
 	return t.between()
 }
 
-// renewTree renews the rest of the session's tree after w renewed what
-// the session waited for: the host's renewal goes on down to the
-// session's children; a prompt or a resume renews the whole tree from its
-// root, which sends it down.
-func (t *stepper) renewTree(w wake) {
-	r := &wake{Kind: wakeRenewed, Renewed: w.Renewed, Trace: w.Trace}
+// renewTree renews names, the credentials w renewed, in the rest of the
+// session's tree: the host's renewal goes on down to the session's
+// children; a prompt or a resume, which renewed the ones the session
+// waited for, renews them in the whole tree from its root, which sends it
+// down.
+func (t *stepper) renewTree(w wake, names []string) {
+	r := &wake{Kind: wakeRenewed, Renewed: names, Trace: w.Trace}
 	if w.Kind == wakeRenewed || t.Parent == "" {
 		t.outs = append(t.outs, output{Children: r})
 		return
@@ -485,11 +500,11 @@ func (t *stepper) renewTree(w wake) {
 	t.outs = append(t.outs, output{Root: r})
 }
 
-// lapse makes the turn wait for the user credentials that lapsed in a
-// call (err): the call has no result, so it runs again once they are
-// renewed. The turn's span ends, and the subscribers get what expired.
-func (t *stepper) lapse(err error) request {
-	exp := expiredOf(err)
+// lapse makes the turn wait for exp, the user credentials that lapsed in
+// a call: the call has no result, so it runs again once they are renewed.
+// The turn's span ends, and the subscribers get what expired. An expiry
+// that names no credential is no wait: it fails the step (failed).
+func (t *stepper) lapse(exp *credential.Expired) request {
 	t.Expired, t.Phase = exp, phaseExpired
 	t.emit(session.Event{Type: session.EventExpired, Expired: exp})
 	return t.endTurn()
@@ -504,21 +519,11 @@ func (t *stepper) renew(w wake) request {
 	return t.loop()
 }
 
-// expiredOf is the *mount.Expired that names what lapsed in err, or one
-// that names nothing.
-func expiredOf(err error) *mount.Expired {
-	if exp, ok := errors.AsType[*mount.Expired](err); ok {
-		return exp
-	}
-	return &mount.Expired{}
-}
-
 // renews reports whether w ends a wait for exp: any prompt or resume, and
-// the host's renewal of one of exp's credentials, or of any, or of one
-// when exp names none.
-func renews(w wake, exp *mount.Expired) bool {
+// the host's renewal of one of exp's credentials.
+func renews(w wake, exp *credential.Expired) bool {
 	return w.Kind == wakePrompt || w.Kind == wakeResume ||
-		w.Kind == wakeRenewed && (len(w.Renewed) == 0 || len(exp.Credentials) == 0 || slices.ContainsFunc(w.Renewed, func(name string) bool { return slices.Contains(exp.Credentials, name) }))
+		w.Kind == wakeRenewed && slices.ContainsFunc(w.Renewed, func(name string) bool { return slices.Contains(exp.Credentials, name) })
 }
 
 // begin starts the turn s: its span begins, and it commits what it
@@ -609,22 +614,22 @@ func (t *stepper) committed(err error) request {
 	return t.loop()
 }
 
-// failed fails the turn with the error a step ended with. A step a cancel
-// stopped ends with context.Canceled: the turn takes its wakes, and the
-// cancel among them fails it.
+// failed fails the turn with the error a step ended with. A step the
+// user interrupted ends with tacklr.ErrInterrupted: the turn takes its
+// wakes, and the one that interrupted decides how it goes on.
 func (t *stepper) failed(err error) request {
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, tacklr.ErrInterrupted) {
 		return request{Kind: reqTake}
 	}
 	return t.fail(failure(err))
 }
 
-// fail ends the turn with f, which is its result. A cancel also cancels
-// what the turn queued.
+// fail ends the turn with f, which is its result. A cancel also drops
+// what was queued for the turn: the inbox and the host state.
 func (t *stepper) fail(f *session.Failure) request {
 	t.Err, t.Result, t.Terminal = f, f.Text, Failed
 	if f.Kind == session.FailCancelled {
-		t.cancel()
+		t.Inbox, t.HostState = nil, nil
 	}
 	t.emit(session.Event{Type: session.EventError, Content: f.Text, Failure: f})
 	return t.endTurn()
@@ -637,13 +642,6 @@ func failure(err error) *session.Failure {
 		return &session.Failure{Text: context.Canceled.Error(), Kind: session.FailCancelled}
 	}
 	return &session.Failure{Text: err.Error(), Kind: session.FailKind(model.StopClass(err))}
-}
-
-// cancel stops the session's jobs and specialists and drops what it
-// queued for its turn: the inbox and the host state.
-func (t *stepper) cancel() {
-	t.cancelJobs()
-	t.Inbox, t.HostState = nil, nil
 }
 
 // endTurn ends the turn's span and goes on between turns.

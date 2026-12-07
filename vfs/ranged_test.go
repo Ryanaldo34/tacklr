@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ryanaldo34/tacklr/credential"
 )
 
 // fetchFrom serves ranges of data and counts the requests.
@@ -67,7 +69,7 @@ func TestRemoteFile_readsFailWhenTheBodyIsShortOrTheFetchFails(t *testing.T) {
 	var requests atomic.Int32
 	short := &remoteFile{info: FileInfo{Size: 10}, fetch: fetchFrom([]byte("abcd"), &requests)}
 	down := &remoteFile{info: FileInfo{Size: 10}, fetch: func(context.Context, int64, int64) (io.ReadCloser, error) {
-		return nil, ErrAuthExpired
+		return nil, credential.ErrExpired
 	}}
 
 	_, shortErr := short.ReadAt(t.Context(), make([]byte, 10), 0)
@@ -76,7 +78,7 @@ func TestRemoteFile_readsFailWhenTheBodyIsShortOrTheFetchFails(t *testing.T) {
 	if !errors.Is(shortErr, io.ErrUnexpectedEOF) {
 		t.Errorf("ReadAt over a short body = %v, want ErrUnexpectedEOF", shortErr)
 	}
-	if !errors.Is(downErr, ErrAuthExpired) {
+	if !errors.Is(downErr, credential.ErrExpired) {
 		t.Errorf("read after a failed fetch = %v, want the fetch error", downErr)
 	}
 }

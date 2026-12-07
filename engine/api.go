@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -17,8 +18,9 @@ type wakeKind string
 const (
 	wakePrompt wakeKind = "prompt"
 	wakeResume wakeKind = "resume"
-	wakeCancel wakeKind = "cancel"
-	wakeClose  wakeKind = "close"
+	// wakeInterrupt is the user's interrupt (Engine.Interrupt).
+	wakeInterrupt wakeKind = "interrupt"
+	wakeClose     wakeKind = "close"
 	// wakeJob is a job's or a specialist's end: its result.
 	wakeJob wakeKind = "job"
 	// wakeRenewed is the host's word that it renewed credentials
@@ -28,19 +30,34 @@ const (
 	wakeLapsed wakeKind = "lapsed"
 )
 
-// wake is one mailbox event. Job is set when Kind is wakeJob, and names
-// the job when it is wakeLapsed, with Expired; Renewed is set when it is
-// wakeRenewed. Trace is the trace context of the request that sent it
-// (the client's span), so the turn it starts or resumes is part of that
-// request's trace.
+// wake is one mailbox event. Interrupt is set when Kind is wakeInterrupt;
+// Job is set when it is wakeJob, and names the job when it is wakeLapsed,
+// with Expired; Renewed is set when it is wakeRenewed. Trace is the trace
+// context of the request that sent it (the client's span), so the turn it
+// starts or resumes is part of that request's trace.
 type wake struct {
-	Kind    wakeKind          `json:"kind"`
-	Prompt  Prompt            `json:"prompt,omitzero"`
-	Resume  Resume            `json:"resume,omitzero"`
-	Job     tacklr.JobEnd     `json:"job,omitzero"`
-	Renewed []string          `json:"renewed,omitempty"`
-	Expired *mount.Expired    `json:"expired,omitempty"`
-	Trace   telemetry.Carrier `json:"trace,omitempty"`
+	Kind      wakeKind            `json:"kind"`
+	Prompt    Prompt              `json:"prompt,omitzero"`
+	Resume    Resume              `json:"resume,omitzero"`
+	Interrupt Interrupt           `json:"interrupt,omitzero"`
+	Job       tacklr.JobEnd       `json:"job,omitzero"`
+	Renewed   []string            `json:"renewed,omitempty"`
+	Expired   *credential.Expired `json:"expired,omitempty"`
+	Trace     telemetry.Carrier   `json:"trace,omitempty"`
+}
+
+// interrupts reports whether w interrupts the running turn: the step that
+// runs stops at once (tacklr.ErrInterrupted), and the session takes it.
+// An interrupt, a close and a prompt sent with Interrupt do; any other
+// wake waits for the next take.
+func (w wake) interrupts() bool {
+	return w.Kind == wakeInterrupt || w.Kind == wakeClose || w.Kind == wakePrompt && w.Prompt.Interrupt
+}
+
+// stopsJobs reports whether w stops the session's jobs and specialists:
+// a close, and an interrupt or a prompt sent with StopJobs.
+func (w wake) stopsJobs() bool {
+	return w.Kind == wakeClose || w.Interrupt.StopJobs || w.Prompt.StopJobs
 }
 
 // identity is who a session is and what it mounts. Its mounts hold no
@@ -101,6 +118,26 @@ type Prompt struct {
 	// off (CreateSession.AutoApprove) from the calls the session runs
 	// after it.
 	AutoApprove *bool `json:"autoApprove,omitempty"`
+	// Interrupt handles the prompt at once: the running step stops, every
+	// tool call in flight or not run yet ends interrupted, and the turn
+	// goes on steered by the prompt; the calls of a parked turn that wait
+	// end interrupted too. Without it the prompt is queued: it steers the
+	// running turn at its next model request, and the tool calls that run
+	// go on.
+	Interrupt bool `json:"interrupt,omitempty"`
+	// StopJobs stops the session's jobs and specialists as the session
+	// takes the prompt.
+	StopJobs bool `json:"stopJobs,omitempty"`
+}
+
+// Interrupt is the input of Engine.Interrupt.
+type Interrupt struct {
+	// Cancel ends the turn as cancelled, and drops the prompts queued for
+	// it. Without it the running turn parks as interrupted: the next
+	// prompt resumes it, steered by the prompt.
+	Cancel bool `json:"cancel,omitempty"`
+	// StopJobs stops the session's jobs and specialists.
+	StopJobs bool `json:"stopJobs,omitempty"`
 }
 
 // AuthContext is the mount intent a prompt or a resume brings to its
@@ -170,7 +207,10 @@ type Status struct {
 	Asks []session.Ask
 	// Expired is the user credentials the session waits for, when a step
 	// or a job ended with them lapsed. It stays running.
-	Expired *mount.Expired
+	Expired *credential.Expired
+	// Interrupted says the user interrupted the turn: it waits for a
+	// prompt, which resumes it, or a cancel. It stays running.
+	Interrupted bool
 	// AutoApprove is the session's auto-approve.
 	AutoApprove bool
 }

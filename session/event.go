@@ -1,8 +1,8 @@
 package session
 
 import (
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // EventType categorizes events sent to the caller.
@@ -20,14 +20,16 @@ const (
 	EventToolUpdate   EventType = "tool_update"
 	EventPlanUpdate   EventType = "plan_update"
 	// The session's lifecycle, as the engine applies it: a cancel it took,
-	// a renewal of the credentials it or a job waited for, the end of a
-	// job or a specialist it took (Job, and its output as Content), its
-	// close, and its end, after which it takes no wake but a close.
-	EventCancelled EventType = "cancelled"
-	EventRenewed   EventType = "renewed"
-	EventDelivered EventType = "delivered"
-	EventClosed    EventType = "closed"
-	EventEnded     EventType = "ended"
+	// the user's interrupt that parked its turn, a renewal of the
+	// credentials it or a job waited for, the end of a job or a specialist
+	// it took (Job, and its output as Content), its close, and its end,
+	// after which it takes no wake but a close.
+	EventCancelled   EventType = "cancelled"
+	EventInterrupted EventType = "interrupted"
+	EventRenewed     EventType = "renewed"
+	EventDelivered   EventType = "delivered"
+	EventClosed      EventType = "closed"
+	EventEnded       EventType = "ended"
 )
 
 // Event is one thing a session did, for its subscribers.
@@ -48,7 +50,7 @@ type Event struct {
 	Ask *Ask `json:"ask,omitempty"`
 	// Expired is the user credentials the session waits for, on its
 	// expired event.
-	Expired *mount.Expired `json:"expired,omitempty"`
+	Expired *credential.Expired `json:"expired,omitempty"`
 	// Job is the id of the job or specialist whose end a delivered event
 	// is.
 	Job string `json:"job,omitempty"`

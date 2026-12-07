@@ -6,8 +6,8 @@
 //   - Tree / At / OpenVFS — the host builds one /workspace tree per session;
 //     each member is one source at /workspace/<name>.
 //   - Request / Slot — the session's bindings and credentials, and what Tree
-//     hands each member's Open: its binding and, when bound, a mount.TokenHolder
-//     of the host's mount.Credentials named by the member's name.
+//     hands each member's Open: its binding and, when bound, a credential.Holder
+//     of the host's credential.Credentials named by the member's name.
 //   - MountSession / Route — path I/O and ReadText.
 //   - Files / OpenFile — the POSIX view a shell sees (the sandbox's 9P server).
 //   - GitRepo + GitToken / GitSSHKey — a clone on the sandbox host's disk,

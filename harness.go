@@ -312,10 +312,6 @@ func messageSearchText(m *message.Message) string {
 	return b.String()
 }
 
-// cancelled is the result of a call that a new user message cancelled
-// before it had one.
-const cancelled = "cancelled: user interrupted the agent"
-
 // messageEvent is the event of a reply's complete message m: its
 // reasoning, its text, or its tool calls as clients see them.
 func (a *Harness) messageEvent(m *message.Message) session.Event {
@@ -336,7 +332,8 @@ func (a *Harness) messageEvent(m *message.Message) session.Event {
 // round: each done call's state writes in call order, then the round's
 // messages; then each user message as a round of its own) and returns the
 // next State and the brain writes it asks for. A call of the round without
-// its result is cancelled. A Commit that fails returns st as it was.
+// its result ends interrupted (ErrInterrupted): the user went on without
+// it. A Commit that fails returns st as it was.
 func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(session.Event)) (State, []Keep, error) {
 	var host callWrites
 	for k, v := range in.State {
@@ -368,14 +365,14 @@ func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(s
 }
 
 // commitReplyRound commits a reply and its calls' results to st, applying
-// each done call's writes in call order. A call without its result is
-// cancelled.
+// each done call's writes in call order. A call without its result ends
+// interrupted.
 func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit func(session.Event)) (State, []Keep, error) {
 	msgs := slices.Clone(r.Messages)
 	effect := effectNone
 	for _, c := range r.Calls {
 		if !c.Out.Done() {
-			msgs = append(msgs, a.result(func(session.Event) {}, c.In.Tool, cancelled, true))
+			msgs = append(msgs, a.failure(func(session.Event) {}, c.In.Tool, ErrInterrupted))
 			continue
 		}
 		st = st.apply(c.Out.Writes)

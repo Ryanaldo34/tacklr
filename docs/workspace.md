@@ -56,7 +56,7 @@ err := sessions.Prompt(ctx, id, engine.Prompt{
 
 `mount.ParamName` is the directory name under `/workspace`. A binding with the same name replaces the earlier one, and `AuthContext.Drop` removes folders by name or provider. A change applies from that prompt on.
 
-The supervisor gets the tokens from your store itself: give it your `mount.Credentials` (see [Sessions in production](session.md#credentials)) in `supervisor.Config.Credentials`. The session runtime sends it only the session's id, the id of its tree's root, and the bindings, so no token travels to the sandbox host, and none reaches the VM. In your supervisor's `Workspace`, mount each folder a user may bind at its name:
+The supervisor gets the tokens from your store itself: give it your `credential.Credentials` (see [Sessions in production](session.md#credentials)) in `supervisor.Config.Credentials`. The session runtime sends it only the session's id, the id of its tree's root, and the bindings, so no token travels to the sandbox host, and none reaches the VM. In your supervisor's `Workspace`, mount each folder a user may bind at its name:
 
 ```go
 Workspace: vfs.Tree(
@@ -66,11 +66,11 @@ Workspace: vfs.Tree(
 ),
 ```
 
-A member is bound when a binding's name is the member's name, and a Drive or Graph member refuses a binding of another provider. `vfs.Tree` gives a bound member a `mount.TokenHolder` of the supervisor's credentials for the root session, named by the member's name, so two folders of one provider can be two accounts. A Drive or Graph member with no binding in the turn is not mounted.
+A member is bound when a binding's name is the member's name, and a Drive or Graph member refuses a binding of another provider. `vfs.Tree` gives a bound member a `credential.Holder` of the supervisor's credentials for the root session, named by the member's name, so two folders of one provider can be two accounts. A Drive or Graph member with no binding in the turn is not mounted, and one that is bound fails to open when the supervisor has no `Credentials`.
 
 The holder gets the token with `Get` on the first request, and refreshes it with `Refresh` a minute before it expires and after the source refuses it, in place: a script that runs on goes on with the new token. Each get and refresh is a span in the trace of the run (see [Telemetry](telemetry.md)).
 
-When a token cannot be refreshed (`Refresh` is `mount.ErrAuthExpired`), or the source refuses the refreshed one too, the source fails with `vfs.ErrAuthExpired`. In the sandbox, the file operation fails with `EKEYEXPIRED`, the supervisor stops the script at the first one, and `run_command` fails with a `*mount.Expired` naming the folders. `run_command` never runs a script again on its own: the session waits for the credentials until you call `Engine.Renewed`, or a `Prompt` or `Resume` comes, and the call runs again. See [Sessions in production](session.md#credentials).
+When a token cannot be refreshed (`Refresh` is `credential.ErrExpired`), or the source refuses the refreshed one too, the source fails with a `*credential.Expired` naming the folder. In the sandbox, the file operation fails with `EKEYEXPIRED`, the supervisor stops the script at the first one, and `run_command` fails with a `*credential.Expired` naming the folders. `run_command` never runs a script again on its own: the session waits for the credentials until you call `Engine.Renewed`, or a `Prompt` or `Resume` comes, and the call runs again. See [Sessions in production](session.md#credentials).
 
 | Provider | Read-only scopes | Writable scopes | Parameters |
 |---|---|---|---|
@@ -141,10 +141,10 @@ Google Docs and Word files read as HTML, and Google Sheets and Excel files as on
 | `vfs.ErrTooLarge` | The file is over the size limit. |
 | `vfs.ErrNoCodec` | The file's type has no codec, so it is no document. |
 | `vfs.ErrNotEmpty` | A removed directory has entries. |
-| `vfs.ErrAuthExpired` | The user's token expired and could not be refreshed. The session waits until the host renews it. |
+| `credential.ErrExpired` | The user's token expired and could not be refreshed. The session waits until the host renews it. |
 | `vfs.ErrPermission` | The source refused the request. |
 
-Only a user's token is `ErrAuthExpired`. A service credential that S3 or Azure Blob refuses (a 401) is an ordinary error of the call.
+Only a user's token is `credential.ErrExpired`. A service credential that S3 or Azure Blob refuses (a 401) is an ordinary error of the call.
 
 ## Write a source
 

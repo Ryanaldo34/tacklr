@@ -46,10 +46,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Config is what every session of the process runs with.
@@ -62,8 +62,9 @@ type Config struct {
 	// Credentials is the host's source of its users' credentials, by the
 	// id of a session tree's root: side effects read them
 	// (tacklr.Attempt.Credential), and refresh them when they expire. Nil
-	// has none: a call that needs one waits for it.
-	Credentials mount.Credentials
+	// has none: a call that needs one waits for it, and an MCP server
+	// that names a Credential is refused.
+	Credentials credential.Credentials
 	// Addr is this process's stable address: the owner the ledger records
 	// for the sessions it creates, which Recover takes back after a
 	// restart. It is required.
@@ -90,7 +91,7 @@ func (e *OwnerError) Error() string {
 }
 
 // Engine runs sessions in this process: it is how a host creates
-// sessions, delivers them work (Prompt, Resume, Cancel, Close) and reads
+// sessions, delivers them work (Prompt, Resume, Interrupt, Close) and reads
 // them (Status, Jobs, Head, Subscribe).
 type Engine struct {
 	cfg   Config
@@ -104,8 +105,10 @@ type Engine struct {
 }
 
 // New returns an engine for cfg, with its agent checked and built
-// (tacklr.NewAgent). It fails without cfg.Ledger or cfg.Addr, and with the agent's error. Call Recover once it can serve,
-// and Shutdown when the process stops.
+// (tacklr.NewAgent), and its MCP servers checked with cfg.Credentials
+// (tacklr.Agent.Check). It fails without cfg.Ledger or cfg.Addr, and with
+// the agent's error. Call Recover once it can serve, and Shutdown when the
+// process stops.
 func New(ctx context.Context, cfg Config) (*Engine, error) {
 	switch {
 	case cfg.Ledger == nil:
@@ -114,6 +117,9 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, errors.New("engine: Config.Addr is required")
 	}
 	agent, err := tacklr.NewAgent(ctx, cfg.Agent)
+	if err == nil {
+		err = agent.Check("", nil, cfg.Credentials)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -305,8 +311,9 @@ func (e *Engine) newSession(id session.ID, rec ledger.Session, st *sessionState,
 }
 
 // check fails with tacklr.ErrInvalid for a request a session cannot run:
-// host state JSON cannot hold, an MCP server that is not valid, or a
-// specialist the agent does not have.
+// host state JSON cannot hold, an MCP server that is not valid or names a
+// Credential with no Config.Credentials, or a specialist the agent does
+// not have.
 func (e *Engine) check(specialist string, servers []session.MCPServer, state map[string]any) error {
 	for key, value := range state {
 		if key == "" {
@@ -316,7 +323,7 @@ func (e *Engine) check(specialist string, servers []session.MCPServer, state map
 			return fmt.Errorf("%w: session state %q: %w", tacklr.ErrInvalid, key, err)
 		}
 	}
-	return e.agent.Check(specialist, servers)
+	return e.agent.Check(specialist, servers, e.cfg.Credentials)
 }
 
 // CreateSession creates a session: a child of req.Parent when it is set,
@@ -347,10 +354,13 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 	return id, nil
 }
 
-// Prompt delivers a prompt to the session. While a turn runs or is parked
-// it steers it; it does not cancel the model call in flight. Its MCP
-// servers apply from the session's next step. A session that waits for
-// credentials runs the step that lapsed again.
+// Prompt delivers a prompt to the session. It starts a turn, or resumes
+// one the user interrupted, steered by it. While a turn runs, is parked,
+// or waits for credentials, it steers it: queued, the turn takes it at
+// its next model request and a waiting turn waits on; with
+// Prompt.Interrupt, at once (Interrupt). Its MCP servers apply from the
+// session's next step. A session that waits for credentials and takes it
+// queued runs the step that lapsed again.
 func (e *Engine) Prompt(ctx context.Context, id session.ID, p Prompt) error {
 	if err := e.check("", p.MCPServers, p.State); err != nil {
 		return err
@@ -371,12 +381,16 @@ func (e *Engine) Resume(ctx context.Context, id session.ID, r Resume) error {
 }
 
 // Renewed tells the tree of session id that the host's Credentials hold
-// new tokens for the credentials names (none: any): it goes to the tree's
-// root, which sends it down the tree, and every step and job of the tree
-// that waits for one of them runs again, from where it stopped. A session
-// that waits for none ignores it. It fails with session.ErrNotFound and
-// with an *OwnerError.
+// new tokens for the credentials names (Status.Expired names the ones it
+// waits for): it goes to the tree's root, which sends it down the tree,
+// and every step and job of the tree that waits for one of them runs
+// again, from where it stopped. A session that waits for none ignores it.
+// It fails with tacklr.ErrInvalid without a name, with
+// session.ErrNotFound and with an *OwnerError.
 func (e *Engine) Renewed(ctx context.Context, id session.ID, names ...string) error {
+	if len(names) == 0 {
+		return fmt.Errorf("%w: Renewed needs the names of the credentials renewed", tacklr.ErrInvalid)
+	}
 	s, err := e.client(ctx, id)
 	if err != nil {
 		return err
@@ -386,10 +400,16 @@ func (e *Engine) Renewed(ctx context.Context, id session.ID, names ...string) er
 	return e.send(ctx, root, wake{Kind: wakeRenewed, Renewed: names})
 }
 
-// Cancel aborts the session's turn and stops its jobs and specialists.
-// The session stays open.
-func (e *Engine) Cancel(ctx context.Context, id session.ID) error {
-	return e.send(ctx, id, wake{Kind: wakeCancel})
+// Interrupt interrupts the session's turn: the step that runs stops at
+// once, its model request with it, and each tool call in flight or not
+// run yet ends with an interrupted result the model sees (side effects
+// that ended keep their records). With i.Cancel the turn ends as
+// cancelled, in any phase; else a running turn parks as interrupted
+// (Status.Interrupted), and the next Prompt resumes it. i.StopJobs stops
+// the session's jobs and specialists. The session stays open. It fails as
+// Prompt does.
+func (e *Engine) Interrupt(ctx context.Context, id session.ID, i Interrupt) error {
+	return e.send(ctx, id, wake{Kind: wakeInterrupt, Interrupt: i})
 }
 
 // send delivers w, in the trace of ctx, to session id. It fails with
@@ -404,8 +424,9 @@ func (e *Engine) send(ctx context.Context, id session.ID, w wake) error {
 	return s.deliver(ctx, w)
 }
 
-// Close destroys the session: it ends, stops its jobs, closes its
-// specialists and forgets the messages it saved. Its log stays until
+// Close destroys the session at once: its running turn is interrupted
+// and ends, and the session ends, stops its jobs, closes its specialists
+// and forgets the messages it saved. Its log stays until
 // Delete. Closing a closed session is not an error. It fails with
 // session.ErrNotFound, and with an *OwnerError.
 func (e *Engine) Close(ctx context.Context, id session.ID) error {

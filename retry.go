@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
@@ -23,13 +24,13 @@ const (
 	// KindCancelled is a cancelled context: it ends a retry, and nothing
 	// records it.
 	KindCancelled ErrorKind = "cancelled"
-	// KindAuthExpired is ErrAuthExpired: the user's credentials expired.
+	// KindAuthExpired is credential.ErrExpired: the user's credentials expired.
 	// A side effect whose RetryOn has it refreshes, with the host's
-	// Credentials, the ones a *mount.Expired names, else the ones its
+	// Credentials, the ones a *credential.Expired names, else the ones its
 	// attempt read (Attempt.Credential), each at most once per attempt,
 	// and runs again at once with them, taking none of its Attempts.
 	// Credentials that cannot refresh, and an expiry its RetryOn does not
-	// refresh, end the side effect with a *mount.Expired naming them,
+	// refresh, end the side effect with a *credential.Expired naming them,
 	// which nothing records: the call has no result, and its session
 	// waits until the host renews them (engine.Engine.Renewed) or a
 	// prompt or resume comes, then runs it again.
@@ -57,7 +58,7 @@ type sentinel struct {
 // kinds are the sentinels of the kinds, in the order KindOf tries them.
 var kinds = []sentinel{
 	{KindCancelled, context.Canceled},
-	{KindAuthExpired, ErrAuthExpired},
+	{KindAuthExpired, credential.ErrExpired},
 	{KindCorrection, ErrCorrection},
 	{KindFailed, ErrFailed},
 	{KindNetwork, ErrNetwork},

@@ -15,6 +15,7 @@ import (
 	"github.com/hugelgupf/p9/linux"
 	"github.com/hugelgupf/p9/p9"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
@@ -32,7 +33,7 @@ var errnos = []struct {
 	err   error
 	errno linux.Errno
 }{
-	{vfs.ErrAuthExpired, linux.EKEYEXPIRED},
+	{credential.ErrExpired, linux.EKEYEXPIRED},
 	{vfs.ErrNotExist, linux.ENOENT},
 	{vfs.ErrNotMounted, linux.ENOENT},
 	{vfs.ErrReadOnly, linux.EROFS},
@@ -52,7 +53,7 @@ func (w *workspace) errno(p string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, vfs.ErrAuthExpired) {
+	if errors.Is(err, credential.ErrExpired) {
 		w.expire(p)
 	}
 	for _, e := range errnos {

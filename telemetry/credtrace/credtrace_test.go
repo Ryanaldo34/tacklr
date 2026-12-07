@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/telemetry/credtrace"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -42,12 +43,12 @@ func (e *events) ForceFlush(context.Context) error { return nil }
 // brokenStore is a host's Credentials whose store cannot be reached.
 type brokenStore struct{}
 
-func (brokenStore) Get(context.Context, string, string) (mount.Credential, error) {
-	return mount.Credential{}, errors.New("the store is down")
+func (brokenStore) Get(context.Context, string, string) (credential.Credential, error) {
+	return credential.Credential{}, errors.New("the store is down")
 }
 
-func (brokenStore) Refresh(context.Context, string, mount.Credential) (mount.Credential, error) {
-	return mount.Credential{}, errors.New("the store is down")
+func (brokenStore) Refresh(context.Context, string, credential.Credential) (credential.Credential, error) {
+	return credential.Credential{}, errors.New("the store is down")
 }
 
 // TestCredentials_spansEachGetAndRefreshWithItsOutcome: each get and
@@ -61,9 +62,9 @@ func TestCredentials_spansEachGetAndRefreshWithItsOutcome(t *testing.T) {
 		otel.SetTracerProvider(tracenoop.NewTracerProvider())
 		otel.SetLoggerProvider(lognoop.NewLoggerProvider())
 	})
-	drive := mount.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "old"}
+	drive := credential.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "old"}
 	host := testcreds.New(drive)
-	host.Renews(mount.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "new"})
+	host.Renews(credential.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "new"})
 	creds, broken := credtrace.Credentials(host), credtrace.Credentials(brokenStore{})
 
 	_, getErr := creds.Get(t.Context(), "s", "drive")
@@ -71,7 +72,7 @@ func TestCredentials_spansEachGetAndRefreshWithItsOutcome(t *testing.T) {
 	_, lapsedErr := creds.Refresh(t.Context(), "s", refreshed)
 	_, brokenErr := broken.Get(t.Context(), "s", "drive")
 
-	if getErr != nil || refreshErr != nil || !errors.Is(lapsedErr, mount.ErrAuthExpired) || brokenErr == nil || credtrace.Credentials(nil) != nil {
+	if getErr != nil || refreshErr != nil || !errors.Is(lapsedErr, credential.ErrExpired) || brokenErr == nil || credtrace.Credentials(nil) != nil {
 		t.Fatalf("get %v, refresh %v, lapsed %v, broken %v; want the host's outcomes", getErr, refreshErr, lapsedErr, brokenErr)
 	}
 	var got []string

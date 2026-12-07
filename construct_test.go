@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -16,13 +17,13 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/brain/storetest"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // TestNewAgent_refusesAnInvalidConfiguration: each broken option fails
@@ -218,9 +219,9 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 // TestHarness_anMCPServerConnectsWithItsCredential: an MCP server with a
 // Credential connects with the token the host's Credentials gives for
 // the root session; the harness of a session whose credential the host
-// does not have, or of a host with no Credentials, fails with the
-// credentials expired, so a later build has the same tools; one the
-// server refuses fails with its refusal.
+// does not have fails with that credential expired, so a later build has
+// the same tools; a host with no Credentials is refused as invalid, and
+// one the server refuses fails with its refusal.
 func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -243,11 +244,11 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build := func(creds mount.Credentials) (*tacklr.Harness, error) {
+	build := func(creds credential.Credentials) (*tacklr.Harness, error) {
 		return a.Harness(t.Context(), tacklr.Turn{ID: "s", Credentials: creds})
 	}
 
-	h, err := build(testcreds.New(mount.Credential{Name: session.MCPCredential("kb"), Token: "kb-secret"}))
+	h, err := build(testcreds.New(credential.Credential{Name: session.MCPCredential("kb"), Token: "kb-secret"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,9 +256,9 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	found := text(run(t, h.ToolRunner, tacklr.State{}, tacklr.CallIn{Tool: message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: "{}"}}))
 	_, missing := build(testcreds.New())
 	_, none := build(nil)
-	_, refused := build(testcreds.New(mount.Credential{Name: session.MCPCredential("kb"), Token: "wrong"}))
+	_, refused := build(testcreds.New(credential.Credential{Name: session.MCPCredential("kb"), Token: "wrong"}))
 
-	if found != "found" || !errors.Is(missing, tacklr.ErrAuthExpired) || !errors.Is(none, tacklr.ErrAuthExpired) || refused == nil {
-		t.Fatalf("found %q, without the credential %v, without credentials %v, refused %v; want found, then the credentials expired, then the server's refusal", found, missing, none, refused)
+	if found != "found" || !reflect.DeepEqual(missing, &credential.Expired{Credentials: []string{"mcp:kb"}}) || !errors.Is(none, tacklr.ErrInvalid) || refused == nil {
+		t.Fatalf("found %q, without the credential %v, without credentials %v, refused %v; want found, then mcp:kb expired, then invalid, then the server's refusal", found, missing, none, refused)
 	}
 }

@@ -11,9 +11,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/rest"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // client is a client of base whose token store has creds, named api.
@@ -21,7 +21,7 @@ func client(base string, store *testcreds.Store) rest.Client {
 	return rest.Client{
 		Base:     base,
 		HTTP:     http.DefaultClient,
-		Token:    &mount.TokenHolder{Credentials: store, Session: "s", Name: "api"},
+		Token:    &credential.Holder{Credentials: store, Session: "s", Name: "api"},
 		MapError: func(e *rest.Error) error { return e },
 	}
 }
@@ -48,7 +48,7 @@ func freshOnly(t *testing.T) *httptest.Server {
 func TestACallThatCannotBeSentFails(t *testing.T) {
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
-	token := mount.Credential{Name: "api", Token: "t"}
+	token := credential.Credential{Name: "api", Token: "t"}
 	cases := map[string]struct {
 		client rest.Client
 		path   string
@@ -81,15 +81,15 @@ func TestARefusedTokenRefreshesAndTheRequestGoesOnceMore(t *testing.T) {
 		want   error
 	}{
 		"a refreshed token goes again":       {renews: []string{"fresh"}},
-		"a failed refresh ends the call":     {want: &mount.Expired{Credentials: []string{"api"}}},
+		"a failed refresh ends the call":     {want: &credential.Expired{Credentials: []string{"api"}}},
 		"a token refused again is the reply": {renews: []string{"also-refused"}, want: refused},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			store := testcreds.New(mount.Credential{Name: "api", Token: "stale"})
+			store := testcreds.New(credential.Credential{Name: "api", Token: "stale"})
 			for _, token := range c.renews {
-				store.Renews(mount.Credential{Name: "api", Token: token})
+				store.Renews(credential.Credential{Name: "api", Token: token})
 			}
 			var out result
 

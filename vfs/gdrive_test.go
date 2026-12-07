@@ -7,6 +7,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 
 	"github.com/ryanaldo34/tacklr/internal/google/drive"
@@ -40,7 +41,7 @@ func mountDriveErr(t *testing.T, open vfs.Open, b mount.Binding) (*vfs.MountSess
 	b.Params[mount.ParamName] = "contracts"
 	return vfs.Tree(vfs.At("contracts", open))(t.Context(), "s", vfs.Request{
 		Bindings:    []mount.Binding{b},
-		Credentials: testcreds.New(mount.Credential{Name: "contracts", Token: "tok"}),
+		Credentials: testcreds.New(credential.Credential{Name: "contracts", Token: "tok"}),
 	})
 }
 

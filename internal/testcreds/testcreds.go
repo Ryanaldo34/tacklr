@@ -1,4 +1,4 @@
-// Package testcreds is an in-memory mount.Credentials, the host's source
+// Package testcreds is an in-memory credential.Credentials, the host's source
 // of its users' credentials, for tests.
 package testcreds
 
@@ -7,7 +7,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/ryanaldo34/tacklr/vfs/mount"
+	"github.com/ryanaldo34/tacklr/credential"
 )
 
 // Call is one call a Store took: its op (get or refresh), the session it
@@ -19,19 +19,19 @@ type Call struct {
 // Store keeps one credential per name for every session, and the
 // credentials the next refreshes of a name give, in order. A refresh of a
 // token the Store replaced already gives the one it holds. A name with no
-// credential, or none left to refresh to, is mount.ErrAuthExpired.
+// credential, or none left to refresh to, is credential.ErrExpired.
 type Store struct {
 	mu      sync.Mutex
-	creds   map[string]mount.Credential
-	next    map[string][]mount.Credential
+	creds   map[string]credential.Credential
+	next    map[string][]credential.Credential
 	calls   []Call
 	err     error
 	release chan struct{}
 }
 
 // New is a Store with creds.
-func New(creds ...mount.Credential) *Store {
-	s := &Store{creds: map[string]mount.Credential{}, next: map[string][]mount.Credential{}}
+func New(creds ...credential.Credential) *Store {
+	s := &Store{creds: map[string]credential.Credential{}, next: map[string][]credential.Credential{}}
 	for _, c := range creds {
 		s.creds[c.Name] = c
 	}
@@ -40,7 +40,7 @@ func New(creds ...mount.Credential) *Store {
 
 // Renews makes c what the next refresh of its name gives, after the ones
 // it gives already.
-func (s *Store) Renews(c mount.Credential) {
+func (s *Store) Renews(c credential.Credential) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.next[c.Name] = append(s.next[c.Name], c)
@@ -87,25 +87,25 @@ func (s *Store) Calls() []Call {
 	return slices.Clone(s.calls)
 }
 
-// Get implements mount.Credentials.
-func (s *Store) Get(ctx context.Context, session, name string) (mount.Credential, error) {
+// Get implements credential.Credentials.
+func (s *Store) Get(ctx context.Context, session, name string) (credential.Credential, error) {
 	if err := s.wait(ctx); err != nil {
-		return mount.Credential{}, err
+		return credential.Credential{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, Call{Op: "get", Session: session, Name: name})
 	c, ok := s.creds[name]
 	if !ok {
-		return mount.Credential{}, &mount.Expired{Credentials: []string{name}}
+		return credential.Credential{}, credential.ErrExpired
 	}
 	return c, nil
 }
 
-// Refresh implements mount.Credentials.
-func (s *Store) Refresh(ctx context.Context, session string, stale mount.Credential) (mount.Credential, error) {
+// Refresh implements credential.Credentials.
+func (s *Store) Refresh(ctx context.Context, session string, stale credential.Credential) (credential.Credential, error) {
 	if err := s.wait(ctx); err != nil {
-		return mount.Credential{}, err
+		return credential.Credential{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -115,7 +115,7 @@ func (s *Store) Refresh(ctx context.Context, session string, stale mount.Credent
 	}
 	next := s.next[stale.Name]
 	if len(next) == 0 {
-		return mount.Credential{}, &mount.Expired{Credentials: []string{stale.Name}}
+		return credential.Credential{}, credential.ErrExpired
 	}
 	s.next[stale.Name] = next[1:]
 	s.creds[stale.Name] = next[0]

@@ -21,7 +21,6 @@ exclude:
     - cmd/
     - openai/openaitest
     - internal/testdrive
-    - internal/testhttp
     # Store isolation contract, run from each store's tests.
     - brain/storetest
     # Ledger store contract, run from each ledger store's tests.

@@ -234,7 +234,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 
 	// Act
 	second := start(t, engine.Config{Agent: agent(caller(t, "slow", &requests)), Ledger: L, Addr: "proc"})
-	cancelErr := second.Cancel(ctx, id)
+	cancelErr := second.Interrupt(ctx, id, engine.Interrupt{Cancel: true})
 	sub, err := second.Subscribe(ctx, id, 0)
 	if err != nil {
 		t.Fatal(err)

@@ -12,7 +12,7 @@ import (
 // Round is one model reply and its calls, in call order: its messages
 // (text, reasoning, and the message that carries its calls), and its
 // result when it has no calls. A round commits when each call has its
-// result; a call without one then is cancelled.
+// result; a call without one then ends interrupted (ErrInterrupted).
 type Round struct {
 	Messages []*message.Message `json:"messages"`
 	Calls    []Call             `json:"calls,omitempty"`

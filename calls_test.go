@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
@@ -153,5 +154,41 @@ func TestRound_anAnswerMustAnswerAnOpenAsk(t *testing.T) {
 	permission, pErr := r.Asked("p", session.Answer{Option: session.RejectOnce, Text: "no"})
 	if question != 0 || permission != 1 || errors.Join(qErr, pErr) != nil {
 		t.Fatalf("answers = %d, %d (%v, %v); want each call's index", question, permission, qErr, pErr)
+	}
+}
+
+// TestRunCall_aCallTheUserInterruptedFailsInterruptedAndKeepsNoWrites: a
+// call whose context the user interrupts as it runs, or before it ran,
+// fails with the interrupted result the model sees, its state writes
+// dropped; one interrupted before it ran does not run.
+func TestRunCall_aCallTheUserInterruptedFailsInterruptedAndKeepsNoWrites(t *testing.T) {
+	t.Parallel()
+	for name, before := range map[string]bool{"as it runs": false, "before it ran": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// Arrange
+			ctx, interrupt := context.WithCancelCause(t.Context())
+			var runs atomic.Int32
+			set := tacklr.NewTool(tacklr.ToolConfig{Name: "set", Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
+				runs.Add(1)
+				if err := cc.StateSet("k", "v"); err != nil {
+					return "", err
+				}
+				interrupt(tacklr.ErrInterrupted)
+				<-ctx.Done()
+				return "set", nil
+			}})
+			if before {
+				interrupt(tacklr.ErrInterrupted)
+			}
+
+			// Act
+			out, _, err := runner(t, set).RunCall(ctx, tacklr.State{}, nil, tacklr.CallIn{Tool: call("s1", "set", "{}")}, (&effectLog{}).effects(), func(session.Event) {})
+
+			// Assert
+			if err != nil || text(out) != "set: interrupted by the user" || len(out.Writes.State) != 0 || runs.Load() != map[bool]int32{false: 1, true: 0}[before] {
+				t.Fatalf("outcome %+v %v after %d runs; want the call interrupted with no writes", out, err, runs.Load())
+			}
+		})
 	}
 }

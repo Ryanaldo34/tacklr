@@ -9,10 +9,10 @@ import (
 	"slices"
 
 	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // AgentOptions is the one agent: NewAgent checks and builds it.
@@ -98,7 +98,7 @@ type Turn struct {
 	// Credentials is the host's source of its users' credentials: side
 	// effects read them (Attempt.Credential), and an MCP server with a
 	// Credential connects with its own. Nil has none.
-	Credentials mount.Credentials
+	Credentials credential.Credentials
 }
 
 // Agent is AgentOptions checked and built once, for every session a
@@ -117,7 +117,8 @@ type Agent struct {
 // when it is zero, the skills' catalog, and each specialist of the tree.
 // It fails naming the option that is wrong, for a specialist that is not
 // valid or whose name another specialist of the tree has, and with the
-// skills provider's error.
+// skills provider's error. A server that names a Credential needs the
+// host's Credentials, which Check and Harness are given.
 func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
@@ -137,7 +138,7 @@ func NewAgent(ctx context.Context, opts AgentOptions) (*Agent, error) {
 	if err := a.add(opts, opts.Specialists); err != nil {
 		return nil, err
 	}
-	if err := a.Check("", nil); err != nil {
+	if _, err := a.options("", nil); err != nil {
 		return nil, err
 	}
 	return a, nil
@@ -229,12 +230,16 @@ func (a *Agent) options(specialist string, servers []session.MCPServer) (AgentOp
 	return opts, nil
 }
 
-// Check checks a session's request before it reaches the session: the
-// specialist it runs, which must be one of the agent's (empty runs the
-// agent), and its own MCP servers, each valid and named apart from each
-// other and from the agent's. It fails with ErrInvalid.
-func (a *Agent) Check(specialist string, servers []session.MCPServer) error {
-	_, err := a.options(specialist, servers)
+// Check checks a session's request before it reaches the session, run
+// with the host's creds: the specialist it runs, which must be one of the
+// agent's (empty runs the agent), and its own MCP servers, each valid and
+// named apart from each other and from the agent's; a server that names a
+// Credential needs creds. It fails with ErrInvalid.
+func (a *Agent) Check(specialist string, servers []session.MCPServer, creds credential.Credentials) error {
+	opts, err := a.options(specialist, servers)
+	if i := slices.IndexFunc(opts.MCPConfigs, func(c session.MCPServer) bool { return c.Credential != "" }); err == nil && i >= 0 && creds == nil {
+		return fmt.Errorf("%w: MCP server %q names a Credential, but the host gave no Credentials to read it from", ErrInvalid, opts.MCPConfigs[i].Name)
+	}
 	return err
 }
 
@@ -246,10 +251,10 @@ func (a *Agent) Check(specialist string, servers []session.MCPServer) error {
 // may clear, so every build of a session has the same tools; with
 // SessionScope's error; and with ErrInvalid for a turn Check refuses.
 func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
-	opts, err := a.options(turn.Specialist, turn.MCP)
-	if err != nil {
+	if err := a.Check(turn.Specialist, turn.MCP, turn.Credentials); err != nil {
 		return nil, err
 	}
+	opts, _ := a.options(turn.Specialist, turn.MCP)
 	scope, err := opts.sessionScope(ctx, turn.ID)
 	if err != nil {
 		return nil, err
@@ -274,8 +279,9 @@ func (a *Agent) Harness(ctx context.Context, turn Turn) (*Harness, error) {
 // call one side effect run again as the server's MCPRetry says, and the
 // func that closes them. A server with a Credential connects with the
 // token of its credential, which turn's Credentials give for the root
-// session (ErrAuthExpired without Credentials). It fails with the error
-// of a credential it cannot read or of the servers it cannot connect.
+// session (Check refuses one without Credentials). It fails with the
+// error of a credential it cannot read, an expiry naming it, or of the
+// servers it cannot connect.
 func connectMCP(ctx context.Context, opts AgentOptions, turn Turn) ([]*Tool, func(), error) {
 	if len(opts.MCPConfigs) == 0 {
 		return nil, nil, nil
@@ -285,12 +291,10 @@ func connectMCP(ctx context.Context, opts AgentOptions, turn Turn) ([]*Tool, fun
 		if srv.Credential == "" {
 			continue
 		}
-		if turn.Credentials == nil {
-			return nil, nil, fmt.Errorf("mcp server %s: %w", srv.Name, ErrAuthExpired)
-		}
-		c, err := turn.Credentials.Get(ctx, turn.Root, session.MCPCredential(srv.Name))
+		name := session.MCPCredential(srv.Name)
+		c, err := turn.Credentials.Get(ctx, turn.Root, name)
 		if err != nil {
-			return nil, nil, fmt.Errorf("mcp server %s: %w", srv.Name, err)
+			return nil, nil, credential.Named(name, err)
 		}
 		servers[i] = srv.WithToken(c.Token)
 	}

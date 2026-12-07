@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/ledger"
@@ -19,7 +20,6 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // queue is a tool that queues the job key, which runs fn, and returns
@@ -403,7 +403,7 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 			c, err := at.Credential(ctx, "crm")
 			if err == nil && c.Token != "fresh" {
 				stale[who].Add(1)
-				return "", fmt.Errorf("crm refused the token: %w", tacklr.ErrAuthExpired)
+				return "", fmt.Errorf("crm refused the token: %w", credential.ErrExpired)
 			}
 			fresh[who].Add(1)
 			return "synced", err
@@ -431,7 +431,7 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	a := agent(model, starter)
 	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{lookup}}}
 	L := memory.New()
-	creds := testcreds.New(mount.Credential{Name: "crm", Token: "stale"})
+	creds := testcreds.New(credential.Credential{Name: "crm", Token: "stale"})
 	e := start(t, engine.Config{Agent: a, Ledger: L, Credentials: creds, Addr: "proc"})
 	ctx := t.Context()
 	id := create(t, e, engine.CreateSession{})
@@ -457,7 +457,7 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	}
 	until(t, childSub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
 	looking, lookingErr := e.Status(ctx, child)
-	creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
+	creds.Renews(credential.Credential{Name: "crm", Token: "fresh"})
 
 	// Act
 	renewErr := renew(e, ctx, child)
@@ -466,7 +466,7 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	specialist, specialistErr := e.Status(ctx, child)
 
 	// Assert
-	crm := &mount.Expired{Credentials: []string{"crm"}}
+	crm := &credential.Expired{Credentials: []string{"crm"}}
 	if waitingErr != nil || lookingErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, crm) || !reflect.DeepEqual(looking.Expired, crm) {
 		t.Fatalf("the waiting root %+v %v, specialist %+v %v; want both running, waiting for crm", waiting, waitingErr, looking, lookingErr)
 	}

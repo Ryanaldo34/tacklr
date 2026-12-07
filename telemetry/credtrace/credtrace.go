@@ -12,8 +12,8 @@ import (
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // The spans, attributes and events of a credential's get and refresh.
@@ -29,7 +29,7 @@ const (
 // the outcome (ok, expired, error) are the span's, and the credential's
 // name and the error go in its log events. No token is ever logged. Nil
 // is nil.
-func Credentials(creds mount.Credentials) mount.Credentials {
+func Credentials(creds credential.Credentials) credential.Credentials {
 	if creds == nil {
 		return nil
 	}
@@ -38,11 +38,11 @@ func Credentials(creds mount.Credentials) mount.Credentials {
 
 // tracedCredentials is a host's Credentials whose calls are traced.
 type tracedCredentials struct {
-	creds mount.Credentials
+	creds credential.Credentials
 }
 
 // Get is the host's Get, in a get_credential span.
-func (t tracedCredentials) Get(ctx context.Context, session, name string) (mount.Credential, error) {
+func (t tracedCredentials) Get(ctx context.Context, session, name string) (credential.Credential, error) {
 	ctx, span := telemetry.Tracer().Start(ctx, operationGet)
 	defer span.End()
 	c, err := t.creds.Get(ctx, session, name)
@@ -52,7 +52,7 @@ func (t tracedCredentials) Get(ctx context.Context, session, name string) (mount
 }
 
 // Refresh is the host's Refresh, in a refresh_credential span.
-func (t tracedCredentials) Refresh(ctx context.Context, session string, stale mount.Credential) (mount.Credential, error) {
+func (t tracedCredentials) Refresh(ctx context.Context, session string, stale credential.Credential) (credential.Credential, error) {
 	ctx, span := telemetry.Tracer().Start(ctx, operationRefresh, trace.WithAttributes(attribute.String(attrProvider, stale.Provider)))
 	defer span.End()
 	c, err := t.creds.Refresh(ctx, session, stale)
@@ -67,7 +67,7 @@ func (t tracedCredentials) Refresh(ctx context.Context, session string, stale mo
 func credentialOutcome(ctx context.Context, span trace.Span, failed, name string, err error) bool {
 	outcome := telemetry.OutcomeOK
 	switch {
-	case errors.Is(err, mount.ErrAuthExpired):
+	case errors.Is(err, credential.ErrExpired):
 		outcome = telemetry.OutcomeExpired
 	case err != nil:
 		outcome = telemetry.OutcomeError

@@ -17,8 +17,8 @@ A session is durable. Its runtime records the result of each step, so after a cr
 | `Resume` | Answers an open ask of a parked turn by its call id, or changes its folders. |
 | `Renewed` | Tells a session that waits for credentials that your store holds new ones. |
 | `Subscribe` | Streams the session's events from a sequence number. |
-| `Cancel` | Stops the running turn and the session's children. The session stays open. |
-| `Close` | Ends the session and deletes what it saved. |
+| `Interrupt` | Stops the running turn at once: its model request and tool calls end, each call with an interrupted result. It parks the turn as interrupted, which the next prompt resumes, or with `Cancel` ends it. `StopJobs` also stops the session's jobs and specialists. The session stays open. |
+| `Close` | Interrupts the turn, ends the session at once, and deletes what it saved. |
 | `Status`, `Head`, `Jobs` | Report the session's status, the sequence of the last entry of its log, and its running jobs and specialists. |
 
 ## Turn
@@ -27,7 +27,7 @@ A **turn** is the work that one prompt starts: the agent calls the model, runs t
 
 A turn can **park**: the harness asks the user for permission before a call its tool's middleware asks for runs (see [Tools](tools.md#middleware)), or the model asks a question with `ask_user`. Only the harness parks, never a tool: a tool runs once, start to finish. All the asks of one reply are raised at once, each as an `EventAsk` event with its typed `Ask`; the reply's other calls run meanwhile. While the turn waits, `Status` is `running` and `Status.Asks` lists the open asks. `Resume` answers one by its call id, and the round goes on when every call has its result.
 
-A turn can also **wait for credentials**. Tacklr never stores a token: it reads the user's credentials from your `mount.Credentials`, and refreshes one that expires with it. A tool call whose credential cannot be refreshed (`mount.ErrAuthExpired`, from a tool's side effect, Drive or Microsoft Graph, or a sandbox script that hit it) does not fail the turn and gets no result. The step's entry records the wait and what lapsed, so a session that stops comes back waiting; the other calls of the step keep their results. Its clients get one `EventExpired` event naming the lapsed credentials, and `Status.Expired` shows them. Once your store holds new tokens, `Renewed` runs the call again, and so does a `Prompt` or `Resume`. `Cancel` and `Close` end the wait as usual.
+A turn can also **wait for credentials**. Tacklr never stores a token: it reads the user's credentials from your `credential.Credentials`, and refreshes one that expires with it. A tool call whose credential cannot be refreshed (a `*credential.Expired` naming it, from a tool's side effect, an MCP server's connect, Drive or Microsoft Graph, or a sandbox script that hit it) does not fail the turn and gets no result. An expiry that names no credential has nothing to wait for and fails the turn. The step's entry records the wait and what lapsed, so a session that stops comes back waiting; the other calls of the step keep their results. Its clients get one `EventExpired` event naming the lapsed credentials, and `Status.Expired` shows them. Once your store holds new tokens, `Renewed` runs the call again, and so does a `Prompt` or `Resume`. A cancel (`Interrupt` with `Cancel`) and `Close` end the wait as usual.
 
 ## Round
 
@@ -49,7 +49,7 @@ The session's **State** (`tacklr.State`) is a value: its context window, plan, u
 
 The **harness** (`tacklr.Harness`) does the work of each step. It holds only the agent's configuration: its model, tools, MCP clients, specialists, skills and search scope, never a session's State. Its tool calls run on its `tacklr.ToolRunner`, which holds the tools, their middleware and resources and the session's credentials but no model, so a tool step needs no model; `NewToolRunner` builds one alone. You do not create it: the engine checks your `AgentOptions` once, in `engine.New`, and builds a harness for each session's MCP servers, which it keeps while the session is in memory.
 
-The engine decides which step comes next, from the session's phase (idle, running, parked on its asks, waiting for credentials, or closed) and the wake it takes. Each step's entry in the session's log holds its result and the engine's state after it, so a session that runs again loads the state at its log's tail and goes on; nothing is computed again. What a step does to other sessions (start a job, cancel one, tell the parent how the session ended, close the children of a closed session) is written with its entry, in one atomic ledger write: the new sessions and the wakes in their logs are there exactly when the step is. What it asks of the brain (save a record, forget a closed session's messages) is data in its entry, carried out once the entry is logged. A step that cannot log its write, or a brain write that fails, stops the run, which goes on from the log after a backoff.
+The engine decides which step comes next, from the session's phase (idle, running, parked on its asks, waiting for credentials, interrupted, or closed) and the wake it takes. Each step's entry in the session's log holds its result and the engine's state after it, so a session that runs again loads the state at its log's tail and goes on; nothing is computed again. What a step does to other sessions (start a job, cancel one, tell the parent how the session ended, close the children of a closed session) is written with its entry, in one atomic ledger write: the new sessions and the wakes in their logs are there exactly when the step is. What it asks of the brain (save a record, forget a closed session's messages) is data in its entry, carried out once the entry is logged. A step that cannot log its write, or a brain write that fails, stops the run, which goes on from the log after a backoff.
 
 ## Context window
 
@@ -87,6 +87,6 @@ A turn's error is an `EventError` whose `Failure` holds its text and, for a fail
 | **Engine** | The sessions, a goroutine for each that has work, in your backend's process. | The State and harness of each session it runs |
 | **Ledger** | Postgres, or memory for tests. | Each session's log, with the State rows each step changed |
 | **Stores** | Postgres, or in-memory stores for tests. | Knowledge |
-| **Credentials** | Your store of your users' tokens, behind `mount.Credentials`. | The tokens, never in Tacklr |
+| **Credentials** | Your store of your users' tokens, behind `credential.Credentials`. | The tokens, never in Tacklr |
 
 A program links only the adapters it imports.

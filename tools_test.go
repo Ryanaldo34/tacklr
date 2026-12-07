@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 type basicArgs struct {
@@ -107,7 +107,7 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 			return "", fmt.Errorf("the search provider failed: %w", tacklr.ErrFailed)
 		}}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "expired", Handler: func(context.Context) (string, error) {
-			return "", fmt.Errorf("read report.txt: %w", &mount.Expired{Credentials: []string{"drive"}})
+			return "", fmt.Errorf("read report.txt: %w", &credential.Expired{Credentials: []string{"drive"}})
 		}}),
 		tacklr.NewTool(tacklr.ToolConfig{Name: "progress", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 			cc.EmitUpdate("half way")
@@ -128,7 +128,7 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 	if text(failed) != "boom: the search provider failed: failed" || !strings.HasPrefix(text(missing), "ns__missing: not found. That is not a registered tool") {
 		t.Fatalf("results %q and %q, want the failure and the unknown tool named by their tool", text(failed), text(missing))
 	}
-	if exp, ok := errors.AsType[*mount.Expired](expiredErr); !ok || !errors.Is(expiredErr, tacklr.ErrAuthExpired) || exp.Credentials[0] != "drive" {
+	if exp, ok := errors.AsType[*credential.Expired](expiredErr); !ok || !errors.Is(expiredErr, credential.ErrExpired) || exp.Credentials[0] != "drive" {
 		t.Fatalf("expired = %v, want the expired credentials", expiredErr)
 	}
 }

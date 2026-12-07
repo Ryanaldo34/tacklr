@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/vfs"
@@ -25,7 +26,7 @@ func TestWorkspace_listsAndReadsEachDriveFolderAtItsName(t *testing.T) {
 	)(ctx, "sess-ws", vfs.Request{Bindings: []mount.Binding{
 		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "contracts", mount.ParamFolderID: "root-a"}},
 		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "notes", mount.ParamFolderID: "root-b"}},
-	}, Credentials: testcreds.New(mount.Credential{Name: "contracts", Token: "a"}, mount.Credential{Name: "notes", Token: "b"})})
+	}, Credentials: testcreds.New(credential.Credential{Name: "contracts", Token: "a"}, credential.Credential{Name: "notes", Token: "b"})})
 	if err != nil {
 		t.Fatal(err)
 	}

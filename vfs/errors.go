@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Sentinel errors for mount-table and path I/O outcomes. Their text is
@@ -20,7 +18,6 @@ var (
 	ErrIsDir        = errors.New("is a directory")
 	ErrExist        = errors.New("already exists")
 	ErrNotEmpty     = errors.New("directory not empty")
-	ErrAuthExpired  = mount.ErrAuthExpired
 	ErrAmbiguous    = errors.New("ambiguous path")
 	ErrPermission   = errors.New("permission denied")
 
@@ -35,7 +32,7 @@ var (
 // ErrNotExist and 409 (a name that is taken) ErrExist. Any other status,
 // a 401 included, is err itself: the 401 of a service's credential is an
 // error like any other, while the REST clients of a user's folders make
-// theirs ErrAuthExpired. The REST clients and the S3 and Blob adapters map
+// theirs credential.ErrExpired. The REST clients and the S3 and Blob adapters map
 // their replies with it.
 func StatusErr(status int, err error) error {
 	switch status {

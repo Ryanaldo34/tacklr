@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -93,8 +94,10 @@ func (r *ToolRunner) failure(emit func(session.Event), tc message.ToolCall, err 
 // by id, which the runtime starts once the outcome is logged. A call that
 // fails did none of it: its outcome keeps only the user's always-answer
 // (a permission write), which comes from the user, not the tool. It
-// changes no State: Commit applies the writes once the call is done. It fails
-// only with ErrAuthExpired, for a tool that ended with the user's
+// changes no State: Commit applies the writes once the call is done. A
+// call whose ctx the user interrupted (ErrInterrupted) fails with it,
+// without running when it was interrupted before it ran. It fails only
+// with credential.ErrExpired, for a tool that ended with the user's
 // credentials lapsed: the call has no outcome.
 func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Binding, in CallIn, effects Effects, emit func(session.Event)) (CallOut, map[string]JobRun, error) {
 	tc := in.Tool
@@ -114,7 +117,11 @@ func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Bin
 		defer cancel()
 	}
 	cc := r.callContext(callCtx, in, st, bindings, effects, emit)
-	output, rewritten, err := r.runTool(callCtx, tool, cc)
+	output, rewritten, err := "", false, interrupted(ctx)
+	if err == nil {
+		output, rewritten, err = r.runTool(callCtx, tool, cc)
+		err = cmp.Or(interrupted(ctx), err)
+	}
 	if err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 		err = Correctionf(ErrInvalid, "timed out after %s. Retry with a smaller request, fewer URLs, or a narrower search", tool.timeout)
 	}
@@ -124,7 +131,7 @@ func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Bin
 		telemetry.EmitEvent(ctx, telemetry.EventToolInstruction, attribute.String(telemetry.EventAttrReason, out.Instruction.Reason))
 	}
 	switch {
-	case errors.Is(err, ErrAuthExpired):
+	case errors.Is(err, credential.ErrExpired):
 		span.End(telemetry.OutcomeExpired, err, attrs...)
 		return CallOut{}, nil, err
 	case err != nil:
@@ -142,6 +149,14 @@ func (r *ToolRunner) RunCall(ctx context.Context, st State, bindings []mount.Bin
 		out.Result = r.result(emit, tc, output, false)
 	}
 	return out, cc.runs, nil
+}
+
+// interrupted is ErrInterrupted once the user interrupted ctx, else nil.
+func interrupted(ctx context.Context) error {
+	if errors.Is(context.Cause(ctx), ErrInterrupted) {
+		return ErrInterrupted
+	}
+	return nil
 }
 
 // callContext is the CallContext of a run of the call in on st, in ctx,

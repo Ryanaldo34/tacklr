@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ryanaldo34/tacklr/vfs/mount"
+	"github.com/ryanaldo34/tacklr/credential"
 )
 
 // Effect is the record of one side effect of a call, by its key: the
@@ -77,22 +77,23 @@ type Attempt struct {
 // host's Credentials gives for the root of the session's tree, and
 // records that the attempt used it: once SideEffect refreshed it, the
 // refreshed one. With no Credentials, and when the user has none, it is
-// ErrAuthExpired; Get's other errors are its own. Never log its token.
-func (at Attempt) Credential(ctx context.Context, name string) (mount.Credential, error) {
+// a *credential.Expired naming it; Get's other errors are its own. Never log
+// its token.
+func (at Attempt) Credential(ctx context.Context, name string) (credential.Credential, error) {
 	r := at.run
 	r.mu.Lock()
 	c, fresh := r.fresh[name]
-	r.read[name] = cmp.Or(c, mount.Credential{Name: name})
+	r.read[name] = cmp.Or(c, credential.Credential{Name: name})
 	r.mu.Unlock()
 	switch {
 	case fresh:
 		return c, nil
 	case r.creds == nil:
-		return mount.Credential{}, &mount.Expired{Credentials: []string{name}}
+		return credential.Credential{}, &credential.Expired{Credentials: []string{name}}
 	}
 	c, err := r.creds.Get(ctx, r.session, name)
 	if err != nil {
-		return mount.Credential{}, err
+		return credential.Credential{}, credential.Named(name, err)
 	}
 	r.mu.Lock()
 	r.read[name] = c
@@ -104,17 +105,17 @@ func (at Attempt) Credential(ctx context.Context, name string) (mount.Credential
 // source, by the root session, what its attempt read, by name, and the
 // ones it refreshed.
 type credentialRun struct {
-	creds   mount.Credentials
+	creds   credential.Credentials
 	session string
 
 	mu    sync.Mutex
-	read  map[string]mount.Credential
-	fresh map[string]mount.Credential
+	read  map[string]credential.Credential
+	fresh map[string]credential.Credential
 }
 
 // refresh refreshes the credentials an attempt's err expired: the ones
-// err names (a *mount.Expired), else the ones the attempt read, each at
-// most once per attempt (done). It fails with a *mount.Expired naming
+// err names (a *credential.Expired), else the ones the attempt read, each at
+// most once per attempt (done). It fails with a *credential.Expired naming
 // the ones that lapsed, which are all of them with no Credentials, with
 // a transient error of a refresh, and with ErrFailed when err names none
 // and the attempt read none, so there is nothing to renew.
@@ -123,22 +124,22 @@ func (r *credentialRun) refresh(ctx context.Context, err error, done map[string]
 	names := slices.Sorted(maps.Keys(r.read))
 	read := maps.Clone(r.read)
 	r.mu.Unlock()
-	if exp, ok := errors.AsType[*mount.Expired](err); ok && len(exp.Credentials) > 0 {
+	if exp, ok := errors.AsType[*credential.Expired](err); ok && len(exp.Credentials) > 0 {
 		names = exp.Credentials
 	}
 	if len(names) == 0 {
-		return fmt.Errorf("%w: credentials expired (%s), but the side effect read none with Attempt.Credential and named none in a *mount.Expired, so none can be renewed", ErrFailed, err.Error())
+		return fmt.Errorf("%w: credentials expired (%s), but the side effect read none with Attempt.Credential and named none in a *credential.Expired, so none can be renewed", ErrFailed, err.Error())
 	}
-	lapsed := &mount.Expired{}
+	lapsed := &credential.Expired{}
 	for _, name := range names {
 		if done[name] || r.creds == nil {
 			lapsed.Credentials = append(lapsed.Credentials, name)
 			continue
 		}
 		done[name] = true
-		c, err := r.creds.Refresh(ctx, r.session, cmp.Or(read[name], mount.Credential{Name: name}))
+		c, err := r.creds.Refresh(ctx, r.session, cmp.Or(read[name], credential.Credential{Name: name}))
 		switch {
-		case errors.Is(err, ErrAuthExpired):
+		case errors.Is(err, credential.ErrExpired):
 			lapsed.Credentials = append(lapsed.Credentials, name)
 		case err != nil:
 			return err
@@ -195,13 +196,13 @@ func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx conte
 		return v, fmt.Errorf("%w: side effect %q of call %s has no record to replay. A tool must run the same side effects on every run", ErrInvalid, key, cc.callID)
 	}
 	stable := cc.scope + "/" + key
-	run := &credentialRun{creds: cc.creds, session: cc.root, fresh: map[string]mount.Credential{}}
+	run := &credentialRun{creds: cc.creds, session: cc.root, fresh: map[string]credential.Credential{}}
 	refreshes := slices.Contains(retry.retryOn(), KindAuthExpired)
 	err = retry.loop(cc.ctx, rec.Failed, func(ctx context.Context) error {
 		done := map[string]bool{}
 		for {
 			run.mu.Lock()
-			run.read = map[string]mount.Credential{}
+			run.read = map[string]credential.Credential{}
 			run.mu.Unlock()
 			var err error
 			v, err = fn(ctx, Attempt{Key: stable, run: run})

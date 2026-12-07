@@ -36,8 +36,8 @@ type sess struct {
 	owned bool
 	rec   ledger.Session
 	tail  session.Seq
-	// stepCancel stops the step that runs, when it can be cancelled: a
-	// cancel the session is delivered, or its run stopping.
+	// stepCancel stops the step that runs, when it can be stopped: a wake
+	// that interrupts, or its run stopping.
 	stepCancel context.CancelCauseFunc
 	// running says the session's goroutine runs.
 	running bool
@@ -273,12 +273,12 @@ func (s *sess) deliver(ctx context.Context, w wake) error {
 }
 
 // queue puts w, logged at seq, in the session's mailbox and starts the
-// session when it does not run; a cancel stops the step that runs. Call
-// it with s.mu held.
+// session when it does not run; a wake that interrupts stops the step
+// that runs. Call it with s.mu held.
 func (s *sess) queue(seq session.Seq, w wake) {
 	s.state.Mail = append(s.state.Mail, queued{Seq: seq, Wake: w})
-	if w.Kind == wakeCancel && s.stepCancel != nil {
-		s.stepCancel(nil)
+	if w.interrupts() && s.stepCancel != nil {
+		s.stepCancel(tacklr.ErrInterrupted)
 	}
 	s.startLocked()
 }

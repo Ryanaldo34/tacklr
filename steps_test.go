@@ -122,8 +122,8 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 		t.Fatalf("asks %+v, failed commits = %v; want the gate asking, then the cancel, the unsupported content and the unreadable content", asks, failures)
 	}
 	if got := contents(st.Window); err != nil || !slices.Equal(unchanged, []string{"go", "go", "go"}) ||
-		!slices.Equal(got, []string{"go", "", "cancelled: user interrupted the agent", "free-ok", "instead"}) {
-		t.Fatalf("windows %q after failed commits, then %q %v; want the State as it was, then the cancelled gate, the free result and the new prompt", unchanged, got, err)
+		!slices.Equal(got, []string{"go", "", "gate: interrupted by the user", "free-ok", "instead"}) {
+		t.Fatalf("windows %q after failed commits, then %q %v; want the State as it was, then the interrupted gate, the free result and the new prompt", unchanged, got, err)
 	}
 }
 

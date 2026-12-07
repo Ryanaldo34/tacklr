@@ -1,4 +1,4 @@
-package mount_test
+package credential_test
 
 import (
 	"context"
@@ -10,21 +10,23 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 var errDown = errors.New("host down")
 
-func holder(store *testcreds.Store) *mount.TokenHolder {
-	return &mount.TokenHolder{Credentials: store, Session: "s", Name: "drive"}
+var lapsed = &credential.Expired{Credentials: []string{"drive"}}
+
+func holder(store *testcreds.Store) *credential.Holder {
+	return &credential.Holder{Credentials: store, Session: "s", Name: "drive"}
 }
 
-func drive(token string, expiresAt time.Time) mount.Credential {
-	return mount.Credential{Name: "drive", Token: token, ExpiresAt: expiresAt}
+func drive(token string, expiresAt time.Time) credential.Credential {
+	return credential.Credential{Name: "drive", Token: token, ExpiresAt: expiresAt}
 }
 
-func TestTokenHolderCallersAtOnceShareOneGetAndOneRefresh(t *testing.T) {
+func TestHolderCallersAtOnceShareOneGetAndOneRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := testcreds.New(drive("expiring", time.Now().Add(10*time.Second)))
 		store.Renews(drive("fresh", time.Now().Add(time.Hour)))
@@ -55,7 +57,7 @@ func TestTokenHolderCallersAtOnceShareOneGetAndOneRefresh(t *testing.T) {
 	})
 }
 
-func TestTokenHolderAFetchItsCallerCancelsLeavesTheWaitersToFetchAgain(t *testing.T) {
+func TestHolderAFetchItsCallerCancelsLeavesTheWaitersToFetchAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := holder(testcreds.New(drive("t", time.Time{})))
 		release := h.Credentials.(*testcreds.Store).Hold()
@@ -81,7 +83,7 @@ func TestTokenHolderAFetchItsCallerCancelsLeavesTheWaitersToFetchAgain(t *testin
 	})
 }
 
-func TestTokenHolderCallersWaitingForAFailedGetGetItsError(t *testing.T) {
+func TestHolderCallersWaitingForAFailedGetGetItsError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := testcreds.New()
 		store.Fail(errDown)
@@ -103,22 +105,21 @@ func TestTokenHolderCallersWaitingForAFailedGetGetItsError(t *testing.T) {
 	})
 }
 
-func TestTokenHolderRefreshesATokenNearExpiryBeforeItIsSent(t *testing.T) {
+func TestHolderRefreshesATokenNearExpiryBeforeItIsSent(t *testing.T) {
 	soon := time.Now().Add(10 * time.Second)
 	fresh := drive("fresh", time.Now().Add(time.Hour))
 	for name, c := range map[string]struct {
-		cred    *mount.Credential
-		renews  []mount.Credential
+		cred    *credential.Credential
+		renews  []credential.Credential
 		down    bool
-		none    bool
 		want    string
 		wantErr error
 	}{
-		"a token with no expiry is sent as is":    {cred: new(drive("t", time.Time{})), renews: []mount.Credential{fresh}, want: "t"},
-		"a token about to expire refreshes first": {cred: new(drive("t", soon)), renews: []mount.Credential{fresh}, want: "fresh"},
-		"a token about to expire with no refresh": {cred: new(drive("t", soon)), wantErr: mount.ErrAuthExpired},
+		"a token with no expiry is sent as is":    {cred: new(drive("t", time.Time{})), renews: []credential.Credential{fresh}, want: "t"},
+		"a token about to expire refreshes first": {cred: new(drive("t", soon)), renews: []credential.Credential{fresh}, want: "fresh"},
+		"a token about to expire with no refresh": {cred: new(drive("t", soon)), wantErr: lapsed},
 		"a failed get is its error":               {down: true, wantErr: errDown},
-		"no credentials is expired":               {none: true, wantErr: mount.ErrAuthExpired},
+		"a credential the user lacks is expired":  {wantErr: lapsed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := testcreds.New()
@@ -132,33 +133,28 @@ func TestTokenHolderRefreshesATokenNearExpiryBeforeItIsSent(t *testing.T) {
 				store.Fail(errDown)
 			}
 
-			h := holder(store)
-			if c.none {
-				h.Credentials = nil
-			}
+			got, err := holder(store).Token(t.Context())
 
-			got, err := h.Token(t.Context())
-
-			require.ErrorIs(t, err, c.wantErr)
+			require.Equal(t, c.wantErr, err)
 			require.Equal(t, c.want, got)
 		})
 	}
 }
 
-func TestTokenHolderRefreshInstallsAValidTokenOrIsExpired(t *testing.T) {
+func TestHolderRefreshInstallsAValidTokenOrIsExpired(t *testing.T) {
 	for name, c := range map[string]struct {
 		stale   string
-		renews  []mount.Credential
+		renews  []credential.Credential
 		down    bool
 		want    string
 		wantErr error
 	}{
-		"the current token is replaced":   {stale: "old", renews: []mount.Credential{drive("new", time.Time{})}, want: "new"},
-		"a replaced token is kept":        {stale: "older", renews: []mount.Credential{drive("new", time.Time{})}, want: "old"},
-		"a refused refresh is expired":    {stale: "old", want: "old", wantErr: mount.ErrAuthExpired},
+		"the current token is replaced":   {stale: "old", renews: []credential.Credential{drive("new", time.Time{})}, want: "new"},
+		"a replaced token is kept":        {stale: "older", renews: []credential.Credential{drive("new", time.Time{})}, want: "old"},
+		"a refused refresh is expired":    {stale: "old", want: "old", wantErr: lapsed},
 		"a failed refresh is its error":   {stale: "old", down: true, want: "old", wantErr: errDown},
-		"no new token is expired":         {stale: "old", renews: []mount.Credential{drive("  ", time.Time{})}, want: "old", wantErr: mount.ErrAuthExpired},
-		"an expired new token is expired": {stale: "old", renews: []mount.Credential{drive("new", time.Now().Add(-time.Second))}, want: "old", wantErr: mount.ErrAuthExpired},
+		"no new token is expired":         {stale: "old", renews: []credential.Credential{drive("  ", time.Time{})}, want: "old", wantErr: lapsed},
+		"an expired new token is expired": {stale: "old", renews: []credential.Credential{drive("new", time.Now().Add(-time.Second))}, want: "old", wantErr: lapsed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := testcreds.New(drive("old", time.Time{}))
@@ -175,8 +171,16 @@ func TestTokenHolderRefreshInstallsAValidTokenOrIsExpired(t *testing.T) {
 
 			store.Fail(nil)
 			got, _ := h.Token(t.Context())
-			require.ErrorIs(t, err, c.wantErr)
+			require.Equal(t, c.wantErr, err)
 			require.Equal(t, c.want, got)
 		})
 	}
+}
+
+func TestHolderWithNoCredentialsFailsAsAConfigurationError(t *testing.T) {
+	h := &credential.Holder{Session: "s", Name: "drive"}
+
+	_, err := h.Token(t.Context())
+
+	require.ErrorContains(t, err, "drive has no source")
 }

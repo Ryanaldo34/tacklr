@@ -20,9 +20,9 @@ import (
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/httpstatus"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Client calls one API. Base is the API root and ends in "/"; relative
@@ -36,7 +36,7 @@ type Client struct {
 	// error getting it ends the call before anything is sent. A token the
 	// API refuses with 401 is refreshed, and the request goes once more
 	// with the new one; an error refreshing it ends the call.
-	Token *mount.TokenHolder
+	Token *credential.Holder
 	// MapError is the error a call returns for a non-2xx reply.
 	MapError func(*Error) error
 }

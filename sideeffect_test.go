@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // runOn runs a call of tool on a runner that has it, with the side
@@ -25,7 +25,7 @@ func runOn(t *testing.T, tool *tacklr.Tool, log *effectLog) (string, error) {
 }
 
 // runWith is runOn in a session of root's tree whose host keeps creds.
-func runWith(t *testing.T, tool *tacklr.Tool, log *effectLog, creds mount.Credentials) (string, error) {
+func runWith(t *testing.T, tool *tacklr.Tool, log *effectLog, creds credential.Credentials) (string, error) {
 	t.Helper()
 	r := tacklr.NewToolRunner(tacklr.Turn{ID: "effects", Root: "root", Credentials: creds}, "", []*tacklr.Tool{tool})
 	out, _, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", tool.Name(), `{}`)}, log.effects(), newStream(t).out)
@@ -141,7 +141,7 @@ func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 1, nil })
 		}, "its record is not a int"},
 		"an expiry that names no credential": {&effectLog{}, func(cc *tacklr.CallContext) {
-			_, _ = tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 0, mount.ErrAuthExpired })
+			_, _ = tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 0, credential.ErrExpired })
 		}, "none can be renewed"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -206,7 +206,7 @@ func TestSideEffect_anUnloggedEndRunsAgainOnTheCallsNextRun(t *testing.T) {
 		callErr error
 		want    string
 	}{
-		"expired credentials": {err: &mount.Expired{Credentials: []string{"crm"}}, callErr: tacklr.ErrAuthExpired},
+		"expired credentials": {err: &credential.Expired{Credentials: []string{"crm"}}, callErr: credential.ErrExpired},
 		"a cancel":            {err: context.Canceled, want: context.Canceled.Error()},
 		"a refused value":     {logErr: errors.New("ledger down"), want: "ledger down"},
 		"a refused error":     {err: tacklr.ErrNetwork, logErr: errors.New("ledger down"), want: "ledger down"},
@@ -246,7 +246,7 @@ func TestSideEffect_anUnloggedEndRunsAgainOnTheCallsNextRun(t *testing.T) {
 
 // TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce: an
 // attempt that fails with the user's credentials expired refreshes, with
-// the host's Credentials of the session's root, the ones a *mount.Expired
+// the host's Credentials of the session's root, the ones a *credential.Expired
 // names, else the ones it read, and runs again at once with the new
 // token, taking none of its Attempts.
 func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T) {
@@ -255,14 +255,14 @@ func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T)
 		expired error
 		want    string
 	}{
-		"an expiry refreshes what the attempt read": {expired: fmt.Errorf("crm: %w", tacklr.ErrAuthExpired), want: "crm"},
-		"the credentials an expiry names win":       {expired: &mount.Expired{Credentials: []string{"mail"}}, want: "mail"},
+		"an expiry refreshes what the attempt read": {expired: fmt.Errorf("crm: %w", credential.ErrExpired), want: "crm"},
+		"the credentials an expiry names win":       {expired: &credential.Expired{Credentials: []string{"mail"}}, want: "mail"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			// Arrange
-			creds := testcreds.New(mount.Credential{Name: "crm", Token: "old"}, mount.Credential{Name: "mail", Token: "old"})
-			creds.Renews(mount.Credential{Name: tc.want, Token: "new"})
+			creds := testcreds.New(credential.Credential{Name: "crm", Token: "old"}, credential.Credential{Name: "mail", Token: "old"})
+			creds.Renews(credential.Credential{Name: tc.want, Token: "new"})
 			syncs := tool("sync", func(cc *tacklr.CallContext) (string, error) {
 				return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
 					c, err := at.Credential(ctx, tc.want)
@@ -291,15 +291,15 @@ func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T)
 
 // TestSideEffect_credentialsThatCannotRefreshLapse: a credential the host
 // cannot refresh, one refused again once refreshed, and one with no
-// Credentials end the side effect with a *mount.Expired naming it, and so
+// Credentials end the side effect with a *credential.Expired naming it, and so
 // does an expiry its Retry does not refresh.
 func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 	t.Parallel()
-	refused := testcreds.New(mount.Credential{Name: "crm", Token: "old"})
-	refusedAgain := testcreds.New(mount.Credential{Name: "crm", Token: "old"})
-	refusedAgain.Renews(mount.Credential{Name: "crm", Token: "new"})
+	refused := testcreds.New(credential.Credential{Name: "crm", Token: "old"})
+	refusedAgain := testcreds.New(credential.Credential{Name: "crm", Token: "old"})
+	refusedAgain.Renews(credential.Credential{Name: "crm", Token: "new"})
 	for name, tc := range map[string]struct {
-		creds     mount.Credentials
+		creds     credential.Credentials
 		retry     tacklr.Retry
 		refreshes int
 	}{
@@ -307,7 +307,7 @@ func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 		"a refreshed token refused again":  {creds: refusedAgain, refreshes: 1},
 		"a credential the user never had":  {creds: testcreds.New(), refreshes: 1},
 		"no credentials":                   {},
-		"a retry that refreshes no expiry": {creds: testcreds.New(mount.Credential{Name: "crm", Token: "old"}), retry: tacklr.Retry{RetryOn: []tacklr.ErrorKind{}}},
+		"a retry that refreshes no expiry": {creds: testcreds.New(credential.Credential{Name: "crm", Token: "old"}), retry: tacklr.Retry{RetryOn: []tacklr.ErrorKind{}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -317,7 +317,7 @@ func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 					if _, err := at.Credential(ctx, "crm"); err != nil {
 						return "", err
 					}
-					return "", &mount.Expired{Credentials: []string{"crm"}}
+					return "", &credential.Expired{Credentials: []string{"crm"}}
 				})
 			})
 			log := &effectLog{}
@@ -326,7 +326,7 @@ func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 			_, err := runWith(t, syncs, log, tc.creds)
 
 			// Assert
-			exp, ok := errors.AsType[*mount.Expired](err)
+			exp, ok := errors.AsType[*credential.Expired](err)
 			if !ok || !slices.Equal(exp.Credentials, []string{"crm"}) {
 				t.Fatalf("err %v; want crm lapsed", err)
 			}
@@ -344,8 +344,8 @@ type unreachable struct {
 }
 
 // Refresh fails with the host's error.
-func (u unreachable) Refresh(context.Context, string, mount.Credential) (mount.Credential, error) {
-	return mount.Credential{}, u.err
+func (u unreachable) Refresh(context.Context, string, credential.Credential) (credential.Credential, error) {
+	return credential.Credential{}, u.err
 }
 
 // TestSideEffect_aRefreshThatFailsIsTheAttemptsError: a refresh that fails
@@ -354,13 +354,13 @@ func (u unreachable) Refresh(context.Context, string, mount.Credential) (mount.C
 func TestSideEffect_aRefreshThatFailsIsTheAttemptsError(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	creds := unreachable{Store: testcreds.New(mount.Credential{Name: "crm", Token: "old"}), err: errors.New("the token store is down")}
+	creds := unreachable{Store: testcreds.New(credential.Credential{Name: "crm", Token: "old"}), err: errors.New("the token store is down")}
 	syncs := tool("sync", func(cc *tacklr.CallContext) (string, error) {
 		_, err := tacklr.SideEffect(cc, "sync", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
 			if _, err := at.Credential(ctx, "crm"); err != nil {
 				return "", err
 			}
-			return "", mount.ErrAuthExpired
+			return "", credential.ErrExpired
 		})
 		return "", err
 	})

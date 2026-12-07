@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/message"
@@ -75,7 +76,7 @@ func TestWarmWorkerKeepsItsWorkerUntilItEnds(t *testing.T) {
 	api.Fail(testdrive.Fault{Call: "files.list", Status: http.StatusUnauthorized})
 	tree := vfs.Tree(vfs.At("drive", testdrive.Open(t, api)))
 	warm := &warmWorker{client: newClient(t, supervisor.Config{
-		Credentials: testcreds.New(mount.Credential{Name: "drive", Token: "t"}),
+		Credentials: testcreds.New(credential.Credential{Name: "drive", Token: "t"}),
 		Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
 			if len(req.Bindings) > 0 && req.Bindings[0].Provider == "broken" {
 				return nil, errors.New("no folder")
@@ -96,7 +97,7 @@ func TestWarmWorkerKeepsItsWorkerUntilItEnds(t *testing.T) {
 
 	require.NoError(t, keptErr)
 	require.Equal(t, &RunError{Message: "the workspace could not open: no folder"}, failErr)
-	require.Equal(t, &mount.Expired{Credentials: []string{"drive"}}, lapsedErr)
+	require.Equal(t, &credential.Expired{Credentials: []string{"drive"}}, lapsedErr)
 	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\nkept\n--- stderr ---\n", kept)
 	require.ErrorIs(t, endErr, ErrExited)
 	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\n--- stderr ---\n", next)

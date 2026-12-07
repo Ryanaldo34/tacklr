@@ -4,17 +4,19 @@ import (
 	"context"
 	"slices"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Request is the session's user-owned folders and the source of their
 // credentials, for Root, the root of the session's tree. A member is bound
 // when a binding's Alias is its name; Tree gives a bound member
-// a TokenHolder of Credentials for Root, named by the member's name. It
+// a credential.Holder of Credentials for Root, named by the member's name:
+// a member that reads its token fails to open without Credentials. It
 // holds no secret.
 type Request struct {
 	Bindings    []mount.Binding
-	Credentials mount.Credentials
+	Credentials credential.Credentials
 	Root        string
 }
 
@@ -48,7 +50,7 @@ type Slot struct {
 	Session string
 	Name    string
 	Binding mount.Binding
-	Token   *mount.TokenHolder
+	Token   *credential.Holder
 }
 
 // Open opens a Provider for slot. Close over clients in the function. A
@@ -91,7 +93,7 @@ func Tree(members ...Member) OpenVFS {
 			readOnly := m.readOnly
 			if i := slices.IndexFunc(req.Bindings, func(b mount.Binding) bool { return b.Alias() == m.name }); i >= 0 {
 				slot.Binding = req.Bindings[i]
-				slot.Token = &mount.TokenHolder{Credentials: req.Credentials, Session: req.Root, Name: m.name}
+				slot.Token = &credential.Holder{Credentials: req.Credentials, Session: req.Root, Name: m.name}
 				readOnly = !slot.Binding.Writable
 			}
 			p, err := m.open(ctx, slot)

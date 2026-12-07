@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -119,9 +120,10 @@ func (s *sess) startJob(ref jobRef, run tacklr.JobRun) {
 
 // runJob is one run of job ref: run, on the job's side effects as the
 // session's log holds them, then its end (endJob). A cancel ends it with
-// nothing logged. A job whose credentials lapsed logs its lapse to the
-// session, and waits for them: the session runs it again once they are
-// renewed. It fails with the ledger's error.
+// nothing logged. A job whose credentials lapsed (a *credential.Expired
+// naming them) logs its lapse to the session, and waits for them: the
+// session runs it again once they are renewed. It fails with the ledger's
+// error.
 func (s *sess) runJob(ctx context.Context, ref jobRef, run tacklr.JobRun) error {
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -144,10 +146,11 @@ func (s *sess) runJob(ctx context.Context, ref jobRef, run tacklr.JobRun) error 
 		return cause
 	}
 	outcome := telemetry.OutcomeOK
+	exp, lapsed := errors.AsType[*credential.Expired](err)
 	switch {
-	case errors.Is(err, tacklr.ErrAuthExpired):
+	case lapsed:
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
-		return s.wakeFromJob(ctx, ref, wake{Kind: wakeLapsed, Job: tacklr.JobEnd{Job: tacklr.Job{ID: string(ref.ID), Name: ref.Name}}, Expired: expiredOf(err), Trace: telemetry.Inject(ctx)})
+		return s.wakeFromJob(ctx, ref, wake{Kind: wakeLapsed, Job: tacklr.JobEnd{Job: tacklr.Job{ID: string(ref.ID), Name: ref.Name}}, Expired: exp, Trace: telemetry.Inject(ctx)})
 	case err != nil:
 		outcome = telemetry.OutcomeError
 		trace.SpanFromContext(ctx).SetStatus(codes.Error, err.Error())

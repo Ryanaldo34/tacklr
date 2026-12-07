@@ -122,7 +122,7 @@ func (r *run) write(in input) error {
 		case out.Cancel != nil && out.Cancel.Kind == jobQueued:
 			stops = append(stops, out.Cancel.ID)
 		case out.Cancel != nil:
-			sends[out.Cancel.ID] = append(sends[out.Cancel.ID], wake{Kind: wakeCancel})
+			sends[out.Cancel.ID] = append(sends[out.Cancel.ID], wake{Kind: wakeInterrupt, Interrupt: Interrupt{Cancel: true, StopJobs: true}})
 		case out.Deliver != nil:
 			sends[next.Parent] = append(sends[next.Parent], wake{Kind: wakeJob, Job: *out.Deliver})
 		case out.Root != nil:
@@ -241,29 +241,39 @@ func (r *run) stepContext() context.Context {
 	return r.s.span.Context(r.e.ctx)
 }
 
-// wait runs fn in a step's context, which a cancel the session gets
-// stops, and so does one already in its mailbox, with context.Canceled;
-// a call whose append failed stops it with the ledger's error as its
-// cause. It returns fn's error, context.Canceled for a step a cancel
-// stopped, and the cause that stops the run.
+// wait runs fn in a step's context, which a wake that interrupts stops
+// with tacklr.ErrInterrupted as its cause, and so does one already in the
+// mailbox; a call whose append failed stops it with the ledger's error,
+// and the engine's shutdown with context.Canceled. It returns fn's error,
+// tacklr.ErrInterrupted for a step the user interrupted, and any other
+// cause, which stops the run.
 func (r *run) wait(fn func(ctx context.Context) error) (err, stop error) {
 	ctx, cancel := context.WithCancelCause(r.stepContext())
 	defer cancel(nil)
 	s := r.s
 	s.mu.Lock()
 	s.stepCancel = cancel
-	if slices.ContainsFunc(s.state.Mail, func(q queued) bool { return q.Wake.Kind == wakeCancel }) {
-		cancel(nil)
+	if slices.ContainsFunc(s.state.Mail, func(q queued) bool { return q.Wake.interrupts() }) {
+		cancel(tacklr.ErrInterrupted)
 	}
 	s.mu.Unlock()
 	err = fn(ctx)
 	s.mu.Lock()
 	s.stepCancel = nil
 	s.mu.Unlock()
-	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
-		return nil, cause
+	if err := stopped(ctx); err != nil {
+		return nil, err
 	}
-	return cmp.Or(ctx.Err(), err), nil
+	return cmp.Or(context.Cause(ctx), err), nil
+}
+
+// stopped is why ctx, a step's, ended, unless the user interrupted it:
+// the run stops then.
+func stopped(ctx context.Context) error {
+	if cause := context.Cause(ctx); !errors.Is(cause, tacklr.ErrInterrupted) {
+		return cause
+	}
+	return nil
 }
 
 // emitter sends the harness's events: a live one to the subscribers that
@@ -457,8 +467,8 @@ func (r *run) commit(h *tacklr.Harness, in tacklr.CommitIn) error {
 	return err
 }
 
-// infer is a model request step. A cancel drops its reply and the events
-// it made.
+// infer is a model request step. An interrupt drops its reply and the
+// events it made.
 func (r *run) infer(h *tacklr.Harness) (*tacklr.Round, error) {
 	var round *tacklr.Round
 	var st tacklr.State
@@ -469,7 +479,7 @@ func (r *run) infer(h *tacklr.Harness) (*tacklr.Round, error) {
 		return err
 	})
 	switch {
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, tacklr.ErrInterrupted):
 		r.events.take()
 		return nil, err
 	case err == nil:
@@ -481,10 +491,12 @@ func (r *run) infer(h *tacklr.Harness) (*tacklr.Round, error) {
 // tools runs a round's calls as one step: one goroutine per call, at most
 // maxToolCalls at once, except the calls that ran before. A call appends
 // its entry and its events when it ran, so a step that runs again runs
-// only the calls that did not. It returns the calls that ran, why the
-// others did not (the turn's cancel, or the failure of the first call of
-// the reply that failed), and the ledger's error when a call's append
-// failed, which stops the run.
+// only the calls that did not; once the user interrupted it, each call
+// that did not end ends interrupted (tacklr.ToolRunner.RunCall). It
+// returns the calls that ran, why the others did not (the interrupt, or
+// the failure of the first call of the reply that failed), and why the
+// run stops: the ledger's error when a call's append failed, or the
+// shutdown.
 func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.CallIn) ([]tacklr.Call, error, error) {
 	s := r.s
 	errs := make([]error, len(calls))
@@ -495,7 +507,7 @@ func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.
 			s.mu.Lock()
 			_, done := r.done[in.Tool.ID]
 			s.mu.Unlock()
-			if done || ctx.Err() != nil {
+			if done || stopped(ctx) != nil {
 				continue
 			}
 			wg.Go(func() {
@@ -522,9 +534,10 @@ func (r *run) tools(h *tacklr.Harness, bindings []mount.Binding, calls []tacklr.
 // bindings and the records of its side effects, each of which it appends
 // as its own entry as the call goes, and once it ran appends its entry,
 // with its input and outcome as a call row, and its events, and starts
-// the jobs it queued. It fails for a call the turn cancelled meanwhile,
-// which reports the cancel, not what its tool returned, and for one whose
-// run failed, which runs again with its step and fails the same way.
+// the jobs it queued. A call the user interrupted is logged with its
+// interrupted result. It fails for a call whose step stopped meanwhile,
+// which reports why, not what its tool returned, and for one whose run
+// failed, which runs again with its step and fails the same way.
 func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.Binding, in tacklr.CallIn) error {
 	s := r.s
 	s.mu.Lock()
@@ -532,7 +545,7 @@ func (r *run) runCall(ctx context.Context, h *tacklr.Harness, bindings []mount.B
 	s.mu.Unlock()
 	var b buffer
 	out, runs, err := h.RunCall(ctx, r.st, bindings, in, effects, r.emitter(&b))
-	if err := cmp.Or(ctx.Err(), err); err != nil {
+	if err := cmp.Or(stopped(ctx), err); err != nil {
 		return err
 	}
 	c := tacklr.Call{In: in, Out: out}

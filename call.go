@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -36,7 +37,7 @@ type runContext struct {
 	ctx       context.Context
 	sessionID string
 	root      string
-	creds     mount.Credentials
+	creds     credential.Credentials
 	bindings  []mount.Binding
 	callID    string
 	emit      func(session.Event)

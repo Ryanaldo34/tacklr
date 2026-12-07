@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/ryanaldo34/tacklr/model"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Coarse categories for errors.Is. Wrap a specific message at the call
@@ -18,13 +17,17 @@ import (
 // ErrNetwork is model.ErrNetwork: a transport failure, which a Retry runs
 // again; mark one with model.Network.
 var (
-	ErrNotFound    = errors.New("not found")
-	ErrInvalid     = errors.New("invalid")
-	ErrFailed      = errors.New("failed")
-	ErrCorrection  = errors.New("correction")
-	ErrAuthExpired = mount.ErrAuthExpired
-	ErrNetwork     = model.ErrNetwork
+	ErrNotFound   = errors.New("not found")
+	ErrInvalid    = errors.New("invalid")
+	ErrFailed     = errors.New("failed")
+	ErrCorrection = errors.New("correction")
+	ErrNetwork    = model.ErrNetwork
 )
+
+// ErrInterrupted is the cause of a step's context that the user's
+// interrupt cancelled (context.Cause): each tool call of the step that has
+// not ended ends as failed with it, the result the model sees.
+var ErrInterrupted = errors.New("interrupted by the user")
 
 // correctionError is a model-facing tool failure. Error() is what the
 // model sees (what failed and how to correct it). Unwrap is the cause.

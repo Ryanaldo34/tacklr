@@ -17,7 +17,7 @@ err = ledger.Setup(ctx)                                // creates what is missin
 sessions, err := engine.New(ctx, engine.Config{ // checks and builds the agent once
 	Agent:       agent,
 	Ledger:      ledger,
-	Credentials: tokens,      // your mount.Credentials: your users' tokens, which Tacklr never stores
+	Credentials: tokens,      // your credential.Credentials: your users' tokens, which Tacklr never stores
 	Addr:        "runtime-1", // this process, as its sessions' owner
 	Backoff:     time.Second, // the first wait before a stopped run or job runs again; the default
 })
@@ -26,12 +26,12 @@ defer sessions.Shutdown(ctx)
 ```
 
 - **A session** runs in a goroutine of its own while it has work, and stops when it waits: for a prompt, an answer, or a job. Once no subscriber or job keeps it, it leaves memory. The next wake reads it again from its log and starts it.
-- **Its lifecycle is in its log.** Besides its turns' events, a session logs an event for each cancel it takes (`EventCancelled`), each renewal of what it waited for (`EventRenewed`), each job or specialist whose end it gets (`EventDelivered`, with the job's id in `Event.Job` and its output in `Content`), its close (`EventClosed`), and its end (`EventEnded`). Wait on these events instead of polling `Status`.
+- **Its lifecycle is in its log.** Besides its turns' events, a session logs an event for each cancel it takes (`EventCancelled`), each interrupt that parks its turn (`EventInterrupted`), each renewal of what it waited for (`EventRenewed`), each job or specialist whose end it gets (`EventDelivered`, with the job's id in `Event.Job` and its output in `Content`), its close (`EventClosed`), and its end (`EventEnded`). Wait on these events instead of polling `Status`.
 - **Every step is a log entry.** Each model request, commit, tool call and wake is an entry in the session's log in the ledger, appended when it ends, with the events subscribers read and the session's state after it. A step that ended never runs again: a session that stops (a crash, a deploy, a failed append) loads the state at its log's tail and goes on from there.
 - **One write per step, across sessions.** A step's entry, the jobs it starts, and the wakes it sends other sessions (a cancel to a job, a job's end to its parent, a close to each child) are one atomic ledger write: all of it is logged, or none of it. Once it is logged, the engine starts the sessions it created or woke in memory. A crash after the write loses nothing: `Recover` finds the new sessions and their wakes in their logs.
 - **Brain writes are data.** Saving to the agent's brain, and forgetting a closed session's messages, are recorded in the step's entry, then carried out. A crash before they are done carries them out again from the log.
 - **A tool call** appends its own entry when it ends, so a reply whose calls were cut short runs only the calls that did not end.
-- **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life, which the ledger records; a session's children are its owner's too, and only the owner appends to their logs. An engine asked to prompt, resume, cancel, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine: the session's state row and its tail, never its window. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns that have not ended. A session ends once it is closed, or once a specialist's task ends, and the ledger records it (`ledger.Session.Ended`): `Owned` no longer lists it.
+- **An owner.** Each session has one owner, the engine at the `Addr` that created it, for its whole life, which the ledger records; a session's children are its owner's too, and only the owner appends to their logs. An engine asked to prompt, resume, interrupt, close, subscribe to, or create a child of a session another address owns returns an `*engine.OwnerError` that names the owner: route the request there. `Status`, `Jobs` and `Head` read the log from any engine: the session's state row and its tail, never its window. Keep `Addr` stable across restarts: `Recover` takes back the sessions it owns that have not ended. A session ends once it is closed, or once a specialist's task ends, and the ledger records it (`ledger.Session.Ended`): `Owned` no longer lists it.
 - **A harness per session.** The engine builds a session's harness (its tools, specialists, MCP connections, and what its tools keep open, such as the session's sandbox worker) when the session runs, keeps it while the session is in memory, and builds it again when a prompt changes its MCP servers. It closes when the session leaves memory.
 
 ## Stores
@@ -44,19 +44,19 @@ To use your own database, implement `ledger.Store`, and run the shared contract 
 
 ## Credentials
 
-Tacklr never stores a credential. Your users' tokens stay in your store, and you give the engine one source of them, a `mount.Credentials`:
+Tacklr never stores a credential. Your users' tokens stay in your store, and you give the engine one source of them, a `credential.Credentials`:
 
 ```go
 type Credentials interface {
-	Get(ctx context.Context, session, name string) (mount.Credential, error)
-	Refresh(ctx context.Context, session string, stale mount.Credential) (mount.Credential, error)
+	Get(ctx context.Context, session, name string) (credential.Credential, error)
+	Refresh(ctx context.Context, session string, stale credential.Credential) (credential.Credential, error)
 }
 ```
 
 - **`session`** is the id of the root of the session's tree: a specialist's session and a job use their root's credentials.
 - **`name`** names one credential: a folder's is its name (`mount.ParamName`), so two folders of one provider can be two of the user's accounts; an MCP server's is `mcp:<server>` (`session.MCPCredential`), and a tool's is whatever it asks for.
-- **`Get`** is the current credential, `mount.ErrAuthExpired` when the user has none.
-- **`Refresh`** is a new credential for `stale`, which a source refused or which expires soon; `mount.ErrAuthExpired` when the user must reconnect. Any other error is transient.
+- **`Get`** is the current credential, `credential.ErrExpired` when the user has none. Tacklr names it: the session waits for that credential.
+- **`Refresh`** is a new credential for `stale`, which a source refused or which expires soon; `credential.ErrExpired` when the user must reconnect. Any other error is transient.
 
 Clients send no tokens:
 
@@ -68,7 +68,7 @@ Clients send no tokens:
 
 A tool reads a credential in a side effect (`Attempt.Credential`, see [Tools](tools.md#side-effects)), the sandbox supervisor reads the folders' from its own `Credentials` (see [Workspace](workspace.md#users-own-folders)), and the harness reads an MCP server's when it connects. Your own service credentials stay in the sources and tools you build.
 
-When a side effect fails with the user's credentials expired, Tacklr refreshes them once and runs it again at once. When a credential cannot refresh, the call that hit it gets no result and the session waits for it, a wait its log records, so it survives a restart: its clients get an `EventExpired` event naming the lapsed credentials, and `Status.Expired` shows them. A job whose credentials lapse waits the same way while the turn goes on. Once your store holds new tokens, call `Renewed(ctx, id, names...)` on any session of the tree: every session of the tree, the root and its specialists, whose calls or jobs wait for them runs them again, each from where it stopped. A `Prompt` or a `Resume` that ends a wait renews the whole tree the same way; `Cancel` and `Close` end the wait. Only user tokens wait: a service credential a source or tool refuses (S3, Azure Blob, an API key) is an ordinary tool error. A request with an MCP server that is not valid, or that names a specialist the agent does not have, fails with `tacklr.ErrInvalid`.
+When a side effect fails with the user's credentials expired, Tacklr refreshes them once and runs it again at once. When a credential cannot refresh, the call that hit it gets no result and the session waits for it, a wait its log records, so it survives a restart: its clients get an `EventExpired` event naming the lapsed credentials, and `Status.Expired` shows them. A job whose credentials lapse waits the same way while the turn goes on. Every wait names its credentials: a folder's name (`mount.ParamName`), an MCP server's `mcp:<server>` (`session.MCPCredential`), or the name a tool's side effect reads. Once your store holds new tokens, call `Renewed(ctx, id, names...)` with the names (`Status.Expired` has them; none is `tacklr.ErrInvalid`) on any session of the tree: every session of the tree, the root and its specialists, whose calls or jobs wait for them runs them again, each from where it stopped. A `Prompt` or a `Resume` that ends a wait renews the whole tree the same way; a cancel and `Close` end the wait. Only user tokens wait: a service credential a source or tool refuses (S3, Azure Blob, an API key) is an ordinary tool error. A request with an MCP server that is not valid, or that names a `Credential` when the engine has no `Credentials`, or that names a specialist the agent does not have, fails with `tacklr.ErrInvalid`; `engine.New` refuses an agent whose own MCP server names a `Credential` with no `Credentials`.
 
 Prompts, tool arguments and results are in the log as they are. Encrypt them at rest in your database if you need to.
 
@@ -76,14 +76,15 @@ Prompts, tool arguments and results are in the log as they are. Encrypt them at 
 
 `Subscribe` reads a session's events after a sequence, then follows the session as it emits: one stream, in the order the session emitted, with the model's text deltas between the logged events. Deltas go only to the subscribers that listen now and are never stored; a subscriber that joins later, or falls far behind, misses them and reads whole messages from the log. It never misses a logged event.
 
-## Prompts, cancel, and close
+## Prompts, interrupts, and close
 
-- **A prompt during a turn** waits in the session's mailbox. It enters the window between rounds, never between a tool call and its result, and the running turn answers it.
+- **A prompt during a turn** is queued by default: it waits in the session's mailbox, the tool calls that run go on, and it enters the window between rounds, never between a tool call and its result, at the turn's next model request. A queued prompt steers a parked turn, or one that waits for credentials, which waits on.
+- **`Prompt.Interrupt`** handles the prompt at once: it interrupts the turn (below), then the turn goes on steered by it. The calls a parked turn, or one that waits for credentials, waits on end interrupted too.
 - **`Prompt.Auth`** applies from the session's next step, and **`Prompt.State`** with its next commit: a new turn's first one, or the one that commits a prompt that steers a running turn. New MCP servers apply when the harness is built next.
 - **`Prompt.AutoApprove`**, when set, turns the session's auto-approve on or off at once, for the calls the session runs after it; `CreateSession.AutoApprove` sets it for a new session. Middleware made with `tacklr.UnlessAutoApprove` runs calls without asking while it is on (see [Tools](tools.md#middleware)). The session's log keeps it, so it outlives a restart; `Status.AutoApprove` reports it. A child session does not inherit it.
-- **`Cancel`** stops the turn and the session's jobs and specialists, and drops queued prompts. A commit that is running finishes first. The session stays open for the next prompt.
+- **`Interrupt`** stops the running turn at once. Its step stops: a model request in flight ends and its reply is dropped, and every tool call in flight or not run yet ends with the result `<tool>: interrupted by the user`, which the model sees. Side effects that ended keep their records; a call cut short is a failed call, so its state writes are dropped. A commit that is running finishes first. The turn parks as interrupted (`EventInterrupted`, `Status.Interrupted`, span outcome `interrupted`), and the next `Prompt` resumes it, steered by the prompt. With `Interrupt.Cancel` the turn ends as cancelled instead, in any phase, and the prompts queued for it are dropped. `StopJobs`, on an `Interrupt` or a `Prompt`, also stops the session's jobs and specialists. The session stays open.
 - **A subscriber that leaves** cancels nothing. The turn goes on, and a new `Subscribe` follows it again, from a sequence or from now. A subscription ends when the engine shuts down, and with an error (`Subscription.Err`) when its session is deleted or can no longer be read from the ledger.
-- **`Close`** waits for the running turn, then ends the session: the step that ends it stops its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
+- **`Close`** ends the session at once: it interrupts the running turn, which ends as cancelled, and the step that ends the session stops its jobs and closes every child in the same write. It then forgets the session's saved messages, again after a backoff until it succeeds, across restarts too. Its log stays: `Delete` erases a session's whole tree.
 
 ## Specialists and jobs
 
@@ -98,7 +99,7 @@ A specialist is a **child session** that runs one of the agent's `Specialists`, 
 
 A job is a long-running side effect a tool queues (see [Jobs](tools.md#jobs)). It runs in a goroutine of the session's, not as a child session: its side effects and its end are records of its call, in the session's log, which keeps the call's records until its last job ended. A restart runs the call's tool again to get each unfinished job back, and the job goes on from its first unfinished side effect.
 
-Jobs and specialists end the same way: the end of one no call waits on enters the window as a new message, and the turn does not complete while any runs. `Engine.Jobs` lists a session's running jobs and specialists, the same list the model's `list_children` gets; `cancel_child` stops one, and `Cancel` and `Close` stop them all. A session a host creates with a `Parent` belongs to the parent's tree (it closes and is deleted with it) but is not on that list.
+Jobs and specialists end the same way: the end of one no call waits on enters the window as a new message, and the turn does not complete while any runs. `Engine.Jobs` lists a session's running jobs and specialists, the same list the model's `list_children` gets; `cancel_child` stops one, and `Close` stops them all, and so does an `Interrupt` or a `Prompt` with `StopJobs`. A session a host creates with a `Parent` belongs to the parent's tree (it closes and is deleted with it) but is not on that list.
 
 ## Retries and idempotency
 
