@@ -79,12 +79,6 @@ func (ceiling Namespace) Bind(call Namespace) (Namespace, error) {
 	if err := ceiling.Validate(); err != nil {
 		return nil, fmt.Errorf("host ceiling: %w", err)
 	}
-	if call.Empty() {
-		return ceiling.Clone(), nil
-	}
-	if err := call.Validate(); err != nil {
-		return nil, err
-	}
 	if _, ok := call.session(); ok {
 		return nil, fmt.Errorf("%w: namespace attr %q is reserved", ErrInvalid, SessionTailName)
 	}
@@ -105,30 +99,21 @@ func (ceiling Namespace) Bind(call Namespace) (Namespace, error) {
 	return out, nil
 }
 
-// Validate checks names, values, uniqueness, and that n is non-empty.
-// Every failure wraps ErrInvalid.
+// Validate checks that n is non-empty and each attr has a unique name and a
+// value, neither holding '.'. Every failure wraps ErrInvalid.
 func (n Namespace) Validate() error {
 	if len(n) == 0 {
 		return fmt.Errorf("%w: namespace is required", ErrInvalid)
 	}
 	seen := make(map[string]struct{}, len(n))
 	for i, a := range n {
-		name := strings.TrimSpace(a.Name)
-		val := strings.TrimSpace(a.Value)
-		switch {
-		case name == "":
-			return fmt.Errorf("%w: namespace attr %d: name is required", ErrInvalid, i)
-		case val == "":
-			return fmt.Errorf("%w: namespace attr %q: value is required", ErrInvalid, name)
-		case strings.Contains(name, ".") || strings.Contains(val, "."):
-			return fmt.Errorf("%w: namespace attr %q: name and value must not contain '.'", ErrInvalid, name)
-		case name != a.Name || val != a.Value:
-			return fmt.Errorf("%w: namespace attr %q: name and value must not have surrounding space", ErrInvalid, name)
+		if a.Name == "" || a.Value == "" || strings.Contains(a.Name, ".") || strings.Contains(a.Value, ".") {
+			return fmt.Errorf("%w: namespace attr %d (%q=%q): name and value are required and must not contain '.'", ErrInvalid, i, a.Name, a.Value)
 		}
-		if _, ok := seen[name]; ok {
-			return fmt.Errorf("%w: namespace attr %q is duplicated", ErrInvalid, name)
+		if _, ok := seen[a.Name]; ok {
+			return fmt.Errorf("%w: namespace attr %q is duplicated", ErrInvalid, a.Name)
 		}
-		seen[name] = struct{}{}
+		seen[a.Name] = struct{}{}
 	}
 	return nil
 }
@@ -139,11 +124,8 @@ func ParseNamespace(nameValues ...string) (Namespace, error) {
 		return nil, fmt.Errorf("%w: namespace name/value pairs are uneven", ErrInvalid)
 	}
 	ns := make(Namespace, 0, len(nameValues)/2)
-	for i := 0; i+1 < len(nameValues); i += 2 {
-		ns = append(ns, Attr{
-			Name:  strings.TrimSpace(nameValues[i]),
-			Value: strings.TrimSpace(nameValues[i+1]),
-		})
+	for i := 0; i < len(nameValues); i += 2 {
+		ns = append(ns, Attr{Name: nameValues[i], Value: nameValues[i+1]})
 	}
 	if err := ns.Validate(); err != nil {
 		return nil, err

@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/provider"
-	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
@@ -106,16 +105,15 @@ func (m *Model) MaxContextWindow() (int, error) {
 	return 1_000_000, nil
 }
 
-// SupportsMIME reports the input types every Claude model accepts: text,
+// SupportsMIME reports the binary input types every Claude model accepts:
 // JPEG, PNG, GIF and WebP images, and PDF documents. Any model id works,
 // such as a Foundry deployment name: a Messages API serves Claude models.
 func (m *Model) SupportsMIME(mimeType string) bool {
-	switch mime := message.NormalizeMIME(mimeType); mime {
+	switch mimeType {
 	case "image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf":
 		return true
-	default:
-		return message.IsTextMIME(mime)
 	}
+	return false
 }
 
 // CountTokens counts req's input tokens with the count endpoint. A gateway

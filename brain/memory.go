@@ -300,7 +300,7 @@ func (s *MemoryStore) ListKinds(_ context.Context) ([]KindSpec, error) {
 // trigram overlap instead, and puts exact title matches first. The lists
 // are fused by reciprocal rank.
 func (s *MemoryStore) Search(ctx context.Context, scope Scope, q RecordSearch) ([]ScoredID, error) {
-	if strings.TrimSpace(q.Query) == "" {
+	if q.Query == "" {
 		return s.listRecords(scope, q.Filters, q.IDs, q.Limit), nil
 	}
 	var vec []float32
@@ -387,7 +387,7 @@ func vectorScores(parts []Object, model string, vec []float32) []ScoredID {
 
 // trigramScores scores parts by case-fold substring, else trigram overlap.
 func trigramScores(parts []Object, query string) []ScoredID {
-	q := strings.ToLower(strings.TrimSpace(query))
+	q := strings.ToLower(query)
 	qTri := trigrams(q)
 	var scored []ScoredID
 	for _, obj := range parts {

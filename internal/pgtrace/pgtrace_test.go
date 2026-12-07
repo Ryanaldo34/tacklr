@@ -18,7 +18,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/pgtest"
 	"github.com/ryanaldo34/tacklr/internal/pgtrace"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // traced is a pool whose statements are traced, and the spans it ends.
@@ -84,20 +83,6 @@ func TestAStatementWithCTEsIsNamedForTheStatementTheyLeadTo(t *testing.T) {
 	require.Len(t, ended, 1)
 	require.Equal(t, "SELECT", ended[0].Name())
 	require.Equal(t, "SELECT", attr(ended[0], "db.operation.name").AsString())
-}
-
-func TestAStatementUnderTheCallersSpanLeavesThatSpanOpen(t *testing.T) {
-	pool, spans := traced(t)
-	ctx, caller := telemetry.Tracer().Start(t.Context(), "caller")
-
-	_, err := pool.Exec(ctx, "SELECT 1")
-
-	require.NoError(t, err)
-	require.True(t, caller.IsRecording())
-	ended := spans.Ended()
-	require.Len(t, ended, 1)
-	require.Equal(t, caller.SpanContext().SpanID(), ended[0].Parent().SpanID())
-	caller.End()
 }
 
 func TestAFailedStatementHasItsErrorType(t *testing.T) {

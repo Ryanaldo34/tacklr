@@ -38,13 +38,17 @@ func TestCallContext_aStateValueJSONCannotHoldIsTheToolsError(t *testing.T) {
 }
 
 // TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer: a round
-// commits each done call's writes, its deletes too; a call that fails
-// leaves no write, job or run, only the always-answer its user gave.
+// commits each done call's writes, its deletes too, and runs its jobs; of
+// a call that fails it commits only the always-answer its user gave, and
+// none of its jobs run.
 func TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	edit := tacklr.NewTool(tacklr.ToolConfig{Name: "edit", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		cc.StateDelete("old")
+		if _, err := cc.Queue("index", func(context.Context, *tacklr.JobContext) (string, error) { return "", nil }); err != nil {
+			return "", err
+		}
 		return "edited", cc.StateSet("new", 1)
 	}})
 	doomed := tacklr.NewTool(tacklr.ToolConfig{Name: "doomed", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
@@ -62,16 +66,20 @@ func TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer(t *testing.T) {
 	edits, doom := tacklr.CallIn{Tool: call("e", "edit", "{}")}, answered(tacklr.CallIn{Tool: call("d", "doomed", "{}")}, session.Answer{Option: session.AllowAlways})
 
 	// Act
-	done := run(t, h.ToolRunner, st, edits)
-	failed, runs, err := h.RunCall(t.Context(), st, nil, doom, (&effectLog{}).effects(), newStream(t).out)
+	done, doneRuns, doneErr := h.RunCall(t.Context(), st, nil, edits, (&effectLog{}).effects(), newStream(t).out)
+	failed, failedRuns, err := h.RunCall(t.Context(), st, nil, doom, (&effectLog{}).effects(), newStream(t).out)
 	next, _ := commit(t, h, st, tacklr.CommitIn{Round: &tacklr.Round{
 		Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{edits.Tool, doom.Tool}}},
 		Calls:    []tacklr.Call{{In: edits, Out: done}, {In: doom, Out: failed}},
 	}})
 
 	// Assert
-	if err != nil || text(failed) != "doomed: broke" || len(runs) != 0 {
-		t.Fatalf("failed call %q %v with %d job runs; want it failed with no job", text(failed), err, len(runs))
+	if err != nil || doneErr != nil || text(failed) != "doomed: broke" {
+		t.Fatalf("failed call %q %v (%v); want it failed", text(failed), err, doneErr)
+	}
+	queued, runs := slices.Concat(done.Queued, failed.Queued), slices.Concat(slices.Collect(maps.Keys(doneRuns)), slices.Collect(maps.Keys(failedRuns)))
+	if !slices.Equal(queued, []tacklr.Job{{ID: "s/e/index", Name: "index"}}) || !slices.Equal(runs, []string{"s/e/index"}) {
+		t.Fatalf("queued %+v with runs %v; want only the done call's job", queued, runs)
 	}
 	if !maps.EqualFunc(next.Values, map[string]json.RawMessage{"new": json.RawMessage(`1`)}, slices.Equal) || !maps.Equal(next.Permissions, map[string]session.PermissionOption{"doomed": session.AllowAlways}) {
 		t.Fatalf("state %s, permissions %v; want the done call's writes and the user's answer", next.Values, next.Permissions)

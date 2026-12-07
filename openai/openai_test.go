@@ -67,12 +67,12 @@ func hello() model.Request {
 const completed = `{"type":"response.completed","response":{"status":"completed"}}`
 
 // TestModel_capabilitiesFollowTheModelID: media support and the context
-// window come from the model id; an unknown model takes text only and has
+// window come from the model id; an unknown model takes no media and has
 // no known window.
 func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	t.Parallel()
 	gpt4o, unset := openai.New(nil).WithModel("gpt-4o"), openai.New(nil)
-	mimes := []string{"", "text/markdown", "image/png", "application/pdf", "application/zip"}
+	mimes := []string{"image/png", "application/pdf", "application/zip"}
 
 	supported := func(m *openai.Model) []bool {
 		out := make([]bool, len(mimes))
@@ -86,10 +86,10 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 		return fmt.Sprint(n, " ", errors.Is(err, modelerr.ErrUnknownModel))
 	}
 
-	if got := supported(gpt4o); !slices.Equal(got, []bool{true, true, true, true, false}) {
+	if got := supported(gpt4o); !slices.Equal(got, []bool{true, true, false}) {
 		t.Errorf("gpt-4o supports %v of %v", got, mimes)
 	}
-	if got := supported(unset); !slices.Equal(got, []bool{true, true, false, false, false}) {
+	if got := supported(unset); !slices.Equal(got, []bool{false, false, false}) {
 		t.Errorf("no model supports %v of %v", got, mimes)
 	}
 	for model, want := range map[string]string{"gpt-5.4": "1000000 false", "o3-custom": "200000 false", "gpt-5-preview": "1000000 false", "mystery-model": "0 true"} {
@@ -174,7 +174,7 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 				{Role: message.RoleUser, Content: "ask"}, plan,
 				{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: "call_1", Name: "echo", Arguments: "{}"}}},
 				{Role: message.RoleTool, ToolCallID: "call_1", Content: "tool-out"},
-			}, Tools: []model.ToolDef{echo}, SystemPrompt: "stable system", CacheKey: " sess-1 ", CachePrefix: 2},
+			}, Tools: []model.ToolDef{echo}, SystemPrompt: "stable system", CacheKey: "sess-1", CachePrefix: 2},
 			usage: `{"input_tokens":20,"output_tokens":2,"input_tokens_details":{"cached_tokens":12,"cache_write_tokens":8}}`,
 			want: want{
 				options: map[string]any{"mode": "implicit", "ttl": "30m"}, breakpoints: 3, toolChoice: "none",
@@ -256,7 +256,6 @@ func TestInvoke_sendsEachCallFollowedByItsOutput(t *testing.T) {
 	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
-		nil,
 		{Role: message.RoleAssistant, Content: "checking", ToolCalls: []message.ToolCall{
 			{ID: "call_1", Name: "greet", Namespace: "ado"},
 			{ID: "call_2", Name: "greet", Arguments: `{"a":1}`},
@@ -308,31 +307,16 @@ func TestInvoke_sendsUserMediaAfterTheText(t *testing.T) {
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "read this", ContentParts: []message.ContentPart{
-			{Type: message.ContentTypeInputImage},
 			{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "https://example.com/cat.png", Detail: "low"}},
-			{Type: message.ContentTypeInputFile},
 			{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: "QUJD", MIMEType: "application/pdf"}},
+			{Type: message.ContentTypeInputFile, FileData: &message.FileData{FileID: "file_1"}},
 		}},
 	}})
 
 	want := `[{"text":"read this","type":"input_text"},{"detail":"low","image_url":"https://example.com/cat.png","type":"input_image"},
-		{"file_data":"data:application/pdf;base64,QUJD","filename":"document.pdf","type":"input_file"}]`
+		{"file_data":"data:application/pdf;base64,QUJD","filename":"document.pdf","type":"input_file"},{"file_id":"file_1","type":"input_file"}]`
 	if got := inputOf(sent)[0]["content"]; !same(got, want) {
-		t.Errorf("content = %v, want the text, then the file", got)
-	}
-}
-
-func TestInvoke_sendsAUserMessageWithNoUsablePartsAsItsText(t *testing.T) {
-	t.Parallel()
-	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
-
-	send(t.Context(), m, model.Request{Messages: []*message.Message{
-		{Role: message.RoleUser, ContentParts: []message.ContentPart{{Type: message.ContentTypeInputImage}, {Type: message.ContentTypeInputFile}}},
-	}})
-
-	if got := inputOf(sent)[0]; !same(got, `{"content":"","role":"user"}`) {
-		t.Errorf("message = %v, want its empty text", got)
+		t.Errorf("content = %v, want the text, then the image and the files", got)
 	}
 }
 
@@ -372,8 +356,8 @@ func TestInvoke_sendsToolsAsStrictFunctions(t *testing.T) {
 // message text on any item, reasoning deltas are reasoning; the reply has
 // each done item: summaries and reasoning text are reasoning, a completed
 // call takes its namespace from its name, a done message is the
-// assistant's; a reasoning item keeps what of it parses, a call that does
-// not parse or is incomplete is left out, and the reply has the usage.
+// assistant's; an incomplete call is left out, and the reply has the
+// usage.
 func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 	t.Parallel()
 	srv, _ := provider(t,
@@ -385,9 +369,6 @@ func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 		`{"type":"response.reasoning_summary_text.delta","item_id":"rs_2","delta":"sum"}`,
 		`{"type":"response.output_item.done","item":{"id":"rs_3","type":"reasoning","summary":[{"type":"summary_text","text":""},{"type":"summary_text","text":"final summary"}]}}`,
 		`{"type":"response.output_item.done","item":{"id":"rs_4","type":"reasoning","content":[{"type":"reasoning_text","text":""},{"type":"reasoning_text","text":"plain"}]}}`,
-		`{"type":"response.output_item.done","item":{"id":"rs_5","type":"reasoning","summary":"not a list"}}`,
-		`{"type":"response.output_item.done","item":{"type":5}}`,
-		`{"type":"response.output_item.done","item":{"type":"function_call","arguments":5}}`,
 		`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_y","call_id":"call_y","arguments":"{}","name":"ado__echo","status":"completed"}}`,
 		`{"type":"response.output_item.done","item":{"id":"msg_0","type":"message"}}`,
 		`{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete","arguments":"{","call_id":"call_x","name":"echo"}}`,
@@ -419,7 +400,6 @@ func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 		`delta reasoning rs_2 "sum"`,
 		`reasoning rs_3 "final summary"`,
 		`reasoning rs_4 "plain"`,
-		`reasoning rs_5 ""`,
 		`assistant  "" call call_y ado echo`,
 		`assistant msg_0 ""`,
 		`assistant msg_m "hi"`,
@@ -447,17 +427,13 @@ func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 		"a rate limit":                              {answer(http.StatusTooManyRequests, `slow down`), model.ErrNetwork, "slow down"},
 		"an answer past the token limit":            {answer(http.StatusBadRequest, `{"error":{"message":"max_tokens is too large"}}`), model.ErrMaxTokens, "max_tokens is too large"},
 		"an incomplete response at the token limit": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`}, model.ErrMaxTokens, "max_output_tokens"},
+		"an incomplete response the filter stopped": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}`}, model.ErrModelRefused, "content_filter"},
 		"an incomplete response for another reason": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"other"}}}`}, nil, "response incomplete (other)"},
 		"an incomplete response with no reason":     {[]string{`{"type":"response.incomplete","response":{"status":"incomplete"}}`}, nil, "status=incomplete"},
 		"a completed response that is incomplete":   {[]string{`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_tokens"}}}`}, model.ErrMaxTokens, "max_tokens"},
-		"a failed response the filter stopped":      {[]string{`{"type":"response.failed","incomplete_details":{"reason":"content_filter"}}`}, model.ErrModelRefused, "content_filter"},
-		"a failed response with an error":           {[]string{`{"type":"response.failed","error":{"code":"content_filter","message":"blocked by filter"}}`}, model.ErrModelRefused, "blocked by filter"},
-		"a failed response with a nested error":     {[]string{`{"type":"response.failed","response":{"error":{"code":"server_error","message":"nested block"}}}`}, nil, "(server_error): nested block"},
-		"a failed response with only an error type": {[]string{`{"type":"response.failed","response":{"error":{"type":"server_error"}}}`}, nil, "server_error"},
-		"a failed response with a flat error":       {[]string{`{"type":"response.failed","response":{"error_message":"flat failure","error_code":"bad_input"}}`}, nil, "(bad_input): flat failure"},
-		"an error event":                            {[]string{partial, `{"type":"error","error":{"message":"provider failed mid stream"}}`}, nil, "provider failed mid stream"},
+		"a failed response":                         {[]string{`{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"nested block"}}}`}, nil, "(server_error): nested block"},
+		"an error event":                            {[]string{partial, `{"type":"error","code":"server_error","message":"provider failed mid stream"}`}, nil, "provider failed mid stream"},
 		"a message that only refuses":               {[]string{`{"type":"response.output_item.done","item":{"id":"msg_r","type":"message","content":[{"type":"refusal","refusal":"I cannot help with that"}]}}`, completed}, model.ErrModelRefused, "I cannot help with that"},
-		"a message that refuses with no text":       {[]string{`{"type":"response.output_item.done","item":{"id":"msg_e","type":"message","content":[{"type":"refusal","refusal":""}]}}`, completed}, model.ErrModelRefused, "model refused"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

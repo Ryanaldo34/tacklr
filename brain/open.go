@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path"
-	"strings"
 
 	"github.com/google/uuid"
 )
@@ -29,7 +28,6 @@ func (e *Engine) Resolve(ctx context.Context, scope Scope, ref string) (uuid.UUI
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return uuid.Nil, err
 	}
-	ref = strings.TrimSpace(ref)
 	if id, err := uuid.Parse(ref); err == nil {
 		return id, nil
 	}
@@ -48,9 +46,6 @@ func (e *Engine) Resolve(ctx context.Context, scope Scope, ref string) (uuid.UUI
 func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (Opened, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return Opened{}, err
-	}
-	if id == uuid.Nil {
-		return Opened{}, fmt.Errorf("%w: object id is required", ErrInvalid)
 	}
 	tree, err := e.store.GetTree(ctx, scope, id, PartQuery{Limit: openChildren + 1})
 	if err != nil {
@@ -81,9 +76,6 @@ func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (Opened, e
 func (e *Engine) Get(ctx context.Context, scope Scope, id uuid.UUID) (Object, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return Object{}, err
-	}
-	if id == uuid.Nil {
-		return Object{}, fmt.Errorf("%w: object id is required", ErrInvalid)
 	}
 	obj, err := e.store.Get(ctx, scope, id)
 	if err != nil {

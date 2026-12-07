@@ -93,7 +93,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	steer := e.Prompt(ctx, id, engine.Prompt{Text: "steer"})
 	_, refused := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
 	restore()
-	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete })
+	end := last(untilEnd(t, sub))
 	st, stErr := e.Status(ctx, id)
 	late, lateErr := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
 	_, again := e.CreateSession(ctx, engine.CreateSession{SessionID: "late"})
@@ -172,8 +172,8 @@ func TestEngine_aLedgerThatFailsFailsItsReadsAndWrites(t *testing.T) {
 }
 
 // TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven: a process that
-// did not create a session reads its status and head, and every operation
-// that drives it, or adds a child to it, fails naming its owner.
+// did not create a session reads its status and head, and a prompt to it
+// and a child of it fail naming its owner.
 func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -194,12 +194,8 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	// Act
 	st, statusErr := second.Status(ctx, id)
 	_, headErr := second.Head(ctx, id)
-	_, subscribe := second.Subscribe(ctx, id, 0)
 	_, child := second.CreateSession(ctx, engine.CreateSession{Parent: id})
-	driven := map[string]error{
-		"a prompt": second.Prompt(ctx, id, engine.Prompt{Text: "hi"}), "a resume": second.Resume(ctx, id, engine.Resume{}),
-		"a cancel": second.Cancel(ctx, id), "a close": second.Close(ctx, id), "a subscribe": subscribe, "a child": child,
-	}
+	driven := map[string]error{"a prompt": second.Prompt(ctx, id, engine.Prompt{Text: "hi"}), "a child": child}
 
 	// Assert
 	if statusErr != nil || headErr != nil || st.State != engine.Running {

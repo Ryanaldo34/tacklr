@@ -61,7 +61,7 @@ func (d Dir) List(context.Context) ([]Summary, error) {
 // Read implements Provider: it reads only the SKILL.md of name's
 // directory.
 func (d Dir) Read(_ context.Context, name string) (Skill, error) {
-	dir := strings.TrimSpace(d.Root)
+	dir := d.Root
 	info, err := os.Lstat(filepath.Join(dir, name))
 	if dir == "" || !fs.ValidPath(name) || strings.Contains(name, "/") || errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
 		return Skill{}, fmt.Errorf("%w %q", ErrUnknown, name)
@@ -74,7 +74,7 @@ func (d Dir) Read(_ context.Context, name string) (Skill, error) {
 
 // load parses every skill under Root, sorted by name.
 func (d Dir) load() ([]Skill, error) {
-	dir := strings.TrimSpace(d.Root)
+	dir := d.Root
 	if dir == "" {
 		return nil, nil
 	}

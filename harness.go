@@ -351,12 +351,11 @@ func (a *Harness) Commit(ctx context.Context, st State, in CommitIn, emit func(s
 		}
 	}
 	for _, user := range in.Users {
-		var bad []string
-		for _, m := range user.MIMETypes() {
-			if !a.opts.Model.SupportsMIME(m) {
-				bad = append(bad, m)
-			}
+		mimes, err := user.MIMETypes()
+		if err != nil {
+			return st, nil, fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
+		bad := slices.DeleteFunc(mimes, a.opts.Model.SupportsMIME)
 		if len(bad) > 0 {
 			return st, nil, fmt.Errorf("%w: unsupported content type(s): %s", ErrInvalid, strings.Join(bad, ", "))
 		}
@@ -382,7 +381,7 @@ func (a *Harness) commitReplyRound(ctx context.Context, st State, r *Round, emit
 		st = st.apply(c.Out.Writes)
 		if plan := c.Out.Writes.Plan; plan != nil {
 			emit(session.Event{Type: session.EventPlanUpdate, Data: encode(st.Todos)})
-			effect = max(effect, plan.Effect)
+			effect = plan.Effect
 		}
 		msgs = append(msgs, c.Out.Result)
 	}

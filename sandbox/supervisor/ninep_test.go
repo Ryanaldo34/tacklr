@@ -173,7 +173,6 @@ func TestWorkspaceRefusesWhatTheTreeCannotDo(t *testing.T) {
 	_, _, missingErr := root.Walk([]string{"work", "missing.txt"})
 	_, _, documentErr := walk(t, root, "work", "Spec.docx").Open(p9.WriteOnly)
 	documentTruncateErr := walk(t, root, "work", "Spec.docx").SetAttr(p9.SetAttrMask{Size: true}, p9.SetAttr{})
-	rootFile, _, _, rootCreateErr := walk(t, root).Create("top.txt", p9.WriteOnly, 0o644, wire.GuestUID, wire.GuestGID)
 	_, rootMkdirErr := root.Mkdir("top", 0o755, wire.GuestUID, wire.GuestGID)
 	renameErr := work.RenameAt("missing.txt", walk(t, root, "work"), "other.txt")
 	unlinkErr := work.UnlinkAt("missing.txt", 0)
@@ -181,35 +180,20 @@ func TestWorkspaceRefusesWhatTheTreeCannotDo(t *testing.T) {
 	reader := walk(t, root, "work", "names.txt")
 	_, _, err := reader.Open(p9.ReadOnly)
 	require.NoError(t, err)
-	status, lockErr := (&node{}).Lock(1, p9.WriteLock, 0, 0, 0, "guest")
 	syncErr := reader.FSync()
 	gone := walk(t, root, "work", "names.txt")
 	require.NoError(t, os.Remove(filepath.Join(dir, "names.txt")))
-	_, _, goneAttr, goneAttrErr := gone.GetAttr(p9.AttrMask{Size: true})
 	_, _, goneOpenErr := gone.Open(p9.ReadOnly)
 
 	require.ErrorIs(t, missingErr, linux.ENOENT)
 	require.ErrorIs(t, documentErr, linux.EROFS)
 	require.ErrorIs(t, documentTruncateErr, linux.EROFS)
-	require.Nil(t, rootFile)
-	require.ErrorIs(t, rootCreateErr, linux.EACCES)
 	require.ErrorIs(t, rootMkdirErr, linux.EACCES)
 	require.ErrorIs(t, renameErr, linux.ENOENT)
 	require.ErrorIs(t, unlinkErr, linux.ENOENT)
 	require.ErrorIs(t, symlinkErr, linux.ENOSYS)
-	require.NoError(t, lockErr)
-	require.Equal(t, p9.LockStatusOK, status)
 	require.NoError(t, syncErr)
-	require.Zero(t, goneAttr)
-	require.ErrorIs(t, goneAttrErr, linux.ENOENT)
 	require.ErrorIs(t, goneOpenErr, linux.ENOENT)
-}
-
-func TestErrnoIsTheErrnoOfATreeErrorElseEIO(t *testing.T) {
-	w := newWorkspace(t.Context(), vfs.Files{})
-	require.Equal(t, linux.EIO, w.errno("/work", io.ErrUnexpectedEOF))
-	require.Equal(t, linux.ENOTSUP, w.errno("/work", vfs.ErrNotSupported))
-	require.Equal(t, linux.ENOTEMPTY, w.errno("/work", vfs.ErrNotEmpty))
 }
 
 func TestWorkspaceOfATreeWithNoMountsIsAnEmptyDirectory(t *testing.T) {

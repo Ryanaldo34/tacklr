@@ -8,17 +8,16 @@ import (
 	"github.com/ryanaldo34/tacklr/model"
 )
 
-// TestNetwork_marksATransportFailureOnce: a marked error is ErrNetwork and
-// keeps its text and its cause; nil stays nil.
-func TestNetwork_marksATransportFailureOnce(t *testing.T) {
+// TestNetwork_marksATransportFailure: a marked error is ErrNetwork and
+// keeps its text and its cause.
+func TestNetwork_marksATransportFailure(t *testing.T) {
 	t.Parallel()
 	cause := errors.New("dial refused")
 
 	marked := model.Network(cause)
-	again := model.Network(marked)
 
-	if !errors.Is(marked, model.ErrNetwork) || !errors.Is(marked, cause) || marked.Error() != "dial refused" || again.Error() != "dial refused" || model.Network(nil) != nil {
-		t.Fatalf("Network(%v) = %v, again %v", cause, marked, again)
+	if !errors.Is(marked, model.ErrNetwork) || !errors.Is(marked, cause) || marked.Error() != "dial refused" {
+		t.Fatalf("Network(%v) = %v", cause, marked)
 	}
 }
 

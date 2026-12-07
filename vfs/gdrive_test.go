@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -47,9 +46,8 @@ func mountDriveErr(t *testing.T, open vfs.Open, b mount.Binding) (*vfs.MountSess
 
 // TestDrive_aFolderIDMustNameAFolderThatResolves: a binding mounts My
 // Drive with no folder ID, and does not mount a folder ID that names a
-// file, nothing, or a shortcut to a file that is gone, nor a binding of
-// another provider. A shortcut to itself
-// and a path below a file are not found.
+// file or a shortcut to a file that is gone, nor a binding of another
+// provider. A shortcut to itself and a path below a file are not found.
 func TestDrive_aFolderIDMustNameAFolderThatResolves(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -66,20 +64,17 @@ func TestDrive_aFolderIDMustNameAFolderThatResolves(t *testing.T) {
 
 	_, foreign := mountDriveErr(t, open, mount.Binding{Provider: mount.ProviderMicrosoft, Params: map[string]string{}})
 	myDrive := at("")
-	file, missing, dangling := at("nda"), at("missing"), at("dangle")
+	file, dangling := at("nda"), at("dangle")
 	_, loopErr := ms.Route(ctx, "/workspace/contracts/loop").Stat(ctx)
 	_, belowErr := ms.Route(ctx, "/workspace/contracts/nda.pdf/x").Stat(ctx)
 
 	if myDrive != nil {
 		t.Errorf("mount of My Drive = %v", myDrive)
 	}
-	if file == nil || !strings.Contains(file.Error(), "not a folder") {
-		t.Errorf("mount of a file = %v, want not a folder", file)
+	if !errors.Is(file, vfs.ErrNotDir) || foreign == nil {
+		t.Errorf("mount of a file = %v, with a Graph binding = %v, want both refused", file, foreign)
 	}
-	if foreign == nil || !strings.Contains(foreign.Error(), "cannot mount a Drive folder") {
-		t.Errorf("mount with a Graph binding = %v, want it refused", foreign)
-	}
-	for name, err := range map[string]error{"a missing folder": missing, "a shortcut to a gone file": dangling, "a shortcut to itself": loopErr, "a path below a file": belowErr} {
+	for name, err := range map[string]error{"a shortcut to a gone file": dangling, "a shortcut to itself": loopErr, "a path below a file": belowErr} {
 		if !errors.Is(err, vfs.ErrNotExist) {
 			t.Errorf("%s = %v, want ErrNotExist", name, err)
 		}
@@ -270,18 +265,14 @@ func TestDrive_aFailedDriveCallEndsTheOperation(t *testing.T) {
 		fault    testdrive.Fault
 		path     string
 		op       func(context.Context, vfs.Route) error
-		want     error
 	}{
-		"a refused listing":           {false, refused("files.list", "root-a"), "", routeOps["list"], vfs.ErrPermission},
-		"a refused file":              {false, refused("files.media", "note"), "acme/note.md", routeOps["read"], vfs.ErrPermission},
-		"a refused Docs read":         {true, refused("documents.get", "doc1"), "Spec", routeOps["text"], vfs.ErrPermission},
-		"a refused trash":             {true, refused("files.update", "nda"), "nda.pdf", routeOps["remove"], vfs.ErrPermission},
-		"a refused upload":            {true, refused("files.update", "nda"), "nda.pdf", write, vfs.ErrPermission},
-		"a refused lookup of a write": {true, refused("files.list", "root-a"), "new.txt", write, vfs.ErrPermission},
-		"a refused folder of a write": {true, refused("files.create", ""), "dir/new.txt", write, vfs.ErrPermission},
-		"a refused new folder":        {true, refused("files.create", ""), "new", routeOps["mkdir"], vfs.ErrPermission},
-		"a refused lookup of a path":  {true, refused("files.list", "sub"), "acme/x", routeOps["mkdir"], vfs.ErrPermission},
-		"a refused list of a removal": {true, refused("files.list", "sub"), "acme", routeOps["remove"], vfs.ErrPermission},
+		"a refused listing":           {false, refused("files.list", "root-a"), "", routeOps["list"]},
+		"a refused file":              {false, refused("files.media", "note"), "acme/note.md", routeOps["read"]},
+		"a refused trash":             {true, refused("files.update", "nda"), "nda.pdf", routeOps["remove"]},
+		"a refused upload":            {true, refused("files.update", "nda"), "nda.pdf", write},
+		"a refused lookup of a write": {true, refused("files.list", "root-a"), "new.txt", write},
+		"a refused folder of a write": {true, refused("files.create", ""), "dir/new.txt", write},
+		"a refused list of a removal": {true, refused("files.list", "sub"), "acme", routeOps["remove"]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -292,8 +283,8 @@ func TestDrive_aFailedDriveCallEndsTheOperation(t *testing.T) {
 
 			err := c.op(ctx, ms.Route(ctx, "/workspace/contracts/"+c.path))
 
-			if !errors.Is(err, c.want) {
-				t.Fatalf("err = %v, want %v", err, c.want)
+			if !errors.Is(err, vfs.ErrPermission) {
+				t.Fatalf("err = %v, want ErrPermission", err)
 			}
 		})
 	}

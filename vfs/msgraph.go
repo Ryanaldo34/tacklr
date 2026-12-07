@@ -25,10 +25,8 @@ const graphItemFields = "id,name,size,cTag,lastModifiedDateTime,folder,file,pack
 // is the API root, ending in "/" ("" for the public Graph endpoint; set it
 // for a national cloud or a proxy); httpClient nil is http.DefaultClient.
 // The binding's driveId, else the drive of its siteId, else the user's own
-// drive (a personal account only) holds the folder, its itemId (the drive
-// root when empty). account is the default of the binding's account
-// param.
-func Graph(base string, httpClient *http.Client, account string) Open {
+// drive holds the folder, its itemId (the drive root when empty).
+func Graph(base string, httpClient *http.Client) Open {
 	return func(ctx context.Context, slot Slot) (Provider, error) {
 		if slot.Token == nil {
 			return nil, nil
@@ -38,18 +36,10 @@ func Graph(base string, httpClient *http.Client, account string) Open {
 			return nil, fmt.Errorf("vfs: a %q binding cannot mount a Graph folder", b.Provider)
 		}
 		c := apiClient(slot.Token, base, "https://graph.microsoft.com/v1.0/", httpClient)
-		acct, err := graphAccount(account, b.Params[mount.ParamAccount])
-		if err != nil {
-			return nil, err
-		}
-		driveID := strings.TrimSpace(b.Params[mount.ParamDriveID])
-		siteID := strings.TrimSpace(b.Params[mount.ParamSiteID])
-		if acct == AccountOrganization && driveID == "" && siteID == "" {
-			return nil, fmt.Errorf("vfs: msgraph organization account requires siteId or driveId")
-		}
+		driveID := b.Params[mount.ParamDriveID]
 		if driveID == "" {
 			drivePath := "me/drive"
-			if siteID != "" {
+			if siteID := b.Params[mount.ParamSiteID]; siteID != "" {
 				drivePath = "sites/" + url.PathEscape(siteID) + "/drive"
 			}
 			var drive struct {
@@ -58,18 +48,15 @@ func Graph(base string, httpClient *http.Client, account string) Open {
 			if err := c.Call(ctx, http.MethodGet, drivePath, url.Values{"$select": {"id"}}, nil, &drive); err != nil {
 				return nil, err
 			}
-			if drive.ID == "" {
-				return nil, errors.New("vfs: msgraph drive id missing")
-			}
 			driveID = drive.ID
 		}
 		p := &graphProvider{c: c, driveID: driveID}
-		root, err := p.item(ctx, strings.TrimSpace(b.Params[mount.ParamItemID]), "")
+		root, err := p.item(ctx, b.Params[mount.ParamItemID], "")
 		if err != nil {
 			return nil, err
 		}
 		if root.Folder == nil {
-			return nil, errors.New("vfs: msgraph itemId is not a folder")
+			return nil, fmt.Errorf("%w: msgraph itemId is not a folder", ErrNotDir)
 		}
 		root.Name = "."
 		p.root = root
@@ -82,21 +69,6 @@ type graphProvider struct {
 	c       rest.Client
 	driveID string
 	root    graphItem
-}
-
-func graphAccount(factory, param string) (string, error) {
-	raw := strings.ToLower(strings.TrimSpace(param))
-	if raw == "" {
-		raw = strings.ToLower(strings.TrimSpace(factory))
-	}
-	switch raw {
-	case "", AccountOrganization:
-		return AccountOrganization, nil
-	case AccountPersonal:
-		return AccountPersonal, nil
-	default:
-		return "", fmt.Errorf("vfs: msgraph account %q is not organization or personal", raw)
-	}
 }
 
 // graphItem is the driveItem JSON. A package (OneNote) has a type and no

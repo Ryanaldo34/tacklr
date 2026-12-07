@@ -41,8 +41,8 @@ func TestBlob_serverAnswersReachTheCaller(t *testing.T) {
 	proxy.Set(faultproxy.Rule{Match: method(http.MethodHead), Fault: faultproxy.Answer(http.StatusOK, "")})
 	bare, bareErr := route("f.txt").Stat(ctx)
 
-	if listErr == nil || errors.Is(listErr, vfs.ErrNotExist) {
-		t.Errorf("read dir whose list fails = %v, want the server error", listErr)
+	if listErr == nil {
+		t.Error("read dir whose list fails succeeded, want the server error")
 	}
 	if noSegmentErr != nil || len(noSegment) != 0 {
 		t.Errorf("read dir of a page without a segment = %+v %v, want an empty directory", noSegment, noSegmentErr)

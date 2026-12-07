@@ -3,7 +3,6 @@ package tacklr
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/ryanaldo34/tacklr/model"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -41,15 +40,8 @@ func (e *correctionError) Unwrap() error { return e.cause }
 func (e *correctionError) Is(target error) bool { return target == ErrCorrection }
 
 // Correction is cause with the model-facing text msg: Error() is msg, and
-// errors.Is matches ErrCorrection and cause. An empty msg is cause's text,
-// and a cause that is a correction already is kept as it is.
+// errors.Is matches ErrCorrection and cause.
 func Correction(cause error, msg string) error {
-	if _, ok := errors.AsType[*correctionError](cause); ok {
-		return cause
-	}
-	if msg = strings.TrimSpace(msg); msg == "" && cause != nil {
-		msg = cause.Error()
-	}
 	return &correctionError{msg: msg, cause: cause}
 }
 

@@ -28,8 +28,6 @@ func EmitEventSeverity(ctx context.Context, name string, severity log.Severity, 
 	rec.SetEventName(name)
 	rec.SetSeverity(severity)
 	rec.SetBody(attribute.StringValue(name))
-	if len(attrs) > 0 {
-		rec.AddAttributes(attrs...)
-	}
+	rec.AddAttributes(attrs...)
 	Logger().Emit(ctx, rec)
 }

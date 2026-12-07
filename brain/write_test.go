@@ -52,10 +52,9 @@ func TestPut_catalogEnforced(t *testing.T) {
 		{"parent with parent_id", brain.Object{Kind: "Document", ParentID: &pid, Properties: map[string]any{"stage": "open"}}, "must not have parent_id"},
 		{"part without parent", brain.Object{Kind: "Chunk"}, "requires parent_id"},
 		{"bad datetime", brain.Object{Kind: "Document", Properties: map[string]any{"stage": "open", "when": "nope"}}, "RFC3339"},
-		{"zero datetime", brain.Object{Kind: "Document", Properties: map[string]any{"stage": "open", "when": time.Time{}}}, "zero time"},
 		{"value outside the enum", brain.Object{Kind: "Document", Properties: map[string]any{"stage": "open", "tier": "Yellowish"}}, "enum"},
-		{"no kind", brain.Object{Kind: " "}, "kind is required"},
-		{"invalid namespace", brain.Object{Kind: "Document", Namespace: brain.Namespace{{Name: "", Value: "x"}}}, "name"},
+		{"no kind", brain.Object{}, "kind is required"},
+		{"invalid namespace", brain.Object{Kind: "Document", Namespace: brain.Namespace{{Name: "", Value: "x"}}}, "namespace attr"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

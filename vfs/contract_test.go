@@ -28,7 +28,7 @@ func TestLocal_contract(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return vfstest.Backend{Session: ms, Root: "/workspace/data", ReadsAfterRemove: true}
+		return vfstest.Backend{Session: ms, Root: "/workspace/data"}
 	})
 }
 

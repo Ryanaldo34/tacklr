@@ -99,23 +99,23 @@ func hello() model.Request {
 	return model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "hi"}}}
 }
 
-// TestModel_capabilitiesFollowTheModelID: every model takes text, the four
+// TestModel_capabilitiesFollowTheModelID: every model takes the four
 // image types and PDF. A Claude model id, also behind a gateway's prefix,
 // has a 1M-token window, or 200K on an older model. Another id, such as a
 // deployment name, has no known window unless the host sets one.
 func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	t.Parallel()
-	mimes := []string{"", "text/markdown", "image/png", "image/webp", "application/pdf", "application/zip"}
+	mimes := []string{"image/png", "image/webp", "application/pdf", "application/zip"}
 	for _, tc := range []struct {
 		model, window string
 		set           int
 		supports      []bool
 	}{
-		{model: "claude-opus-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, true, true, false}},
-		{model: "claude-haiku-4-5", window: "200000 <nil>", supports: []bool{true, true, true, true, true, false}},
-		{model: "gateway/claude-sonnet-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, true, true, false}},
-		{model: "my-deployment", window: `0 max context window: unknown model "my-deployment": unknown model`, supports: []bool{true, true, true, true, true, false}},
-		{model: "my-deployment", set: 8000, window: "8000 <nil>", supports: []bool{true, true, true, true, true, false}},
+		{model: "claude-opus-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, false}},
+		{model: "claude-haiku-4-5", window: "200000 <nil>", supports: []bool{true, true, true, false}},
+		{model: "gateway/claude-sonnet-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, false}},
+		{model: "my-deployment", window: `0 max context window: unknown model "my-deployment": unknown model`, supports: []bool{true, true, true, false}},
+		{model: "my-deployment", set: 8000, window: "8000 <nil>", supports: []bool{true, true, true, false}},
 	} {
 		m := anthropic.New(nil).WithModel(tc.model).WithContextWindow(tc.set)
 		n, err := m.MaxContextWindow()
@@ -184,15 +184,12 @@ func TestInvoke_sendsUserMediaAsBlocksBeforeTheText(t *testing.T) {
 	look := &message.Message{Role: message.RoleUser, Content: "look", ContentParts: []message.ContentPart{
 		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png;base64,iVBO"}},
 		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "https://example.com/cat.png"}},
-		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png,raw"}},
-		{Type: message.ContentTypeInputImage},
 		{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: "JVBE", MIMEType: "application/pdf"}},
 		{Type: message.ContentTypeInputFile, FileData: &message.FileData{FileID: "file_1"}},
-		{Type: message.ContentTypeInputFile, FileData: &message.FileData{}},
 		{Type: message.ContentTypeOutputText, Text: "not media"},
 	}}
 
-	body := sent(t.Context(), t, m, a, model.Request{Messages: []*message.Message{nil, look}})
+	body := sent(t.Context(), t, m, a, model.Request{Messages: []*message.Message{look}})
 
 	want := `[{"source":{"data":"iVBO","media_type":"image/png","type":"base64"},"type":"image"},
 		{"source":{"type":"url","url":"https://example.com/cat.png"},"type":"image"},
@@ -200,7 +197,7 @@ func TestInvoke_sendsUserMediaAsBlocksBeforeTheText(t *testing.T) {
 		{"source":{"file_id":"file_1","type":"file"},"type":"document"},
 		{"text":"look","type":"text"}]`
 	if got := turnsOf(body)[0]["content"]; !same(got, want) {
-		t.Errorf("user content = %v, want the usable media, then the text", got)
+		t.Errorf("user content = %v, want the media, then the text", got)
 	}
 }
 
@@ -456,9 +453,6 @@ func TestInvoke_failuresAreTyped(t *testing.T) {
 			return ok && apiErr.Status == http.StatusUnauthorized && err.Error() == "provider HTTP 401 (authentication_error): invalid x-api-key"
 		}},
 		"an error event": {handler: answer(http.StatusOK, sse(start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)), want: func(err error) bool { return errors.Is(err, model.ErrNetwork) }},
-		"an error event with no error": {handler: answer(http.StatusOK, sse(start, `{"type":"error"}`)), want: func(err error) bool {
-			return err != nil && err.Error() == "provider HTTP 200: no error body"
-		}},
 		"a refusal": {handler: answer(http.StatusOK, sse(start, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"not allowed"}}}`, stop)), want: func(err error) bool {
 			return errors.Is(err, model.ErrModelRefused) && strings.Contains(err.Error(), "not allowed")
 		}},

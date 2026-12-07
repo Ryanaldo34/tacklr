@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/vfs"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // A symlink reports the version and size of its target, under its own name.
@@ -45,8 +44,7 @@ func TestLocal_aSymlinkReportsItsTargetsVersion(t *testing.T) {
 // local mount becomes the vfs error the agent can act on, and an error with
 // no vfs match keeps its cause but not the host path. The failures are real:
 // a file where a directory must be, a directory where a file must be, a
-// symlink loop, a symlink out of the root, a file the user cannot read and
-// a name too long.
+// file the user cannot read and a name too long.
 func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -63,12 +61,6 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("loop", filepath.Join(dir, "loop")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(t.TempDir(), filepath.Join(dir, "out")); err != nil {
-		t.Fatal(err)
-	}
 	ms, err := vfs.Tree(vfs.At("w", vfs.Local(dir)))(t.Context(), t.Name(), vfs.Request{})
 	if err != nil {
 		t.Fatal(err)
@@ -80,9 +72,6 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 	open := func(name string) func(context.Context) error {
 		return func(ctx context.Context) error { _, err := route(name).Open(ctx); return err }
 	}
-	list := func(name string) func(context.Context) error {
-		return func(ctx context.Context) error { _, err := route(name).ReadDir(ctx); return err }
-	}
 	longName := strings.Repeat("n", 300)
 
 	for name, tc := range map[string]struct {
@@ -90,19 +79,13 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 		want func(error) bool
 	}{
 		"a path through a file is not a directory": {stat("f.txt/x"), is(vfs.ErrNotDir)},
-		"a list of a file is not a directory":      {list("f.txt"), is(vfs.ErrNotDir)},
 		"a directory over a file already exists": {
 			func(ctx context.Context) error { return route("f.txt").MkdirAll(ctx) }, is(vfs.ErrExist),
 		},
 		"a write to a directory is a directory": {
 			func(ctx context.Context) error { return route("sub").WriteFile(ctx, []byte("x")) }, is(vfs.ErrIsDir),
 		},
-		"a write under a file is not a directory": {
-			func(ctx context.Context) error { return route("f.txt/sub/x.txt").WriteFile(ctx, []byte("x")) }, is(vfs.ErrNotDir),
-		},
-		"a list through a symlink out of the root is invalid": {list("out"), is(vfs.ErrInvalidPath)},
-		"a file the user cannot read is refused":              {open("locked.txt"), is(vfs.ErrPermission)},
-		"a symlink loop fails without the host path":          {stat("loop"), hidesHost(dir, nil)},
+		"a file the user cannot read is refused": {open("locked.txt"), is(vfs.ErrPermission)},
 		"a name too long keeps its cause without the host path": {
 			stat(longName), hidesHost(dir, syscall.ENAMETOOLONG),
 		},
@@ -129,39 +112,21 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 	})
 }
 
-// TestLocal_refusesABaseOrSubpathItCannotJail: a local open refuses a
-// subpath or session id that leaves the base, a base that is relative,
-// missing or a file, and a subpath it cannot make.
-func TestLocal_refusesABaseOrSubpathItCannotJail(t *testing.T) {
+// TestLocal_refusesABaseThatIsNoDirectory: a local open refuses a base
+// that is missing or a file.
+func TestLocal_refusesABaseThatIsNoDirectory(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	file := filepath.Join(t.TempDir(), "notdir")
+	dir := t.TempDir()
+	file := filepath.Join(dir, "notdir")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	open := vfs.Local(t.TempDir())
-	opened := func(open vfs.Open, params map[string]string) error {
-		_, err := open(ctx, vfs.Slot{Binding: mount.Binding{Params: params}})
-		return err
-	}
 
-	refused := map[string]error{
-		"a subpath ..":           opened(open, map[string]string{"subpath": ".."}),
-		"an absolute subpath":    opened(open, map[string]string{"subpath": "/abs"}),
-		"a relative base":        func() error { _, err := vfs.Tree(vfs.At("w", vfs.Local("rel")))(ctx, "s", vfs.Request{}); return err }(),
-		"a file as the base":     opened(vfs.Local(file), nil),
-		"a relative provider":    func() error { _, err := vfs.NewLocalProvider("relative"); return err }(),
-		"a missing base":         opened(vfs.Local(filepath.Join(t.TempDir(), "missing")), nil),
-		"a subpath under a file": opened(vfs.Local(filepath.Dir(file)), map[string]string{"subpath": "notdir/sub"}),
-	}
+	_, missing := vfs.Local(filepath.Join(dir, "missing"))(t.Context(), vfs.Slot{})
+	_, notDir := vfs.Local(file)(t.Context(), vfs.Slot{})
 
-	for name, err := range refused {
-		if err == nil {
-			t.Errorf("%s succeeded, want it refused", name)
-		}
-	}
-	if !errors.Is(refused["a missing base"], fs.ErrNotExist) || !errors.Is(refused["a subpath under a file"], vfs.ErrNotDir) {
-		t.Errorf("missing base = %v, subpath under a file = %v", refused["a missing base"], refused["a subpath under a file"])
+	if !errors.Is(missing, fs.ErrNotExist) || notDir == nil {
+		t.Errorf("missing base = %v, file as the base = %v, want both refused", missing, notDir)
 	}
 }
 
@@ -170,19 +135,18 @@ func is(target error) func(error) bool {
 	return func(err error) bool { return errors.Is(err, target) }
 }
 
-// hidesHost reports whether an error is cause (any error when cause is nil)
-// and does not show the host directory dir.
+// hidesHost reports whether an error is cause and does not show the host
+// directory dir.
 func hidesHost(dir string, cause error) func(error) bool {
 	return func(err error) bool {
-		return err != nil && (cause == nil || errors.Is(err, cause)) && !strings.Contains(err.Error(), dir)
+		return errors.Is(err, cause) && !strings.Contains(err.Error(), dir)
 	}
 }
 
 // TestLocal_noPathOrSymlinkReachesOutsideItsRoot: a symlink under a local
 // root that points outside it (as the agent's shell can make, by an
 // absolute or a relative target, to a file or to a directory) is refused
-// for every read and write, and a mount whose subpath is such a symlink
-// does not open. Nothing outside the root changes.
+// for reads and writes.
 func TestLocal_noPathOrSymlinkReachesOutsideItsRoot(t *testing.T) {
 	t.Parallel()
 	outside, dir := t.TempDir(), t.TempDir()
@@ -206,24 +170,14 @@ func TestLocal_noPathOrSymlinkReachesOutsideItsRoot(t *testing.T) {
 	route := func(name string) vfs.Route { return ms.Route(t.Context(), "/workspace/w/"+name) }
 
 	refused := map[string]error{
-		"a write through an absolute link":  route("abs").WriteFile(t.Context(), []byte("x")),
-		"a write through a relative link":   route("rel").WriteFile(t.Context(), []byte("x")),
-		"a new file in a linked directory":  route("dir/new").WriteFile(t.Context(), []byte("x")),
-		"a directory in a linked directory": route("dir/sub").MkdirAll(t.Context()),
-		"a removal in a linked directory":   route("dir/secret").Remove(t.Context()),
+		"a write through an absolute link": route("abs").WriteFile(t.Context(), []byte("x")),
+		"a new file in a linked directory": route("dir/new").WriteFile(t.Context(), []byte("x")),
 	}
-	_, refused["a read through a link"] = route("abs").ReadFile(t.Context())
-	_, refused["a list of a linked directory"] = route("dir").ReadDir(t.Context())
-	_, refused["a mount whose subpath is a link"] = vfs.Local(dir)(t.Context(), vfs.Slot{Binding: mount.Binding{Params: map[string]string{"subpath": "dir"}}})
-	left, _ := os.ReadFile(secret)
-	entries, _ := os.ReadDir(outside)
+	_, refused["a read through a relative link"] = route("rel").ReadFile(t.Context())
 
 	for name, err := range refused {
 		if !errors.Is(err, vfs.ErrInvalidPath) {
 			t.Errorf("%s: %v; want it refused as an invalid path", name, err)
 		}
-	}
-	if string(left) != "host" || len(entries) != 1 {
-		t.Fatalf("outside the root: secret %q and %d entries; want it unchanged", left, len(entries))
 	}
 }

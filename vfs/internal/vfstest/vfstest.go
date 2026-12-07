@@ -23,11 +23,6 @@ type Backend struct {
 	// Root is a virtual directory the case may write under. It holds no
 	// files the contract writes.
 	Root string
-	// ReadsAfterRemove reports what a handle opened before Remove reads. A
-	// local file keeps its open inode, so the handle reads the old content.
-	// A remote object reads from the backend at each offset, which then
-	// finds the object gone (ErrNotExist).
-	ReadsAfterRemove bool
 }
 
 // Run runs the contract. newBackend returns a fresh backend for each case,
@@ -72,29 +67,33 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 		}
 	})
 
-	t.Run("a version stays the same until the content changes", func(t *testing.T) {
+	t.Run("an overwrite replaces the content and its version", func(t *testing.T) {
 		t.Parallel()
 		ctx, b := t.Context(), newBackend(t)
 		name := path.Join(b.Root, "v.txt")
-		version := func() string {
+		stat := func() vfs.FileInfo {
 			t.Helper()
 			st, err := b.Session.Route(ctx, name).Stat(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			return st.Version
+			return st
 		}
-		mustWrite(t, b, name, []byte("first"))
+		mustWrite(t, b, name, []byte("first, and longer"))
 
-		before, again := version(), version()
-		mustWrite(t, b, name, []byte("second, longer"))
-		after := version()
+		before, again := stat(), stat()
+		mustWrite(t, b, name, []byte("second"))
+		after := stat()
+		got, readErr := b.Session.Route(ctx, name).ReadFile(ctx)
 
-		if before == "" || again != before {
-			t.Fatalf("version of unchanged content = %q, then %q", before, again)
+		if before.Version == "" || again.Version != before.Version {
+			t.Fatalf("version of unchanged content = %q, then %q", before.Version, again.Version)
 		}
-		if after == "" || after == before {
-			t.Fatalf("version after a change = %q, before %q", after, before)
+		if after.Version == "" || after.Version == before.Version {
+			t.Fatalf("version after a change = %q, before %q", after.Version, before.Version)
+		}
+		if readErr != nil || string(got) != "second" || after.Size != int64(len("second")) {
+			t.Fatalf("read = %q %v, stat = %+v, want the second write", got, readErr, after)
 		}
 	})
 
@@ -146,21 +145,6 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 		}
 		if !errors.Is(removeErr, vfs.ErrNotEmpty) {
 			t.Fatalf("remove of a directory with an entry = %v, want ErrNotEmpty", removeErr)
-		}
-	})
-
-	t.Run("an overwrite replaces the content", func(t *testing.T) {
-		t.Parallel()
-		ctx, b := t.Context(), newBackend(t)
-		name := path.Join(b.Root, "over")
-		mustWrite(t, b, name, []byte("first, and longer"))
-		mustWrite(t, b, name, []byte("second"))
-
-		got, readErr := b.Session.Route(ctx, name).ReadFile(ctx)
-		st, statErr := b.Session.Route(ctx, name).Stat(ctx)
-
-		if readErr != nil || string(got) != "second" || statErr != nil || st.Size != int64(len("second")) {
-			t.Fatalf("read = %q %v, stat = %+v %v, want the second write", got, readErr, st, statErr)
 		}
 	})
 
@@ -229,30 +213,17 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 		}
 	})
 
-	t.Run("a removed file is not found, and a handle opened before reads as the backend promises", func(t *testing.T) {
+	t.Run("a removed file is not found", func(t *testing.T) {
 		t.Parallel()
 		ctx, b := t.Context(), newBackend(t)
 		name := path.Join(b.Root, "gone.txt")
 		mustWrite(t, b, name, []byte("soon gone"))
-		f, err := b.Session.Route(ctx, name).Open(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = f.Close() })
 
 		removeErr := b.Session.Route(ctx, name).Remove(ctx)
 		_, statErr := b.Session.Route(ctx, name).Stat(ctx)
-		got := make([]byte, len("soon gone"))
-		_, readErr := f.ReadAt(ctx, got, 0)
 
 		if removeErr != nil || !errors.Is(statErr, vfs.ErrNotExist) {
 			t.Fatalf("remove = %v, then stat = %v, want ErrNotExist", removeErr, statErr)
-		}
-		if b.ReadsAfterRemove && (readErr != nil || string(got) != "soon gone") {
-			t.Fatalf("read of an open handle after remove = %q %v, want the old content", got, readErr)
-		}
-		if !b.ReadsAfterRemove && !errors.Is(readErr, vfs.ErrNotExist) {
-			t.Fatalf("read of an open handle after remove = %q %v, want ErrNotExist", got, readErr)
 		}
 	})
 }

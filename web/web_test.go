@@ -142,8 +142,7 @@ func TestSearch_retriesOnTheOpenWebWhenTheDomainFilterFails(t *testing.T) {
 // TestExa_mapsProviderFailuresToToolErrors: a request Exa rejects asks
 // the model for a correction, a provider that is down or fails is
 // ErrNetwork, one that refuses the key or answers what does not decode is
-// ErrFailed, and a client with no key keeps its own error. A failure says
-// its body, or else its status.
+// ErrFailed. A failure says its body, or else its status.
 func TestExa_mapsProviderFailuresToToolErrors(t *testing.T) {
 	t.Parallel()
 	answering := func(status int, body string) *Exa {
@@ -165,11 +164,10 @@ func TestExa_mapsProviderFailuresToToolErrors(t *testing.T) {
 		"a provider that does not answer": {down, tacklr.ErrNetwork, "connection refused"},
 		"a response that is not json":     {answering(http.StatusOK, "not-json"), tacklr.ErrFailed, "search provider failed"},
 		"a failure with no body":          {answering(http.StatusInternalServerError, ""), tacklr.ErrNetwork, "HTTP 500: Internal Server Error"},
-		"a client with no key":            {NewExa(""), nil, "API key is required"},
 	} {
 		_, err := tc.client.Search(t.Context(), SearchRequest{Query: "census ACS"})
 
-		if err == nil || (tc.is != nil && !errors.Is(err, tc.is)) || !strings.Contains(err.Error(), tc.want) {
+		if !errors.Is(err, tc.is) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s = %v, want %v naming %q", name, err, tc.is, tc.want)
 		}
 	}

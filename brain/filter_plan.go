@@ -80,7 +80,11 @@ func (c FilterCondition) match(obj Object) bool {
 	default:
 		return c.matchTime(obj.UpdatedAt)
 	}
-	return slices.ContainsFunc(c.Values, func(want any) bool { return valuesEqual(got, want) })
+	key, ok := FilterValueKey(got)
+	return ok && slices.ContainsFunc(c.Values, func(want any) bool {
+		k, _ := FilterValueKey(want)
+		return k == key
+	})
 }
 
 func (c FilterCondition) matchTime(t time.Time) bool {
@@ -92,13 +96,8 @@ func (c FilterCondition) matchTime(t time.Time) bool {
 
 // validPropertyKey reports whether k is a non-empty run of letters, digits
 // and underscores: a property key a filter can name, and safe in SQL.
-func validPropertyKey(k string) bool { return k != "" && sanitizeJSONKey(k) == k }
-
-func sanitizeJSONKey(k string) string {
-	return strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
-			return r
-		}
-		return -1
-	}, k)
+func validPropertyKey(k string) bool {
+	return k != "" && !strings.ContainsFunc(k, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_'
+	})
 }

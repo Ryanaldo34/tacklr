@@ -22,7 +22,7 @@ import (
 // until then reads and searches see the previous parts, and a failure
 // leaves them in place.
 //
-// Part ids must be nil. When another PutTree of the same parent commits
+// The tree sets each part's ID and namespace. When another PutTree of the same parent commits
 // between this one's read and commit, PutTree returns ErrConflict and
 // changes nothing.
 func (e *Engine) PutTree(ctx context.Context, scope Scope, parent Object, parts iter.Seq2[Object, error]) (Object, error) {
@@ -35,9 +35,6 @@ func (e *Engine) PutTree(ctx context.Context, scope Scope, parent Object, parts 
 	in, err := e.preparePut(ctx, scope, parent)
 	if err != nil {
 		return Object{}, err
-	}
-	if parts == nil {
-		parts = Parts()
 	}
 	n := 0
 	prepared := func(yield func(Indexed, error) bool) {
@@ -85,12 +82,6 @@ func Parts(objs ...Object) iter.Seq2[Object, error] {
 // preparePart fills a part's defaults from parent, validates it, and
 // shapes its index text.
 func (e *Engine) preparePart(parent Object, p Object, i int) (Indexed, error) {
-	if p.ID != uuid.Nil {
-		return Indexed{}, fmt.Errorf("%w: part ids come from content; leave ID empty", ErrInvalid)
-	}
-	if !p.Namespace.Empty() && !p.Namespace.Equal(parent.Namespace) {
-		return Indexed{}, fmt.Errorf("%w: part namespace %s is not the parent's %s", ErrInvalid, p.Namespace, parent.Namespace)
-	}
 	p.ParentID = &parent.ID
 	p.Namespace = parent.Namespace.Clone()
 	p.Readers = slices.Clone(parent.Readers)

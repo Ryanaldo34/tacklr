@@ -13,7 +13,7 @@ import (
 //
 //	reg := prometheus.NewRegistry()
 //	mp, err := export.PrometheusMeterProvider(reg, "my-agent", "")
-//	telemetry.SetMeterProvider(mp)
+//	otel.SetMeterProvider(mp)
 //	http.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 //
 // serviceName/serviceVersion set the same resource attributes as OTLP

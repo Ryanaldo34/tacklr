@@ -52,7 +52,6 @@ func TestNewTool_runsAHandlerOfEachShape(t *testing.T) {
 		{t.Context(), "number", "", "42"},
 		{t.Context(), "args", `{"name":"test","age":10}`, "test 10"},
 		{t.Context(), "pointer", `{"name":"x"}`, "x"},
-		{t.Context(), "args", `{"name":123}`, "args: the arguments do not fit the tool's schema"},
 		{t.Context(), "args", `{bad`, "args: the arguments do not fit the tool's schema"},
 		{t.Context(), "channel", "", "channel: the result cannot be encoded as JSON"},
 		{t.Context(), "fails", `{"name":"x","age":1}`, "fails: boom"},
@@ -93,25 +92,6 @@ func TestNewTool_panicsOnAnInvalidConfig(t *testing.T) {
 			}()
 			tacklr.NewTool(tc.cfg)
 		})
-	}
-}
-
-// TestCorrection_isTheModelsToCorrect: a correction is ErrCorrection and
-// its cause, with its own text or the cause's; a correction of a
-// correction is the first.
-func TestCorrection_isTheModelsToCorrect(t *testing.T) {
-	t.Parallel()
-	missing, readOnly := errors.New("not found"), errors.New("read only")
-
-	fromCause := tacklr.Correction(missing, "")
-	first := tacklr.Correctionf(readOnly, "write %s, not plain text", "HTML")
-	again := tacklr.Correction(first, "other")
-
-	if !errors.Is(fromCause, tacklr.ErrCorrection) || !errors.Is(fromCause, missing) || fromCause.Error() != "not found" {
-		t.Fatalf("from its cause = %q", fromCause)
-	}
-	if again.Error() != "write HTML, not plain text" || !errors.Is(again, readOnly) {
-		t.Fatalf("already a correction = %v", again)
 	}
 }
 

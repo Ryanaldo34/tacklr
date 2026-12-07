@@ -269,7 +269,7 @@ func (e *Engine) facets(results Results) Facets {
 				if _, ok := spec.Field(k); !ok {
 					continue
 				}
-			} else if !isFilterScalar(v) {
+			} else if _, ok := FilterValueKey(v); !ok {
 				continue
 			}
 			val := fmt.Sprint(v)

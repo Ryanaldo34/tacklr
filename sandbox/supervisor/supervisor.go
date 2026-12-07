@@ -46,7 +46,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"path/filepath"
 	"reflect"
 	"sync"
 	"time"
@@ -75,13 +74,13 @@ const (
 
 // Config configures a Supervisor.
 type Config struct {
-	// Firecracker is the absolute path of the firecracker binary. The
-	// supervisor's user must be able to open /dev/kvm.
+	// Firecracker is the path of the firecracker binary. The supervisor's
+	// user must be able to open /dev/kvm.
 	Firecracker string
-	// Kernel is the absolute path of the guest kernel (make sandbox-image):
+	// Kernel is the path of the guest kernel (make sandbox-image):
 	// it has 9P and vsock built in.
 	Kernel string
-	// Rootfs is the absolute path of the guest's root file system image
+	// Rootfs is the path of the guest's root file system image
 	// (make sandbox-image): ext4 with the worker as its init. Every VM
 	// opens it read-only.
 	Rootfs string
@@ -131,12 +130,6 @@ type Supervisor struct {
 // New checks config and returns a Supervisor.
 func New(config Config) (*Supervisor, error) {
 	switch {
-	case !filepath.IsAbs(config.Firecracker):
-		return nil, errors.New("supervisor: Firecracker must be an absolute path")
-	case !filepath.IsAbs(config.Kernel):
-		return nil, errors.New("supervisor: Kernel must be an absolute path")
-	case !filepath.IsAbs(config.Rootfs):
-		return nil, errors.New("supervisor: Rootfs must be an absolute path")
 	case config.TLS == nil:
 		return nil, errors.New("supervisor: TLS is required")
 	case config.TLS.ClientCAs == nil:
@@ -204,14 +197,6 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the stream must start with open", http.StatusBadRequest)
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	stream := http.NewResponseController(w)
-	_ = stream.Flush()
-	send := func(m wire.Frame[wire.ClientMessage]) {
-		if wire.WriteFrame(w, m) == nil {
-			_ = stream.Flush()
-		}
-	}
 	session, root := open.Message.Session, open.Message.Root
 	ctx, span := telemetry.Tracer().Start(telemetry.Carrier(open.Message.Trace).Context(r.Context()), spanBoot, trace.WithAttributes(attribute.String(telemetry.AttrGenAIConversationID, session)))
 	vm, kill := context.WithCancel(r.Context())
@@ -219,8 +204,16 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	p, err := startProcess(vm, s.machine)
 	if err != nil {
 		endSpan(ctx, span, err)
-		send(control(wire.ClientMessage{Type: wire.TypeRefused, Status: http.StatusInternalServerError, Error: "the worker could not start"}))
+		http.Error(w, "the worker could not start", http.StatusInternalServerError)
 		return
+	}
+	w.WriteHeader(http.StatusOK)
+	stream := http.NewResponseController(w)
+	_ = stream.Flush()
+	send := func(m wire.Frame[wire.ClientMessage]) {
+		if wire.WriteFrame(w, m) == nil {
+			_ = stream.Flush()
+		}
 	}
 	ws := newWorkspace(r.Context(), vfs.NewFiles(new(vfs.MountSession)))
 	boot, booted := context.WithTimeout(p.ended, s.config.BootTimeout)

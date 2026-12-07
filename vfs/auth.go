@@ -9,13 +9,6 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// Microsoft account kinds for Graph / ParamAccount.
-// Organization (SharePoint / OneDrive for Business) is the default.
-const (
-	AccountOrganization = "organization"
-	AccountPersonal     = "personal"
-)
-
 // apiClient is a REST API client (Google, Graph) at base (def when base is
 // empty) that authenticates with holder, the user's credential: a token
 // the API refuses even once refreshed is ErrAuthExpired, and any other

@@ -14,19 +14,6 @@ import (
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
-// pressure is the tokens a request on a window of size tokens may fill
-// before the window collapses.
-func pressure(size int) int {
-	return int(float64(size) * pressureRatio)
-}
-
-// nearPressure reports whether a request whose bound is bound tokens may
-// reach the pressure of a window of size tokens: only then is it counted
-// before it commits.
-func nearPressure(bound, size int) bool {
-	return bound >= pressure(size)
-}
-
 // pressureRatio is the fraction of the window's size a commit may fill
 // before the window collapses into one summary. A collapse leaves the
 // window small, so the exact value matters little.
@@ -41,7 +28,8 @@ type TokenCount struct {
 
 // fit is st with round appended. counted is the provider's count of the
 // request the round's reply answered, which carried the window as it is;
-// zero is no count. Over the pressure the window first collapses:
+// zero is no count. Only a round whose bound reaches the pressure is
+// counted. Over the pressure the window first collapses:
 // everything after the protected prefix (an earlier summary too) is
 // archived and replaced by one summary. The window is then small, so the
 // next rounds append without collapsing. A round still over the window's
@@ -51,10 +39,10 @@ func (a *Harness) fit(ctx context.Context, st State, round []*message.Message, c
 	if counted > 0 {
 		count = TokenCount{Tokens: counted, Messages: len(msgs)}
 	}
-	if !nearPressure(a.bound(count, msgs, round), size) {
+	threshold := int(float64(size) * pressureRatio)
+	if a.bound(count, msgs, round) < threshold {
 		return st.withWindow(slices.Concat(msgs, round), count), nil, nil
 	}
-	threshold := pressure(size)
 	collapsed := false
 	var keeps []Keep
 	round = slices.Clone(round)
@@ -132,7 +120,7 @@ func (a *Harness) collapse(ctx context.Context, msgs []*message.Message, keep, e
 // reasoning of the messages it keeps: that reasoning is about messages
 // the summary replaced, which the model no longer sees.
 func withoutReasoning(msgs []*message.Message) []*message.Message {
-	return slices.DeleteFunc(slices.Clone(msgs), func(m *message.Message) bool { return m != nil && m.Role == message.RoleReasoning })
+	return slices.DeleteFunc(slices.Clone(msgs), func(m *message.Message) bool { return m.Role == message.RoleReasoning })
 }
 
 // bound is an upper bound on the input tokens of a request with msgs and

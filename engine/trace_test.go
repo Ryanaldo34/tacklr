@@ -4,13 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -20,8 +17,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/engine"
-	"github.com/ryanaldo34/tacklr/internal/pgtest"
-	"github.com/ryanaldo34/tacklr/ledger/postgres"
 	"github.com/ryanaldo34/tacklr/mcp"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
@@ -38,33 +33,6 @@ func TestMain(m *testing.M) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
 	m.Run()
-}
-
-// tracedMCPServer is an MCP server over HTTP with one tool, search, that
-// sends the trace id of each request it gets on traces.
-func tracedMCPServer(t *testing.T) (string, <-chan trace.TraceID) {
-	t.Helper()
-	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "kb", Version: "v0.0.1"}, nil)
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{Name: "search", Description: "Searches the knowledge base."},
-		func(context.Context, *mcpsdk.CallToolRequest, struct{}) (*mcpsdk.CallToolResult, struct{}, error) {
-			return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "found"}}}, struct{}{}, nil
-		})
-	traces := make(chan trace.TraceID, 64)
-	mcpHandler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
-	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if sc := trace.SpanContextFromContext(telemetry.FromHeaders(r.Context(), r.Header)); sc.IsValid() {
-			select {
-			case traces <- sc.TraceID():
-			default:
-			}
-		}
-		mcpHandler.ServeHTTP(w, r)
-	}))
-	t.Cleanup(func() {
-		hs.CloseClientConnections()
-		hs.Close()
-	})
-	return hs.URL, traces
 }
 
 // TestEngine_aTurnIsOneTraceThroughEverySystemItTouches: one prompt is one
@@ -111,26 +79,18 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 		Tools:       []*tacklr.Tool{deploy},
 		Specialists: []*tacklr.Specialist{{Name: "researcher", Description: "Looks things up.", Instructions: "You look up.", Model: model, Tools: []*tacklr.Tool{lookup}}},
 	}
-	cfg, err := pgxpool.ParseConfig(pgtest.Conn(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	postgres.Configure(cfg)
-	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	ledger, err := postgres.New(pool, postgres.Options{Schema: pgtest.Schema(t)})
-	if err == nil {
-		err = ledger.Setup(t.Context())
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	ledger, _, _ := pgLedger(t)
 	sessions := start(t, engine.Config{Agent: agent, Ledger: ledger, Addr: "proc"})
 	ctx := t.Context()
-	mcpURL, mcpTraces := tracedMCPServer(t)
+	mcpTraces := make(chan trace.TraceID, 64)
+	mcpURL := mcpServer(t, func(r *http.Request, _ []byte) {
+		if sc := trace.SpanContextFromContext(telemetry.FromHeaders(r.Context(), r.Header)); sc.IsValid() {
+			select {
+			case mcpTraces <- sc.TraceID():
+			default:
+			}
+		}
+	})
 	id, err := sessions.CreateSession(ctx, engine.CreateSession{MCPServers: []session.MCPServer{{Type: session.MCPHTTP, Name: "kb", URL: mcpURL}}})
 	if err != nil {
 		t.Fatal(err)

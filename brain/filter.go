@@ -23,8 +23,7 @@ const (
 // failure wraps ErrInvalid.
 func DecodeFilter(m map[string]any) (Filter, error) {
 	var f Filter
-	for key, val := range m {
-		k := strings.TrimSpace(key)
+	for k, val := range m {
 		var err error
 		switch k {
 		case filterKind:
@@ -64,8 +63,8 @@ func decodeStringMatch(key string, val any) (StringMatch, error) {
 		out := make([]string, len(v))
 		for i, item := range v {
 			s, ok := item.(string)
-			if !ok || s == "" {
-				return StringMatch{}, fmt.Errorf("%w: filter %q list[%d] must be a non-empty string", ErrInvalid, key, i)
+			if !ok {
+				return StringMatch{}, fmt.Errorf("%w: filter %q list[%d] must be a string", ErrInvalid, key, i)
 			}
 			out[i] = s
 		}
@@ -132,10 +131,7 @@ func (f Filter) Plan(cat KindCatalog) (FilterPlan, error) {
 			values = []any{pf.Eq}
 		}
 		for _, v := range values {
-			if v == nil {
-				return nil, fmt.Errorf("%w: filter %q value is required", ErrInvalid, key)
-			}
-			if !isFilterScalar(v) {
+			if _, ok := FilterValueKey(v); !ok {
 				return nil, fmt.Errorf("%w: filter %q has unsupported type %T", ErrInvalid, key, v)
 			}
 		}
@@ -170,20 +166,7 @@ func inCondition(field string, values []string) FilterCondition {
 	return c
 }
 
-func isFilterScalar(v any) bool {
-	switch v.(type) {
-	case string, bool, float64, float32, int, int32, int64, json.Number:
-		return true
-	default:
-		return false
-	}
-}
-
 func parseFilterTime(s string) (time.Time, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return time.Time{}, fmt.Errorf("empty time")
-	}
 	t, err := time.Parse(time.RFC3339, s)
 	if err != nil {
 		t, err = time.Parse(time.DateOnly, s)
@@ -192,26 +175,6 @@ func parseFilterTime(s string) (time.Time, error) {
 		}
 	}
 	return t.UTC(), nil
-}
-
-func valuesEqual(a, b any) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if sa, ok := a.(string); ok {
-		sb, ok := b.(string)
-		return ok && sa == sb
-	}
-	if ba, ok := a.(bool); ok {
-		bb, ok := b.(bool)
-		return ok && ba == bb
-	}
-	fa, ok := asFloat64(a)
-	if !ok {
-		return false
-	}
-	fb, ok := asFloat64(b)
-	return ok && fa == fb
 }
 
 func asFloat64(v any) (float64, bool) {
@@ -255,9 +218,6 @@ func checkFieldValue(val any, t FieldType) error {
 			_, err := parseFilterTime(v)
 			return err
 		case time.Time:
-			if v.IsZero() {
-				return fmt.Errorf("zero time")
-			}
 		default:
 			return fmt.Errorf("want datetime string or time.Time, got %T", val)
 		}

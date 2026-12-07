@@ -147,7 +147,7 @@ func TestHandoff_fallsBackToThePlanWhenTheModelGivesNoHandoff(t *testing.T) {
 
 	st, _, err := h.Commit(t.Context(), st, tacklr.CommitIn{Round: r}, newStream(t).out)
 
-	if window := st.Window; err != nil || len(window) != 4 || !strings.Contains(window[2].Content, "[in_progress] Ship: finish") {
+	if window := st.Window; err != nil || len(window) != 4 || !strings.Contains(window[2].Content, "2. [in_progress] Ship\n   Description: finish") {
 		t.Fatalf("handoff = %v, window %q, want the goal, the plan, the fallback handoff and the nudge", err, contents(window))
 	}
 }

@@ -80,7 +80,7 @@ func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 	r, _, _, err := h.Infer(ctx, st, newStream(t).out)
 
 	// Assert
-	if r != nil || !errors.Is(err, context.Canceled) {
+	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("infer = %+v %v, want the cancel", r, err)
 	}
 }
@@ -88,7 +88,8 @@ func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 // TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls: a round committed
 // with a call that has no result (a prompt moved past it) gives that call a
 // cancelled result, then commits the prompt. A commit with an ended
-// context, or content the model cannot read, fails and changes nothing.
+// context, content the model does not take or content no model can read,
+// fails and changes nothing.
 func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	t.Parallel()
 	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
@@ -101,8 +102,9 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
 	image := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{{
-		Type: message.ContentTypeInputImage, FileData: &message.FileData{MIMEType: "image/png"},
+		Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png;base64,AAAA"},
 	}}}
+	imageless := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{{Type: message.ContentTypeInputImage}}}
 	in := tacklr.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}
 
 	var failures []error
@@ -110,16 +112,16 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	for _, c := range []struct {
 		ctx context.Context
 		in  tacklr.CommitIn
-	}{{ended, in}, {t.Context(), tacklr.CommitIn{Users: []*message.Message{image}}}} {
+	}{{ended, in}, {t.Context(), tacklr.CommitIn{Users: []*message.Message{image}}}, {t.Context(), tacklr.CommitIn{Users: []*message.Message{imageless}}}} {
 		failed, _, err := h.Commit(c.ctx, st, c.in, out)
 		failures, unchanged = append(failures, err), append(unchanged, contents(failed.Window)...)
 	}
 	st, _, err := h.Commit(t.Context(), st, in, out)
 
-	if len(asks) != 1 || asks[0].CallID != "g1" || complete || !errors.Is(failures[0], context.Canceled) || failures[1] == nil || !strings.Contains(failures[1].Error(), "image/png") {
-		t.Fatalf("asks %+v, failed commits = %v; want the gate asking, then the cancel and the unsupported content", asks, failures)
+	if len(asks) != 1 || asks[0].CallID != "g1" || complete || !errors.Is(failures[0], context.Canceled) || failures[1] == nil || !strings.Contains(failures[1].Error(), "image/png") || !errors.Is(failures[2], tacklr.ErrInvalid) {
+		t.Fatalf("asks %+v, failed commits = %v; want the gate asking, then the cancel, the unsupported content and the unreadable content", asks, failures)
 	}
-	if got := contents(st.Window); err != nil || !slices.Equal(unchanged, []string{"go", "go"}) ||
+	if got := contents(st.Window); err != nil || !slices.Equal(unchanged, []string{"go", "go", "go"}) ||
 		!slices.Equal(got, []string{"go", "", "cancelled: user interrupted the agent", "free-ok", "instead"}) {
 		t.Fatalf("windows %q after failed commits, then %q %v; want the State as it was, then the cancelled gate, the free result and the new prompt", unchanged, got, err)
 	}

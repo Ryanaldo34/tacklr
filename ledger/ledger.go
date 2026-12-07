@@ -69,11 +69,13 @@ type Store interface {
 	// Append makes each of writes, in order, all of them or none: it
 	// creates the sessions to create, and adds each write's entries after
 	// its session's tail, numbering them on from it, with the State changes
-	// they carry, in order: a later change to a row wins, also within one
-	// entry. It returns each write's new tail, in writes' order. A row value is stored once per session tree, however
-	// many rows and commits hold it. It fails with session.ErrExists when a
-	// session to create is taken, and with session.ErrNotFound when one to
-	// add to is not there.
+	// they carry, in order: a later entry's change to a row wins. Each
+	// write names a session no other write of the batch names, and each
+	// entry changes a row at most once. It returns each write's new tail,
+	// in writes' order. A row value is stored once per session tree,
+	// however many rows and commits hold it. It fails with
+	// session.ErrExists when a session to create is taken, and with
+	// session.ErrNotFound when one to add to is not there.
 	Append(ctx context.Context, writes ...Write) ([]session.Seq, error)
 	// Session is id's record. It fails with session.ErrNotFound.
 	Session(ctx context.Context, id session.ID) (Session, error)

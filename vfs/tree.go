@@ -2,9 +2,7 @@ package vfs
 
 import (
 	"context"
-	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -68,7 +66,7 @@ type Member struct {
 // At names a backend under /workspace. name is the first path segment
 // (/workspace/scratch/…).
 func At(name string, open Open) Member {
-	return Member{name: strings.TrimSpace(name), open: open}
+	return Member{name: name, open: open}
 }
 
 // ReadOnly marks a member with no binding in the Request read-only. A bound
@@ -81,14 +79,8 @@ func (m Member) ReadOnly() Member {
 // Tree mounts every member under /workspace — the only top-level mount.
 func Tree(members ...Member) OpenVFS {
 	return func(ctx context.Context, sessionID string, req Request) (*MountSession, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		ms := &MountSession{mounts: map[string]mountEntry{}, codecs: codecRegistry{}, sizes: map[string]textSize{}}
 		for _, m := range members {
-			if m.open == nil {
-				return nil, fmt.Errorf("vfs: At open is required")
-			}
 			if err := validSegment(m.name); err != nil {
 				return nil, err
 			}

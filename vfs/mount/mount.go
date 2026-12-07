@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -74,11 +73,9 @@ const (
 	ParamDriveID        = "driveId"
 	ParamItemID         = "itemId"
 	ParamSiteID         = "siteId"
-	// ParamAccount selects a Microsoft account kind on a bind ("organization" or "personal").
-	ParamAccount = "account"
 )
 
 // Alias is the binding's folder name under /workspace: its name parameter.
 func (b Binding) Alias() string {
-	return strings.TrimSpace(b.Params[ParamName])
+	return b.Params[ParamName]
 }

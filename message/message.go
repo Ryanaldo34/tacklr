@@ -3,6 +3,7 @@
 package message
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -37,8 +38,11 @@ const (
 	ContentTypeInputFile  = "input_file"
 )
 
-// ContentPart is a single content block within a message.
-// Discriminated by Type — oneOf{output_text, input_text, input_image, input_file}.
+// ContentPart is a single content block within a message, discriminated
+// by Type: text (output_text, input_text) has Text, an image (input_image)
+// has ImageURL, an https URL or a base64 data URL, and a file
+// (input_file) has FileData, its base64 Data with its MIMEType or a
+// provider's FileID.
 type ContentPart struct {
 	Type     string    `json:"type"`
 	Text     string    `json:"text,omitempty"`
@@ -46,16 +50,16 @@ type ContentPart struct {
 	FileData *FileData `json:"file_data,omitempty"`
 }
 
-// ImageURL represents an image input by URL or data URI.
+// ImageURL is an image input by its https URL or a base64 data URL.
 type ImageURL struct {
 	URL    string `json:"url"`
 	Detail string `json:"detail,omitempty"`
 }
 
-// FileData represents an image or file input by ID, URL, or base64 data.
+// FileData is a file input: its base64 Data and MIMEType, or the id of
+// a file the provider holds.
 type FileData struct {
 	FileID   string `json:"file_id,omitempty"`
-	URL      string `json:"url,omitempty"`
 	Data     string `json:"data,omitempty"`
 	MIMEType string `json:"mime_type,omitempty"`
 	// Filename is preferred by providers for input_file (e.g. PDF data URLs).
@@ -122,33 +126,34 @@ type Message struct {
 }
 
 // MIMETypes are the binary MIME types of m's image and file parts, each
-// once, in first-seen order: an image's from its FileData, else from its
-// data URL. Text parts and text files have none.
-func (m *Message) MIMETypes() []string {
+// once, in first-seen order: a file's own, an image's from its data URL.
+// Text files and https images have none. It fails on a part a model
+// cannot read: an image without a URL or with a data URL that is not
+// base64, and a file with neither its data and MIME type nor an id.
+func (m *Message) MIMETypes() ([]string, error) {
 	var out []string
-	add := func(mime string) {
-		if mime = NormalizeMIME(mime); !IsTextMIME(mime) && !slices.Contains(out, mime) {
+	for i, p := range m.ContentParts {
+		var mime string
+		switch p.Type {
+		case ContentTypeInputImage:
+			if p.ImageURL == nil || p.ImageURL.URL == "" {
+				return nil, fmt.Errorf("content part %d: an image needs a URL", i)
+			}
+			var isBase64 bool
+			if mime, _, isBase64 = ParseDataURL(p.ImageURL.URL); mime != "" && !isBase64 {
+				return nil, fmt.Errorf("content part %d: an image's data URL must be base64", i)
+			}
+		case ContentTypeInputFile:
+			if fd := p.FileData; fd == nil || fd.FileID == "" && (fd.Data == "" || fd.MIMEType == "") {
+				return nil, fmt.Errorf("content part %d: a file needs its data and MIME type, or a file id", i)
+			}
+			mime = NormalizeMIME(p.FileData.MIMEType)
+		}
+		if !IsTextMIME(mime) && !slices.Contains(out, mime) {
 			out = append(out, mime)
 		}
 	}
-	for _, p := range m.ContentParts {
-		switch p.Type {
-		case ContentTypeInputImage:
-			if p.FileData != nil && p.FileData.MIMEType != "" {
-				add(p.FileData.MIMEType)
-				continue
-			}
-			if p.ImageURL != nil {
-				mime, _, _ := ParseDataURL(p.ImageURL.URL)
-				add(mime)
-			}
-		case ContentTypeInputFile:
-			if p.FileData != nil {
-				add(p.FileData.MIMEType)
-			}
-		}
-	}
-	return out
+	return out, nil
 }
 
 // NormalizeMIME lowercases a MIME type and strips parameters (after ';').
@@ -160,33 +165,20 @@ func NormalizeMIME(mime string) string {
 	return mime
 }
 
-// IsTextMIME is true for empty and text/* types (always model-safe as text).
+// IsTextMIME is true for an empty type and a text/* one, as NormalizeMIME
+// gives it.
 func IsTextMIME(mime string) bool {
-	mime = NormalizeMIME(mime)
 	return mime == "" || strings.HasPrefix(mime, "text/")
 }
 
 // ParseDataURL is the MIME type (NormalizeMIME) and the data of a data:
 // URL, and whether the data is base64. Any other URL has none.
 func ParseDataURL(u string) (mime, data string, isBase64 bool) {
-	rest, ok := strings.CutPrefix(strings.TrimSpace(u), "data:")
+	rest, ok := strings.CutPrefix(u, "data:")
 	if !ok {
 		return "", "", false
 	}
 	meta, data, _ := strings.Cut(rest, ",")
 	meta, isBase64 = strings.CutSuffix(meta, ";base64")
 	return NormalizeMIME(meta), data, isBase64
-}
-
-// DataURL builds a data:<mime>;base64,<data> URL. data may already be a data URL.
-func DataURL(mime, data string) string {
-	data = strings.TrimSpace(data)
-	if strings.HasPrefix(data, "data:") {
-		return data
-	}
-	mime = NormalizeMIME(mime)
-	if mime == "" {
-		mime = "application/octet-stream"
-	}
-	return "data:" + mime + ";base64," + strings.TrimSpace(data)
 }

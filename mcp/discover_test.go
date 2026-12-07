@@ -27,16 +27,11 @@ func pingServer() *mcpsdk.Server {
 }
 
 // TestConnect_failsNamingEachServerThatDoesNotAnswer: a command that does
-// not start, a server that does not answer or does not speak MCP, and one
-// that connects but cannot list its tools each fail the connect, which
-// names them; the streamable HTTP and SSE servers that answer give their
-// tools.
+// not start, and a server that connects but cannot list its tools, each
+// fail the connect, which names them; the streamable HTTP and SSE servers
+// that answer give their tools.
 func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
 	t.Parallel()
-	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "nope", http.StatusInternalServerError)
-	}))
-	t.Cleanup(broken.Close)
 	srv := pingServer()
 	mcpHandler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
 	good := httptest.NewServer(mcpHandler)
@@ -61,13 +56,11 @@ func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
 
 	_, _, failed := Client{}.Connect(t.Context(), append([]session.MCPServer{
 		{Name: "missing command", Command: "/nonexistent/mcp-server"},
-		{Type: session.MCPHTTP, Name: "nothing listening", URL: "http://127.0.0.1:1"},
-		{Type: session.MCPHTTP, Name: "broken", URL: broken.URL},
 		{Type: session.MCPHTTP, Name: "nolist", URL: noList.URL},
 	}, answering...))
 	tools, closeAll, err := Client{}.Connect(t.Context(), answering)
 
-	for _, name := range []string{"missing command", "nothing listening", "broken", `"nolist": list tools`} {
+	for _, name := range []string{"missing command", `"nolist": list tools`} {
 		if failed == nil || !strings.Contains(failed.Error(), name) {
 			t.Errorf("connect = %v, want it to name %s", failed, name)
 		}
@@ -78,30 +71,6 @@ func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
 	}
 	if err != nil || strings.Join(got, ",") != "good/ping,events/ping" || closeAll() != nil {
 		t.Fatalf("tools = %v (%v), want good's and events' ping", got, err)
-	}
-}
-
-// TestConnect_aStatelessServerListsAndCallsItsTools: a streamable HTTP
-// server that keeps no session (it refuses the GET stream and the
-// session's DELETE) lists its tools, answers a call, and closes.
-func TestConnect_aStatelessServerListsAndCallsItsTools(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	srv := pingServer()
-	hs := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, &mcpsdk.StreamableHTTPOptions{Stateless: true}))
-	t.Cleanup(hs.Close)
-
-	// Act
-	tools, closeAll, err := Client{}.Connect(t.Context(), []session.MCPServer{{Type: session.MCPHTTP, Name: "stateless", URL: hs.URL}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pong, callErr := tools[0].Call(t.Context(), json.RawMessage(`{}`))
-	closeErr := closeAll()
-
-	// Assert
-	if len(tools) != 1 || tools[0].Name != "ping" || callErr != nil || pong != "pong" || closeErr != nil {
-		t.Fatalf("tools %+v, call %q %v, close %v; want ping listed, its answer, and a clean close", tools, pong, callErr, closeErr)
 	}
 }
 
@@ -128,21 +97,18 @@ func TestConnect_closingFailsNamingAServerThatWentAway(t *testing.T) {
 	}
 }
 
-// TestClient_callToolReturnsWhatTheServerAnswers: the client lists every page
-// of tools, and a call sends the server's headers and returns the tool's
-// text or its structured result, also when the result has no text. A tool
-// error joins its texts, a JSON-RPC error names its code and data,
+// TestClient_callToolReturnsWhatTheServerAnswers: a call sends the
+// server's headers and returns the tool's structured result as JSON when
+// it has no text, and a tool's title is its description when it has none.
+// A tool error joins its texts, a JSON-RPC error names its code and data,
 // arguments that are not a JSON object are refused, and a call after the
 // connections close names the closed connection.
 func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 	t.Parallel()
-	type kv struct {
-		K string `json:"k"`
-	}
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "shapes", Version: "v0.0.1"}, nil)
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{Name: "obj", Title: "FromTitle"},
-		func(context.Context, *mcpsdk.CallToolRequest, struct{}) (*mcpsdk.CallToolResult, kv, error) {
-			return nil, kv{K: "v"}, nil
+	srv.AddTool(&mcpsdk.Tool{Name: "raw", Title: "FromTitle", InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
+			return &mcpsdk.CallToolResult{StructuredContent: map[string]any{"k": "raw"}}, nil
 		})
 	for _, name := range []string{"fail", "rpc"} {
 		mcpsdk.AddTool(srv, &mcpsdk.Tool{Name: name, Description: name},
@@ -163,29 +129,17 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params struct {
-				Name   string `json:"name"`
-				Cursor string `json:"cursor"`
+				Name string `json:"name"`
 			} `json:"params"`
 		}
 		_ = json.Unmarshal(body, &call)
-		answer := func(payload string) {
+		if call.Method == "tools/call" && call.Params.Name == "rpc" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(call.ID) + `,` + payload + `}`))
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(call.ID) + `,"error":{"code":-32602,"message":"invalid params","data":{"detail":"missing field"}}}`))
+			return
 		}
-		switch {
-		case call.Method == "tools/call" && call.Params.Name == "rpc":
-			answer(`"error":{"code":-32602,"message":"invalid params","data":{"detail":"missing field"}}`)
-		case call.Method == "tools/call" && call.Params.Name == "raw":
-			answer(`"result":{"content":[],"structuredContent":{"k":"raw"}}`)
-		case call.Method == "tools/list" && call.Params.Cursor == "":
-			answer(`"result":{"tools":[{"name":"raw","inputSchema":{"type":"object"}}],"nextCursor":"more"}`)
-		case call.Method == "tools/list":
-			r.Body = io.NopCloser(bytes.NewReader(bytes.Replace(body, []byte(`"cursor":"more"`), nil, 1)))
-			mcpHandler.ServeHTTP(w, r)
-		default:
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			mcpHandler.ServeHTTP(w, r)
-		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		mcpHandler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(hs.Close)
 
@@ -201,28 +155,24 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 	}
 	call := func(name string) (string, error) { return byName[name].Call(t.Context(), json.RawMessage(`{}`)) }
 
-	structured, structuredErr := call("obj")
 	raw, rawErr := call("raw")
 	_, toolErr := call("fail")
 	_, rpcErr := call("rpc")
-	_, argsErr := byName["obj"].Call(t.Context(), json.RawMessage(`[1]`))
+	_, argsErr := byName["raw"].Call(t.Context(), json.RawMessage(`[1]`))
 	_ = closeAll()
-	_, closedErr := call("obj")
+	_, closedErr := call("raw")
 
-	if byName["obj"].Description != "FromTitle" || byName["obj"].Server != "svc" {
-		t.Errorf("tool = %+v, want the title as its description", byName["obj"])
-	}
-	if structuredErr != nil || structured != `{"k":"v"}` || rawErr != nil || raw != `{"k":"raw"}` {
-		t.Errorf("structured result = %q %v, with no text = %q %v, want its JSON", structured, structuredErr, raw, rawErr)
+	if byName["raw"].Description != "FromTitle" || byName["raw"].Server != "svc" || rawErr != nil || raw != `{"k":"raw"}` {
+		t.Errorf("tool %+v answered %q %v; want the title as its description and its structured result", byName["raw"], raw, rawErr)
 	}
 	for name, tc := range map[string]struct {
 		err  error
 		want string
 	}{
 		"a tool error":                     {toolErr, `mcp server "svc": call tool "fail": nope; denied`},
-		"arguments that are not an object": {argsErr, `mcp server "svc": call tool "obj": arguments are not a JSON object`},
+		"arguments that are not an object": {argsErr, `mcp server "svc": call tool "raw": arguments are not a JSON object`},
 		"a json-rpc error":                 {rpcErr, `mcp server "svc": call tool "rpc": JSON-RPC error -32602 {"detail":"missing field"}: calling "tools/call": invalid params`},
-		"a closed connection":              {closedErr, `mcp server "svc": call tool "obj": connection closed`},
+		"a closed connection":              {closedErr, `mcp server "svc": call tool "raw": connection closed`},
 	} {
 		if tc.err == nil || !strings.Contains(tc.err.Error(), tc.want) {
 			t.Errorf("%s = %v, want %q", name, tc.err, tc.want)

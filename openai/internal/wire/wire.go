@@ -151,35 +151,32 @@ type OutputPart struct {
 }
 
 // Event is a stream event, with the fields of its terminal forms: a
-// response that completed, stopped incomplete or failed, and an error.
+// response that completed, stopped incomplete or failed, and an error
+// event's code and message.
 type Event struct {
-	Type              string            `json:"type"`
-	Delta             string            `json:"delta,omitempty"`
-	Item              json.RawMessage   `json:"item,omitempty"`
-	ItemID            string            `json:"item_id,omitempty"`
-	Response          Response          `json:"response,omitzero"`
-	IncompleteDetails *IncompleteDetail `json:"incomplete_details,omitempty"`
-	Error             *APIError         `json:"error,omitempty"`
-	Reason            string            `json:"reason,omitempty"`
+	Type     string          `json:"type"`
+	Delta    string          `json:"delta,omitempty"`
+	Item     json.RawMessage `json:"item,omitempty"`
+	ItemID   string          `json:"item_id,omitempty"`
+	Response Response        `json:"response,omitzero"`
+	Code     string          `json:"code,omitempty"`
+	Message  string          `json:"message,omitempty"`
 }
 
 // Response is the response of a terminal event.
 type Response struct {
-	Status            string            `json:"status,omitempty"`
-	IncompleteDetails *IncompleteDetail `json:"incomplete_details,omitempty"`
-	Error             *APIError         `json:"error,omitempty"`
-	ErrorCode         string            `json:"error_code,omitempty"`
-	ErrorMessage      string            `json:"error_message,omitempty"`
-	Usage             *Usage            `json:"usage,omitempty"`
+	Status            string           `json:"status,omitempty"`
+	IncompleteDetails IncompleteDetail `json:"incomplete_details,omitzero"`
+	Error             APIError         `json:"error,omitzero"`
+	Usage             Usage            `json:"usage,omitzero"`
 }
 
 // Usage is a response's token usage.
 type Usage struct {
-	InputTokens         int            `json:"input_tokens"`
-	OutputTokens        int            `json:"output_tokens"`
-	InputTokensDetails  *InputDetails  `json:"input_tokens_details,omitempty"`
-	OutputTokensDetails *OutputDetails `json:"output_tokens_details,omitempty"`
-	ReasoningTokens     int            `json:"reasoning_tokens,omitempty"`
+	InputTokens         int           `json:"input_tokens"`
+	OutputTokens        int           `json:"output_tokens"`
+	InputTokensDetails  InputDetails  `json:"input_tokens_details,omitzero"`
+	OutputTokensDetails OutputDetails `json:"output_tokens_details,omitzero"`
 }
 
 // InputDetails are the cached input tokens of a response.

@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/google/uuid"
 )
@@ -93,23 +92,17 @@ func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (
 }
 
 // walkFrom checks and normalizes a walk from id: the graph relations among
-// rels (trimmed and unique), the direction (DirectionBoth when empty), and
+// rels (unique), the direction (DirectionBoth when empty), and
 // the depth (at least 1, at most MaxExpandHops). children reports that rels
 // are empty or name containment.
 func (e *Engine) walkFrom(id uuid.UUID, rels []string, dir string, depth int, edges EdgeFilter) (w *walkRest, children bool, err error) {
-	if id == uuid.Nil {
-		return nil, false, fmt.Errorf("%w: object id is required", ErrInvalid)
-	}
-	w = &walkRest{ID: id, Direction: cmp.Or(strings.TrimSpace(dir), DirectionBoth), Depth: min(max(depth, 1), e.cfg.MaxExpandHops), Edges: edges}
+	w = &walkRest{ID: id, Direction: cmp.Or(dir, DirectionBoth), Depth: min(max(depth, 1), e.cfg.MaxExpandHops), Edges: edges}
 	if !slices.Contains([]string{DirectionOut, DirectionIn, DirectionBoth}, w.Direction) {
 		return nil, false, fmt.Errorf("%w: direction %q: want %s, %s or %s", ErrInvalid, dir, DirectionOut, DirectionIn, DirectionBoth)
 	}
 	children = len(rels) == 0
 	for _, rel := range rels {
-		rel = strings.TrimSpace(rel)
 		switch {
-		case rel == "":
-			return nil, false, fmt.Errorf("%w: a relation is empty", ErrInvalid)
 		case isContainment(rel):
 			children = true
 		case !slices.Contains(w.Relations, rel):

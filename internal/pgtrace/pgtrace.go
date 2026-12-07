@@ -41,10 +41,6 @@ func Tracer() pgx.QueryTracer {
 	return tracer{}
 }
 
-// spanKey holds the span a start began, so its end ends that span and no
-// other.
-type spanKey struct{}
-
 func (tracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	operation := operation(data.SQL)
 	return start(ctx, operation, attribute.String(attrOperation, operation), attribute.String(attrQuery, data.SQL))
@@ -79,18 +75,16 @@ func start(ctx context.Context, name string, attrs ...attribute.KeyValue) contex
 	if !trace.SpanContextFromContext(ctx).IsValid() {
 		return ctx
 	}
-	ctx, span := telemetry.Tracer().Start(ctx, name, trace.WithSpanKind(trace.SpanKindClient),
+	ctx, _ = telemetry.Tracer().Start(ctx, name, trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(append(attrs, attribute.String(attrSystem, systemPostgres))...))
-	return context.WithValue(ctx, spanKey{}, span)
+	return ctx
 }
 
 // end ends the span that start began in ctx, with err's type when it
-// failed: the SQLSTATE of a Postgres error, else _OTHER.
+// failed: the SQLSTATE of a Postgres error, else _OTHER. Without one,
+// ctx's span is the remote span context or none, which do not record.
 func end(ctx context.Context, err error) {
-	span, ok := ctx.Value(spanKey{}).(trace.Span)
-	if !ok {
-		return
-	}
+	span := trace.SpanFromContext(ctx)
 	if err != nil {
 		errorType := "_OTHER"
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {

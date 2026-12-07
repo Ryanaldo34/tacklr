@@ -312,7 +312,7 @@ func TestEngine_aGraphThatIsDownLeavesTheStoreTheSourceOfTruth(t *testing.T) {
 
 	children, _, childrenErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Count: true})
 	_, saveErr := eng.Save(ctx, scope, brain.Object{Kind: "Document", Title: "written"})
-	_, treeErr := eng.PutTree(ctx, scope, doc, nil)
+	_, treeErr := eng.PutTree(ctx, scope, doc, brain.Parts())
 	removeErr := eng.SoftDelete(ctx, scope, other.ID)
 	_, otherErr := eng.Open(ctx, scope, other.ID)
 	found, _, foundErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "written"})

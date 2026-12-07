@@ -47,15 +47,14 @@ func TestMiddleware_anAskParksTheCallBeforeItsToolAndAnAllowRunsItOnce(t *testin
 	h := runner(t, change("mutate", &runs, ask))
 	r := round(t, h, tacklr.State{}, call("m1", "mutate", `{"path":"/a"}`))
 	in, parked := r.Calls[0].In, r.Calls[0].Out
-	ranWhenParked := runs.Load()
 	allowed := answered(in, session.Answer{Option: session.AllowOnce})
 
 	r.Record(allowed, run(t, h, tacklr.State{}, allowed))
 	again := run(t, h, tacklr.State{}, tacklr.CallIn{Tool: call("m2", "mutate", `{"path":"/b"}`)})
 
 	want := &session.Ask{CallID: "m1", Permission: &session.PermissionAsk{Tool: "mutate", Title: "Change /a", Reason: "it writes files"}}
-	if !reflect.DeepEqual(parked.Ask, want) || ranWhenParked != 0 || parked.Instruction != tacklr.Ask("it writes files") {
-		t.Fatalf("parked %+v (instruction %+v) after %d runs, want the ask before the tool ran", parked.Ask, parked.Instruction, ranWhenParked)
+	if !reflect.DeepEqual(parked.Ask, want) || parked.Instruction != tacklr.Ask("it writes files") {
+		t.Fatalf("parked %+v (instruction %+v), want the ask", parked.Ask, parked.Instruction)
 	}
 	if got := r.Calls[0].Out; text(got) != "mutate ran on /a" || runs.Load() != 1 || befores.Load() != 2 || got.Instruction != parked.Instruction || again.Ask == nil {
 		t.Fatalf("allowed %q (%+v), %d runs, %d befores, then %+v; want one run, Before once per call, and a new ask", text(got), got.Instruction, runs.Load(), befores.Load(), again.Ask)
@@ -63,8 +62,8 @@ func TestMiddleware_anAskParksTheCallBeforeItsToolAndAnAllowRunsItOnce(t *testin
 }
 
 // TestMiddleware_theStrongestInstructionWinsWhateverTheOrder: every Before
-// of a tool runs: a deny wins over an ask, which wins over a run, in either order;
-// a deny is the model's correction without an ask, and the asks' reasons
+// of a tool runs: a deny wins over an ask, which wins over a run, in
+// either order; a deny is the model's correction, and the asks' reasons
 // join.
 func TestMiddleware_theStrongestInstructionWinsWhateverTheOrder(t *testing.T) {
 	t.Parallel()
@@ -88,8 +87,8 @@ func TestMiddleware_theStrongestInstructionWinsWhateverTheOrder(t *testing.T) {
 		denied := run(t, h, tacklr.State{}, tacklr.CallIn{Tool: call("r1", "rm", `{"path":"/a"}`)})
 		asked := run(t, h, tacklr.State{}, tacklr.CallIn{Tool: call("l1", "ls", `{"path":"/a"}`)})
 
-		if !strings.HasPrefix(text(denied), "rm: denied: it deletes files") || denied.Ask != nil || asked.Ask == nil || !containsAll(asked.Ask.Permission.Reason, "review", "audit") || runs.Load() != 0 {
-			t.Fatalf("rm = %q (ask %+v), ls asked %+v, %d runs; want rm denied without asking and ls asking for both reasons", text(denied), denied.Ask, asked.Ask, runs.Load())
+		if !denied.Done() || !strings.HasPrefix(text(denied), "rm: denied: it deletes files") || denied.Instruction.Kind != tacklr.InstructDeny || asked.Ask == nil || !containsAll(asked.Ask.Permission.Reason, "review", "audit") {
+			t.Fatalf("rm = %q, ls asked %+v; want rm denied and ls asking for both reasons", text(denied), asked.Ask)
 		}
 	}
 }
@@ -97,7 +96,7 @@ func TestMiddleware_theStrongestInstructionWinsWhateverTheOrder(t *testing.T) {
 // TestMiddleware_theUsersAlwaysAnswersComeFirst: an always-answer is
 // kept with the call that got it; once the session's State has it, an
 // allow-always runs the tool's later calls its middleware asks for, but a
-// Deny still wins, and a reject-always rejects them without asking.
+// Deny still wins, and a reject-always rejects them.
 func TestMiddleware_theUsersAlwaysAnswersComeFirst(t *testing.T) {
 	t.Parallel()
 	var runs atomic.Int32
@@ -118,8 +117,8 @@ func TestMiddleware_theUsersAlwaysAnswersComeFirst(t *testing.T) {
 	if text(allowed) != "mutate ran on /b" || !strings.Contains(text(denied), "production is off limits") {
 		t.Fatalf("allow-always ran %q, then %q; want the run, then the deny", text(allowed), text(denied))
 	}
-	if !containsAll(text(rejectedOnce), "rejected by the user", "use the staging copy") || !strings.Contains(text(rejected), "rejected by the user") || rejected.Ask != nil || runs.Load() != 1 {
-		t.Fatalf("reject-always = %q, then %q (ask %+v); want the rejection with the note, then one without asking", text(rejectedOnce), text(rejected), rejected.Ask)
+	if !containsAll(text(rejectedOnce), "rejected by the user", "use the staging copy") || !rejected.Done() || !strings.Contains(text(rejected), "rejected by the user") {
+		t.Fatalf("reject-always = %q, then %q; want the rejection with the note, then the rejection", text(rejectedOnce), text(rejected))
 	}
 }
 

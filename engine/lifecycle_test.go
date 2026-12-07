@@ -165,14 +165,12 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	}
 	_, childErr := other.Status(ctx, child)
 	_, orphan := e.CreateSession(ctx, engine.CreateSession{Parent: "nope"})
-	_, head := e.Head(ctx, "nope")
 	_, subscribe := e.Subscribe(ctx, "nope", 0)
 	_, jobs := e.Jobs(ctx, "nope")
 	_, status := e.Status(ctx, "nope")
 	unknown := map[string]error{
-		"a close": e.Close(ctx, "nope"), "a resume": e.Resume(ctx, "nope", engine.Resume{}), "a cancel": e.Cancel(ctx, "nope"), "a renewal": e.Renewed(ctx, "nope"),
-		"a prompt": e.Prompt(ctx, "nope", engine.Prompt{Text: "hi"}), "a status": status,
-		"a head": head, "a subscribe": subscribe, "its jobs": jobs, "a child of it": orphan,
+		"a close": e.Close(ctx, "nope"), "a renewal": e.Renewed(ctx, "nope"), "a prompt": e.Prompt(ctx, "nope", engine.Prompt{Text: "hi"}),
+		"a status": status, "a subscribe": subscribe, "its jobs": jobs, "a child of it": orphan,
 	}
 
 	// Assert

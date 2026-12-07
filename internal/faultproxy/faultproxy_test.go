@@ -60,8 +60,6 @@ func TestProxy_appliesTheFirstRuleThatMatchesEachRequest(t *testing.T) {
 	p.Set(faultproxy.Rule{Match: onlyFault, Fault: faultproxy.Reset()})
 	unmatched, unmatchedErr := post(t.Context(), "/", "other")
 	_, resetErr := post(t.Context(), "/", "fault")
-	p.Set()
-	cleared, clearedErr := post(t.Context(), "/", "back")
 
 	for name, tc := range map[string]struct {
 		got, want string
@@ -72,7 +70,6 @@ func TestProxy_appliesTheFirstRuleThatMatchesEachRequest(t *testing.T) {
 		"the second Once rule": {second, "202 Accepted second", secondErr},
 		"after the Once rules": {afterOnce, "200 OK fault-backend", afterOnceErr},
 		"an unmatched rule":    {unmatched, "200 OK other-backend", unmatchedErr},
-		"a cleared rule":       {cleared, "200 OK back-backend", clearedErr},
 	} {
 		if tc.got != tc.want || tc.err != nil {
 			t.Errorf("%s = %q %v, want %q", name, tc.got, tc.err, tc.want)

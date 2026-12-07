@@ -156,9 +156,6 @@ func turns(msgs []*message.Message, prefix int) []turn {
 		results++
 	}
 	for i, m := range msgs {
-		if m == nil {
-			continue
-		}
 		switch m.Role {
 		case message.RoleUser:
 			for _, b := range userBlocks(m) {
@@ -229,39 +226,20 @@ func userBlocks(m *message.Message) []json.RawMessage {
 }
 
 // mediaPart is an image or a document block for p, from its data, URL
-// or Files API id.
+// or Files API id; p is valid (message.Message.MIMETypes).
 func mediaPart(p message.ContentPart) (mediaBlock, bool) {
-	kind := "image"
-	if p.Type == message.ContentTypeInputFile {
-		kind = "document"
-	} else if p.Type != message.ContentTypeInputImage {
-		return mediaBlock{}, false
-	}
-	fd := p.FileData
-	if fd == nil && p.ImageURL != nil {
-		fd = &message.FileData{URL: p.ImageURL.URL}
-	}
-	if fd == nil {
-		return mediaBlock{}, false
-	}
-	switch {
-	case fd.FileID != "":
-		return mediaBlock{Type: kind, Source: source{Type: "file", FileID: fd.FileID}}, true
-	case fd.Data != "":
-		return base64Block(kind, message.DataURL(fd.MIMEType, fd.Data))
-	case strings.HasPrefix(fd.URL, "data:"):
-		return base64Block(kind, fd.URL)
-	case fd.URL != "":
-		return mediaBlock{Type: kind, Source: source{Type: "url", URL: fd.URL}}, true
+	switch p.Type {
+	case message.ContentTypeInputImage:
+		mime, data, _ := message.ParseDataURL(p.ImageURL.URL)
+		if data == "" {
+			return mediaBlock{Type: "image", Source: source{Type: "url", URL: p.ImageURL.URL}}, true
+		}
+		return mediaBlock{Type: "image", Source: source{Type: "base64", MediaType: mime, Data: data}}, true
+	case message.ContentTypeInputFile:
+		if fd := p.FileData; fd.FileID != "" {
+			return mediaBlock{Type: "document", Source: source{Type: "file", FileID: fd.FileID}}, true
+		}
+		return mediaBlock{Type: "document", Source: source{Type: "base64", MediaType: message.NormalizeMIME(p.FileData.MIMEType), Data: p.FileData.Data}}, true
 	}
 	return mediaBlock{}, false
-}
-
-// base64Block is a block whose source is a base64 data URL.
-func base64Block(kind, dataURL string) (mediaBlock, bool) {
-	mime, data, isBase64 := message.ParseDataURL(dataURL)
-	if !isBase64 || data == "" {
-		return mediaBlock{}, false
-	}
-	return mediaBlock{Type: kind, Source: source{Type: "base64", MediaType: mime, Data: data}}, true
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -35,12 +34,6 @@ func TestReadRefusesFramesItCannotTrust(t *testing.T) {
 			require.EqualError(t, err, c.err)
 		})
 	}
-}
-
-func TestWriteRefusesAMessageLargerThanTheLimit(t *testing.T) {
-	err := Write(io.Discard, GuestMessage{Type: strings.Repeat("x", MaxBody)})
-
-	require.EqualError(t, err, "wire: frame body of 1048587 bytes is larger than 1048576")
 }
 
 func TestReadReturnsTheFramesWriteWrote(t *testing.T) {

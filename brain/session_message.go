@@ -2,7 +2,6 @@ package brain
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -56,30 +55,18 @@ func (n Namespace) session() (string, bool) {
 // SessionID is sessionID read the window, and their searches rank its
 // messages. PurgeDeleted removes windows last saved before its cutoff, and
 // Erase under the session's namespace removes the session's windows.
-// Saving an id again saves the same window. sessionID, id and each
-// message's ID are required, the window must not be empty, and each Body
-// must be JSON when set (ErrInvalid otherwise). An embedding failure fails
-// the save.
+// Saving an id again saves the same window. sessionID and id are required
+// (ErrInvalid otherwise); each message has its own ID and a JSON Body. An
+// embedding failure fails the save.
 func (e *Engine) SaveSessionMessages(ctx context.Context, host Namespace, sessionID string, id uuid.UUID, messages []SessionMessage) error {
 	if err := checkScope(ctx, host); err != nil {
 		return err
 	}
-	sessionID = strings.TrimSpace(sessionID)
 	switch {
 	case sessionID == "":
 		return fmt.Errorf("%w: session id is required", ErrInvalid)
 	case id == uuid.Nil:
 		return fmt.Errorf("%w: window id is required", ErrInvalid)
-	case len(messages) == 0:
-		return fmt.Errorf("%w: window is empty", ErrInvalid)
-	}
-	for i, msg := range messages {
-		switch {
-		case msg.ID == uuid.Nil:
-			return fmt.Errorf("%w: message %d id is required", ErrInvalid, i)
-		case len(msg.Body) > 0 && !json.Valid(msg.Body):
-			return fmt.Errorf("%w: message %d body is not JSON", ErrInvalid, i)
-		}
 	}
 	scope := Scope{Namespace: host.ForSession(sessionID), SessionID: sessionID}
 	now := time.Now().UTC()
@@ -89,11 +76,12 @@ func (e *Engine) SaveSessionMessages(ctx context.Context, host Namespace, sessio
 	}
 	parts := func(yield func(Indexed, error) bool) {
 		for i, msg := range messages {
+			text := strings.TrimSpace(msg.SearchText)
 			part := Object{
-				ID: msg.ID, Kind: KindSessionMessage, Title: msg.Role, Summary: strings.TrimSpace(msg.SearchText), Content: string(msg.Body),
+				ID: msg.ID, Kind: KindSessionMessage, Title: msg.Role, Summary: text, Content: string(msg.Body),
 				ParentID: &window.ID, Position: new(i), Namespace: window.Namespace, CreatedAt: now, UpdatedAt: now,
 			}
-			if !yield(Indexed{Object: part, Text: strings.TrimSpace(msg.SearchText)}, nil) {
+			if !yield(Indexed{Object: part, Text: text}, nil) {
 				return
 			}
 		}

@@ -167,24 +167,20 @@ func sized(opts AgentOptions) (AgentOptions, error) {
 // add checks specs and the specialists nested in them and adds each to the
 // agent's, with the options its sessions run with on base, the agent's
 // options as the host gave them: a specialist's own are its model, its
-// instructions and its tools, which it checks.
+// instructions and its tools, which Validate checks.
 func (a *Agent) add(base AgentOptions, specs []*Specialist) error {
 	for _, spec := range specs {
-		switch {
-		case spec == nil:
-			return errors.New("tacklr: Specialist must not be nil")
-		case spec.Name == "":
+		if spec.Name == "" {
 			return errors.New("tacklr: Specialist.Name is required")
-		case spec.Model == nil:
-			return fmt.Errorf("tacklr: specialist %s: Model is required", spec.Name)
-		case slices.Contains(spec.Tools, nil):
-			return fmt.Errorf("tacklr: specialist %s: a tool is nil", spec.Name)
 		}
 		if _, ok := a.specialists[spec.Name]; ok {
 			return fmt.Errorf("tacklr: duplicate Specialist name %s", spec.Name)
 		}
 		so := base
 		so.SystemPrompt, so.Model, so.Tools, so.Specialists = spec.Instructions, spec.Model, slices.Clone(spec.Tools), spec.Specialists
+		if err := so.Validate(); err != nil {
+			return fmt.Errorf("specialist %s: %w", spec.Name, err)
+		}
 		so, err := sized(so)
 		if err != nil {
 			return fmt.Errorf("specialist %s: %w", spec.Name, err)
@@ -374,7 +370,7 @@ func (a *Agent) ForgetSession(ctx context.Context, id string) error {
 }
 
 // Validate checks the construction contract: a model, a SearchNamespace
-// with Brain, no nil tool, and MCPMiddleware and MCPRetry only for
+// with Brain, and MCPMiddleware and MCPRetry only for
 // MCPConfigs' servers. It changes nothing and makes no call. NewAgent
 // checks the MCP servers themselves as Agent.Check does.
 func (opts AgentOptions) Validate() error {
@@ -384,11 +380,6 @@ func (opts AgentOptions) Validate() error {
 	if opts.Brain != nil {
 		if err := opts.SearchNamespace.Validate(); err != nil {
 			return fmt.Errorf("tacklr: AgentOptions.SearchNamespace is required with Brain: %w", err)
-		}
-	}
-	for i, tool := range opts.Tools {
-		if tool == nil {
-			return fmt.Errorf("tacklr: AgentOptions.Tools[%d] is nil", i)
 		}
 	}
 	known := func(name string) bool {

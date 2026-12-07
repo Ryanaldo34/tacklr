@@ -44,9 +44,6 @@ type GitRepo struct {
 //	vfs.Tree(vfs.At("api", vfs.Git(api)), vfs.At("docs", vfs.Git(docs)).ReadOnly())
 func Git(repo GitRepo) Open {
 	return func(ctx context.Context, slot Slot) (Provider, error) {
-		if strings.TrimSpace(repo.URL) == "" || strings.TrimSpace(repo.Dir) == "" {
-			return nil, errors.New("vfs: git URL and Dir are required")
-		}
 		session, err := sessionDir(slot.Session)
 		if err != nil {
 			return nil, err
@@ -62,7 +59,7 @@ func Git(repo GitRepo) Open {
 		} else if err != nil {
 			return nil, err
 		}
-		return NewLocalProvider(dir)
+		return localProvider{root: dir}, nil
 	}
 }
 

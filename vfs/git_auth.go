@@ -1,7 +1,6 @@
 package vfs
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -34,15 +33,9 @@ type gitToken struct {
 }
 
 func (c gitToken) cloneEnv(ctx context.Context, url string) ([]string, func(), error) {
-	if c.token == nil {
-		return nil, nil, errors.New("vfs: git token source required")
-	}
 	tok, err := c.token(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("vfs: git token: %w", err)
-	}
-	if strings.TrimSpace(tok) == "" {
-		return nil, nil, errors.New("vfs: git token is empty")
 	}
 	basic := base64.StdEncoding.EncodeToString([]byte(c.user + ":" + tok))
 	return []string{
@@ -66,9 +59,6 @@ type gitSSHKey struct {
 }
 
 func (c gitSSHKey) cloneEnv(context.Context, string) ([]string, func(), error) {
-	if len(bytes.TrimSpace(c.key)) == 0 || len(bytes.TrimSpace(c.knownHosts)) == 0 {
-		return nil, nil, errors.New("vfs: git ssh key and known_hosts are required")
-	}
 	dir, err := os.MkdirTemp("", "tacklr-git-*")
 	if err != nil {
 		return nil, nil, fmt.Errorf("vfs: git ssh key dir: %w", err)

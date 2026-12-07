@@ -35,8 +35,6 @@ type ClassedError interface {
 func ErrorType(err error) string {
 	classed, ok := errors.AsType[ClassedError](err)
 	switch {
-	case err == nil:
-		return ErrorClassOK
 	case errors.Is(err, context.Canceled):
 		return ErrorClassCancelled
 	case errors.Is(err, context.DeadlineExceeded):

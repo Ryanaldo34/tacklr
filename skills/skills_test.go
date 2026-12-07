@@ -47,7 +47,7 @@ func TestDir_listsEachSkillDirectoryAndReadsOne(t *testing.T) {
 	listed, listErr := dir.List(t.Context())
 	alpha, readErr := dir.Read(t.Context(), "alpha")
 	_, unknownErr := dir.Read(t.Context(), "gamma")
-	empty, emptyErr := skills.Dir{Root: " "}.List(t.Context())
+	empty, emptyErr := skills.Dir{}.List(t.Context())
 	missing, missingErr := skills.Dir{Root: filepath.Join(root, "missing")}.List(t.Context())
 
 	if listErr != nil || len(listed) != 2 || listed[0] != (skills.Summary{Name: "alpha", Description: "Alpha skill"}) {

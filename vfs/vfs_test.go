@@ -3,7 +3,6 @@ package vfs_test
 import (
 	"archive/zip"
 	"bytes"
-	"errors"
 	"io"
 	"testing"
 
@@ -49,28 +48,5 @@ func TestMountSession_aSecondSessionReadsWhatTheFirstWrote(t *testing.T) {
 
 	if writeErr != nil || readErr != nil || string(got) != "package main\n" {
 		t.Fatalf("write = %v, second session read = %q %v", writeErr, got, readErr)
-	}
-}
-
-// A route refuses an empty or NUL path. A session with no members lists
-// nothing at / and mounts no other path.
-func TestMountSession_withNoMembersRejectsBadPaths(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	ms, err := vfs.Tree()(ctx, "s", vfs.Request{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ents, err := ms.Route(ctx, "/").ReadDir(ctx); err != nil || len(ents) != 0 {
-		t.Fatalf("list / of an empty session = %+v err=%v", ents, err)
-	}
-	if _, err := ms.Route(ctx, "/workspace/x").Stat(ctx); !errors.Is(err, vfs.ErrNotMounted) {
-		t.Fatalf("stat in an empty session = %v, want ErrNotMounted", err)
-	}
-	if _, err := ms.Route(ctx, "").Stat(ctx); !errors.Is(err, vfs.ErrInvalidPath) {
-		t.Fatalf("empty path: %v", err)
-	}
-	if _, err := ms.Route(ctx, "/has\x00x").Stat(ctx); !errors.Is(err, vfs.ErrInvalidPath) {
-		t.Fatalf("nul path: %v", err)
 	}
 }

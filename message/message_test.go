@@ -8,29 +8,41 @@ import (
 )
 
 // TestMessage_MIMETypesListsEachBinaryTypeOnce: a message lists the
-// normalized MIME type of each image and file part once, in first-seen
-// order, from the file data or else the image's data URL; an image URL that
-// is not a data URL is no type. DataURL builds the URL that MIMETypes reads
-// back.
+// normalized MIME type of each file and data-URL image once, in first-seen
+// order; an https image and a text file are no type.
 func TestMessage_MIMETypesListsEachBinaryTypeOnce(t *testing.T) {
 	t.Parallel()
 	m := &message.Message{ContentParts: []message.ContentPart{
 		{Type: message.ContentTypeInputText, Text: "hi"},
-		{Type: message.ContentTypeInputImage, FileData: &message.FileData{MIMEType: " Image/PNG; charset=binary "}},
-		{Type: message.ContentTypeInputImage, FileData: &message.FileData{MIMEType: "image/png"}},
-		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: message.DataURL(" Image/WEBP ", "x")}},
+		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:Image/PNG;base64,x"}},
 		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "https://example.test/a.gif"}},
-		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: message.DataURL("", message.DataURL("image/gif", "y"))}},
-		{Type: message.ContentTypeInputFile, FileData: &message.FileData{MIMEType: "application/pdf"}},
-		{Type: message.ContentTypeInputFile, FileData: &message.FileData{MIMEType: "text/plain"}},
-		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: message.DataURL("", "z")}},
+		{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: "x", MIMEType: " Application/PDF; v=1 "}},
+		{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: "x", MIMEType: "text/plain"}},
+		{Type: message.ContentTypeInputFile, FileData: &message.FileData{FileID: "file_1"}},
+		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png;base64,y"}},
 	}}
 
-	got := m.MIMETypes()
+	got, err := m.MIMETypes()
 
-	want := []string{"image/png", "image/webp", "image/gif", "application/pdf", "application/octet-stream"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("MIMETypes = %q, want %q", got, want)
+	if want := []string{"image/png", "application/pdf"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("MIMETypes = %q %v, want %q", got, err, want)
+	}
+}
+
+// TestMessage_MIMETypesRefusesAPartAModelCannotRead: an image without a
+// URL or with a data URL that is not base64, and a file without its data
+// and type or an id, are not content.
+func TestMessage_MIMETypesRefusesAPartAModelCannotRead(t *testing.T) {
+	t.Parallel()
+	for name, p := range map[string]message.ContentPart{
+		"an image without a URL":          {Type: message.ContentTypeInputImage},
+		"an image of a plain data URL":    {Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png,raw"}},
+		"a file with data but no type":    {Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: "x"}},
+		"a file with neither data nor id": {Type: message.ContentTypeInputFile},
+	} {
+		if _, err := (&message.Message{ContentParts: []message.ContentPart{p}}).MIMETypes(); err == nil {
+			t.Errorf("%s: no error", name)
+		}
 	}
 }
 

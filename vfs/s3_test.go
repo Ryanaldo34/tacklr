@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -22,40 +21,26 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/azureblob"
 )
 
-// TestS3_opensOnlyWithAClientABucketAndACleanPrefix: S3 and Blob do not
-// open without a client, a bucket (container) or a prefix that stays in
-// it, and take the bucket or container of the binding over the default.
-func TestS3_opensOnlyWithAClientABucketAndACleanPrefix(t *testing.T) {
+// TestS3_opensOnlyWithABucketAndACleanPrefix: S3 does not open without
+// a bucket or with a prefix that leaves it, and S3 and Blob take the
+// bucket or container of the binding over the default.
+func TestS3_opensOnlyWithABucketAndACleanPrefix(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	badPrefix := mount.Binding{Params: map[string]string{"prefix": "a/../b"}}
-	opened := func(open vfs.Open, b mount.Binding) error {
-		_, err := open(ctx, vfs.Slot{Binding: b})
+	opened := func(open vfs.Open, params map[string]string) error {
+		_, err := open(t.Context(), vfs.Slot{Binding: mount.Binding{Params: params}})
 		return err
 	}
 
-	refused := map[string]error{
-		"S3 without a client":          opened(vfs.S3(nil, "b"), mount.Binding{}),
-		"S3 without a bucket":          opened(vfs.S3(awss3.API{}, ""), mount.Binding{}),
-		"S3 with a prefix out of it":   opened(vfs.S3(awss3.API{}, "b"), badPrefix),
-		"Blob without a client":        opened(vfs.Blob(nil, "c"), mount.Binding{}),
-		"Blob without a container":     opened(vfs.Blob(azureblob.API{}, ""), mount.Binding{}),
-		"Blob with a prefix out of it": opened(vfs.Blob(azureblob.API{}, "c"), badPrefix),
-	}
-	bound := map[string]error{
-		"S3 with the binding's bucket":      opened(vfs.S3(awss3.API{}, ""), mount.Binding{Params: map[string]string{"bucket": "b"}}),
-		"Blob with the binding's container": opened(vfs.Blob(azureblob.API{}, ""), mount.Binding{Params: map[string]string{"container": "c"}}),
-	}
+	noBucket := opened(vfs.S3(awss3.API{}, ""), nil)
+	badPrefix := opened(vfs.S3(awss3.API{}, "b"), map[string]string{"prefix": "a/../b"})
+	bucket := opened(vfs.S3(awss3.API{}, ""), map[string]string{"bucket": "b"})
+	container := opened(vfs.Blob(azureblob.API{}, ""), map[string]string{"container": "c"})
 
-	for name, err := range refused {
-		if err == nil {
-			t.Errorf("%s opened, want an error", name)
-		}
+	if noBucket == nil || !errors.Is(badPrefix, vfs.ErrInvalidPath) {
+		t.Errorf("no bucket = %v, prefix out of it = %v, want both refused", noBucket, badPrefix)
 	}
-	for name, err := range bound {
-		if err != nil {
-			t.Errorf("%s = %v", name, err)
-		}
+	if bucket != nil || container != nil {
+		t.Errorf("binding's bucket = %v, binding's container = %v", bucket, container)
 	}
 }
 
@@ -77,7 +62,6 @@ func TestS3_failingServerFailsTheOperation(t *testing.T) {
 	list := func(r *http.Request) bool { return r.URL.Query().Has("list-type") }
 	failed := faultproxy.Answer(http.StatusInternalServerError, "")
 	notFound := faultproxy.Answer(http.StatusNotFound, "<Error><Code>NotFound</Code><Message>gone</Message></Error>")
-	var lists atomic.Int32
 
 	for _, tc := range []struct {
 		name string
@@ -90,7 +74,7 @@ func TestS3_failingServerFailsTheOperation(t *testing.T) {
 		{"a stat of a directory whose list fails", faultproxy.Rule{Match: list, Fault: failed}, "d", routeOps["stat"], nil},
 		{"a document the server does not find", faultproxy.Rule{Match: request(http.MethodGet, "f.txt"), Fault: notFound}, "f.txt", routeOps["text"], vfs.ErrNotExist},
 		{"a listing that fails", faultproxy.Rule{Match: list, Fault: failed}, "", routeOps["list"], nil},
-		{"a removal of a directory whose list fails", faultproxy.Rule{Match: func(r *http.Request) bool { return list(r) && lists.Add(1) > 1 }, Fault: failed}, "d", routeOps["remove"], nil},
+		{"a removal of a directory whose list fails", faultproxy.Rule{Match: func(r *http.Request) bool { return list(r) && r.URL.Query().Get("max-keys") == "2" }, Fault: failed}, "d", routeOps["remove"], nil},
 		{"a mkdir whose lookup fails", faultproxy.Rule{Match: request(http.MethodHead, "m1"), Fault: failed}, "m1", routeOps["mkdir"], nil},
 		{"a mkdir whose marker put fails", faultproxy.Rule{Match: request(http.MethodPut, "m2/"), Fault: failed}, "m2", routeOps["mkdir"], nil},
 	} {

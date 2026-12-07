@@ -45,30 +45,30 @@ type usage struct {
 type event struct {
 	Type    string `json:"type"`
 	Index   int    `json:"index"`
-	Message *struct {
+	Message struct {
 		ID    string `json:"id"`
 		Usage usage  `json:"usage"`
 	} `json:"message"`
-	ContentBlock *struct {
+	ContentBlock struct {
 		Type string `json:"type"`
 		ID   string `json:"id"`
 		Name string `json:"name"`
 		Text string `json:"text"`
 		Data string `json:"data"`
 	} `json:"content_block"`
-	Delta *struct {
+	Delta struct {
 		Type        string `json:"type"`
 		Text        string `json:"text"`
 		Thinking    string `json:"thinking"`
 		Signature   string `json:"signature"`
 		PartialJSON string `json:"partial_json"`
 		StopReason  string `json:"stop_reason"`
-		StopDetails *struct {
+		StopDetails struct {
 			Explanation string `json:"explanation"`
 		} `json:"stop_details"`
 	} `json:"delta"`
-	Usage *usage    `json:"usage"`
-	Error *apiError `json:"error"`
+	Usage usage    `json:"usage"`
+	Error apiError `json:"error"`
 }
 
 // handle applies one event. It is true when the stream ended, and its
@@ -76,15 +76,12 @@ type event struct {
 func (s *stream) handle(ev event) (bool, error) {
 	switch ev.Type {
 	case "message_start":
-		if ev.Message != nil {
-			s.id, s.usage = ev.Message.ID, ev.Message.Usage
-		}
+		s.id, s.usage = ev.Message.ID, ev.Message.Usage
 	case "content_block_start":
-		if cb := ev.ContentBlock; cb != nil {
-			b := &block{kind: cb.Type, id: cb.ID, name: cb.Name, data: cb.Data}
-			b.text.WriteString(cb.Text)
-			s.blocks[ev.Index] = b
-		}
+		cb := ev.ContentBlock
+		b := &block{kind: cb.Type, id: cb.ID, name: cb.Name, data: cb.Data}
+		b.text.WriteString(cb.Text)
+		s.blocks[ev.Index] = b
 	case "content_block_delta":
 		s.delta(ev)
 	case "content_block_stop":
@@ -93,27 +90,19 @@ func (s *stream) handle(ev event) (bool, error) {
 			delete(s.blocks, ev.Index)
 		}
 	case "message_delta":
-		if ev.Delta != nil {
-			s.stop = ev.Delta.StopReason
-			if d := ev.Delta.StopDetails; d != nil {
-				s.reason = d.Explanation
-			}
-		}
-		if ev.Usage != nil {
-			s.usage.OutputTokens = ev.Usage.OutputTokens
-		}
+		s.stop, s.reason = ev.Delta.StopReason, ev.Delta.StopDetails.Explanation
+		s.usage.OutputTokens = ev.Usage.OutputTokens
 	case "message_stop":
 		return true, s.finish()
 	case "error":
-		e := cmp.Or(ev.Error, &apiError{})
-		return true, classifyError(cmp.Or(streamStatus[e.Type], http.StatusOK), e)
+		return true, classifyError(cmp.Or(streamStatus[ev.Error.Type], http.StatusOK), ev.Error)
 	}
 	return false, nil
 }
 
 func (s *stream) delta(ev event) {
 	b, ok := s.blocks[ev.Index]
-	if !ok || ev.Delta == nil {
+	if !ok {
 		return
 	}
 	d := ev.Delta

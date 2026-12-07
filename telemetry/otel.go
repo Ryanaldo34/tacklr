@@ -3,7 +3,6 @@ package telemetry
 import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -20,16 +19,6 @@ func Tracer() trace.Tracer {
 // so a provider set later takes effect.
 func Meter() metric.Meter {
 	return otel.Meter(InstrumentationName)
-}
-
-// SetMeterProvider installs mp as the process-wide MeterProvider. Hosts
-// usually get this from export.Init (package telemetry/export). Pass nil
-// for noop.
-func SetMeterProvider(mp metric.MeterProvider) {
-	if mp == nil {
-		mp = noop.NewMeterProvider()
-	}
-	otel.SetMeterProvider(mp)
 }
 
 // SpanName is a GenAI span's name: its operation and its target, when it

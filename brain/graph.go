@@ -268,8 +268,8 @@ type Graph interface {
 
 // isContainment reports whether rel names containment (contains / part_of).
 func isContainment(rel string) bool {
-	switch strings.ToLower(strings.TrimSpace(rel)) {
-	case "contains", "part_of", "partof":
+	switch rel {
+	case "contains", "part_of":
 		return true
 	default:
 		return false

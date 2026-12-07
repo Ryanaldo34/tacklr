@@ -15,8 +15,8 @@ import (
 // TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts: Related lists
 // a record's parts in order, counted and in pages, or a part's record and the
 // parts next to it, which a filter narrows; a graph relation with no graph
-// lists nothing; an unknown id is not found, and no id, an empty relation,
-// an unknown direction or a bad filter is invalid.
+// lists nothing; an unknown id is not found, and an unknown direction or a
+// bad filter is invalid.
 func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -41,8 +41,6 @@ func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T)
 	byRelation, _, relationErr := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{"references"}})
 	_, _, missing := eng.Related(ctx, scope, brain.RelatedRequest{ID: uuid.New()})
 	_, _, missingByRelation := eng.Related(ctx, scope, brain.RelatedRequest{ID: uuid.New(), Relations: []string{"references"}})
-	_, _, noID := eng.Related(ctx, scope, brain.RelatedRequest{})
-	_, _, emptyRelation := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Relations: []string{" "}})
 	_, _, sideways := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Direction: "sideways"})
 	_, _, badFilter := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID, Filters: storetest.Filter(t, map[string]any{"due-date": "x"})})
 
@@ -72,7 +70,7 @@ func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T)
 	if !errors.Is(missing, brain.ErrNotFound) || !errors.Is(missingByRelation, brain.ErrNotFound) {
 		t.Errorf("missing = %v, by a relation = %v, want ErrNotFound", missing, missingByRelation)
 	}
-	for name, err := range map[string]error{"no id": noID, "an empty relation": emptyRelation, "an unknown direction": sideways, "a bad filter": badFilter} {
+	for name, err := range map[string]error{"an unknown direction": sideways, "a bad filter": badFilter} {
 		if !errors.Is(err, brain.ErrInvalid) {
 			t.Errorf("related with %s = %v, want ErrInvalid", name, err)
 		}

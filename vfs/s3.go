@@ -196,9 +196,6 @@ func Blob(client S3API, defaultContainer string) Open {
 // binding's "prefix", a slash-separated path.
 func bucket(client S3API, param, def string) Open {
 	return func(_ context.Context, slot Slot) (Provider, error) {
-		if client == nil {
-			return nil, fmt.Errorf("vfs: client required")
-		}
 		name := cmp.Or(slot.Binding.Params[param], def)
 		if name == "" {
 			return nil, fmt.Errorf("vfs: %s required", param)

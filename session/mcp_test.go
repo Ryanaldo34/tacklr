@@ -59,16 +59,3 @@ func TestMCPServer_withTokenPutsTheTokenWhereItsCredentialSays(t *testing.T) {
 		t.Errorf("keyed headers = %+v", gotKeyed.Headers)
 	}
 }
-
-// TestMCPCredential_namesTheServersCredential: an MCP server's credential
-// is mcp:<server> in the host's Credentials.
-func TestMCPCredential_namesTheServersCredential(t *testing.T) {
-	t.Parallel()
-	// Act
-	name := session.MCPCredential("kb")
-
-	// Assert
-	if name != "mcp:kb" {
-		t.Fatalf("name = %q, want mcp:kb", name)
-	}
-}

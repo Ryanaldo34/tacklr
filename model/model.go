@@ -26,8 +26,8 @@ type Model interface {
 	CountTokens(ctx context.Context, req Request) (int, error)
 	// MaxContextWindow is the model's context window in tokens.
 	MaxContextWindow() (int, error)
-	// SupportsMIME reports whether the model accepts the MIME type as
-	// user input. Empty and text/* are always true.
+	// SupportsMIME reports whether the model accepts a binary MIME type,
+	// as message.Message.MIMETypes gives it, as user input.
 	SupportsMIME(mimeType string) bool
 	// Identity names the provider and the model, for the spans of its
 	// requests.
@@ -119,9 +119,6 @@ func (e networkError) Is(target error) bool { return target == ErrNetwork }
 
 // Network marks err as a transport failure. The text stays err.Error().
 func Network(err error) error {
-	if err == nil || errors.Is(err, ErrNetwork) {
-		return err
-	}
 	return networkError{err}
 }
 

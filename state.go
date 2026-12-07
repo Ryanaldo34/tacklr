@@ -71,11 +71,8 @@ const (
 func position(n int) string { return fmt.Sprintf("%08d", n) }
 
 // LoadState is the State whose rows are rows, in kind and key order, as
-// ledger.Store.State gives them. It fails on a row it cannot decode, of a
-// kind it does not know, and on a message a model cannot read: one of no
-// known role, a tool message without the call it answers, or another
-// with one. A tool call whose result the window lacks is valid: a round's
-// calls get their results, or a cancelled one, when it commits.
+// ledger.Store.State gives them. It fails on a row it cannot decode and on
+// one of a kind it does not know.
 func LoadState(rows []session.Row) (State, error) {
 	s := State{Values: map[string]json.RawMessage{}, Permissions: map[string]session.PermissionOption{}, Rests: map[string]brain.Rest{}}
 	for _, r := range rows {
@@ -84,13 +81,6 @@ func LoadState(rows []session.Row) (State, error) {
 		case rowMessage:
 			m := new(message.Message)
 			err = json.Unmarshal(r.Value, m)
-			switch tool := m.Role == message.RoleTool; {
-			case err != nil:
-			case !tool && !slices.Contains([]message.Role{message.RoleUser, message.RoleAssistant, message.RoleReasoning, message.RoleSystem, message.RoleDeveloper}, m.Role):
-				err = fmt.Errorf("unsupported role %q", m.Role)
-			case tool != (m.ToolCallID != ""):
-				err = fmt.Errorf("a %s message with tool_call_id %q: a tool message has one, no other", m.Role, m.ToolCallID)
-			}
 			s.Window = append(s.Window, m)
 		case rowCount:
 			err = json.Unmarshal(r.Value, &s.Count)

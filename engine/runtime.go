@@ -430,9 +430,6 @@ func (r *run) steps() (err error) {
 				in.Calls, in.Err, stop = r.tools(h, bindings, req.Calls)
 			}
 		}
-		if r.e.ctx.Err() != nil {
-			stop = errStopped
-		}
 		if stop != nil {
 			return stop
 		}

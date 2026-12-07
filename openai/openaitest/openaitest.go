@@ -240,7 +240,7 @@ func newHTTPModel(tb testing.TB, id string, respond Respond, count func(msgs []*
 			}
 		}
 		n, _ := usage(msgs)
-		send(wire.Event{Type: "response.completed", Response: wire.Response{Status: "completed", Usage: &wire.Usage{InputTokens: n, OutputTokens: 1}}})
+		send(wire.Event{Type: "response.completed", Response: wire.Response{Status: "completed", Usage: wire.Usage{InputTokens: n, OutputTokens: 1}}})
 	}))
 	tb.Cleanup(srv.Close)
 	return openai.New(srv.Client()).WithAPIKey("test-key").WithModel(id).WithURL(srv.URL)
@@ -270,7 +270,7 @@ func events(c Chunk) []wire.Event {
 		}
 		out = append(out, item(wire.OutputMessage{Type: "message", ID: "msg_1", Status: "completed", Content: []wire.OutputPart{{Type: "output_text", Text: text}}}))
 	case chunkFail:
-		out = append(out, wire.Event{Type: "response.failed", Response: wire.Response{Status: "failed", Error: &wire.APIError{Message: c.fail.Body, Code: "server_error"}}})
+		out = append(out, wire.Event{Type: "response.failed", Response: wire.Response{Status: "failed", Error: wire.APIError{Message: c.fail.Body, Code: "server_error"}}})
 	}
 	return out
 }
@@ -381,8 +381,8 @@ func content(raw json.RawMessage) (string, []message.ContentPart) {
 		case "input_file":
 			var f wire.InputFile
 			_ = json.Unmarshal(p, &f)
-			mime, _, _ := message.ParseDataURL(f.FileData)
-			out = append(out, message.ContentPart{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: f.FileData, Filename: f.Filename, FileID: f.FileID, MIMEType: mime}})
+			mime, data, _ := message.ParseDataURL(f.FileData)
+			out = append(out, message.ContentPart{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: data, Filename: f.Filename, FileID: f.FileID, MIMEType: mime}})
 		default:
 			var t wire.InputText
 			_ = json.Unmarshal(p, &t)

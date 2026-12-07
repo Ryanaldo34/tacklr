@@ -50,10 +50,9 @@ func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 	}
 }
 
-// TestEngine_sessionWritesNeedASessionAKeyAndAJSONWindow: a session save
-// without a session, a key or messages, or with a body that is not JSON, is
-// invalid.
-func TestEngine_sessionWritesNeedASessionAKeyAndAJSONWindow(t *testing.T) {
+// TestEngine_sessionWritesNeedASessionAndAKey: a session save without a
+// session or a key is invalid.
+func TestEngine_sessionWritesNeedASessionAndAKey(t *testing.T) {
 	t.Parallel()
 	eng, err := brain.NewEngine(brain.NewMemoryStore())
 	if err != nil {
@@ -66,10 +65,8 @@ func TestEngine_sessionWritesNeedASessionAKeyAndAJSONWindow(t *testing.T) {
 	}
 
 	errs := map[string]error{
-		"no session":       save(" ", uuid.New(), msg),
-		"no key":           save("s1", uuid.Nil, msg),
-		"no messages":      save("s1", uuid.New(), nil),
-		"a malformed body": save("s1", uuid.New(), append(msg, brain.SessionMessage{ID: uuid.New(), Role: "user", Body: []byte(`{not json`)})),
+		"no session": save("", uuid.New(), msg),
+		"no key":     save("s1", uuid.Nil, msg),
 	}
 
 	for name, err := range errs {

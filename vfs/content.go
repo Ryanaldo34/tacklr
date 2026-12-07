@@ -3,12 +3,10 @@ package vfs
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"path"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -54,9 +52,6 @@ func (r codecRegistry) adding(codecs []Codec) codecRegistry {
 func (r codecRegistry) with(codecs ...Codec) (codecRegistry, error) {
 	out := maps.Clone(r)
 	for _, c := range codecs {
-		if c == nil || len(c.MediaTypes()) == 0 || slices.Contains(c.MediaTypes(), "") {
-			return nil, errors.New("vfs: a codec needs media types")
-		}
 		for _, mt := range c.MediaTypes() {
 			if _, exists := out[mt]; exists {
 				return nil, fmt.Errorf("%w: %q", ErrAlreadyRegistered, mt)
@@ -108,11 +103,10 @@ var extMediaTypes = map[string]string{
 	".xml": "application/xml", ".sql": "application/sql", ".csv": "text/csv",
 }
 
-// sniffBytes is the type of sample's first 512 bytes: what
+// sniffBytes is the type of sample, a file's first bytes: what
 // http.DetectContentType finds when it is not text that is not UTF-8, and
 // text/plain for UTF-8 with no NUL that it does not know.
 func sniffBytes(sample []byte) string {
-	sample = sample[:min(len(sample), 512)]
 	mt := mediaTypeOf(http.DetectContentType(sample), "", nil)
 	switch {
 	case mt == octetStream && utf8.Valid(sample) && bytes.IndexByte(sample, 0) < 0:

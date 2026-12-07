@@ -2,7 +2,6 @@ package engine
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/message"
@@ -121,10 +120,7 @@ type AuthContext struct {
 // bindings; mounts is not modified.
 func (a AuthContext) apply(mounts []mount.Binding) []mount.Binding {
 	out := slices.DeleteFunc(slices.Clone(mounts), func(b mount.Binding) bool {
-		return slices.ContainsFunc(a.Drop, func(d string) bool {
-			d = strings.TrimSpace(d)
-			return b.Alias() == d || b.Provider == d
-		})
+		return slices.Contains(a.Drop, b.Alias()) || slices.Contains(a.Drop, b.Provider)
 	})
 	for _, b := range a.Bindings {
 		alias := b.Alias()

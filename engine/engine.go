@@ -330,14 +330,13 @@ func (e *Engine) CreateSession(ctx context.Context, req CreateSession) (session.
 	id := cmp.Or(req.SessionID, session.ID(uuid.NewString()))
 	rec := ledger.Session{Root: id, Parent: req.Parent}
 	if req.Parent != "" {
-		parent, err := e.cfg.Ledger.Session(ctx, req.Parent)
-		if err == nil && parent.Owner != e.cfg.Addr {
-			err = &OwnerError{ID: req.Parent, Owner: parent.Owner}
-		}
+		parent, err := e.own(ctx, req.Parent)
 		if err != nil {
 			return "", err
 		}
-		rec.Root = parent.Root
+		rec.Root = parent.rec.Root
+		parent.evict()
+		parent.mu.Unlock()
 	}
 	ident := identity{Specialist: req.Specialist, Parent: req.Parent, Mounts: AuthContext{Bindings: req.Mounts}.apply(nil)}
 	st := newState(id, ident, req.State)

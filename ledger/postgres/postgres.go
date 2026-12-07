@@ -204,8 +204,7 @@ type row struct{ kind, key string }
 
 // appendArgs are the arguments of w's appendSQL: its entries; the rows it
 // changes, each at the first entry that does; and the versions it puts,
-// the last change to a row in one entry winning, each with the entry of
-// the write that changes it next, if any.
+// each with the entry of the write that changes it next, if any.
 func appendArgs(w ledger.Write) []any {
 	var rec ledger.Session
 	if w.Create != nil {
@@ -223,16 +222,8 @@ func appendArgs(w ledger.Write) []any {
 	for i, e := range w.Entries {
 		kinds[i], values[i], ats[i] = string(e.Kind), e.Value, e.At
 		n := int64(i + 1)
-		last := map[row]session.RowChange{}
-		var order []row
 		for _, c := range e.Changes {
 			r := row{c.Kind, c.Key}
-			if _, ok := last[r]; !ok {
-				order = append(order, r)
-			}
-			last[r] = c
-		}
-		for _, r := range order {
 			if v, ok := live[r]; ok {
 				until[v] = &n
 				delete(live, r)
@@ -240,7 +231,7 @@ func appendArgs(w ledger.Write) []any {
 				changedAt, changedKinds, changedKeys = append(changedAt, n), append(changedKinds, r.kind), append(changedKeys, r.key)
 			}
 			changed[r] = true
-			if c := last[r]; !c.Delete {
+			if !c.Delete {
 				h := sha256.Sum256(c.Value)
 				live[r] = len(putAt)
 				putAt, putKinds, putKeys, until = append(putAt, n), append(putKinds, r.kind), append(putKeys, r.key), append(until, nil)
@@ -268,27 +259,23 @@ func (s *Store) Read(ctx context.Context, id session.ID, from, to session.Seq, k
 	if err != nil {
 		return nil, err
 	}
-	return s.entries(rows)
-}
-
-// entries reads the rows of a query that LEFT JOINs a session to its
-// entries: no row is an unknown session, and a row without an entry is one
-// with none.
-func (s *Store) entries(rows pgx.Rows) ([]ledger.Entry, error) {
-	var entries []ledger.Entry
+	var out []ledger.Entry
 	found := false
-	var e nullableEntry
-	_, err := pgx.ForEachRow(rows, e.targets(), func() error {
+	var seq *uint64
+	var kind *string
+	var value []byte
+	var at *time.Time
+	_, err = pgx.ForEachRow(rows, []any{&seq, &kind, &value, &at}, func() error {
 		found = true
-		if e.seq != nil {
-			entries = append(entries, e.entry())
+		if seq != nil {
+			out = append(out, ledger.Entry{Seq: session.Seq(*seq), Kind: ledger.Kind(*kind), Value: value, At: *at})
 		}
 		return nil
 	})
 	if err == nil && !found {
 		err = session.ErrNotFound
 	}
-	return entries, err
+	return out, err
 }
 
 func (s *Store) State(ctx context.Context, id session.ID, at session.Seq, kinds ...string) ([]session.Row, error) {
@@ -341,21 +328,6 @@ func (s *Store) Delete(ctx context.Context, root session.ID) error {
 		WITH gone AS (DELETE FROM {s}.ledger_sessions WHERE root = $1)
 		DELETE FROM {s}.ledger_values WHERE root = $1`), root)
 	return err
-}
-
-// nullableEntry scans an entry of an outer join, whose columns are all NULL
-// when the session has no entry.
-type nullableEntry struct {
-	seq   *uint64
-	kind  *string
-	value []byte
-	at    *time.Time
-}
-
-func (e *nullableEntry) targets() []any { return []any{&e.seq, &e.kind, &e.value, &e.at} }
-
-func (e *nullableEntry) entry() ledger.Entry {
-	return ledger.Entry{Seq: session.Seq(*e.seq), Kind: ledger.Kind(*e.kind), Value: e.value, At: *e.at}
 }
 
 // bigint is n as a Postgres bigint; a value past its range is its largest.

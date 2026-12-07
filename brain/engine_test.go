@@ -17,7 +17,7 @@ import (
 // position; a part of an unregistered kind opens without children or kind; an object is visible from its org
 // but not from a sibling workspace; a soft-deleted object, another tenant's
 // object or an unindexed path is not found; Resolve finds an object by path or
-// id, and a call with no id is invalid.
+// id, and a ref that is neither is invalid.
 func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -61,13 +61,11 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 	_, eastErr := eng.Open(ctx, east, nested.ID)
 	_, goneErr := eng.Open(ctx, scope, gone.ID)
 	_, otherErr := eng.Open(ctx, brain.Scope{Namespace: tenant(t)}, parent.ID)
-	_, nilErr := eng.Open(ctx, scope, uuid.Nil)
 	byPath, pathErr := eng.Resolve(ctx, scope, "/workspace/./doc.md")
 	byID, idErr := eng.Resolve(ctx, scope, nested.ID.String())
 	_, unindexedErr := eng.Resolve(ctx, scope, "/workspace/other.md")
 	_, emptyErr := eng.Resolve(ctx, scope, "workspace/doc.md")
 	raw, rawErr := eng.Get(ctx, scope, parent.ID)
-	_, rawNilErr := eng.Get(ctx, scope, uuid.Nil)
 	_, rawMissingErr := eng.Get(ctx, scope, uuid.New())
 
 	if openErr != nil || opened.Object.Content != "the body" || opened.Kind == nil || opened.Kind.Description != "A parent doc" || len(opened.Kind.Fields) != 1 {
@@ -87,8 +85,8 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 			t.Errorf("open %s = %v, want ErrNotFound", name, err)
 		}
 	}
-	if !errors.Is(nilErr, brain.ErrInvalid) || !errors.Is(emptyErr, brain.ErrInvalid) || !errors.Is(rawNilErr, brain.ErrInvalid) {
-		t.Errorf("no id: open %v, resolve %v, get %v, want ErrInvalid", nilErr, emptyErr, rawNilErr)
+	if !errors.Is(emptyErr, brain.ErrInvalid) {
+		t.Errorf("resolve a relative path = %v, want ErrInvalid", emptyErr)
 	}
 	if pathErr != nil || byPath != parent.ID || idErr != nil || byID != nested.ID {
 		t.Errorf("resolve by path = %s %v, by id = %s %v", byPath, pathErr, byID, idErr)
@@ -98,18 +96,17 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 	}
 }
 
-// TestNewEngine_requiresAStoreAndValidKinds: NewEngine fails with no store,
-// or an invalid or a repeated kind across its options, and otherwise serves
-// the kinds it was given, with no graph.
-func TestNewEngine_requiresAStoreAndValidKinds(t *testing.T) {
+// TestNewEngine_requiresValidKinds: NewEngine fails with an invalid or a
+// repeated kind across its options, and otherwise serves the kinds it was
+// given, with no graph.
+func TestNewEngine_requiresValidKinds(t *testing.T) {
 	t.Parallel()
-	_, noStore := brain.NewEngine(nil)
 	_, badKind := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(brain.KindSpec{Kind: ""}), brain.WithKinds(brain.KindSpec{Kind: "Note"}))
 	_, repeated := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(brain.KindSpec{Kind: "Note"}), brain.WithKinds(brain.KindSpec{Kind: "Note"}))
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(brain.KindSpec{Kind: "Note"}))
 
-	if noStore == nil || badKind == nil || repeated == nil {
-		t.Errorf("no store %v, bad kind %v, repeated kind %v, want errors", noStore, badKind, repeated)
+	if badKind == nil || repeated == nil {
+		t.Errorf("bad kind %v, repeated kind %v, want errors", badKind, repeated)
 	}
 	if err != nil || eng.HasGraph() || !slices.Equal(eng.Kinds().RecordKinds(), []string{"Note"}) {
 		t.Errorf("engine = %v, graph %v, kinds %v", err, eng.HasGraph(), eng.Kinds().RecordKinds())

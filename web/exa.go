@@ -32,7 +32,7 @@ type Exa struct {
 // NewExa builds a client for the given API key.
 func NewExa(apiKey string) *Exa {
 	return &Exa{
-		APIKey:     strings.TrimSpace(apiKey),
+		APIKey:     apiKey,
 		BaseURL:    defaultBaseURL,
 		HTTPClient: &http.Client{Timeout: defaultTimeout},
 	}
@@ -56,9 +56,6 @@ func (c *Exa) Contents(ctx context.Context, req ContentsRequest) (*ContentsRespo
 // tacklr.ErrNetwork; any other failure, such as a refused API key or an
 // answer that does not decode, is tacklr.ErrFailed.
 func (c *Exa) post(ctx context.Context, op string, req, out any) error {
-	if c.APIKey == "" {
-		return fmt.Errorf("exa: API key is required")
-	}
 	api := rest.Client{
 		Base:   strings.TrimRight(c.BaseURL, "/") + "/",
 		HTTP:   c.HTTPClient,

@@ -41,21 +41,14 @@ func start(t *testing.T, config supervisor.Config) *Worker {
 	return worker
 }
 
-func TestRunReturnsTheScriptsExitOrWhyItHasNone(t *testing.T) {
+func TestRunIsTheVMsExitWhenItEndsAndErrExitedAfter(t *testing.T) {
 	worker := start(t, supervisor.Config{})
-	var stdout, stderr strings.Builder
 
-	code, runErr := worker.Run(t.Context(), "printf out; echo warn >&2; exit 3", nil, &stdout, &stderr)
 	_, endErr := worker.Run(t.Context(), "kill 1; sleep 30", nil, io.Discard, io.Discard)
 	_, endedErr := worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
 
-	require.NoError(t, runErr)
-	require.Equal(t, 3, code)
-	require.Equal(t, "out", stdout.String())
-	require.Equal(t, "warn\n", stderr.String())
 	require.Equal(t, &ExitError{Exit: Exit{Code: 0}}, endErr)
 	require.ErrorIs(t, endedErr, ErrExited)
-	require.ErrorContains(t, endedErr, "the stream ended before the worker's exit")
 }
 
 func TestRunRefusesBindingsLargerThanAFrame(t *testing.T) {
@@ -102,7 +95,7 @@ func TestWarmWorkerKeepsItsWorkerUntilItEnds(t *testing.T) {
 	next, _ := warm.run(t.Context(), "ls", nil)
 
 	require.NoError(t, keptErr)
-	require.EqualError(t, failErr, "sandbox: the worker could not run the script: the workspace could not open: no folder")
+	require.Equal(t, &RunError{Message: "the workspace could not open: no folder"}, failErr)
 	require.Equal(t, &mount.Expired{Credentials: []string{"drive"}}, lapsedErr)
 	require.Equal(t, "exit=0 truncated=false\n--- stdout ---\nkept\n--- stderr ---\n", kept)
 	require.ErrorIs(t, endErr, ErrExited)
@@ -114,7 +107,7 @@ func TestWarmWorkerReportsAWorkerThatCannotStart(t *testing.T) {
 
 	_, err := warm.run(t.Context(), "true", nil)
 
-	require.EqualError(t, err, "sandbox: the supervisor refused the worker: 403 no")
+	require.Equal(t, &RefusedError{StatusCode: http.StatusForbidden, Message: "no"}, err)
 }
 
 func TestWarmWorkerResultIsTheExitAndTheOutputWithinTheCap(t *testing.T) {

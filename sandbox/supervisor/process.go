@@ -87,7 +87,7 @@ type process struct {
 
 // startProcess boots a VM of m. Firecracker runs with no API socket, from
 // a configuration file in a new directory, in new namespaces, with an
-// empty environment. Its stdout (its log and the guest's console) goes to
+// empty environment, in the supervisor's working directory. Its stdout (its log and the guest's console) goes to
 // m.log. The guest connects to the listeners of the VM's vsock ports.
 // When ctx ends, Firecracker is killed: it is the first process of its pid
 // namespace, so the whole namespace, and the VM, ends with it.
@@ -125,14 +125,9 @@ func startProcess(ctx context.Context, m machine) (_ *process, err error) {
 	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
 		return nil, fmt.Errorf("supervisor: the VM configuration: %w", err)
 	}
-	log := m.log
-	if log == nil {
-		log = io.Discard
-	}
 	cmd := exec.CommandContext(ctx, m.firecracker, "--no-api", "--config-file", configPath, "--level", "Warning") //nolint:gosec // G204: the host's own Firecracker, from its Config
 	cmd.Env = []string{}
-	cmd.Dir = dir
-	cmd.Stdout, cmd.Stderr = log, log
+	cmd.Stdout, cmd.Stderr = m.log, m.log
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:                 vmmNamespaces,
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: vmmUID, HostID: os.Getuid(), Size: 1}},

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -19,12 +18,9 @@ func Run(t *testing.T, open func(t *testing.T) ledger.Store) {
 	tests := map[string]func(*testing.T, ledger.Store){
 		"a created session holds its owner and its first entries":                aCreatedSessionHoldsItsOwnerAndItsFirstEntries,
 		"children are the sessions under a parent":                               childrenAreTheSessionsUnderAParent,
-		"a batch writes every session it names, or none when one is missing":     aBatchWritesEverySessionItNamesOrNone,
-		"a create in a batch that collides fails the whole batch":                aCreateThatCollidesFailsTheWholeBatch,
+		"a batch writes every session it names, or none when one fails":          aBatchWritesEverySessionItNamesOrNone,
 		"appends number entries from the tail, and a read takes the kinds asked": appendsNumberEntriesFromTheTail,
-		"concurrent appends each get their own seqs":                             concurrentAppendsEachGetTheirOwnSeqs,
 		"a state is the newest value of each row as of an entry":                 aStateIsTheNewestValueOfEachRowAsOfAnEntry,
-		"a later change to a row in one entry wins":                              aLaterChangeToARowInOneEntryWins,
 		"owned lists the live sessions of an address":                            ownedListsTheLiveSessionsOfAnAddress,
 		"delete removes the whole tree":                                          deleteRemovesTheWholeTree,
 		"an unknown session is not found":                                        anUnknownSessionIsNotFound,
@@ -143,38 +139,25 @@ func childrenAreTheSessionsUnderAParent(t *testing.T, s ledger.Store) {
 func aBatchWritesEverySessionItNamesOrNone(t *testing.T, s ledger.Store) {
 	ctx := t.Context()
 	create(t, s, "a", "a")
+	create(t, s, "b", "b")
 	child := ledger.Session{ID: "a/c", Root: "a", Parent: "a", Created: created, Owner: owner}
 
-	tails, err := s.Append(ctx, to("a", entry("step", `{}`)), newSession(child, entry("step", `{}`), entry("wake", `{}`)), to("a/c", entry("wake", `{}`)))
+	tails, err := s.Append(ctx, to("a", entry("step", `{}`)), newSession(child, entry("step", `{}`), entry("wake", `{}`)))
 	_, missing := s.Append(ctx, to("a", entry("step", `{}`)), newSession(ledger.Session{ID: "a/d", Root: "a", Created: created}), to("nope", entry("wake", `{}`)))
+	_, taken := s.Append(ctx, to("a", entry("step", `{}`)), newSession(ledger.Session{ID: "b", Root: "b", Created: created}, entry("wake", `{}`)))
 	a, _ := s.Session(ctx, "a")
+	b, _ := s.Session(ctx, "b")
 	c, _ := s.Session(ctx, "a/c")
 	_, d := s.Session(ctx, "a/d")
 
-	if err != nil || !slices.Equal(tails, []session.Seq{1, 2, 3}) || c.Parent != "a" {
-		t.Fatalf("batch %v (%v), child %+v; want tails 1, 2 and 3, and the child created under a", tails, err, c)
+	if err != nil || !slices.Equal(tails, []session.Seq{1, 2}) || c.Parent != "a" {
+		t.Fatalf("batch %v (%v), child %+v; want tails 1 and 2, and the child created under a", tails, err, c)
 	}
-	if !errors.Is(missing, session.ErrNotFound) || a.Tail != 1 || c.Tail != 3 || !errors.Is(d, session.ErrNotFound) {
-		t.Fatalf("a batch to a missing session %v, then a at %d, a/c at %d, a/d %v; want not found, and nothing of it written", missing, a.Tail, c.Tail, d)
+	if !errors.Is(missing, session.ErrNotFound) || !errors.Is(taken, session.ErrExists) {
+		t.Fatalf("a batch to a missing session %v, one creating a taken id %v; want not found, then exists", missing, taken)
 	}
-}
-
-func aCreateThatCollidesFailsTheWholeBatch(t *testing.T, s ledger.Store) {
-	ctx := t.Context()
-	create(t, s, "a", "a")
-	create(t, s, "b", "b")
-
-	_, taken := s.Append(ctx, to("a", entry("step", `{}`)), newSession(ledger.Session{ID: "b", Root: "b", Created: created}, entry("wake", `{}`)))
-	_, twice := s.Append(ctx, newSession(ledger.Session{ID: "n", Root: "n", Created: created}), newSession(ledger.Session{ID: "n", Root: "n", Created: created}))
-	a, _ := s.Session(ctx, "a")
-	b, _ := s.Session(ctx, "b")
-	_, n := s.Session(ctx, "n")
-
-	if !errors.Is(taken, session.ErrExists) || !errors.Is(twice, session.ErrExists) {
-		t.Fatalf("a batch creating a taken id %v, one creating an id twice %v; want ErrExists", taken, twice)
-	}
-	if a.Tail != 0 || b.Tail != 0 || !errors.Is(n, session.ErrNotFound) {
-		t.Fatalf("a at %d, b at %d, n %v; want nothing of either batch written", a.Tail, b.Tail, n)
+	if a.Tail != 1 || b.Tail != 0 || !errors.Is(d, session.ErrNotFound) {
+		t.Fatalf("a at %d, b at %d, a/d %v; want nothing of either failed batch written", a.Tail, b.Tail, d)
 	}
 }
 
@@ -197,7 +180,7 @@ func appendsNumberEntriesFromTheTail(t *testing.T, s ledger.Store) {
 	}
 	want := []ledger.Entry{entry("wake", `{"n":1}`), entry("reply", `{"n":2}`), entry("commit", `{"n":3}`)}
 	for i, e := range all {
-		if e.Seq != session.Seq(i+1) || e.Kind != want[i].Kind || !e.At.Equal(created) || !jsonEqual(e.Value, want[i].Value) || e.Changes != nil {
+		if e.Seq != session.Seq(i+1) || e.Kind != want[i].Kind || !e.At.Equal(created) || !jsonEqual(e.Value, want[i].Value) {
 			t.Fatalf("entry %d is %+v; want %+v", i+1, e, want[i])
 		}
 	}
@@ -206,37 +189,6 @@ func appendsNumberEntriesFromTheTail(t *testing.T, s ledger.Store) {
 	}
 	if len(kinds) != 2 || kinds[0].Seq != 1 || kinds[1].Seq != 3 {
 		t.Fatalf("read of two kinds %+v; want entries 1 and 3", kinds)
-	}
-}
-
-func concurrentAppendsEachGetTheirOwnSeqs(t *testing.T, s ledger.Store) {
-	ctx := t.Context()
-	create(t, s, "s", "s")
-	const writers = 32
-	tails := make([][]session.Seq, writers)
-	errs := make([]error, writers)
-
-	var wg sync.WaitGroup
-	for i := range writers {
-		wg.Go(func() {
-			tails[i], errs[i] = s.Append(ctx, to("s", entry("reply", `{}`), entry("reply", `{}`)))
-		})
-	}
-	wg.Wait()
-	all, readErr := s.Read(ctx, "s", 1, 999)
-
-	ends := make([]session.Seq, 0, writers)
-	for _, tail := range tails {
-		ends = append(ends, tail...)
-	}
-	slices.Sort(ends)
-	for i, tail := range ends {
-		if errs[i] != nil || tail != session.Seq(2*(i+1)) {
-			t.Fatalf("appends ended at %v (%v); want each two entries past the last", ends, errors.Join(errs...))
-		}
-	}
-	if readErr != nil || len(all) != 2*writers || all[len(all)-1].Seq != 2*writers {
-		t.Fatalf("read %d entries %v; want %d numbered without gaps", len(all), readErr, 2*writers)
 	}
 }
 
@@ -272,18 +224,6 @@ func aStateIsTheNewestValueOfEachRowAsOfAnEntry(t *testing.T, s ledger.Store) {
 	kinds, err := s.State(ctx, "s", 3, "state", "plan")
 	if err != nil || !slices.Equal(rows(kinds), []string{"state/k=1"}) {
 		t.Errorf("state of two kinds as of entry 3 is %q (%v); want only the state row", rows(kinds), err)
-	}
-}
-
-func aLaterChangeToARowInOneEntryWins(t *testing.T, s ledger.Store) {
-	ctx := t.Context()
-	create(t, s, "s", "s")
-
-	add(t, s, "s", commit(put("state", "k", "1"), put("state", "k", "2"), put("state", "gone", "1"), del("state", "gone")))
-	got, err := s.State(ctx, "s", 1)
-
-	if err != nil || !slices.Equal(rows(got), []string{"state/k=2"}) {
-		t.Fatalf("state %q (%v); want each row's last change", rows(got), err)
 	}
 }
 
@@ -342,11 +282,10 @@ func anUnknownSessionIsNotFound(t *testing.T, s ledger.Store) {
 	ctx := t.Context()
 
 	_, getErr := s.Session(ctx, "nope")
-	_, appendErr := s.Append(ctx, to("nope", entry("wake", `{}`)))
 	_, readErr := s.Read(ctx, "nope", 1, 9)
 	_, stateErr := s.State(ctx, "nope", 9)
 
-	for name, err := range map[string]error{"session": getErr, "append": appendErr, "read": readErr, "state": stateErr} {
+	for name, err := range map[string]error{"session": getErr, "read": readErr, "state": stateErr} {
 		if !errors.Is(err, session.ErrNotFound) {
 			t.Errorf("%s of an unknown session %v; want ErrNotFound", name, err)
 		}

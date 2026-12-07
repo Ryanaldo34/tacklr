@@ -33,7 +33,7 @@ A member's option: `.ReadOnly()` refuses writes. A member with a binding in the 
 | `vfs.S3(api, bucket)` | `vfs/awss3` for `api` | An S3 bucket, or a prefix of it. |
 | `vfs.Blob(api, container)` | `vfs/azureblob` for `api` | An Azure Blob container. |
 | `vfs.Drive(base, client)` | `vfs` | A user's Google Drive, with native Docs and Sheets. |
-| `vfs.Graph(base, client, account)` | `vfs` | A user's OneDrive or a SharePoint library. |
+| `vfs.Graph(base, client)` | `vfs` | A user's OneDrive or a SharePoint library. |
 | `vfs.Git(repo)` | `vfs` | A clone of a git remote on the sandbox host's disk. |
 
 `vfs.Local` is a directory on the sandbox host, so its files stay on that host. A `vfs.Git` checkout is a cache of its remote on the sandbox host: the first run of a session on a host clones, later runs there reuse the checkout as the agent left it, and another host clones again, so only what is on the remote lasts. The S3 and Azure Blob adapters are in their own packages, so a supervisor links a cloud SDK only when it uses it. The Google and Microsoft adapters use the REST APIs over `net/http` and link no vendor SDK.
@@ -62,7 +62,7 @@ The supervisor gets the tokens from your store itself: give it your `mount.Crede
 Workspace: vfs.Tree(
 	vfs.At("work", vfs.Local("/srv/tacklr/work")),
 	vfs.At("drive", vfs.Drive("", nil)),
-	vfs.At("sharepoint", vfs.Graph("", nil, vfs.AccountOrganization)),
+	vfs.At("sharepoint", vfs.Graph("", nil)),
 ),
 ```
 
@@ -75,9 +75,9 @@ When a token cannot be refreshed (`Refresh` is `mount.ErrAuthExpired`), or the s
 | Provider | Read-only scopes | Writable scopes | Parameters |
 |---|---|---|---|
 | Google Drive | `drive.readonly`, `documents.readonly`, `spreadsheets.readonly` | `drive`, `documents`, `spreadsheets` | `folderId` (empty: My Drive) |
-| Microsoft Graph | `Files.Read` | `Files.ReadWrite` | `account` (`organization` or `personal`), `driveId`, `siteId`, `itemId` |
+| Microsoft Graph | `Files.Read` | `Files.ReadWrite` | `driveId`, else `siteId`, else the user's own drive; `itemId` (empty: the drive root) |
 
-An `organization` account needs a `siteId` or a `driveId`, and a SharePoint library also needs `Sites.Read.All` or `Sites.ReadWrite.All`.
+A SharePoint library also needs `Sites.Read.All` or `Sites.ReadWrite.All`.
 
 ## How the agent works on files
 

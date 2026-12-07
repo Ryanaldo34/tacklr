@@ -236,11 +236,8 @@ func (t *sessionState) status() Status {
 		Expired:     t.expired(),
 		AutoApprove: t.AutoApprove,
 	}
-	switch {
-	case t.Terminal != "":
+	if t.Terminal != "" {
 		st.State = t.Terminal
-	case t.Phase == phaseClosed:
-		st.State = Complete
 	}
 	return st
 }

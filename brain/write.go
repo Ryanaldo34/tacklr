@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -139,7 +138,7 @@ func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 	if e.graph == nil {
 		return fmt.Errorf("%w: links need a graph", ErrUnsupported)
 	}
-	rel := strings.TrimSpace(req.Relation)
+	rel := req.Relation
 	if req.From == uuid.Nil || req.To == uuid.Nil || rel == "" {
 		return fmt.Errorf("%w: from, to, and relation are required", ErrInvalid)
 	}
@@ -172,7 +171,6 @@ func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 	meta := req.Meta
 	now := time.Now().UTC()
 	meta.CreatedAt, meta.UpdatedAt = cmp.Or(meta.CreatedAt, now), cmp.Or(meta.UpdatedAt, now)
-	meta.Note = strings.TrimSpace(meta.Note)
 	if err := e.graph.Link(ctx, GraphEdge{Namespace: ends[0].Namespace, From: req.From, To: req.To, RelationType: rel, Meta: meta}); err != nil {
 		return fmt.Errorf("brain: link: %w", err)
 	}
@@ -223,7 +221,6 @@ func (e *Engine) prepare(obj Object) (Object, error) {
 		obj.CreatedAt = now
 	}
 	obj.UpdatedAt = now
-	obj.Kind = strings.TrimSpace(obj.Kind)
 	obj.Embedding, obj.EmbeddingModel = nil, ""
 	return obj, obj.Validate(e.kinds)
 }
@@ -272,47 +269,17 @@ func skipIndexProperty(name string, spec KindSpec) bool {
 }
 
 func formatPropertyLine(key string, v any) string {
-	key = strings.TrimSpace(key)
-	if key == "" || v == nil {
-		return ""
-	}
 	switch x := v.(type) {
 	case string:
-		x = strings.TrimSpace(x)
-		if x == "" {
+		if x = strings.TrimSpace(x); x == "" {
 			return ""
 		}
 		return key + ": " + x
-	case bool:
-		return key + ": " + strconv.FormatBool(x)
-	case float64:
-		return key + ": " + strconv.FormatFloat(x, 'g', -1, 64)
-	case float32:
-		return key + ": " + strconv.FormatFloat(float64(x), 'g', -1, 32)
-	case int:
-		return key + ": " + strconv.Itoa(x)
-	case int32:
-		return key + ": " + strconv.FormatInt(int64(x), 10)
-	case int64:
-		return key + ": " + strconv.FormatInt(x, 10)
-	case json.Number:
-		return key + ": " + string(x)
+	case bool, float64, float32, int, int32, int64, json.Number:
+		return key + ": " + fmt.Sprint(x)
 	default:
 		return ""
 	}
-}
-
-// IndexTextWithParent prefixes parent context (bursting-style) when parentTitle is set.
-func (obj Object) IndexTextWithParent(parentTitle string) string {
-	body := obj.IndexText()
-	parentTitle = strings.TrimSpace(parentTitle)
-	if parentTitle == "" {
-		return body
-	}
-	if body == "" {
-		return parentTitle
-	}
-	return parentTitle + "\n" + body
 }
 
 func joinNonEmpty(sep string, parts ...string) string {
@@ -341,7 +308,7 @@ func capRunes(s string, maxRunes int) string {
 // its parent's title.
 func (e *Engine) indexText(obj Object, parent *Object) string {
 	if parent != nil {
-		return obj.IndexTextWithParent(parent.Title)
+		return joinNonEmpty("\n", parent.Title, obj.Title, obj.Summary, obj.Content)
 	}
 	spec := e.kinds[obj.Kind]
 	return obj.EntityIndexText(spec)
@@ -349,7 +316,7 @@ func (e *Engine) indexText(obj Object, parent *Object) string {
 
 // Validate checks an object against the kind catalog when non-empty.
 func (obj Object) Validate(cat KindCatalog) error {
-	kind := strings.TrimSpace(obj.Kind)
+	kind := obj.Kind
 	if kind == "" {
 		return fmt.Errorf("brain: object kind is required")
 	}
@@ -392,8 +359,8 @@ func (obj Object) Validate(cat KindCatalog) error {
 		if err := checkFieldValue(v, f.Type); err != nil {
 			return fmt.Errorf("brain: property %q: %w", name, err)
 		}
-		if s, ok := v.(string); ok && len(f.Enum) > 0 && !slices.Contains(f.Enum, strings.TrimSpace(s)) {
-			return fmt.Errorf("brain: property %q: value %q is not in enum", name, strings.TrimSpace(s))
+		if s, ok := v.(string); ok && len(f.Enum) > 0 && !slices.Contains(f.Enum, s) {
+			return fmt.Errorf("brain: property %q: value %q is not in enum", name, s)
 		}
 	}
 	return nil

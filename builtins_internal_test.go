@@ -39,10 +39,9 @@ func TestAskUser_parksTheCallOnTheQuestion(t *testing.T) {
 func TestAskUser_aBadQuestionIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
 	for args, want := range map[string]string{
-		`{"question":" "}`:                        "ask_user: question is required",
-		`{"question":"q","choices":["a"," a"]}`:   `ask_user: choice "a" is empty or repeated`,
-		`{"question":"q","choices":["a",""]}`:     `ask_user: choice "" is empty or repeated`,
-		`{"question":"q","choices":"not a list"}`: "ask_user: the arguments do not fit the tool's schema",
+		`{"question":" "}`:                      "ask_user: question is required",
+		`{"question":"q","choices":["a"," a"]}`: `ask_user: choice "a" is empty or repeated`,
+		`{"question":"q","choices":["a",""]}`:   `ask_user: choice "" is empty or repeated`,
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
@@ -77,7 +76,7 @@ func TestAskUser_theAnswerIsTheCallsResult(t *testing.T) {
 }
 
 // TestCreatePlanChange_refusesAPlanItCannotInstall: a plan with no
-// document, with no todos, or over an active plan names what is wrong.
+// document or with no todos names what is wrong.
 func TestCreatePlanChange_refusesAPlanItCannotInstall(t *testing.T) {
 	t.Parallel()
 	for want, tc := range map[string]struct {
@@ -86,7 +85,6 @@ func TestCreatePlanChange_refusesAPlanItCannotInstall(t *testing.T) {
 	}{
 		"plan document text is required": {nil, createTodosArgs{Plan: "  ", Todos: []Todo{{Title: "a"}}}},
 		"at least one todo":              {nil, createTodosArgs{Plan: "valid"}},
-		"active plan already exists":     {[]Todo{{Title: "a"}}, createTodosArgs{Plan: "valid", Todos: []Todo{{Title: "b"}}}},
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
@@ -128,9 +126,8 @@ func TestEditPlanChange_refusesAnEditThatDoesNotApply(t *testing.T) {
 	}
 }
 
-// TestCompleteTodoChange_refusesATodoItCannotComplete: a completion with
-// no plan, of a title not in it, or of a completed todo names what is
-// wrong.
+// TestCompleteTodoChange_refusesATodoItCannotComplete: a completion of a
+// title not in the plan, or of a completed todo, names what is wrong.
 func TestCompleteTodoChange_refusesATodoItCannotComplete(t *testing.T) {
 	t.Parallel()
 	plan := []Todo{{Title: "A"}, {Title: "B", Status: TodoStatusCompleted}}
@@ -138,7 +135,6 @@ func TestCompleteTodoChange_refusesATodoItCannotComplete(t *testing.T) {
 		plan  []Todo
 		title string
 	}{
-		"no plan exists":                {nil, "A"},
 		`todo "Z" not found`:            {plan, "Z"},
 		`todo "B" is already completed`: {plan, "B"},
 	} {
@@ -151,18 +147,5 @@ func TestCompleteTodoChange_refusesATodoItCannotComplete(t *testing.T) {
 				t.Fatalf("complete = %v, want %q", err, want)
 			}
 		})
-	}
-}
-
-// TestFormatPlan_listsEachTodoWithItsStatusAndDescription: list_plan
-// numbers the todos, each with its status, and a description under a todo
-// that has one.
-func TestFormatPlan_listsEachTodoWithItsStatusAndDescription(t *testing.T) {
-	t.Parallel()
-
-	got := formatPlan([]Todo{{Title: "next", Status: TodoStatusInProgress, Description: "go"}, {Title: "later", Status: TodoStatusPending}})
-
-	if want := "Active plan (2 todos):\n1. [in_progress] next\n   Description: go\n2. [pending] later"; got != want {
-		t.Fatalf("formatPlan = %q, want %q", got, want)
 	}
 }

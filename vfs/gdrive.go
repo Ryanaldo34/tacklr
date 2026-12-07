@@ -52,7 +52,7 @@ func Drive(base string, httpClient *http.Client) Open {
 			docs:    apiClient(slot.Token, base, "https://docs.googleapis.com/", httpClient),
 			sheets:  apiClient(slot.Token, base, "https://sheets.googleapis.com/", httpClient),
 		}
-		root, err := p.getMeta(ctx, cmp.Or(strings.TrimSpace(slot.Binding.Params[mount.ParamFolderID]), "root"))
+		root, err := p.getMeta(ctx, cmp.Or(slot.Binding.Params[mount.ParamFolderID], "root"))
 		if err == nil {
 			root, err = p.follow(ctx, root)
 		}

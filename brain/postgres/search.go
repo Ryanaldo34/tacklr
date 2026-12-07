@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -23,7 +22,7 @@ import (
 // query.
 func (s *Store) Search(ctx context.Context, scope brain.Scope, q brain.RecordSearch) ([]brain.ScoredID, error) {
 	plan := q.Filters
-	query := strings.TrimSpace(q.Query)
+	query := q.Query
 	if query == "" {
 		return s.listRecords(ctx, scope, plan, q.IDs, q.Limit)
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel"
 	lognoop "go.opentelemetry.io/otel/log/noop"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -85,7 +86,7 @@ func grpcReceiver(t *testing.T) (string, *receiver) {
 func resetProviders(t *testing.T) {
 	t.Cleanup(func() {
 		otel.SetTracerProvider(tracenoop.NewTracerProvider())
-		telemetry.SetMeterProvider(nil)
+		otel.SetMeterProvider(metricnoop.NewMeterProvider())
 		otel.SetLoggerProvider(lognoop.NewLoggerProvider())
 	})
 }
@@ -102,8 +103,9 @@ func emit(ctx context.Context) {
 
 // TestInit_exportsEachSignalToTheEndpoint: Init sends traces, metrics and
 // logs to the endpoint over OTLP/HTTP or gRPC, or traces alone when the
-// others are off. Without an endpoint the providers export nothing and
-// shut down cleanly.
+// others are off; the environment gives the endpoint and the protocol a
+// configuration leaves out. Without an endpoint the providers export
+// nothing and shut down cleanly.
 func TestInit_exportsEachSignalToTheEndpoint(t *testing.T) {
 	signals := []string{"/v1/logs", "/v1/metrics", "/v1/traces"}
 	methods := []string{
@@ -115,9 +117,10 @@ func TestInit_exportsEachSignalToTheEndpoint(t *testing.T) {
 		name     string
 		protocol string
 		traces   bool
+		env      bool
 		want     []string
 	}{
-		{name: "http", protocol: "http", want: signals},
+		{name: "http from the environment", protocol: "http/protobuf", env: true, want: signals},
 		{name: "grpc", protocol: "grpc", want: methods},
 		{name: "traces only", protocol: "http", traces: true, want: signals[2:]},
 		{name: "no endpoint"},
@@ -128,8 +131,13 @@ func TestInit_exportsEachSignalToTheEndpoint(t *testing.T) {
 			switch tc.protocol {
 			case "grpc":
 				cfg.OTLPEndpoint, r = grpcReceiver(t)
-			case "http":
+			case "http", "http/protobuf":
 				cfg.OTLPEndpoint, r = httpReceiver(t)
+			}
+			if tc.env {
+				t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", cfg.OTLPEndpoint)
+				t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", cfg.Protocol)
+				cfg.OTLPEndpoint, cfg.Protocol = "", ""
 			}
 			resetProviders(t)
 

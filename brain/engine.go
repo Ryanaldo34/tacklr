@@ -2,7 +2,6 @@ package brain
 
 import (
 	"cmp"
-	"fmt"
 	"maps"
 )
 
@@ -89,16 +88,12 @@ type Engine struct {
 	kinds     KindCatalog
 }
 
-// NewEngine builds an Engine over a Store. store must be non-nil.
+// NewEngine builds an Engine over store. It fails when a kind is invalid
+// or repeated.
 func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
-	if store == nil {
-		return nil, fmt.Errorf("brain: store is required")
-	}
 	e := &Engine{store: store, cfg: DefaultEngineConfig()}
 	for _, opt := range opts {
-		if opt != nil {
-			opt(e)
-		}
+		opt(e)
 	}
 	kinds, err := newKindCatalog(e.specs)
 	if err != nil {

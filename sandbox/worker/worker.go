@@ -95,7 +95,7 @@ func Serve(ctx context.Context, conn io.ReadWriter, runner Runner) error {
 	output := func(kind byte, data []byte) error {
 		mu.Lock()
 		defer mu.Unlock()
-		return wire.WriteData(conn, kind, data)
+		return wire.WriteFrame(conn, wire.Frame[wire.GuestMessage]{Kind: kind, Data: data})
 	}
 	var runs sync.WaitGroup
 	defer runs.Wait()

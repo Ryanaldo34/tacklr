@@ -3,7 +3,6 @@ package engine_test
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -14,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/internal/pgtest"
 	"github.com/ryanaldo34/tacklr/ledger/memory"
@@ -42,11 +40,16 @@ func start(t *testing.T, cfg engine.Config) *engine.Engine {
 	return e
 }
 
-// pgLedger is a Postgres ledger in a schema of its own, its pool and the
-// schema.
+// pgLedger is a Postgres ledger in a schema of its own, its pool, traced
+// as a host's is (postgres.Configure), and the schema.
 func pgLedger(t *testing.T) (*postgres.Store, *pgxpool.Pool, string) {
 	t.Helper()
-	pool, err := pgxpool.New(t.Context(), pgtest.Conn(t))
+	cfg, err := pgxpool.ParseConfig(pgtest.Conn(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postgres.Configure(cfg)
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,132 +128,69 @@ func caller(t *testing.T, tool string, requests *atomic.Int32) model.Model {
 }
 
 // TestEngine_aSessionStoppedMidStepGoesOnFromItsLog: an engine that stops
-// while a reply's calls run logs nothing for the call still running. A new
-// engine at the same address takes the session back from the log: the
-// model request and the call that ended are not run again, the call that
-// did not end runs, and the turn ends with both results.
+// while a reply's calls run logs nothing for the call still running, but
+// keeps the side effect it ran. A new engine at the same address takes the
+// session back from the log: the model request and the call that ended
+// are not run again, the call that did not end runs again from the top,
+// its side effect returning its logged value, and the turn ends with both
+// results.
 func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	var requests, fastRuns, slowRuns atomic.Int32
-	slowStarted := make(chan struct{}, 1)
-	fast := tacklr.NewTool(tacklr.ToolConfig{Name: "fast", Handler: func(context.Context) (string, error) {
-		fastRuns.Add(1)
-		return "fast-ok", nil
-	}})
-	slow := tacklr.NewTool(tacklr.ToolConfig{Name: "slow", Handler: func(ctx context.Context) (string, error) {
-		if slowRuns.Add(1) == 1 {
-			slowStarted <- struct{}{}
-			<-ctx.Done()
-			return "", ctx.Err()
-		}
-		return "slow-ok", nil
-	}})
+	var requests, fastRuns, charges atomic.Int32
+	paying := make(chan struct{})
+	tools := func(holds bool) []*tacklr.Tool {
+		fast := tacklr.NewTool(tacklr.ToolConfig{Name: "fast", Handler: func(context.Context) (string, error) {
+			fastRuns.Add(1)
+			return "fast-ok", nil
+		}})
+		pay := tacklr.NewTool(tacklr.ToolConfig{Name: "pay", Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
+			receipt, err := tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) {
+				return charges.Add(1), nil
+			})
+			if err == nil && holds {
+				close(paying)
+				<-ctx.Done()
+				err = ctx.Err()
+			}
+			return fmt.Sprintf("receipt %d", receipt), err
+		}})
+		return []*tacklr.Tool{fast, pay}
+	}
 	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
 		requests.Add(1)
 		if results := openaitest.ToolResults(msgs); len(results) > 0 {
 			return openaitest.Text("done: " + strings.Join(results, ", "))
 		}
-		return openaitest.Calls(openaitest.Call("f1", "fast", `{}`), openaitest.Call("s1", "slow", `{}`))
+		return openaitest.Calls(openaitest.Call("f1", "fast", `{}`), openaitest.Call("p1", "pay", `{}`))
 	})
-	cfg := engine.Config{
-		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{fast, slow}},
-		Ledger: memory.New(),
-		Addr:   "proc-1",
-	}
-	first := start(t, cfg)
+	L := memory.New()
+	first := start(t, engine.Config{Agent: agent(model, tools(true)...), Ledger: L, Addr: "proc"})
 	ctx := t.Context()
-	id, err := first.CreateSession(ctx, engine.CreateSession{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sub, err := first.Subscribe(ctx, id, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	id := create(t, first, engine.CreateSession{})
+	sub := subscribe(t, first, id)
 	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
-	<-slowStarted
+	<-paying
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventToolResult && ev.Content == "fast-ok" })
 	if err := first.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
 
 	// Act
-	second := start(t, cfg)
+	second := start(t, engine.Config{Agent: agent(model, tools(false)...), Ledger: L, Addr: "proc"})
+	resumed := subscribe(t, second, id)
 	recoverErr := second.Recover(ctx)
-	resumed, err := second.Subscribe(ctx, id, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	end := until(t, resumed, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
+	end := last(untilEnd(t, resumed))
 	st, stErr := second.Status(ctx, id)
 
 	// Assert
-	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != "done: fast-ok, slow-ok" {
+	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != "done: fast-ok, receipt 1" {
 		t.Fatalf("recover %v, end %+v, status %+v %v; want the turn ended with both results", recoverErr, end, st, stErr)
 	}
-	if requests.Load() != 2 || fastRuns.Load() != 1 || slowRuns.Load() != 2 {
-		t.Fatalf("%d model requests, fast ran %d times, slow %d; want 2, 1 and 2", requests.Load(), fastRuns.Load(), slowRuns.Load())
-	}
-}
-
-// TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects: an
-// engine that stops while a call runs a side effect again has logged the
-// side effects that ended and the attempts that failed. The
-// call runs again from the top on the engine that recovers the session:
-// the side effect that ended returns its logged value, and the one that
-// failed goes on with the attempts it has left.
-func TestEngine_aCallThatRunsAgainAfterARestartGetsItsLoggedSideEffects(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	var charges, mails atomic.Int32
-	retrying := make(chan struct{})
-	pay := tacklr.NewTool(tacklr.ToolConfig{Name: "pay", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		receipt, err := tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) {
-			return charges.Add(1), nil
-		})
-		if err != nil {
-			return "", err
-		}
-		_, err = tacklr.SideEffect(cc, "mail", tacklr.Retry{Attempts: 3, Backoff: time.Millisecond}, func(ctx context.Context, _ tacklr.Attempt) (struct{}, error) {
-			if mails.Add(1) == 2 {
-				close(retrying)
-				<-ctx.Done()
-				return struct{}{}, ctx.Err()
-			}
-			return struct{}{}, fmt.Errorf("mail: %w", tacklr.ErrNetwork)
-		})
-		return fmt.Sprintf("receipt %d, %v", receipt, err), nil
-	}})
-	var requests atomic.Int32
-	cfg := engine.Config{Agent: agent(caller(t, "pay", &requests), pay), Ledger: memory.New(), Addr: "proc"}
-	first := start(t, cfg)
-	ctx := t.Context()
-	id := create(t, first, engine.CreateSession{})
-	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	<-retrying
-	if err := first.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	// Act
-	second := start(t, cfg)
-	recoverErr := second.Recover(ctx)
-	end := until(t, subscribe(t, second, id), func(ev session.Event) bool {
-		return ev.Type == session.EventComplete || ev.Type == session.EventError
-	})
-	st, stErr := second.Status(ctx, id)
-
-	// Assert
-	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != "done: receipt 1, mail: network" {
-		t.Fatalf("recover %v, end %+v, status %+v %v; want the turn ended with the first receipt and the mail's last failure", recoverErr, end, st, stErr)
-	}
-	if charges.Load() != 1 || mails.Load() != 4 {
-		t.Fatalf("charged %d times, mailed %d; want 1 and 4", charges.Load(), mails.Load())
+	if requests.Load() != 2 || fastRuns.Load() != 1 || charges.Load() != 1 {
+		t.Fatalf("%d model requests, fast ran %d times, charged %d; want 2, 1 and 1", requests.Load(), fastRuns.Load(), charges.Load())
 	}
 }
 
@@ -266,69 +206,6 @@ func until(t *testing.T, sub *engine.Subscription, done func(session.Event) bool
 	return session.Event{}
 }
 
-// TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest: an engine
-// that stops while the model answers a step's results logs nothing for the
-// request. A new engine takes the session back from the log and makes the
-// request again, on the calls' results.
-func TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	var requests, runs atomic.Int32
-	answering := make(chan struct{})
-	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Timeout: time.Minute, Handler: func(context.Context) (string, error) {
-		runs.Add(1)
-		return "42", nil
-	}})
-	model := openaitest.HTTPModel(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
-		results := openaitest.ToolResults(msgs)
-		switch {
-		case len(results) == 0:
-			ch <- openaitest.Calls(openaitest.Call("l1", "lookup", `{}`), openaitest.Call("l2", "lookup", `{}`))
-		case requests.Add(1) == 1:
-			close(answering)
-			<-ctx.Done()
-		default:
-			ch <- openaitest.Text("done: " + strings.Join(results, ", "))
-		}
-	})
-	L := memory.New()
-	cfg := engine.Config{
-		Agent:  tacklr.AgentOptions{Model: model, MaxWindowSize: 8192, Tools: []*tacklr.Tool{lookup}},
-		Ledger: L, Addr: "proc-1",
-	}
-	first := start(t, cfg)
-	ctx := t.Context()
-	id, err := first.CreateSession(ctx, engine.CreateSession{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	<-answering
-	if err := first.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	// Act
-	second := start(t, cfg)
-	recoverErr := second.Recover(ctx)
-	sub, err := second.Subscribe(ctx, id, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
-	st, stErr := second.Status(ctx, id)
-
-	// Assert
-	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != "done: 42, 42" {
-		t.Fatalf("recover %v, end %+v, status %+v %v; want the turn ended with both results", recoverErr, end, st, stErr)
-	}
-	if runs.Load() != 2 || requests.Load() != 2 {
-		t.Fatalf("the calls ran %d times, the results were asked about %d times; want 2 and 2", runs.Load(), requests.Load())
-	}
-}
-
 // TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith: a session
 // that stopped mid-step and is delivered a cancel goes on cancelled: the
 // step it runs again sees the cancel in its mailbox and stops at once, and
@@ -336,27 +213,17 @@ func TestEngine_aSessionStoppedMidRequestGoesOnWithTheRequest(t *testing.T) {
 func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	var requests, runs atomic.Int32
+	var requests atomic.Int32
 	started := make(chan struct{})
 	slow := tacklr.NewTool(tacklr.ToolConfig{Name: "slow", Handler: func(ctx context.Context) (string, error) {
-		if runs.Add(1) == 1 {
-			close(started)
-			<-ctx.Done()
-			return "", ctx.Err()
-		}
-		return "slow-ok", nil
+		close(started)
+		<-ctx.Done()
+		return "", ctx.Err()
 	}})
 	L := memory.New()
-	cfg := engine.Config{
-		Agent:  tacklr.AgentOptions{Model: caller(t, "slow", &requests), MaxWindowSize: 8192, Tools: []*tacklr.Tool{slow}},
-		Ledger: L, Addr: "proc",
-	}
-	first := start(t, cfg)
+	first := start(t, engine.Config{Agent: agent(caller(t, "slow", &requests), slow), Ledger: L, Addr: "proc"})
 	ctx := t.Context()
-	id, err := first.CreateSession(ctx, engine.CreateSession{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	id := create(t, first, engine.CreateSession{})
 	if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
@@ -366,48 +233,17 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	}
 
 	// Act
-	second := start(t, cfg)
+	second := start(t, engine.Config{Agent: agent(caller(t, "slow", &requests)), Ledger: L, Addr: "proc"})
 	cancelErr := second.Cancel(ctx, id)
 	sub, err := second.Subscribe(ctx, id, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete || ev.Type == session.EventError })
+	end := last(untilEnd(t, sub))
 
 	// Assert
 	if cancelErr != nil || failKind(end) != session.FailCancelled || requests.Load() != 1 {
 		t.Fatalf("cancel %v, end %+v, %d model requests; want the turn cancelled after its one request", cancelErr, end, requests.Load())
-	}
-}
-
-// TestEngine_aSessionDeletedWhileItRunsStops: a session whose tree is
-// deleted while it runs stops and is not found.
-func TestEngine_aSessionDeletedWhileItRunsStops(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	var requests atomic.Int32
-	L := memory.New()
-	deleted := make(chan struct{})
-	agent := tacklr.AgentOptions{Model: caller(t, "none", &requests), MaxWindowSize: 8192, SessionScope: func(ctx context.Context, id string) (brain.Scope, error) {
-		err := L.Delete(ctx, session.ID(id))
-		close(deleted)
-		return brain.Scope{}, err
-	}}
-	e := start(t, engine.Config{Agent: agent, Ledger: L, Addr: "proc"})
-	ctx := t.Context()
-	id, err := e.CreateSession(ctx, engine.CreateSession{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Act
-	promptErr := e.Prompt(ctx, id, engine.Prompt{Text: "go"})
-	<-deleted
-	_, err = e.Status(ctx, id)
-
-	// Assert
-	if promptErr != nil || !errors.Is(err, session.ErrNotFound) {
-		t.Fatalf("prompt %v, status %v; want the session gone", promptErr, err)
 	}
 }
 

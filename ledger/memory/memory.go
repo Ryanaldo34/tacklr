@@ -61,17 +61,13 @@ func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error
 func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	created := map[session.ID]bool{}
 	for _, w := range writes {
-		_, ok := s.sessions[w.ID]
-		ok = ok || created[w.ID]
-		switch {
+		switch _, ok := s.sessions[w.ID]; {
 		case w.Create != nil && ok:
 			return nil, session.ErrExists
 		case w.Create == nil && !ok:
 			return nil, session.ErrNotFound
 		}
-		created[w.ID] = created[w.ID] || w.Create != nil
 	}
 	tails := make([]session.Seq, len(writes))
 	for i, w := range writes {

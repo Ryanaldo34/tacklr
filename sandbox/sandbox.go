@@ -225,8 +225,6 @@ func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.Clien
 			continue
 		case m.Type == wire.TypeExit:
 			err = &ExitError{Exit: *m.Exit}
-		case m.Type == wire.TypeRefused:
-			err = &RefusedError{StatusCode: m.Status, Message: m.Error}
 		default:
 			return m, nil
 		}

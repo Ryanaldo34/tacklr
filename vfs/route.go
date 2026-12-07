@@ -125,10 +125,8 @@ func (r Route) ReadDir(ctx context.Context) (ents []DirEntry, err error) {
 		return ents, err
 	case r.rel != "":
 		return nil, ErrNotExist
-	case r.point == "/" && len(r.sess.memberEntries()) > 0:
-		return []DirEntry{{Name: "workspace", IsDir: true}}, nil
 	case r.point == "/":
-		return []DirEntry{}, nil
+		return []DirEntry{{Name: "workspace", IsDir: true}}, nil
 	}
 	return r.sess.memberEntries(), nil
 }

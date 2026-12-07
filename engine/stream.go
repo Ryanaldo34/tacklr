@@ -3,7 +3,6 @@ package engine
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -172,8 +171,8 @@ func (s *sess) follow(ctx context.Context, sub *subscriber, after session.Seq, o
 				}
 				for _, en := range entries {
 					var ev session.Event
-					if err := json.Unmarshal(en.Value, &ev); err != nil {
-						return fmt.Errorf("session %s event %d: %w", s.id, en.Seq, err)
+					if err := decode(s.id, fmt.Sprintf("entry %d", en.Seq), en.Value, &ev); err != nil {
+						return err
 					}
 					if !send(ev) {
 						return nil

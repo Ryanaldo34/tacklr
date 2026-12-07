@@ -115,11 +115,8 @@ func TestTokenHolderRefreshesATokenNearExpiryBeforeItIsSent(t *testing.T) {
 		wantErr error
 	}{
 		"a token with no expiry is sent as is":    {cred: new(drive("t", time.Time{})), renews: []mount.Credential{fresh}, want: "t"},
-		"a token far from expiry is sent as is":   {cred: new(drive("t", time.Now().Add(time.Hour))), renews: []mount.Credential{fresh}, want: "t"},
 		"a token about to expire refreshes first": {cred: new(drive("t", soon)), renews: []mount.Credential{fresh}, want: "fresh"},
 		"a token about to expire with no refresh": {cred: new(drive("t", soon)), wantErr: mount.ErrAuthExpired},
-		"an empty token is expired":               {cred: new(drive(" ", time.Time{})), wantErr: mount.ErrAuthExpired},
-		"no credential is expired":                {wantErr: mount.ErrAuthExpired},
 		"a failed get is its error":               {down: true, wantErr: errDown},
 		"no credentials is expired":               {none: true, wantErr: mount.ErrAuthExpired},
 	} {

@@ -110,10 +110,7 @@ func boot() error {
 		_ = wire.Write(control, wire.GuestMessage{Type: wire.TypeDone})
 		select {}
 	}
-	vmDir, err := os.Getwd()
-	if err != nil {
-		return err
-	}
+	vmDir := filepath.Dir(vm.Vsock.UDSPath)
 	dir, walks := filepath.Join(vmDir, "guest"), filepath.Join(vmDir, "walk")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return err

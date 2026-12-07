@@ -194,7 +194,7 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 	if err := errors.Join(errs...); err != nil {
 		t.Fatalf("setups that waited for the lock: %v", err)
 	}
-	if kindErr != nil || len(kinds) != 1 || kinds[0].Description != "sales" || !kinds[0].IsParent || kinds[0].Fields == nil {
+	if kindErr != nil || len(kinds) != 1 || kinds[0].Description != "sales" || !kinds[0].IsParent {
 		t.Errorf("kinds after setup = %+v %v, want Deal", kinds, kindErr)
 	}
 	if resized == nil || !strings.Contains(resized.Error(), "EmbeddingDim") {
@@ -277,7 +277,7 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 		"engine save session": eng.SaveSessionMessages(ctx, ns, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
 	}
 	_, errs["put"] = store.Put(ctx, scope, doc)
-	_, errs["put tree"] = store.PutTree(ctx, scope, doc, nil)
+	_, errs["put tree"] = store.PutTree(ctx, scope, doc, storetest.Parts())
 	_, errs["get"] = store.Get(ctx, session, id)
 	_, errs["get many"] = store.GetMany(ctx, session, []uuid.UUID{id})
 	_, errs["get tree"] = store.GetTree(ctx, scope, id, brain.PartQuery{})

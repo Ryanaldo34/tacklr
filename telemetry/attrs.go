@@ -79,7 +79,6 @@ const (
 // The error.type values telemetry gives on its own: an error of another
 // class names it (ClassedError).
 const (
-	ErrorClassOK        = "ok"
 	ErrorClassCancelled = "cancelled"
 	ErrorClassTimeout   = "timeout"
 	ErrorClassOther     = "other"

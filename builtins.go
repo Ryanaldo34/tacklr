@@ -131,7 +131,7 @@ func newCompleteTodoTool() *Tool {
 	return NewTool(ToolConfig{
 		Name:          "complete_todo",
 		DisplayName:   "Complete {title}",
-		Description:   "Mark a todo completed when its acceptance criteria are met. Before closing a research or discovery todo, save its durable findings so later work can find them. If open todos remain, the next incomplete item is marked in-progress, a handoff is written into context, and the return names the todo now starting. If this was the last open todo, returns that all todos completed and leaves context intact so you can give the user-facing answer. Fails if no plan exists, the title is missing from the plan, or the todo is already completed.",
+		Description:   "Mark a todo completed when its acceptance criteria are met. Before closing a research or discovery todo, save its durable findings so later work can find them. If open todos remain, the next incomplete item is marked in-progress, a handoff is written into context, and the return names the todo now starting. If this was the last open todo, returns that all todos completed and leaves context intact so you can give the user-facing answer. Fails if the title is missing from the plan, or the todo is already completed.",
 		Category:      message.ToolCategoryEdit,
 		AllowParallel: new(false),
 		Handler: func(_ context.Context, args completeTodoArgs, cc *CallContext) (string, error) {
@@ -187,9 +187,6 @@ func createPlanChange(args createTodosArgs) planChange {
 
 func completeTodoChange(args completeTodoArgs) planChange {
 	return func(plan []Todo, doc string) ([]Todo, string, windowEffect, string, error) {
-		if plan == nil {
-			return nil, "", effectNone, "", fmt.Errorf("no plan exists yet; call create_plan first")
-		}
 		i := slices.IndexFunc(plan, func(t Todo) bool { return t.Title == args.Title })
 		if i < 0 {
 			return nil, "", effectNone, "", fmt.Errorf("todo %q not found in plan; call list_plan and use an exact title", args.Title)

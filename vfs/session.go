@@ -78,20 +78,20 @@ func (r Route) virtual() string {
 	return path.Join(r.point, r.rel)
 }
 
-// lookup routes virtualPath: the root and /workspace hold the members, and
-// /workspace/<name>/… is the member's. A name that is no member is a
-// missing entry of /workspace; with no members, nothing but the root is
-// mounted.
+// lookup routes virtualPath, an absolute path with no backslash or NUL:
+// the root and /workspace hold the members, and /workspace/<name>/… is
+// the member's. A name that is no member is a missing entry of
+// /workspace.
 func (m *MountSession) lookup(virtualPath string) (Route, error) {
-	cleaned, err := CleanPath(virtualPath)
-	if err != nil {
-		return Route{}, err
+	if !path.IsAbs(virtualPath) || strings.ContainsAny(virtualPath, "\\\x00") {
+		return Route{}, ErrInvalidPath
 	}
+	cleaned := path.Clean(virtualPath)
 	if cleaned == "/" {
 		return Route{point: cleaned}, nil
 	}
 	rest, ok := strings.CutPrefix(cleaned, mount.WorkspacePoint)
-	if !ok || (rest != "" && rest[0] != '/') || (rest != "" && len(m.mounts) == 0) {
+	if !ok || (rest != "" && rest[0] != '/') {
 		return Route{}, ErrNotMounted
 	}
 	if rest == "" {

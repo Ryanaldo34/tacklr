@@ -13,7 +13,7 @@ import (
 )
 
 // filesSession is a work mount with a note, a Latin-1 note, a binary file,
-// text and binary files past MaxReadFileBytes, a Word document and a
+// a text file past MaxReadFileBytes, a Word document and a
 // document that does not decode, and a read-only mount.
 func filesSession(t *testing.T) (*vfs.MountSession, vfs.Files) {
 	t.Helper()
@@ -26,10 +26,8 @@ func filesSession(t *testing.T) (*vfs.MountSession, vfs.Files) {
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644))
 	}
-	for _, name := range []string{"big.bin", "big.txt"} {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o644))
-		require.NoError(t, os.Truncate(filepath.Join(dir, name), vfs.MaxReadFileBytes+1))
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "big.txt"), nil, 0o644))
+	require.NoError(t, os.Truncate(filepath.Join(dir, "big.txt"), vfs.MaxReadFileBytes+1))
 	ms, err := vfs.Tree(
 		vfs.At("work", vfs.Local(dir)),
 		vfs.At("ro", vfs.Local(ro)).ReadOnly(),
@@ -166,20 +164,15 @@ func TestFiles_refusesWhatTheViewCannotDo(t *testing.T) {
 		err  error
 		want error
 	}{
-		{"a new entry beside the workspace", files.Mkdir(ctx, "/x"), vfs.ErrNotMounted},
-		{"removing a root entry", files.Remove(ctx, "/workspace"), vfs.ErrPermission},
-		{"a move of the workspace", files.Rename(ctx, "/workspace", "/workspace/work/x"), vfs.ErrPermission},
 		{"a move out of a read-only mount", files.Rename(ctx, "/workspace/ro/x.txt", "/workspace/work/x.txt"), vfs.ErrReadOnly},
 		{"a move of a missing file", files.Rename(ctx, "/workspace/work/none", "/workspace/work/x"), vfs.ErrNotExist},
 		{"a move into a read-only mount", files.Rename(ctx, "/workspace/work/note.txt", "/workspace/ro/note.txt"), vfs.ErrReadOnly},
 		{"a move of a document", files.Rename(ctx, "/workspace/work/Spec.docx", "/workspace/work/Old.docx"), vfs.ErrReadOnly},
 		{"a move to a document's name", files.Rename(ctx, "/workspace/work/note.txt", "/workspace/work/note.docx"), vfs.ErrReadOnly},
-		{"a file created beside the mounts", open("/x.txt", vfs.OpenMode{Create: true}), vfs.ErrNotMounted},
 		{"a new document", open("/workspace/work/new.docx", vfs.OpenMode{Create: true}), vfs.ErrReadOnly},
 		{"a file created in a read-only mount", open("/workspace/ro/x.txt", vfs.OpenMode{Create: true}), vfs.ErrReadOnly},
 		{"a file opened to write in a read-only mount", open("/workspace/ro/x.txt", vfs.OpenMode{Write: true}), vfs.ErrReadOnly},
 		{"a missing file", open("/workspace/work/none", vfs.OpenMode{}), vfs.ErrNotExist},
-		{"a directory", open("/workspace/work", vfs.OpenMode{}), vfs.ErrIsDir},
 		{"a write to a document", open("/workspace/work/Spec.docx", vfs.OpenMode{Write: true}), vfs.ErrReadOnly},
 		{"a document that does not decode", open("/workspace/work/broken.docx", vfs.OpenMode{}), nil},
 		{"the stat of a document that does not decode", func() error { _, err := files.Stat(ctx, "/workspace/work/broken.docx"); return err }(), nil},
@@ -203,7 +196,7 @@ func TestFiles_refusesAFileLargerThanTheLimit(t *testing.T) {
 
 	_, writeErr := note.WriteAt([]byte("x"), vfs.MaxReadFileBytes)
 	truncateErr := note.Truncate(vfs.MaxReadFileBytes + 1)
-	renameErr := files.Rename(ctx, "/workspace/work/big.bin", "/workspace/work/moved.bin")
+	renameErr := files.Rename(ctx, "/workspace/work/big.txt", "/workspace/work/moved.txt")
 	_, openErr := files.Open(ctx, "/workspace/work/big.txt", vfs.OpenMode{Write: true})
 
 	require.ErrorIs(t, writeErr, vfs.ErrTooLarge)

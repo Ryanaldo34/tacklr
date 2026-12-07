@@ -218,8 +218,8 @@ func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 // its parts returns that record's matching parts, and a search near a record
 // ranks only the records linked to it (none for a record without links). A
 // search with nothing to match, or a near search without a query, with
-// within, from no record or over containment is invalid, and one without a
-// graph is unsupported.
+// within or over containment is invalid, and one without a graph is
+// unsupported.
 func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -270,7 +270,6 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 	nearFirst, nearFirstErr := near(eng, brain.SearchRequest{Near: &brain.Near{ID: first.ID}})
 	_, nearNothing := near(eng, brain.SearchRequest{Kind: "Note", Near: &brain.Near{ID: contract.ID}})
 	_, nearWithin := near(eng, brain.SearchRequest{Within: contract.ID, Near: &brain.Near{ID: contract.ID}})
-	_, nearNoID := near(eng, brain.SearchRequest{Near: &brain.Near{}})
 	_, nearParts := near(eng, brain.SearchRequest{Near: &brain.Near{ID: contract.ID, Relations: []string{"contains"}}})
 	_, nearNoGraph := near(noGraph, brain.SearchRequest{Near: &brain.Near{ID: contract.ID}})
 
@@ -304,7 +303,6 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 		"within with no query":      {withinNothing, "related"},
 		"near with no query":        {nearNothing, "related"},
 		"near and within":           {nearWithin, "not both"},
-		"near no record":            {nearNoID, "object id"},
 		"near over containment":     {nearParts, "graph relations"},
 	} {
 		if !errors.Is(tc.err, brain.ErrInvalid) || !strings.Contains(tc.err.Error(), tc.want) {

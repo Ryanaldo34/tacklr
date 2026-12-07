@@ -21,9 +21,9 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// countedMCPServer is an MCP server over HTTP with one tool, search, and
-// the count of the connections clients open to it.
-func countedMCPServer(t *testing.T) (string, *atomic.Int32) {
+// mcpServer is an MCP server over HTTP with one tool, search, which
+// answers found; seen gets each request it serves, with its body.
+func mcpServer(t *testing.T, seen func(r *http.Request, body []byte)) string {
 	t.Helper()
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "kb", Version: "v0.0.1"}, nil)
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{Name: "search", Description: "Searches the knowledge base."},
@@ -31,12 +31,9 @@ func countedMCPServer(t *testing.T) (string, *atomic.Int32) {
 			return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "found"}}}, struct{}{}, nil
 		})
 	handler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
-	var connects atomic.Int32
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		if bytes.Contains(body, []byte(`"method":"initialize"`)) {
-			connects.Add(1)
-		}
+		seen(r, body)
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		handler.ServeHTTP(w, r)
 	}))
@@ -44,7 +41,7 @@ func countedMCPServer(t *testing.T) (string, *atomic.Int32) {
 		hs.CloseClientConnections()
 		hs.Close()
 	})
-	return hs.URL, &connects
+	return hs.URL
 }
 
 // TestEngine_aSessionKeepsItsMCPConnectionUntilItsServersChange: the MCP
@@ -54,7 +51,12 @@ func countedMCPServer(t *testing.T) (string, *atomic.Int32) {
 func TestEngine_aSessionKeepsItsMCPConnectionUntilItsServersChange(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	url, connects := countedMCPServer(t)
+	var connects atomic.Int32
+	url := mcpServer(t, func(_ *http.Request, body []byte) {
+		if bytes.Contains(body, []byte(`"method":"initialize"`)) {
+			connects.Add(1)
+		}
+	})
 	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
 		if last := openaitest.LastMessage(msgs); last.Role == message.RoleTool {
 			return openaitest.Text("answer: " + last.Content)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 )
 
 // FieldType is the closed set of property types for kind schemas.
@@ -24,7 +23,6 @@ type FieldSpec struct {
 	Type        FieldType `json:"type"`
 	Description string    `json:"description,omitempty"`
 	Required    bool      `json:"required,omitempty"`
-	Operators   []string  `json:"operators,omitempty"`  // always eq, or eq+in (see KindSpec.Normalize)
 	Examples    []string  `json:"examples,omitempty"`   // documentation only; not enforced
 	Enum        []string  `json:"enum,omitempty"`       // closed set for string fields; enforced on Put
 	SkipIndex   bool      `json:"skip_index,omitempty"` // omit from entity index text; still stored and filterable
@@ -67,116 +65,52 @@ func (c KindCatalog) RecordKinds() []string {
 	return out
 }
 
-// newKindCatalog normalizes specs into a catalog. It fails on an invalid
+// newKindCatalog validates specs into a catalog. It fails on an invalid
 // or a repeated kind.
 func newKindCatalog(specs []KindSpec) (KindCatalog, error) {
 	out := make(KindCatalog, len(specs))
 	for _, s := range specs {
-		ns, err := s.Normalize()
-		if err != nil {
+		if err := s.Validate(); err != nil {
 			return nil, err
 		}
-		if _, dup := out[ns.Kind]; dup {
-			return nil, fmt.Errorf("brain: duplicate kind %q", ns.Kind)
+		if _, dup := out[s.Kind]; dup {
+			return nil, fmt.Errorf("brain: duplicate kind %q", s.Kind)
 		}
-		out[ns.Kind] = ns
+		out[s.Kind] = s
 	}
 	return out, nil
 }
 
-// Normalize validates a kind and fills default operators (eq / eq+in).
-func (spec KindSpec) Normalize() (KindSpec, error) {
-	spec.Kind = strings.TrimSpace(spec.Kind)
+// Validate checks that spec names a kind and that each field has a unique
+// property key that is not reserved for the object or the core filters, a
+// known type, and an enum only on a string field.
+func (spec KindSpec) Validate() error {
 	if spec.Kind == "" {
-		return KindSpec{}, fmt.Errorf("brain: kind is required")
+		return fmt.Errorf("brain: kind is required")
 	}
-	if strings.Contains(spec.Kind, "/") || strings.Contains(spec.Kind, "..") {
-		return KindSpec{}, fmt.Errorf("brain: kind %q must not contain '/' or '..'", spec.Kind)
-	}
-	spec.Description = strings.TrimSpace(spec.Description)
-
 	seen := make(map[string]struct{}, len(spec.Fields))
-	fields := make([]FieldSpec, 0, len(spec.Fields))
 	for _, f := range spec.Fields {
-		f.Name = strings.TrimSpace(f.Name)
-		if f.Name == "" {
-			return KindSpec{}, fmt.Errorf("brain: kind %q field: name is required", spec.Kind)
+		if !validPropertyKey(f.Name) {
+			return fmt.Errorf("brain: kind %q field %q is not a valid property key", spec.Kind, f.Name)
 		}
-		if isObjectColumn(f.Name) {
-			return KindSpec{}, fmt.Errorf("brain: kind %q field: %q collides with an object column", spec.Kind, f.Name)
-		}
-		if isCoreFilterKey(f.Name) {
-			return KindSpec{}, fmt.Errorf("brain: kind %q field: %q collides with a core filter key", spec.Kind, f.Name)
-		}
-		if sanitizeJSONKey(f.Name) != f.Name {
-			return KindSpec{}, fmt.Errorf("brain: kind %q field: %q is not a valid property key", spec.Kind, f.Name)
+		switch f.Name {
+		case filterKind, filterTitle, filterCreatedAfter, filterCreatedBefore, filterUpdatedAfter, filterUpdatedBefore, "summary", "content":
+			return fmt.Errorf("brain: kind %q field %q is reserved", spec.Kind, f.Name)
 		}
 		switch f.Type {
 		case FieldTypeString, FieldTypeNumber, FieldTypeBoolean, FieldTypeDateTime:
-		case "":
-			return KindSpec{}, fmt.Errorf("brain: kind %q field %q: type is required", spec.Kind, f.Name)
 		default:
-			return KindSpec{}, fmt.Errorf("brain: kind %q field %q: unknown type %q", spec.Kind, f.Name, f.Type)
+			return fmt.Errorf("brain: kind %q field %q: unknown type %q", spec.Kind, f.Name, f.Type)
 		}
 		if _, dup := seen[f.Name]; dup {
-			return KindSpec{}, fmt.Errorf("brain: kind %q: duplicate field %q", spec.Kind, f.Name)
+			return fmt.Errorf("brain: kind %q: duplicate field %q", spec.Kind, f.Name)
 		}
 		seen[f.Name] = struct{}{}
-		enum, err := normalizeFieldEnum(spec.Kind, f)
-		if err != nil {
-			return KindSpec{}, err
+		if len(f.Enum) > 0 && f.Type != FieldTypeString {
+			return fmt.Errorf("brain: kind %q field %q: enum is only valid on string fields", spec.Kind, f.Name)
 		}
-		f.Enum = enum
-		if f.Type == FieldTypeBoolean {
-			f.Operators = []string{"eq"}
-		} else {
-			f.Operators = []string{"eq", "in"}
-		}
-		fields = append(fields, f)
 	}
-	spec.Fields = fields
-	return spec, nil
-}
-
-func normalizeFieldEnum(kind string, f FieldSpec) ([]string, error) {
-	if len(f.Enum) == 0 {
-		return nil, nil
-	}
-	if f.Type != FieldTypeString {
-		return nil, fmt.Errorf("brain: kind %q field %q: enum is only valid on string fields", kind, f.Name)
-	}
-	out := make([]string, 0, len(f.Enum))
-	seen := make(map[string]struct{}, len(f.Enum))
-	for _, v := range f.Enum {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			return nil, fmt.Errorf("brain: kind %q field %q: enum value is required", kind, f.Name)
-		}
-		if _, dup := seen[v]; dup {
-			return nil, fmt.Errorf("brain: kind %q field %q: duplicate enum value %q", kind, f.Name, v)
-		}
-		seen[v] = struct{}{}
-		out = append(out, v)
-	}
-	return out, nil
-}
-
-func isObjectColumn(k string) bool {
-	switch k {
-	case "title", "summary", "content":
-		return true
-	default:
-		return false
-	}
-}
-
-func isCoreFilterKey(k string) bool {
-	switch k {
-	case filterKind, filterTitle, filterCreatedAfter, filterCreatedBefore, filterUpdatedAfter, filterUpdatedBefore:
-		return true
-	default:
-		return false
-	}
+	return nil
 }
 
 // PersistKinds validates specs and upserts them into the store's kind

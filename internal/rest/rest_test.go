@@ -42,26 +42,24 @@ func freshOnly(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// TestACallThatCannotBeSentFails: a bad method, an API that is gone, a
-// link off Base (it would get the bearer token) and a token that cannot be
-// read fail the call.
+// TestACallThatCannotBeSentFails: an API that is gone, a link off Base
+// (it would get the bearer token) and a token that cannot be read fail
+// the call.
 func TestACallThatCannotBeSentFails(t *testing.T) {
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
 	token := mount.Credential{Name: "api", Token: "t"}
 	cases := map[string]struct {
 		client rest.Client
-		method string
 		path   string
 	}{
-		"a method that is not valid":  {client("http://127.0.0.1/", testcreds.New(token)), "NOT VALID", "files"},
-		"an API that is gone":         {client(gone.URL+"/", testcreds.New(token)), http.MethodGet, "files"},
-		"a link to another host":      {client("http://127.0.0.1/", testcreds.New(token)), http.MethodGet, "https://elsewhere.example/files"},
-		"a token that cannot be read": {client("http://127.0.0.1/", testcreds.New()), http.MethodGet, "files"},
+		"an API that is gone":         {client(gone.URL+"/", testcreds.New(token)), "files"},
+		"a link to another host":      {client("http://127.0.0.1/", testcreds.New(token)), "https://elsewhere.example/files"},
+		"a token that cannot be read": {client("http://127.0.0.1/", testcreds.New()), "files"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			err := c.client.Call(t.Context(), c.method, c.path, nil, nil, nil)
+			err := c.client.Call(t.Context(), http.MethodGet, c.path, nil, nil, nil)
 
 			require.Error(t, err)
 		})

@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	lognoop "go.opentelemetry.io/otel/log/noop"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -45,12 +46,12 @@ func observe(t *testing.T) observed {
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(o.metrics))
 	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(o.events)))
 	otel.SetTracerProvider(tp)
-	telemetry.SetMeterProvider(mp)
+	otel.SetMeterProvider(mp)
 	otel.SetLoggerProvider(lp)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 	t.Cleanup(func() {
 		otel.SetTracerProvider(tracenoop.NewTracerProvider())
-		telemetry.SetMeterProvider(nil)
+		otel.SetMeterProvider(metricnoop.NewMeterProvider())
 		otel.SetLoggerProvider(lognoop.NewLoggerProvider())
 		_ = tp.Shutdown(context.Background())
 		_ = mp.Shutdown(context.Background())
@@ -242,7 +243,6 @@ func TestErrorType_isTheContextsOrTheClassTheErrorNames(t *testing.T) {
 		err  error
 		want string
 	}{
-		{nil, telemetry.ErrorClassOK},
 		{fmt.Errorf("stream: %w", context.Canceled), telemetry.ErrorClassCancelled},
 		{context.DeadlineExceeded, telemetry.ErrorClassTimeout},
 		{fmt.Errorf("stream: %w", classed("max_tokens")), "max_tokens"},

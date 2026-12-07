@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,11 +20,10 @@ type apiError struct {
 // classifyStatus is the error of an HTTP error answer.
 func classifyStatus(status int, body []byte) error {
 	var answer struct {
-		Error *apiError `json:"error"`
+		Error apiError `json:"error"`
 	}
-	if json.Unmarshal(body, &answer) != nil || answer.Error == nil {
-		answer.Error = &apiError{Message: string(body)}
-	}
+	_ = json.Unmarshal(body, &answer)
+	answer.Error.Message = cmp.Or(answer.Error.Message, string(body))
 	return classifyError(status, answer.Error)
 }
 
@@ -33,7 +33,7 @@ var streamStatus = map[string]int{"rate_limit_error": http.StatusTooManyRequests
 
 // classifyError is the error of a failed request: a request over the
 // context window is model.ErrContextLength, else *provider.APIStatusError.
-func classifyError(status int, e *apiError) error {
+func classifyError(status int, e apiError) error {
 	failed := &provider.APIStatusError{Status: status, Body: e.Message, Code: e.Type}
 	msg := strings.ToLower(e.Message)
 	if status == http.StatusRequestEntityTooLarge || e.Type == "request_too_large" ||

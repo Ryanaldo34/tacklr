@@ -63,8 +63,8 @@ func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (Pa
 		return Page{}, Rest{}, err
 	}
 	f := req.Filters
-	if kind := strings.TrimSpace(req.Kind); kind != "" {
-		f.Kind = StringMatch{Eq: kind}
+	if req.Kind != "" {
+		f.Kind = StringMatch{Eq: req.Kind}
 	}
 	query := strings.TrimSpace(req.Query)
 	switch {

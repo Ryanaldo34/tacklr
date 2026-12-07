@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/log"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -47,7 +48,7 @@ type Config struct {
 	Protocol string
 	Insecure bool
 	// SampleRatio is the share of traces sampled, in (0,1]; zero or less
-	// samples every trace.
+	// samples every trace, and so does one or more.
 	SampleRatio    float64
 	DisableMetrics bool
 	DisableLogs    bool
@@ -92,7 +93,7 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 		}
 		return errors.Join(errs...)
 	}
-	var mp metric.MeterProvider
+	var mp metric.MeterProvider = metricnoop.NewMeterProvider()
 	var lp log.LoggerProvider = lognoop.NewLoggerProvider()
 	if s.host != "" && !cfg.DisableMetrics {
 		exp, err := s.metricExporter(ctx)
@@ -115,7 +116,7 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	otel.SetTracerProvider(tp)
 	if s.host == "" || !cfg.DisableMetrics {
-		telemetry.SetMeterProvider(mp)
+		otel.SetMeterProvider(mp)
 	}
 	if s.host == "" || !cfg.DisableLogs {
 		otel.SetLoggerProvider(lp)
@@ -142,12 +143,11 @@ type settings struct {
 
 // resolve is cfg's settings, with the endpoint and protocol from the
 // environment (OTEL_EXPORTER_OTLP_ENDPOINT and _PROTOCOL) when cfg has
-// none. The
-// protocol defaults to gRPC; an endpoint without https:// is insecure; a
-// sample ratio outside (0,1] samples every trace.
+// none. The protocol defaults to gRPC; an endpoint without https:// is
+// insecure; a sample ratio of zero or less samples every trace.
 func resolve(cfg Config) (settings, error) {
-	endpoint := strings.TrimSpace(cmp.Or(strings.TrimSpace(cfg.OTLPEndpoint), os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")))
-	protocol := strings.ToLower(strings.TrimSpace(cmp.Or(strings.TrimSpace(cfg.Protocol), os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"), "grpc")))
+	endpoint := cmp.Or(cfg.OTLPEndpoint, os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+	protocol := cmp.Or(cfg.Protocol, os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"), "grpc")
 	s := settings{
 		http:     protocol == "http" || protocol == "http/protobuf",
 		insecure: cfg.Insecure || !strings.HasPrefix(endpoint, "https://"),
@@ -156,7 +156,7 @@ func resolve(cfg Config) (settings, error) {
 	if !s.http && protocol != "grpc" {
 		return settings{}, fmt.Errorf("otel: unknown protocol %q", protocol)
 	}
-	if s.ratio <= 0 || s.ratio > 1 {
+	if s.ratio <= 0 {
 		s.ratio = 1
 	}
 	s.host = strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://")

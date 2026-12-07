@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,15 +20,6 @@ import (
 // with its shell, and their targets are the host's.
 type localProvider struct {
 	root string
-}
-
-// NewLocalProvider returns a Provider rooted at a canonical absolute directory.
-func NewLocalProvider(dir string) (Provider, error) {
-	root, err := canonicalizeDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	return localProvider{root: root}, nil
 }
 
 // in runs fn on an os.Root of the provider's directory with name relative
@@ -123,24 +113,6 @@ func (p localProvider) MkdirAll(_ context.Context, name string) error {
 	return p.in(name, func(r *os.Root, rel string) error { return r.MkdirAll(rel, 0o755) })
 }
 
-func canonicalizeDir(dir string) (string, error) {
-	if !filepath.IsAbs(dir) {
-		return "", fmt.Errorf("vfs: local root must be absolute")
-	}
-	dir = filepath.Clean(dir)
-	info, err := os.Stat(dir)
-	if err != nil {
-		return "", fmt.Errorf("vfs: local root %q: %w", dir, err)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("vfs: local root is not a directory")
-	}
-	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = resolved
-	}
-	return dir, nil
-}
-
 // localVersion is size, mtime in nanoseconds and inode (where the OS has
 // one), base 36. A write changes the size or mtime; a replace by rename
 // changes the inode.
@@ -213,30 +185,14 @@ func (f localFile) ReadAt(_ context.Context, p []byte, off int64) (int, error) {
 func (f localFile) Stat() FileInfo { return f.info }
 func (f localFile) Close() error   { return f.file.Close() }
 
-// Local opens providers under a fixed jail. Params: "subpath" (optional).
-// The jail stays in the closure; providers never expose host roots.
+// Local opens providers of the directory base, which must be a directory
+// it can reach. Paths and symlinks cannot leave it.
 func Local(base string) Open {
-	return func(_ context.Context, slot Slot) (Provider, error) {
-		root, err := canonicalizeDir(base)
+	return func(context.Context, Slot) (Provider, error) {
+		r, err := os.OpenRoot(base)
 		if err != nil {
 			return nil, err
 		}
-		rel := slot.Binding.Params["subpath"]
-		if rel != "" && !fs.ValidPath(rel) {
-			return nil, fmt.Errorf("%w: subpath %q", ErrInvalidPath, rel)
-		}
-		if rel != "" {
-			br, err := os.OpenRoot(root)
-			if err != nil {
-				return nil, fmt.Errorf("vfs: open %q: %w", root, err)
-			}
-			err = br.MkdirAll(rel, 0o750)
-			_ = br.Close()
-			if err != nil {
-				return nil, fmt.Errorf("vfs: mkdir under %q: %w", root, mapOSError(err))
-			}
-			root = filepath.Join(root, rel)
-		}
-		return NewLocalProvider(root)
+		return localProvider{root: base}, r.Close()
 	}
 }

@@ -42,11 +42,10 @@ func classifyAPIStatus(apiErr *provider.APIStatusError, errType string) error {
 // classifyIncompleteReason is the error of an incomplete response with a
 // reason: a stop-reason sentinel when the reason is known.
 func classifyIncompleteReason(reason string) error {
-	r := strings.ToLower(strings.TrimSpace(reason))
-	if isMaxTokensSignal(r) {
+	if isMaxTokensSignal(reason) {
 		return fmt.Errorf("%w: response incomplete (%s)", model.ErrMaxTokens, reason)
 	}
-	if isRefusalSignal(r) {
+	if isRefusalSignal(reason) {
 		return fmt.Errorf("%w: response incomplete (%s)", model.ErrModelRefused, reason)
 	}
 	return fmt.Errorf("response incomplete (%s)", reason)

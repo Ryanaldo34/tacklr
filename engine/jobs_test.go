@@ -115,16 +115,18 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 // answers with the results and compile's end once it arrived. build counts
 // its runs, prepares once in a side effect, queues quick, which fails at
 // once, and compile, whose make side effect counts, and whose link side
-// effect waits for its context the first time and links after. hold
-// holds, waiting for its context its first time when it is to.
+// effect waits for its context on the first engine and links on the next.
+// hold returns at once, or waits for its context on the first engine when
+// holds is set. linking closes when link waits, and holding when hold does.
 type restartable struct {
-	runs, prepared, made, linked, held atomic.Int32
-	linking                            chan struct{}
-	holds                              bool
-	hold                               *tacklr.Tool
+	runs, prepared, made, linked atomic.Int32
+	linking, holding             chan struct{}
+	holds                        bool
 }
 
-func (r *restartable) agent(t *testing.T) tacklr.AgentOptions {
+// agent is the agent of the first engine, or with first unset of the
+// engine that recovers it.
+func (r *restartable) agent(t *testing.T, first bool) tacklr.AgentOptions {
 	t.Helper()
 	build := tacklr.NewTool(tacklr.ToolConfig{Name: "build", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
 		n := r.runs.Add(1)
@@ -139,7 +141,8 @@ func (r *restartable) agent(t *testing.T) tacklr.AgentOptions {
 				return "", err
 			}
 			return tacklr.SideEffect(jc, "link", tacklr.Retry{}, func(ctx context.Context, _ tacklr.Attempt) (string, error) {
-				if r.linked.Add(1) == 1 {
+				r.linked.Add(1)
+				if first {
 					close(r.linking)
 					<-ctx.Done()
 					return "", ctx.Err()
@@ -149,8 +152,9 @@ func (r *restartable) agent(t *testing.T) tacklr.AgentOptions {
 		})
 		return fmt.Sprintf("run %d queued %s", n, job.ID), err
 	}})
-	r.hold = tacklr.NewTool(tacklr.ToolConfig{Name: "hold", Handler: func(ctx context.Context) (string, error) {
-		if r.held.Add(1) == 1 && r.holds {
+	hold := tacklr.NewTool(tacklr.ToolConfig{Name: "hold", Handler: func(ctx context.Context) (string, error) {
+		if first && r.holds {
+			close(r.holding)
 			<-ctx.Done()
 			return "", ctx.Err()
 		}
@@ -166,16 +170,16 @@ func (r *restartable) agent(t *testing.T) tacklr.AgentOptions {
 		}
 		return openaitest.Text("waiting")
 	})
-	return agent(model, build, r.hold)
+	return agent(model, build, hold)
 }
 
 // TestEngine_aJobGoesOnAfterARestart: an engine that stops while a job
 // runs logged the side effects it finished, whether the round of the call
 // that queued it was logged or not. The engine that recovers the session
 // runs the job's call again from its logged arguments: its side effect
-// returns its record, and its result is dropped; the job goes on from its first unfinished side effect, and its
-// output arrives. An engine whose agent no longer has the call's tool
-// fails the job, naming why.
+// returns its record, and its result is dropped; the job goes on from its
+// first unfinished side effect, and its output arrives. An engine whose
+// agent no longer has the call's tool fails the job, naming why.
 func TestEngine_aJobGoesOnAfterARestart(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -191,25 +195,28 @@ func TestEngine_aJobGoesOnAfterARestart(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			// Arrange
-			r := &restartable{linking: make(chan struct{}), holds: tc.holds}
+			r := &restartable{linking: make(chan struct{}), holding: make(chan struct{}), holds: tc.holds}
 			L := memory.New()
-			cfg := engine.Config{Agent: r.agent(t), Ledger: L, Addr: "proc"}
-			first := start(t, cfg)
+			first := start(t, engine.Config{Agent: r.agent(t, true), Ledger: L, Addr: "proc"})
 			ctx := t.Context()
 			id := create(t, first, engine.CreateSession{})
 			if err := first.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 				t.Fatal(err)
 			}
 			<-r.linking
+			if tc.holds {
+				<-r.holding
+			}
 			if err := first.Shutdown(ctx); err != nil {
 				t.Fatal(err)
 			}
+			again := r.agent(t, false)
 			if tc.gone {
-				cfg.Agent.Tools = []*tacklr.Tool{r.hold}
+				again.Tools = slices.DeleteFunc(again.Tools, func(tool *tacklr.Tool) bool { return tool.Name() == "build" })
 			}
 
 			// Act
-			second := start(t, cfg)
+			second := start(t, engine.Config{Agent: again, Ledger: L, Addr: "proc"})
 			sub := subscribe(t, second, id)
 			recoverErr := second.Recover(ctx)
 			end := last(untilEnd(t, sub))
@@ -298,8 +305,7 @@ func stateAt(t *testing.T, L ledger.Store, id session.ID, seq session.Seq) tackl
 // TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState: a
 // specialist spawned with fork starts from the parent's context window
 // and user state as the parent's log holds them as of the spawning call,
-// without its plan, and its task; one spawned without starts from its task
-// alone.
+// and its task; one spawned without starts from its task alone.
 func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -359,71 +365,18 @@ func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T
 			forked = st
 		}
 	}
-	if len(forked.Window) != len(parent.Window) || string(forked.Values["tier"]) != `"pro"` || len(forked.Todos) != 0 || len(parent.Todos) != 1 {
-		t.Fatalf("the forked specialist started from %+v, the parent was at %+v; want the parent's window and state without its plan", forked, parent)
+	if len(forked.Window) != len(parent.Window) || string(forked.Values["tier"]) != `"pro"` {
+		t.Fatalf("the forked specialist started from %+v, the parent was at %+v; want the parent's window and state", forked, parent)
 	}
 }
 
-// TestEngine_aJobWaitsForCredentialsThatLapse: a job's side effect whose
-// credentials the host cannot refresh does not fail the job: the session
-// logs that the job waits for them, and its status names them. Once the
-// host renews them, the job runs again: its side effect refreshes the
-// stale token, and the job's output arrives.
-func TestEngine_aJobWaitsForCredentialsThatLapse(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	var runs atomic.Int32
-	starter := queue("start", "sync", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
-		runs.Add(1)
-		return tacklr.SideEffect(jc, "sync", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
-			c, err := at.Credential(ctx, "crm")
-			if err == nil && c.Token != "fresh" {
-				err = fmt.Errorf("crm refused the token: %w", tacklr.ErrAuthExpired)
-			}
-			return "synced", err
-		})
-	})
-	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
-		switch last := openaitest.LastMessage(msgs); {
-		case last.Content == "go":
-			return openaitest.Calls(openaitest.Call("s1", "start", `{}`))
-		case strings.Contains(last.Content, "(sync)"):
-			return openaitest.Text(last.Content)
-		}
-		return openaitest.Text("waiting")
-	})
-	creds := testcreds.New(mount.Credential{Name: "crm", Token: "stale"})
-	e := start(t, engine.Config{Agent: agent(model, starter), Ledger: memory.New(), Credentials: creds, Addr: "proc"})
-	ctx := t.Context()
-	id := create(t, e, engine.CreateSession{})
-	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	expired := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
-	waiting, statusErr := e.Status(ctx, id)
-	creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
-
-	// Act
-	renewErr := e.Renewed(ctx, id, "crm")
-	end := last(untilEnd(t, sub))
-	done, doneErr := e.Status(ctx, id)
-
-	// Assert
-	want := &mount.Expired{Credentials: []string{"crm"}}
-	if !reflect.DeepEqual(expired.Expired, want) || statusErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, want) {
-		t.Fatalf("expired %+v, status %+v %v; want crm named, and the session running", expired.Expired, waiting, statusErr)
-	}
-	if renewErr != nil || end.Type != session.EventComplete || doneErr != nil || !strings.HasSuffix(done.Result, "(sync) completed:\nsynced") || done.Expired != nil || runs.Load() != 2 {
-		t.Fatalf("renewed %v, then %+v with %+v after %d runs; want the job run again and its output", renewErr, end, done, runs.Load())
-	}
-}
-
-// TestEngine_oneRenewalResumesEveryWaitOfTheTree: a root whose call, a
-// specialist whose call, and a job, each wait for the same lapsed
-// credential; one renewal of the host's, or one prompt, sent to the
-// specialist, resumes all three from where they stopped: each runs its
-// side effect with the new token once, and the tree completes.
+// TestEngine_oneRenewalResumesEveryWaitOfTheTree: a specialist's call
+// and a job of its parent's finished turn each wait for the same lapsed
+// credential, which both sessions' statuses name; one renewal of the host's,
+// or one prompt, sent to the specialist, resumes both from where they
+// stopped: each runs its side effect with the new token once, the side
+// effect the call ran before it does not run again, and the tree
+// completes.
 func TestEngine_oneRenewalResumesEveryWaitOfTheTree(t *testing.T) {
 	t.Parallel()
 	for name, renew := range map[string]func(*engine.Engine, context.Context, session.ID) error{
@@ -443,7 +396,8 @@ func TestEngine_oneRenewalResumesEveryWaitOfTheTree(t *testing.T) {
 // sent to the specialist.
 func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session.ID) error) {
 	// Arrange
-	var stale, fresh [3]atomic.Int32
+	var stale, fresh [2]atomic.Int32
+	var visits atomic.Int32
 	sync := func(who int) func(context.Context, tacklr.Attempt) (string, error) {
 		return func(ctx context.Context, at tacklr.Attempt) (string, error) {
 			c, err := at.Credential(ctx, "crm")
@@ -455,26 +409,27 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 			return "synced", err
 		}
 	}
-	syncTool := func(name string, who int) *tacklr.Tool {
-		return tacklr.NewTool(tacklr.ToolConfig{Name: name, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-			return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, sync(who))
-		}})
-	}
+	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+		if _, err := tacklr.SideEffect(cc, "visit", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return visits.Add(1), nil }); err != nil {
+			return "", err
+		}
+		return tacklr.SideEffect(cc, "sync", tacklr.Retry{}, sync(0))
+	}})
 	starter := queue("start", "sync", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
-		return tacklr.SideEffect(jc, "sync", tacklr.Retry{}, sync(2))
+		return tacklr.SideEffect(jc, "sync", tacklr.Retry{}, sync(1))
 	})
 	model := openaitest.ScriptedModel(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch openaitest.LastMessage(msgs).Content {
 		case "go":
-			return openaitest.Calls(openaitest.Call("r1", "read", `{}`), openaitest.Call("s1", "start", `{}`),
+			return openaitest.Calls(openaitest.Call("s1", "start", `{}`),
 				openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":false}`))
 		case "look":
 			return openaitest.Calls(openaitest.Call("l1", "lookup", `{}`))
 		}
 		return openaitest.Text("done")
 	})
-	a := agent(model, syncTool("read", 0), starter)
-	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{syncTool("lookup", 1)}}}
+	a := agent(model, starter)
+	a.Specialists = []*tacklr.Specialist{{Name: "researcher", Model: model, Tools: []*tacklr.Tool{lookup}}}
 	L := memory.New()
 	creds := testcreds.New(mount.Credential{Name: "crm", Token: "stale"})
 	e := start(t, engine.Config{Agent: a, Ledger: L, Credentials: creds, Addr: "proc"})
@@ -484,34 +439,46 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	if err := e.Prompt(ctx, id, engine.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
-	waits := 0
+	expired, answered := false, false
 	until(t, sub, func(ev session.Event) bool {
-		if ev.Type == session.EventExpired {
-			waits++
-		}
-		return waits == 2
+		expired = expired || ev.Type == session.EventExpired
+		answered = answered || ev.Type == session.EventMessage && !ev.Delta && ev.Content == "done"
+		return expired && answered
 	})
+	waiting, waitingErr := e.Status(ctx, id)
 	children, err := L.Children(ctx, id)
 	if err != nil || len(children) != 1 {
 		t.Fatalf("children %v %v; want the specialist", children, err)
 	}
 	child := children[0]
-	until(t, subscribe(t, e, child), func(ev session.Event) bool { return ev.Type == session.EventExpired })
+	childSub, err := e.Subscribe(ctx, child, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, childSub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
+	looking, lookingErr := e.Status(ctx, child)
 	creds.Renews(mount.Credential{Name: "crm", Token: "fresh"})
 
 	// Act
 	renewErr := renew(e, ctx, child)
-	end := until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventComplete })
+	end := last(untilEnd(t, sub))
 	root, rootErr := e.Status(ctx, id)
 	specialist, specialistErr := e.Status(ctx, child)
 
 	// Assert
+	crm := &mount.Expired{Credentials: []string{"crm"}}
+	if waitingErr != nil || lookingErr != nil || waiting.State != engine.Running || !reflect.DeepEqual(waiting.Expired, crm) || !reflect.DeepEqual(looking.Expired, crm) {
+		t.Fatalf("the waiting root %+v %v, specialist %+v %v; want both running, waiting for crm", waiting, waitingErr, looking, lookingErr)
+	}
 	if renewErr != nil || end.Type != session.EventComplete || rootErr != nil || specialistErr != nil || root.State != engine.Complete || specialist.State != engine.Complete {
 		t.Fatalf("renewed %v, then %+v, root %+v %v, specialist %+v %v; want the whole tree complete", renewErr, end, root, rootErr, specialist, specialistErr)
 	}
-	for who, name := range []string{"the root", "the specialist", "the job"} {
+	for who, name := range []string{"the specialist", "the job"} {
 		if stale[who].Load() == 0 || fresh[who].Load() != 1 {
 			t.Fatalf("%s ran %d times stale, %d fresh; want its wait, then one run with the new token", name, stale[who].Load(), fresh[who].Load())
 		}
+	}
+	if visits.Load() != 1 {
+		t.Fatalf("the specialist's call visited %d times; want once", visits.Load())
 	}
 }

@@ -109,7 +109,7 @@ func (a *Harness) handoff(ctx context.Context, st State) (State, []Keep) {
 		attribute.String(telemetry.LabelAgent, a.label),
 		attribute.String(telemetry.LabelOutcome, outcome),
 	))
-	keeps := a.archive(msgs[min(len(msgs), 1):])
+	keeps := a.archive(msgs[1:])
 	next := []*message.Message{msgs[0]}
 	if st.Document != "" {
 		next = append(next, planDocument(st.Document))
@@ -142,15 +142,6 @@ const summaryInstruction = "<instructions>\nSummarize the entire message history
 // remaining todos, or a handoff made from the plan when the model fails or
 // writes nothing (fallback reports it).
 func (a *Harness) handoffText(ctx context.Context, st State) (text string, fallback bool) {
-	plan := st.Todos
-
-	var planB strings.Builder
-	planB.Grow(len(plan) * 64)
-	for i := range plan {
-		todo := &plan[i]
-		fmt.Fprintf(&planB, "- %s: %s\nStatus: %s\n", todo.Title, todo.Description, todo.Status)
-	}
-
 	const handoffPreamble = `<instructions>
 Your task is to produce a handoff for someone to complete the remaining todo items in the plan, not a summary of the completed work, but rather, an informative overview of the process that has completed the work so far. You will ensure to inform the handoff recipient that this is a work in progress and that they should expect to complete the remaining todo items. This is your only task, and you will not add any additional commentary, thoughts, etc. This is not a generic summary.
 </instructions>
@@ -167,33 +158,13 @@ Relevant Context for Remaining Todos: Only information the next todos are likely
 </required_sections>
 <current_plan>
 `
-	var prompt strings.Builder
-	prompt.Grow(len(handoffPreamble) + planB.Len())
-	prompt.WriteString(handoffPreamble)
-	prompt.WriteString(planB.String())
-	prompt.WriteString("</current_plan>")
-
-	reply, streamErr := a.call(ctx, phaseHandoff, a.request(append(slices.Clone(st.Window), &message.Message{Role: message.RoleDeveloper, Content: prompt.String()}), st.prefix()), nil)
+	plan := formatPlan(st.Todos)
+	reply, streamErr := a.call(ctx, phaseHandoff, a.request(append(slices.Clone(st.Window), &message.Message{Role: message.RoleDeveloper, Content: handoffPreamble + plan + "\n</current_plan>"}), st.prefix()), nil)
 	handoff := replyText(reply)
 	if streamErr != nil || strings.TrimSpace(handoff) == "" {
 		slog.WarnContext(ctx, "the model gave no handoff; using plan-derived fallback text",
 			"area", telemetry.AreaModelTasks, "error", streamErr)
-		return fallbackHandoffContent(plan), true
+		return "Handoff (fallback — model handoff stream failed or was empty).\nThis is work in progress; complete the remaining todos of the plan document and this list.\n\n" + plan, true
 	}
 	return handoff, false
-}
-
-// fallbackHandoffContent builds a plan-derived handoff when the model stream
-// fails or returns no message so the window can still be rebuilt to the ACM
-// handoff shape (user, plan document, handoff, optional continue nudge).
-func fallbackHandoffContent(plan []Todo) string {
-	var b strings.Builder
-	b.WriteString("Handoff (fallback — model handoff stream failed or was empty).\n")
-	b.WriteString("This is work in progress; complete remaining todos from the plan document and list below.\n\n")
-	b.WriteString("Current plan todos:\n")
-	for i := range plan {
-		todo := &plan[i]
-		fmt.Fprintf(&b, "- [%s] %s: %s\n", todo.Status, todo.Title, todo.Description)
-	}
-	return b.String()
 }

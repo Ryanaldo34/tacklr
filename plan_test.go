@@ -117,8 +117,7 @@ func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
 }
 
 // TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect: a plan
-// tool's call in a reply with other calls comes back as a correction
-// without running; the other calls of the reply run.
+// tool's call in a reply with other calls comes back as a correction.
 func TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Calls(call("c1", "complete_todo", `{"title":"a"}`), call("l1", "list_plan", "{}"))})
@@ -126,7 +125,7 @@ func TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect(t *testing.T) {
 
 	r, _, _, err := h.Infer(t.Context(), st, newStream(t).out)
 
-	if err != nil || !r.Calls[0].Out.Done() || !strings.Contains(text(r.Calls[0].Out), "complete_todo: cannot run in parallel with other calls") || r.Calls[1].Out.Done() {
-		t.Fatalf("round = %+v %v; want complete_todo corrected and list_plan left to run", r.Calls, err)
+	if err != nil || !r.Calls[0].Out.Done() || !strings.Contains(text(r.Calls[0].Out), "complete_todo: cannot run in parallel with other calls") {
+		t.Fatalf("round = %+v %v; want complete_todo corrected", r.Calls, err)
 	}
 }

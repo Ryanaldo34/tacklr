@@ -49,7 +49,7 @@ type promptCache struct {
 
 func (s *Model) promptCache(key string) promptCache {
 	grok := strings.Contains(strings.ToLower(s.baseURL), "x.ai") || strings.HasPrefix(strings.ToLower(s.model), "grok")
-	return promptCache{key: strings.TrimSpace(key), grokHeader: grok && !s.keyOnlyCache, breakpoints: !grok && !s.keyOnlyCache}
+	return promptCache{key: key, grokHeader: grok && !s.keyOnlyCache, breakpoints: !grok && !s.keyOnlyCache}
 }
 
 // New is a model client over client, whose requests carry their trace
@@ -213,15 +213,13 @@ func (r *reader) handle(ev wire.Event) (bool, error) {
 		case "incomplete", "failed", "cancelled":
 			return true, terminalError(ev)
 		}
-		if u := ev.Response.Usage; u != nil {
-			usage := &r.reply.Usage
-			*usage = model.Usage{Input: u.InputTokens, Output: u.OutputTokens, Reasoning: u.ReasoningTokens}
-			if d := u.OutputTokensDetails; d != nil && d.ReasoningTokens > 0 {
-				usage.Reasoning = d.ReasoningTokens
-			}
-			if d := u.InputTokensDetails; d != nil {
-				usage.Cached, usage.CacheWrite = d.CachedTokens, d.CacheWriteTokens
-			}
+		u := ev.Response.Usage
+		r.reply.Usage = model.Usage{
+			Input:      u.InputTokens,
+			Output:     u.OutputTokens,
+			Reasoning:  u.OutputTokensDetails.ReasoningTokens,
+			Cached:     u.InputTokensDetails.CachedTokens,
+			CacheWrite: u.InputTokensDetails.CacheWriteTokens,
 		}
 		return true, nil
 	}
@@ -235,21 +233,15 @@ func (r *reader) delta(kind model.DeltaKind, id, text string) {
 }
 
 // terminalError is the error of an event that ended the response without
-// a usable answer: a stop-reason sentinel when its reason is known, else
-// the provider's error.
+// a usable answer: a stop-reason sentinel when its incomplete reason is
+// known, else the error of its response, or of an error event.
 func terminalError(ev wire.Event) error {
-	detail := cmp.Or(ev.Response.IncompleteDetails, ev.IncompleteDetails, &wire.IncompleteDetail{})
-	if reason := cmp.Or(strings.TrimSpace(detail.Reason), strings.TrimSpace(ev.Reason)); reason != "" {
+	if reason := ev.Response.IncompleteDetails.Reason; reason != "" {
 		return classifyIncompleteReason(reason)
 	}
-	failed := &provider.APIStatusError{Status: http.StatusOK}
-	switch e := cmp.Or(ev.Response.Error, ev.Error); {
-	case e != nil:
-		failed.Body, failed.Code = cmp.Or(e.Message, e.Type), e.Code
-	default:
-		failed.Body, failed.Code = ev.Response.ErrorMessage, ev.Response.ErrorCode
-	}
-	if strings.TrimSpace(failed.Body) == "" {
+	e := ev.Response.Error
+	failed := &provider.APIStatusError{Status: http.StatusOK, Body: cmp.Or(e.Message, ev.Message), Code: cmp.Or(e.Code, ev.Code)}
+	if failed.Body == "" {
 		failed.Body = fmt.Sprintf("stream ended without a usable response; status=%s; event=%s", ev.Response.Status, ev.Type)
 	}
 	return classifyAPIStatus(failed, "")
@@ -277,12 +269,12 @@ func (r *reader) complete(raw json.RawMessage) error {
 			}
 		}
 		if refused && strings.TrimSpace(text.String()) == "" {
-			return fmt.Errorf("%w: %s", model.ErrModelRefused, cmp.Or(reason, "model refused"))
+			return fmt.Errorf("%w: %s", model.ErrModelRefused, reason)
 		}
 		r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleAssistant, MessageID: msg.ID, Content: text.String()})
 	case "function_call":
 		var fc wire.FunctionCall
-		if json.Unmarshal(raw, &fc) == nil && fc.Status == "completed" {
+		if _ = json.Unmarshal(raw, &fc); fc.Status == "completed" {
 			namespace, name := message.SplitQualified(fc.Name)
 			r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: fc.CallID, Name: name, Namespace: namespace, Arguments: fc.Arguments}}})
 		}
@@ -291,15 +283,11 @@ func (r *reader) complete(raw json.RawMessage) error {
 		_ = json.Unmarshal(raw, &item)
 		var text strings.Builder
 		for _, p := range item.Summary {
-			if p.Type == "" || p.Type == "summary_text" {
-				text.WriteString(p.Text)
-			}
+			text.WriteString(p.Text)
 		}
 		if text.Len() == 0 {
 			for _, p := range item.Content {
-				if p.Type == "" || p.Type == "reasoning_text" {
-					text.WriteString(p.Text)
-				}
+				text.WriteString(p.Text)
 			}
 		}
 		r.reply.Messages = append(r.reply.Messages, &message.Message{Role: message.RoleReasoning, MessageID: item.ID, Content: text.String(), EncryptedContent: item.EncryptedContent})
@@ -327,9 +315,6 @@ func inputItems(messages []*message.Message, prefix int, systemPrompt string, br
 		}
 	}
 	for i, msg := range messages {
-		if msg == nil {
-			continue
-		}
 		switch msg.Role {
 		case message.RoleUser, message.RoleSystem:
 			items = append(items, roleContent(msg))
@@ -341,11 +326,11 @@ func inputItems(messages []*message.Message, prefix int, systemPrompt string, br
 			}
 		case message.RoleReasoning:
 			item := wire.ReasoningItem{Type: "reasoning", Summary: []wire.SummaryPart{}}
-			if enc := strings.TrimSpace(msg.EncryptedContent); enc != "" {
-				item.ID, item.EncryptedContent = msg.MessageID, enc
+			if msg.EncryptedContent != "" {
+				item.ID, item.EncryptedContent = msg.MessageID, msg.EncryptedContent
 			}
-			if text := strings.TrimSpace(msg.Content); text != "" {
-				item.Summary = []wire.SummaryPart{{Type: "summary_text", Text: text}}
+			if msg.Content != "" {
+				item.Summary = []wire.SummaryPart{{Type: "summary_text", Text: msg.Content}}
 			}
 			items = append(items, item)
 		case message.RoleAssistant:
@@ -355,7 +340,7 @@ func inputItems(messages []*message.Message, prefix int, systemPrompt string, br
 			for _, tc := range msg.ToolCalls {
 				items = append(items, wire.FunctionCall{Type: "function_call", CallID: tc.ID, Name: message.QualifiedName(tc.Namespace, tc.Name), Arguments: cmp.Or(tc.Arguments, "{}"), Status: "completed"})
 				j := slices.IndexFunc(messages, func(m *message.Message) bool {
-					return m != nil && m.Role == message.RoleTool && !paired[m] && m.ToolCallID == tc.ID
+					return m.Role == message.RoleTool && !paired[m] && m.ToolCallID == tc.ID
 				})
 				if j < 0 {
 					continue
@@ -382,12 +367,15 @@ func roleContent(msg *message.Message) any {
 		parts = append(parts, wire.InputText{Type: "input_text", Text: t})
 	}
 	for _, p := range msg.ContentParts {
-		switch {
-		case p.Type == message.ContentTypeInputImage && p.ImageURL != nil && p.ImageURL.URL != "":
+		switch p.Type {
+		case message.ContentTypeInputImage:
 			parts = append(parts, wire.InputImage{Type: "input_image", ImageURL: p.ImageURL.URL, Detail: p.ImageURL.Detail})
-		case p.Type == message.ContentTypeInputFile && p.FileData != nil && p.FileData.Data != "":
-			fd := p.FileData
-			parts = append(parts, wire.InputFile{Type: "input_file", Filename: cmp.Or(fd.Filename, "document.pdf"), FileData: message.DataURL(fd.MIMEType, fd.Data), FileID: fd.FileID})
+		case message.ContentTypeInputFile:
+			file := wire.InputFile{Type: "input_file", FileID: p.FileData.FileID}
+			if p.FileData.FileID == "" {
+				file.Filename, file.FileData = cmp.Or(p.FileData.Filename, "document.pdf"), "data:"+message.NormalizeMIME(p.FileData.MIMEType)+";base64,"+p.FileData.Data
+			}
+			parts = append(parts, file)
 		}
 	}
 	if len(parts) == 0 {
@@ -443,16 +431,13 @@ func modelHasPrefix(model string, prefixes []string) bool {
 	return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(model, p) })
 }
 
-// modelSupportsMIME is the OpenAI-strategy capability matrix for a model id.
-func modelSupportsMIME(model, mimeType string) bool {
-	mime := message.NormalizeMIME(mimeType)
-	if message.IsTextMIME(mime) {
-		return true
-	}
-	if strings.HasPrefix(mime, "image/") {
+// modelSupportsMIME is the OpenAI-strategy capability matrix for a model
+// id and a binary MIME type.
+func modelSupportsMIME(model, mime string) bool {
+	switch {
+	case strings.HasPrefix(mime, "image/"):
 		return modelHasPrefix(model, visionModelPrefixes)
-	}
-	if mime == "application/pdf" {
+	case mime == "application/pdf":
 		return modelHasPrefix(model, pdfModelPrefixes)
 	}
 	return false
