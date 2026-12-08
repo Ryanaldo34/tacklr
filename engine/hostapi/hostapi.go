@@ -127,10 +127,17 @@ func (s *Server) Do(ctx context.Context, caller tacklr.AuthCaller, c wire.Comman
 
 // do is Do, with the engine's errors as they are.
 func (s *Server) do(ctx context.Context, caller tacklr.AuthCaller, c wire.Command) (any, error) {
-	e := s.cfg.Engine
 	if err := s.authorize(ctx, caller, c); err != nil {
 		return nil, err
 	}
+	return s.run(ctx, c)
+}
+
+// run runs c on the engine, once authorized, and is its result, with the
+// engine's errors as they are. A command of no action the host API has is
+// invalid.
+func (s *Server) run(ctx context.Context, c wire.Command) (any, error) {
+	e := s.cfg.Engine
 	switch c.Action {
 	case wire.ActionCreate:
 		c.Create.ID = c.Session

@@ -266,28 +266,12 @@ func (s *sess) commit(ctx context.Context, w ledger.Write, creates []ledger.Writ
 }
 
 // deliver logs w in the session's mailbox, in the trace of ctx, and
-// queues it; a wake of a command the session took (wake.command) is that
-// command delivered again, and does nothing. A wake to a session that
-// ended is not found, except a close; a session closes once it is
-// delivered a close, and takes no wake after it. A resume's answer must answer an ask the session's turn waits on
-// (tacklr.Round.Asked): it fails with tacklr.ErrInvalid. Call it with s.mu
-// held.
+// queues it, once the session admits it (sessionState.admit). Call it
+// with s.mu held.
 func (s *sess) deliver(ctx context.Context, w wake) error {
-	n, prompt := w.Prompt.Number, w.Kind == wakePrompt
-	switch {
-	case s.state.closed(),
-		prompt && n != 0 && n <= s.prompts,
-		w.Kind == wakeInterrupt && w.Interrupt.Prompt != 0 && w.Interrupt.Prompt < s.prompts,
-		w.Kind == wakeResume && s.state.Round.Answered(w.Resume.CallID):
-		return nil
-	case s.state.Ended && w.Kind != wakeClose:
-		return fmt.Errorf("%w: session %s ended", session.ErrNotFound, s.id)
-	case prompt && n > s.prompts+1:
-		return &PromptError{ID: s.id, Number: n, Took: s.prompts}
-	case w.Kind == wakeResume && w.Resume.CallID != "":
-		if _, err := s.state.Round.Asked(w.Resume.CallID, w.Resume.Answer); err != nil {
-			return err
-		}
+	prompt := w.Kind == wakePrompt
+	if take, err := s.state.admit(s.prompts, w); !take || err != nil {
+		return err
 	}
 	entry := wakeEntry(w)
 	if prompt {

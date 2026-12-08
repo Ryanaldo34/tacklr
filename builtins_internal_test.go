@@ -215,3 +215,41 @@ func TestReadSkill_readsTheSkillsInstructions(t *testing.T) {
 		t.Fatalf("read_skill = %+v, want the instructions", out.Result)
 	}
 }
+
+// TestPlanLock_writeToolsRunOnceThePlanExists: before the agent's plan,
+// a tool with write access is locked and list_plan has nothing to list;
+// after create_plan both run, and a second create_plan is the model's to
+// correct.
+func TestPlanLock_writeToolsRunOnceThePlanExists(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	d := builtins.Load()
+	mutate := NewTool(ToolConfig{Name: "mutate", Access: ToolWriteAccess, Handler: func(context.Context) (string, error) { return "mutated", nil }})
+	r := NewToolRunner(Turn{ID: "s"}, "support", []*Tool{mutate, createPlanTool(d), listPlanTool(d)})
+	r.planLock = true
+	results := map[string]string{}
+	st := State{}
+	run := func(id, tool, args string) {
+		out, _, content, err := runIn(t, r, st, tc(id, tool, args), &records{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		results[id], st = content, st.apply(out.Writes)
+	}
+
+	// Act
+	run("w0", "mutate", "{}")
+	run("l0", "list_plan", "{}")
+	run("p1", "create_plan", `{"plan":"doc","todos":[{"title":"a"}]}`)
+	run("w1", "mutate", "{}")
+	run("l1", "list_plan", "{}")
+	run("p2", "create_plan", `{"plan":"doc","todos":[{"title":"b"}]}`)
+
+	// Assert
+	if !strings.Contains(results["w0"], "write tools are locked until create_plan") || !strings.Contains(results["l0"], "no plan exists") {
+		t.Fatalf("before a plan = %q, %q; want the lock and nothing to list", results["w0"], results["l0"])
+	}
+	if results["w1"] != "mutated" || !strings.HasPrefix(results["l1"], "Active plan (1 todos):") || !strings.Contains(results["p2"], "active plan already exists") {
+		t.Fatalf("after the plan: %q, list %q, again %q; want write tools unlocked, the plan listed and a second plan refused", results["w1"], results["l1"], results["p2"])
+	}
+}

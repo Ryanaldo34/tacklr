@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -136,38 +135,6 @@ func hello(t *testing.T) string {
 	return openaitest.ScriptedURL(t, func([]*message.Message) openaitest.Chunk { return openaitest.Text("hel", "lo") })
 }
 
-// TestOutbox_everyLoggedEventArrivesOnTheBusInItsSessionsOrderKeyedByItsRoot:
-// the events of a tree's sessions each arrive once, in their log's order,
-// with their session, root and seq, keyed by the root and named by their
-// session and seq.
-func TestOutbox_everyLoggedEventArrivesOnTheBusInItsSessionsOrderKeyedByItsRoot(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	b := newBus()
-	e, _ := hostedWith(t, engine.Config{Bus: b}, hello(t), tacklr.AgentHost{})
-	root := create(t, e, session.Create{ID: "root"})
-	child := create(t, e, session.Create{ID: "child", Parent: root})
-
-	// Act
-	promptErr := errors.Join(e.Prompt(t.Context(), root, session.Prompt{Text: "hi"}), e.Prompt(t.Context(), child, session.Prompt{Text: "hi"}))
-	msgs, got := b.until(t, completes(2))
-
-	// Assert
-	if promptErr != nil {
-		t.Fatal(promptErr)
-	}
-	for _, id := range []session.ID{root, child} {
-		if want := loggedSeqs(t, e, id); !slices.Equal(seqs(got, id), want) {
-			t.Errorf("%s's events arrived at seqs %v; want its log's %v", id, seqs(got, id), want)
-		}
-	}
-	for i, p := range got {
-		if p.Root != root || p.Event == nil || p.Event.Seq != p.Seq || msgs[i].Key != bus.Token(string(root)) || msgs[i].ID != bus.Token(string(p.Session), strconv.Itoa(int(p.Seq))) {
-			t.Fatalf("message %d is %+v keyed %s named %s; want the event of the tree of root, keyed by it and named by its session and seq", i, p, msgs[i].Key, msgs[i].ID)
-		}
-	}
-}
-
 // TestOutbox_aBusThatFailsIsPublishedToAgainOnceItTakesThem: the events a
 // failing bus refused, or of a batch it took only the first of, arrive
 // once it takes them, from the first it did not take: each once, in
@@ -222,29 +189,6 @@ func TestOutbox_aRestartedEnginePublishesFromWhereTheLedgerSaysTheBusHasEvents(t
 	all := append(seqs(published, id), seqs(republished, id)...)
 	if want := loggedSeqs(t, after, id); err != nil || !slices.Equal(all, want) {
 		t.Fatalf("recover %v; the buses have seqs %v then %v, want the log's %v once", err, seqs(published, id), seqs(republished, id), want)
-	}
-}
-
-// TestOutbox_anEventTooLargeForTheBusArrivesWithoutItself: an event whose
-// message would pass bus.MaxBody arrives as its seq, marked omitted.
-func TestOutbox_anEventTooLargeForTheBusArrivesWithoutItself(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	b := newBus()
-	long := strings.Repeat("x", bus.MaxBody)
-	e, _ := hostedWith(t, engine.Config{Bus: b}, openaitest.ScriptedURL(t, func([]*message.Message) openaitest.Chunk { return openaitest.Text(long) }), tacklr.AgentHost{})
-	id := create(t, e, session.Create{})
-
-	// Act
-	err := e.Prompt(t.Context(), id, session.Prompt{Text: "hi"})
-	msgs, got := b.until(t, func(ps []session.Published) bool {
-		return slices.ContainsFunc(ps, func(p session.Published) bool { return p.Omitted })
-	})
-
-	// Assert
-	i := slices.IndexFunc(got, func(p session.Published) bool { return p.Omitted })
-	if err != nil || got[i].Event != nil || got[i].Seq == 0 || len(msgs[i].Body) > bus.MaxBody {
-		t.Fatalf("prompt %v; the long reply arrived as %+v in %d bytes; want its seq, omitted", err, got[i], len(msgs[i].Body))
 	}
 }
 

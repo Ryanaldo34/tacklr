@@ -95,18 +95,8 @@ func (s *sess) publishedAll() bool {
 // the ledger, and returns the Seq the ledger recorded, zero for none.
 func (s *sess) publishBatch(ctx context.Context, root session.ID, from, to session.Seq) (session.Seq, string, error) {
 	entries, through, err := s.eventEntries(ctx, from, to)
-	msgs := make([]bus.Message, 0, len(entries))
-	for _, en := range entries {
-		ev, decodeErr := eventOf(s.id, en)
-		err = cmp.Or(err, decodeErr)
-		p := session.Published{Session: s.id, Root: root, Seq: en.Seq, Event: &ev}
-		body := encode(p)
-		if len(body) > bus.MaxBody {
-			p.Event, p.Omitted = nil, true
-			body = encode(p)
-		}
-		msgs = append(msgs, bus.Message{Key: bus.Token(string(root)), ID: bus.Token(string(s.id), strconv.FormatUint(uint64(en.Seq), 10)), Body: body})
-	}
+	msgs, decodeErr := messages(s.id, root, entries)
+	err = cmp.Or(err, decodeErr)
 	var pubErr error
 	if err == nil && len(msgs) > 0 {
 		var n int
@@ -127,6 +117,28 @@ func (s *sess) publishBatch(ctx context.Context, root session.ID, from, to sessi
 		return through, "publish", pubErr
 	}
 	return through, "ledger", nil
+}
+
+// messages are the bus messages of entries, events of session id of the
+// tree of root: each keyed by root, so a tree's events arrive in order,
+// and named by its session and seq, so the bus drops one published again.
+// One whose message would pass bus.MaxBody is its seq alone, marked
+// omitted. It fails with the error of an entry it cannot decode.
+func messages(id, root session.ID, entries []ledger.Entry) ([]bus.Message, error) {
+	msgs := make([]bus.Message, 0, len(entries))
+	var err error
+	for _, en := range entries {
+		ev, decodeErr := eventOf(id, en)
+		err = cmp.Or(err, decodeErr)
+		p := session.Published{Session: id, Root: root, Seq: en.Seq, Event: &ev}
+		body := encode(p)
+		if len(body) > bus.MaxBody {
+			p.Event, p.Omitted = nil, true
+			body = encode(p)
+		}
+		msgs = append(msgs, bus.Message{Key: bus.Token(string(root)), ID: bus.Token(string(id), strconv.FormatUint(uint64(en.Seq), 10)), Body: body})
+	}
+	return msgs, err
 }
 
 // eventEntries is the session's event entries after after through to,

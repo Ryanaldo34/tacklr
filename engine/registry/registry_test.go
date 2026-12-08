@@ -3,10 +3,14 @@ package registry
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -95,4 +99,100 @@ func TestCurrentWaitsForARegistrationUntilItsContextEnds(t *testing.T) {
 	_, err := New(Config{}).Current(ctx)
 
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// registered is s with a registration of the agent host whose client
+// certificate is peer installed as the active one, until the test ends.
+func registered(t *testing.T, s *Server, peer string) *Registration {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { cancel(nil) })
+	reg := &Registration{server: s, peer: []byte(peer), outbox: make(chan agenthost.Envelope, 1), done: make(chan struct{}), ctx: ctx, cancel: cancel}
+	s.install(reg)
+	return reg
+}
+
+// opening opens a call stream of reg in the background, and is the
+// ticket of its work notification and where Open's outcome arrives.
+func opening(t *testing.T, reg *Registration) (string, <-chan error, <-chan *Stream) {
+	t.Helper()
+	errs, streams := make(chan error, 1), make(chan *Stream, 1)
+	go func() {
+		s, err := reg.Open(t.Context(), agenthost.EndpointCall)
+		errs <- err
+		streams <- s
+	}()
+	var work agenthost.Work
+	if err := (<-reg.outbox).Decode(&work); err != nil {
+		t.Fatal(err)
+	}
+	return work.Ticket, errs, streams
+}
+
+// attach attaches to s's call endpoint with ticket as the agent host
+// whose client certificate is peer, and is the engine's answer, closed
+// once the engine ends the stream.
+func attach(t *testing.T, s *Server, ticket, peer string) <-chan agenthost.Envelope {
+	t.Helper()
+	body, w := io.Pipe()
+	t.Cleanup(func() { _ = w.Close() })
+	go func() {
+		_ = agenthost.Write(w, agenthost.New(agenthost.TypeAttach, nil, agenthost.Attach{Ticket: ticket}))
+	}()
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, agenthost.EndpointCall.Path(), body)
+	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Raw: []byte(peer)}}}
+	answers := make(chan agenthost.Envelope, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, r)
+		if e, err := agenthost.Read(rec.Body); err == nil {
+			answers <- e
+		}
+		close(answers)
+	}()
+	return answers
+}
+
+func TestATicketAttachesOnce(t *testing.T) {
+	s := New(Config{})
+	reg := registered(t, s, "host")
+	ticket, opened, streams := opening(t, reg)
+	attached := attach(t, s, ticket, "host")
+	require.NoError(t, <-opened)
+
+	again := <-attach(t, s, ticket, "host")
+	(<-streams).Close()
+	_, open := <-attached
+
+	require.Equal(t, agenthost.TypeViolation, again.Type)
+	require.False(t, open)
+}
+
+func TestATicketAttachesOnlyFromItsOwnAgentHost(t *testing.T) {
+	s := New(Config{})
+	reg := registered(t, s, "host")
+	ticket, opened, streams := opening(t, reg)
+
+	foreign := <-attach(t, s, ticket, "intruder")
+	attached := attach(t, s, ticket, "host")
+	openErr := <-opened
+	(<-streams).Close()
+	_, open := <-attached
+
+	require.Equal(t, agenthost.TypeViolation, foreign.Type)
+	require.NoError(t, openErr)
+	require.False(t, open)
+}
+
+func TestATicketDoesNotAttachAfterTheAttachTimeout(t *testing.T) {
+	s := New(Config{AttachTimeout: time.Millisecond})
+	reg := registered(t, s, "host")
+	ticket, opened, _ := opening(t, reg)
+
+	openErr := <-opened
+	expired := <-attach(t, s, ticket, "host")
+
+	require.ErrorIs(t, openErr, ErrLost)
+	require.ErrorContains(t, openErr, "did not attach in time")
+	require.Equal(t, agenthost.TypeViolation, expired.Type)
 }

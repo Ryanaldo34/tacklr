@@ -30,6 +30,7 @@ func TestRows_loadBackAsTheStateTheyWrite(t *testing.T) {
 		Count:       tacklr.TokenCount{Tokens: 40, Messages: 2},
 		Permissions: map[string]session.PermissionOption{"gate": session.AllowAlways},
 		Rests:       map[string]brain.Rest{"search": rest},
+		Scope:       brain.Scope{Namespace: brain.Namespace{{Name: "org", Value: "acme"}}, Principals: []string{"alice"}},
 	}
 	next := st
 	next.Window = append(slices.Clone(st.Window), userMsg("more"))

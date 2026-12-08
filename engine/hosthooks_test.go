@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -135,28 +134,6 @@ func holding(t *testing.T, L *memory.Store, id session.ID, token string) string 
 	return ""
 }
 
-// TestHostHooks_anAgentHostWithoutCredentialsHasEveryCredentialExpired: a
-// session of an agent host with no Credentials that connects an MCP
-// server with a credential waits for it by name.
-func TestHostHooks_anAgentHostWithoutCredentialsHasEveryCredentialExpired(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	e, _ := hosted(t, searchesKB(t), tacklr.AgentHost{})
-	ctx := t.Context()
-	id := create(t, e, session.Create{})
-	sub := subscribe(t, e, id)
-
-	// Act
-	err := e.Prompt(ctx, id, session.Prompt{Text: "go", MCPServers: kb("http://127.0.0.1:1/mcp")})
-	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
-	st, stErr := e.Status(ctx, id)
-
-	// Assert
-	if err != nil || stErr != nil || !reflect.DeepEqual(st.Expired, &credential.Expired{Credentials: []string{"mcp:kb"}}) {
-		t.Fatalf("prompt %v, status %+v %v; want the session waiting for mcp:kb", err, st, stErr)
-	}
-}
-
 // flaky is the agent host's credentials, whose first Get fails as a vault
 // that is down does.
 type flaky struct {
@@ -208,7 +185,8 @@ func TestHostHooks_aHostHookThatFailsRunsItsStepAgain(t *testing.T) {
 // asks the agent host for, for the root of the session's tree. A refresh
 // the agent host has none for makes the session wait for the folder by
 // name, and the host's renewal runs the script again: the Drive folder of
-// the run's mounts opens with the renewed token.
+// the run's mounts opens with the renewed token, and run_command answers
+// with the script's exit code, stdout and stderr.
 func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -232,7 +210,7 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	supervisors := []tacklr.SandboxSupervisor{{Address: sandboxtest.Start(t, ca, supervisor.Config{Workspace: workspace}), CA: ca.PEM(), Cert: cert, Key: key}}
 	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
-			return openaitest.Calls(openaitest.Call("c1", "run_command", `{"command":"true"}`))
+			return openaitest.Calls(openaitest.Call("c1", "run_command", `{"command":"printf hello; echo oops >&2; exit 3"}`))
 		}
 		return openaitest.Text("done")
 	})
@@ -257,7 +235,7 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	if waitingErr != nil || !reflect.DeepEqual(waiting.Expired, &credential.Expired{Credentials: []string{"drive"}}) {
 		t.Fatalf("status %+v %v; want the session waiting for drive", waiting, waitingErr)
 	}
-	if got := results(evs); renewErr != nil || last(evs).Type != session.EventComplete || len(got) != 1 || !strings.HasPrefix(got[0], "exit=0") {
+	if got := results(evs); renewErr != nil || last(evs).Type != session.EventComplete || !slices.Equal(got, []string{"exit=3 truncated=false\n--- stdout ---\nhello\n--- stderr ---\noops\n"}) {
 		t.Fatalf("renewed %v, then results %q, end %+v; want the script run on the mounted folder", renewErr, got, last(evs))
 	}
 	mu.Lock()
@@ -265,97 +243,5 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	get, refresh := testcreds.Call{Op: "get", Session: string(id), Name: "drive"}, testcreds.Call{Op: "refresh", Session: string(id), Name: "drive"}
 	if auths[len(auths)-1] != "Bearer fresh" || !slices.Equal(creds.Calls(), []testcreds.Call{get, refresh, get, refresh}) {
 		t.Fatalf("Drive got %q, the agent host's credentials %+v; want the renewed token last, each run's get and refresh for the root", auths, creds.Calls())
-	}
-}
-
-// TestHostHooks_aTurnKeepsTheScopeItsFirstStepAsked: the agent host's
-// scope is asked once a turn, at its first step, and logged: the turn's
-// later steps, a job it queued and the job's run again after its stream
-// was lost work in it, though the agent host's answer changed meanwhile,
-// and the next turn works in the scope it asks.
-func TestHostHooks_aTurnKeepsTheScopeItsFirstStepAsked(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	var asks, recalls atomic.Int32
-	turnScope := func(n int32) brain.Namespace {
-		return brain.Namespace{{Name: "org", Value: "acme"}, {Name: "turn", Value: strconv.Itoa(int(n))}}
-	}
-	scope := func(context.Context, tacklr.ScopeRequest) (tacklr.KnowledgeScope, error) {
-		return tacklr.KnowledgeScope{Namespace: turnScope(asks.Add(1))}, nil
-	}
-	notes := tacklr.KnowledgeSearch{Query: "note"}
-	found := func(page brain.Page, err error) (string, error) {
-		var titles []string
-		for o := range page.Results.Objects() {
-			titles = append(titles, o.Title)
-		}
-		return "found: " + strings.Join(titles, ", "), err
-	}
-	recalling := make(chan struct{})
-	note := tacklr.NewTool(tacklr.ToolConfig{Name: "note", Handler: func(_ context.Context, args struct {
-		Title  string `json:"title"`
-		Recall bool   `json:"recall"`
-	}, cc *tacklr.CallContext) (string, error) {
-		_, err := tacklr.SideEffect(cc, "save", tacklr.Retry{}, func(ctx context.Context, _ tacklr.Attempt) (brain.RichObject, error) {
-			return cc.SaveKnowledge(ctx, tacklr.KnowledgeSave{Object: tacklr.KnowledgeObject{Kind: "note", Title: args.Title, Content: "a note"}})
-		})
-		if err != nil || !args.Recall {
-			return "saved " + args.Title, err
-		}
-		_, err = cc.Queue("recall", func(ctx context.Context, jc *tacklr.JobContext) (string, error) {
-			if recalls.Add(1) == 1 {
-				close(recalling)
-				<-ctx.Done()
-				return "", ctx.Err()
-			}
-			return found(jc.SearchKnowledge(ctx, notes))
-		})
-		return "saved " + args.Title, err
-	}})
-	find := tacklr.NewTool(tacklr.ToolConfig{Name: "find", Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
-		return found(cc.SearchKnowledge(ctx, notes))
-	}})
-	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
-		switch last := openaitest.LastMessage(msgs).Content; {
-		case last == "go":
-			return openaitest.Calls(openaitest.Call("n1", "note", `{"title":"first","recall":true}`))
-		case last == "again":
-			return openaitest.Calls(openaitest.Call("n2", "note", `{"title":"second"}`))
-		case last == "saved second":
-			return openaitest.Calls(openaitest.Call("f1", "find", `{}`))
-		case strings.HasPrefix(last, "found: ") || strings.Contains(last, "(recall) completed"):
-			return openaitest.Text(last)
-		}
-		return openaitest.Text("waiting")
-	})
-	L := memory.New()
-	e, l := hostedWith(t, engine.Config{Ledger: L}, m, tacklr.AgentHost{Tools: []*tacklr.Tool{note, find}, Scope: scope, Knowledge: &tacklr.Knowledge{
-		Store: tacklr.KnowledgeBackend{Kind: "memory"}, Namespace: brain.Namespace{{Name: "org", Value: "acme"}},
-		Kinds: brain.KindCatalog{"note": {Kind: "note", Description: "A note."}}, WriteKinds: []string{"note"},
-	}})
-	ctx := t.Context()
-	id := create(t, e, session.Create{})
-	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	<-recalling
-
-	// Act
-	l.proxy.Cut(callStreams)
-	untilEnd(t, sub)
-	first, firstErr := e.Status(ctx, id)
-	asked := asks.Load()
-	second := results(prompt(t, e, id, "again"))
-
-	// Assert
-	if firstErr != nil || !strings.HasSuffix(first.Result, "completed:\nfound: first") || asked != 1 || recalls.Load() != 2 {
-		t.Fatalf("the first turn ended %q %v after %d scope asks and %d recalls; want the job run again in the turn's scope, asked once", first.Result, firstErr, asked, recalls.Load())
-	}
-	if !slices.Equal(second, []string{"saved second", "found: second"}) || asks.Load() != 2 {
-		t.Fatalf("the second turn's results %q after %d scope asks; want it in the scope it asked", second, asks.Load())
-	}
-	if st := stateAt(t, L, id, 1<<62); !reflect.DeepEqual(st.Scope, brain.Scope{Namespace: turnScope(2)}) {
-		t.Fatalf("the log's scope %+v; want the second turn's", st.Scope)
 	}
 }

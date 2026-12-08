@@ -219,7 +219,14 @@ func (h *hosted) call(ctx context.Context, cc *CallContext) (string, error) {
 	r := newRoute()
 	l := &callStream{hosted: h, tool: message.QualifiedName(cc.in.Tool.Namespace, cc.in.Tool.Name), scope: cc.st.Scope, stream: stream, gone: make(chan struct{}), routes: map[string]*route{"": r}}
 	go l.read()
-	info := h.info
+	_ = stream.Send(agenthost.New(agenthost.TypeOpen, telemetry.Inject(ctx), opening(ctx, h.info, cc)))
+	return l.call(ctx, cc, r)
+}
+
+// opening is the open of cc's call in the session info: run, or replay
+// for a call that runs again from its log, with the user's answer to the
+// question it asked, and by ctx's deadline.
+func opening(ctx context.Context, info agenthost.Session, cc *CallContext) agenthost.Open {
 	info.AutoApprove, info.Mounts = cc.in.AutoApprove, cc.Bindings()
 	open := agenthost.Open{Mode: agenthost.ModeRun, Session: info, Call: agenthost.Call{ID: cc.in.Tool.ID, Tool: cc.in.Tool.Name, Namespace: cc.in.Tool.Namespace, Arguments: cc.in.Tool.Arguments}}
 	if a := cc.in.Answer; a != nil && a.Option == "" {
@@ -231,8 +238,7 @@ func (h *hosted) call(ctx context.Context, cc *CallContext) (string, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		open.Deadline = &deadline
 	}
-	_ = stream.Send(agenthost.New(agenthost.TypeOpen, telemetry.Inject(ctx), open))
-	return l.call(ctx, cc, r)
+	return open
 }
 
 // callStream is the engine's side of a call stream of hosted, for a call

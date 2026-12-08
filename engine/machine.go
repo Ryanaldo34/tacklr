@@ -205,6 +205,35 @@ func (t *sessionState) closed() bool {
 	return t.Phase == phaseClosed || slices.ContainsFunc(t.Mail, func(q queued) bool { return q.Wake.Kind == wakeClose })
 }
 
+// admit reports whether the session, which took prompts prompts, takes
+// w into its mailbox. A wake of a command the session took (wake.command)
+// is that command delivered again, and it does not take it: a prompt
+// whose Number it took, an interrupt of an earlier prompt's turn, a
+// resume of a call already answered, and any wake once the session was
+// delivered a close. A wake to a session that ended is not found, except
+// a close; a prompt past the next is a *PromptError; a resume's answer
+// must answer an ask the session's turn waits on (tacklr.Round.Asked): it
+// fails with tacklr.ErrInvalid.
+func (t *sessionState) admit(prompts int, w wake) (bool, error) {
+	n, prompt := w.Prompt.Number, w.Kind == wakePrompt
+	switch {
+	case t.closed(),
+		prompt && n != 0 && n <= prompts,
+		w.Kind == wakeInterrupt && w.Interrupt.Prompt != 0 && w.Interrupt.Prompt < prompts,
+		w.Kind == wakeResume && t.Round.Answered(w.Resume.CallID):
+		return false, nil
+	case t.Ended && w.Kind != wakeClose:
+		return false, fmt.Errorf("%w: session %s ended", session.ErrNotFound, t.SessionID)
+	case prompt && n > prompts+1:
+		return false, &PromptError{ID: t.SessionID, Number: n, Took: prompts}
+	case w.Kind == wakeResume && w.Resume.CallID != "":
+		if _, err := t.Round.Asked(w.Resume.CallID, w.Resume.Answer); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // clone is a copy of the state as its log has it, with its mailbox, for a
 // step to advance. A state the engine encoded always reads back.
 func (t *sessionState) clone() *sessionState {

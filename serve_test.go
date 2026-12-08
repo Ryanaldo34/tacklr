@@ -1,7 +1,6 @@
 package tacklr
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -115,76 +114,6 @@ func echoed(t *testing.T, s *registry.Stream, e agenthost.Envelope) agenthost.En
 	return got
 }
 
-// attachDirectly attaches to l's engine on endpoint with ticket as a peer
-// with config, and returns the engine's first answer.
-func attachDirectly(t *testing.T, l link, config *tls.Config, ticket string) agenthost.Envelope {
-	t.Helper()
-	protocols := new(http.Protocols)
-	protocols.SetHTTP2(true)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: config, Protocols: protocols}}
-	var body bytes.Buffer
-	require.NoError(t, agenthost.Write(&body, agenthost.New(agenthost.TypeAttach, nil, agenthost.Attach{Ticket: ticket})))
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, l.url.String()+agenthost.EndpointCall.Path(), &body)
-	require.NoError(t, err)
-	res, err := client.Do(req)
-	require.NoError(t, err)
-	defer res.Body.Close()
-	answer, err := agenthost.Read(res.Body)
-	require.NoError(t, err)
-	return answer
-}
-
-// holdAttaches makes p hold each attach to the call endpoint and send its
-// ticket on tickets, until the test sends on refuse whether p answers it
-// with 503 instead of forwarding it.
-func holdAttaches(p *faultproxy.Proxy) (tickets <-chan string, refuse chan<- bool) {
-	held, decide := make(chan string, 8), make(chan bool, 8)
-	p.Set(faultproxy.Rule{
-		Match: func(r *http.Request) bool {
-			if r.URL.Path != agenthost.EndpointCall.Path() {
-				return false
-			}
-			e, _ := agenthost.Read(r.Body)
-			var a agenthost.Attach
-			_ = e.Decode(&a)
-			held <- a.Ticket
-			return <-decide
-		},
-		Fault: faultproxy.Answer(http.StatusServiceUnavailable, "attach refused"),
-	})
-	return held, decide
-}
-
-func TestAnAgentHostRegistersItsManifestAndSecrets(t *testing.T) {
-	l := startEngine(t, registry.Config{})
-	manifest, secrets := testManifest("1")
-	raw, err := json.Marshal(manifest)
-	require.NoError(t, err)
-
-	startAgentHost(t, l.url.String(), l.client, manifest, secrets)
-	reg, err := l.registry.Current(t.Context())
-
-	require.NoError(t, err)
-	require.Equal(t, agenthost.Digest(raw), reg.Digest)
-	require.Equal(t, manifest, reg.Manifest)
-	require.Equal(t, secrets, reg.Secrets)
-}
-
-func TestTheAgentHostAttachesToEachStreamTheEngineOpens(t *testing.T) {
-	l := startEngine(t, registry.Config{})
-	manifest, secrets := testManifest("1")
-	startAgentHost(t, l.url.String(), l.client, manifest, secrets)
-	reg, err := l.registry.Current(t.Context())
-	require.NoError(t, err)
-	hello := agenthost.New("hello", map[string]string{}, map[string]int{"n": 1})
-
-	stream, err := reg.Open(t.Context(), agenthost.EndpointCall)
-	require.NoError(t, err)
-	got := echoed(t, stream, hello)
-
-	require.Equal(t, hello, got)
-}
-
 func TestTheEngineRefusesAnInvalidManifestWithEveryFailure(t *testing.T) {
 	l := startEngine(t, registry.Config{})
 	manifest, secrets := testManifest("1")
@@ -204,12 +133,15 @@ func TestALaterRegistrationReplacesTheActiveOneWhichDrains(t *testing.T) {
 	l := startEngine(t, registry.Config{})
 	first, secrets := testManifest("1")
 	second, _ := testManifest("2")
+	raw, err := json.Marshal(first)
+	require.NoError(t, err)
 	a := startAgentHost(t, l.url.String(), l.client, first, secrets)
 	old, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
 	draining, err := old.Open(t.Context(), agenthost.EndpointCall)
 	require.NoError(t, err)
 	<-a.streams
+	echo := echoed(t, draining, agenthost.New("hello", map[string]string{}, map[string]int{"n": 1}))
 	b := startAgentHost(t, l.url.String(), l.client, second, secrets)
 	hello := agenthost.New("hello", map[string]string{}, struct{}{})
 
@@ -221,6 +153,10 @@ func TestALaterRegistrationReplacesTheActiveOneWhichDrains(t *testing.T) {
 	draining.Close()
 	replacedErr := <-a.served
 
+	require.Equal(t, agenthost.Digest(raw), old.Digest)
+	require.Equal(t, first, old.Manifest)
+	require.Equal(t, secrets, old.Secrets)
+	require.Equal(t, agenthost.New("hello", map[string]string{}, map[string]int{"n": 1}), echo)
 	require.NoError(t, latestErr)
 	require.Equal(t, second, latest.Manifest)
 	require.ErrorIs(t, retiredErr, registry.ErrRetired)
@@ -254,62 +190,6 @@ func TestAHungUpRegistrationIsRemovedAndTheAgentHostRegistersAgain(t *testing.T)
 	require.NotSame(t, old, again)
 	require.NoError(t, openErr)
 	require.NotNil(t, <-b.streams)
-}
-
-func TestATicketAttachesOnce(t *testing.T) {
-	l := startEngine(t, registry.Config{})
-	p := l.proxy(t)
-	tickets, refuse := holdAttaches(p)
-	refuse <- false
-	manifest, secrets := testManifest("1")
-	startAgentHost(t, p.URL(), l.client, manifest, secrets)
-	reg, err := l.registry.Current(t.Context())
-	require.NoError(t, err)
-	_, err = reg.Open(t.Context(), agenthost.EndpointCall)
-	require.NoError(t, err)
-
-	answer := attachDirectly(t, l, l.client, <-tickets)
-
-	require.Equal(t, agenthost.TypeViolation, answer.Type)
-}
-
-func TestATicketAttachesOnlyFromItsOwnAgentHost(t *testing.T) {
-	l := startEngine(t, registry.Config{})
-	p := l.proxy(t)
-	tickets, refuse := holdAttaches(p)
-	manifest, secrets := testManifest("1")
-	startAgentHost(t, p.URL(), l.client, manifest, secrets)
-	reg, err := l.registry.Current(t.Context())
-	require.NoError(t, err)
-	opened := make(chan error, 1)
-	go func() {
-		_, err := reg.Open(t.Context(), agenthost.EndpointCall)
-		opened <- err
-	}()
-
-	foreign := attachDirectly(t, l, testtls.ClientConfig(t, l.ca, l.ca), <-tickets)
-	refuse <- false
-	openErr := <-opened
-
-	require.Equal(t, agenthost.TypeViolation, foreign.Type)
-	require.NoError(t, openErr)
-}
-
-func TestATicketDoesNotAttachAfterTheAttachTimeout(t *testing.T) {
-	l := startEngine(t, registry.Config{AttachTimeout: 100 * time.Millisecond})
-	p := l.proxy(t)
-	tickets, refuse := holdAttaches(p)
-	refuse <- true
-	manifest, secrets := testManifest("1")
-	startAgentHost(t, p.URL(), l.client, manifest, secrets)
-	reg, err := l.registry.Current(t.Context())
-	require.NoError(t, err)
-
-	_, openErr := reg.Open(t.Context(), agenthost.EndpointCall)
-	expired := attachDirectly(t, l, l.client, <-tickets)
-
-	require.ErrorContains(t, openErr, "did not attach in time")
-	require.Equal(t, agenthost.TypeViolation, expired.Type)
 }
 
 func TestServeRefusesAnAgentHostTheEngineWouldRefuseWithEveryFailure(t *testing.T) {
@@ -570,36 +450,4 @@ func TestServeFailsWithTheErrorOfSkillsItCannotList(t *testing.T) {
 
 	// Assert
 	require.ErrorContains(t, err, "tacklr: list the agent host's skills: ")
-}
-
-func TestAnAgentHostAnswersTheHostHooksItImplements(t *testing.T) {
-	// Arrange
-	l := startEngine(t, registry.Config{})
-	b := AgentHost{
-		Name: "acme", Models: []ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk", Model: "gpt"}},
-		Agents: []HostedAgent{{Name: "support", Default: true, Model: "main"}},
-		Authorize: func(_ context.Context, a Authorization) (Decision, error) {
-			return Decision{Allow: a.Caller.Subject == "spiffe://acme/ops" && a.Action == "prompt", Reason: "ops prompts " + a.Session}, nil
-		},
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	served := make(chan error, 1)
-	go func() { served <- Serve(ctx, Link{URL: l.url.String(), TLS: l.client, Backoff: time.Millisecond}, b) }()
-	t.Cleanup(func() {
-		cancel()
-		<-served
-	})
-	reg, err := l.registry.Current(t.Context())
-	require.NoError(t, err)
-
-	// Act
-	var decided agenthost.Decision
-	authorizeErr := hostHook(t.Context(), reg, agenthost.TypeAuthorize, agenthost.Authorize{Caller: agenthost.Caller{Subject: "spiffe://acme/ops"}, Action: "prompt", Session: "s1", Root: "s1"}, &decided)
-	scopeErr := hostHook(t.Context(), reg, agenthost.TypeScope, agenthost.ScopeRequest{Session: "s1"}, new(agenthost.ScopeOf))
-
-	// Assert
-	require.Equal(t, agenthost.HostHooks{Authorize: true}, reg.Manifest.HostHooks)
-	require.NoError(t, authorizeErr)
-	require.Equal(t, agenthost.Decision{Allow: true, Reason: "ops prompts s1"}, decided)
-	require.ErrorIs(t, scopeErr, ErrFailed)
 }

@@ -8,10 +8,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/engine"
 	"github.com/ryanaldo34/tacklr/engine/bus"
+	"github.com/ryanaldo34/tacklr/engine/hostapi"
+	"github.com/ryanaldo34/tacklr/engine/registry"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
+	"github.com/ryanaldo34/tacklr/ledger/memory"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
@@ -186,92 +191,81 @@ func TestConsume_aQueuedCommandRunsForTheCallerItsAttributesNameAndIsAckedOnceDo
 	}
 }
 
-// TestConsume_aRedeliveredPromptRunsOnce: a prompt the queue delivers
-// again, by its Number, steers no second turn: the session answers it,
-// then the next prompt.
-func TestConsume_aRedeliveredPromptRunsOnce(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	events, q := newBus(), newQueue()
-	serveQueue(t, echoes(t), tacklr.AgentHost{}, events, q)
-	first := queued(wire.Command{ID: "c2", Action: wire.ActionPrompt, Session: "s1", Prompt: session.Prompt{Number: 1, Text: "first"}})
-	q.batches <- []bus.Delivery{queued(wire.Command{ID: "c1", Action: wire.ActionCreate, Session: "s1"}), first}
-	q.acked(t)
-	events.until(t, func(ps []session.Published) bool { return len(replies(ps)) == 1 })
-
-	// Act
-	q.batches <- []bus.Delivery{first}
-	q.batches <- []bus.Delivery{queued(wire.Command{ID: "c3", Action: wire.ActionPrompt, Session: "s1", Prompt: session.Prompt{Number: 2, Text: "second"}})}
-	_, got := events.until(t, func(ps []session.Published) bool { return len(replies(ps)) == 2 })
-
-	// Assert
-	if !slices.Equal(replies(got), []string{"re: first", "re: second"}) {
-		t.Fatalf("the session replied %v; want the first prompt answered once, then the second", replies(got))
+// consuming is the host API of an engine over a memory ledger with no
+// agent host registered, publishing on events when set, consuming q
+// until the test ends.
+func consuming(t *testing.T, events bus.Publisher, q bus.Queue) {
+	t.Helper()
+	e, err := engine.New(engine.Config{Ledger: memory.New(), Registry: registry.New(registry.Config{}), Addr: "proc", Backoff: time.Millisecond, Bus: events})
+	if err != nil {
+		t.Fatal(err)
 	}
+	s := hostapi.New(hostapi.Config{Engine: e, Queue: q, SubjectAttribute: "subject", ClaimsAttribute: "claims", Backoff: time.Millisecond})
+	ctx, cancel := context.WithCancel(context.Background())
+	consumed := make(chan error, 1)
+	go func() { consumed <- s.Consume(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-consumed; !errors.Is(err, context.Canceled) {
+			t.Errorf("consume ended with %v; want its context's end", err)
+		}
+	})
 }
 
-// TestConsume_aRejectedCommandIsPublishedThenAcked: a command the engine
-// refuses, a prompt past the session's next (a conflict, with how many
-// prompts it took), one the queue does not take and a message that is no
-// command are published as rejections, keyed by the root of their session's tree
-// (the session when there is none), then acked.
+// TestConsume_aRejectedCommandIsPublishedThenAcked: a message that is no
+// command, a command the queue does not take and one the engine refuses
+// are published as rejections, keyed by their session (none for a
+// message that names none), then acked.
 func TestConsume_aRejectedCommandIsPublishedThenAcked(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	events, q := newBus(), newQueue()
-	serveQueue(t, echoes(t), tacklr.AgentHost{}, events, q)
+	consuming(t, events, q)
 
 	// Act
 	q.batches <- []bus.Delivery{
-		queued(wire.Command{ID: "c1", Action: wire.ActionCreate, Session: "root"}),
-		queued(wire.Command{ID: "c2", Action: wire.ActionCreate, Session: "child", Create: session.Create{Parent: "root"}}),
-		queued(wire.Command{ID: "c3", Action: wire.ActionResume, Session: "child", Resume: session.Resume{CallID: "call_9"}}),
-		queued(wire.Command{ID: "c4", Action: wire.ActionPrompt, Session: "nope", Prompt: session.Prompt{Text: "hi"}}),
-		queued(wire.Command{ID: "c5", Action: wire.ActionStatus, Session: "root"}),
-		{Body: []byte("not json"), Receipt: "r6"},
-		queued(wire.Command{ID: "c7", Action: wire.ActionPrompt, Session: "root", Prompt: session.Prompt{Number: 1, Text: "hi"}}),
-		queued(wire.Command{ID: "c8", Action: wire.ActionPrompt, Session: "root", Prompt: session.Prompt{Number: 3, Text: "hi"}}),
+		{Body: []byte("not json"), Receipt: "r1"},
+		queued(wire.Command{ID: "c2", Action: wire.ActionStatus, Session: "s1"}),
+		queued(wire.Command{ID: "c3", Action: wire.ActionPrompt, Session: "nope", Prompt: session.Prompt{Text: "hi"}}),
 	}
 	acked := q.acked(t)
-	msgs, got := events.until(t, func(ps []session.Published) bool { return len(rejections(ps)) == 5 })
+	msgs, got := events.until(t, func(ps []session.Published) bool { return len(rejections(ps)) == 3 })
 
 	// Assert
 	type rejected struct {
 		command string
 		root    session.ID
 		kind    session.RejectionKind
-		prompts int
 	}
 	var published []rejected
 	for i, p := range got {
-		if p.Rejection != nil && msgs[i].Key == bus.Token(string(p.Root)) {
-			published = append(published, rejected{p.Command, p.Root, p.Rejection.Kind, p.Rejection.Prompts})
+		if msgs[i].Key == bus.Token(string(p.Root)) {
+			published = append(published, rejected{p.Command, p.Root, p.Rejection.Kind})
 		}
 	}
-	want := []rejected{{"c3", "root", session.RejectInvalid, 0}, {"c4", "nope", session.RejectNotFound, 0}, {"c5", "root", session.RejectInvalid, 0}, {"", "", session.RejectInvalid, 0}, {"c8", "root", session.RejectConflict, 1}}
-	if !slices.Equal(published, want) || !slices.Equal(acked, []string{"c1", "c2", "c3", "c4", "c5", "r6", "c7", "c8"}) {
-		t.Fatalf("published %+v, acked %v; want %+v, keyed by their roots, and every message acked", published, acked, want)
+	want := []rejected{{"", "", session.RejectInvalid}, {"c2", "s1", session.RejectInvalid}, {"c3", "nope", session.RejectNotFound}}
+	if !slices.Equal(published, want) || !slices.Equal(acked, []string{"r1", "c2", "c3"}) {
+		t.Fatalf("published %+v, acked %v; want %+v, keyed by their sessions, and every message acked", published, acked, want)
 	}
 }
 
 // TestConsume_aQueueThatFailsIsReceivedFromAgain: a queue whose receives
 // and an ack fail goes on with its next batch; with no bus, a rejected
-// command is acked with the next one.
+// command is acked with the rest of its batch.
 func TestConsume_aQueueThatFailsIsReceivedFromAgain(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	q := newQueue()
 	q.fails, q.ackFail = 2, 1
-	a := serveQueue(t, echoes(t), tacklr.AgentHost{}, nil, q)
+	consuming(t, nil, q)
 
 	// Act
 	q.batches <- []bus.Delivery{queued(wire.Command{ID: "c1", Action: wire.ActionCreate, Session: "s1"})}
 	q.batches <- []bus.Delivery{queued(wire.Command{ID: "c2", Action: wire.ActionHead, Session: "s1"}), queued(wire.Command{ID: "c3", Action: wire.ActionInterrupt, Session: "s1"})}
 	first, second := q.acked(t), q.acked(t)
-	_, statusErr := a.engine.Status(t.Context(), "s1")
 
 	// Assert
-	if !slices.Equal(first, []string{"c1"}) || !slices.Equal(second, []string{"c2", "c3"}) || statusErr != nil {
-		t.Fatalf("acked %v then %v, s1's status %v; want each batch acked once it ran", first, second, statusErr)
+	if !slices.Equal(first, []string{"c1"}) || !slices.Equal(second, []string{"c2", "c3"}) {
+		t.Fatalf("acked %v then %v; want each batch acked once it ran", first, second)
 	}
 }
