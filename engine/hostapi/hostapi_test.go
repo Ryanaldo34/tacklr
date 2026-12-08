@@ -20,6 +20,7 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine"
+	"github.com/ryanaldo34/tacklr/engine/bus"
 	"github.com/ryanaldo34/tacklr/engine/hostapi"
 	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
@@ -51,6 +52,14 @@ type api struct {
 // with b's tools unless b has its own. Its gateway is the client CN=gateway,
 // which names its caller in X-Caller and X-Claims.
 func serve(t *testing.T, provider string, b tacklr.AgentHost) api {
+	t.Helper()
+	return serveQueue(t, provider, b, nil, nil)
+}
+
+// serveQueue is serve whose engine publishes on events, when set, and
+// whose host API, when q is set, consumes q until the test ends, its
+// caller named by the attributes subject and claims.
+func serveQueue(t *testing.T, provider string, b tacklr.AgentHost, events bus.Publisher, q bus.Queue) api {
 	t.Helper()
 	ca := testtls.NewAuthority(t)
 	reg := registry.New(registry.Config{})
@@ -87,7 +96,7 @@ func serve(t *testing.T, provider string, b tacklr.AgentHost) api {
 		t.Fatal(err)
 	}
 	L := memory.New()
-	e, err := engine.New(engine.Config{Ledger: L, Registry: reg, Addr: "proc", Backoff: 5 * time.Millisecond})
+	e, err := engine.New(engine.Config{Ledger: L, Registry: reg, Addr: "proc", Backoff: 5 * time.Millisecond, Bus: events})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +109,21 @@ func serve(t *testing.T, provider string, b tacklr.AgentHost) api {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := hostapi.New(hostapi.Config{Engine: e, TLS: ca.ServerConfig(t), Gateways: []string{"CN=gateway"}, SubjectHeader: "X-Caller", ClaimsHeader: "X-Claims"})
+	s := hostapi.New(hostapi.Config{
+		Engine: e, TLS: ca.ServerConfig(t), Gateways: []string{"CN=gateway"}, SubjectHeader: "X-Caller", ClaimsHeader: "X-Claims",
+		Queue: q, SubjectAttribute: "subject", ClaimsAttribute: "claims", Backoff: time.Millisecond,
+	})
+	if q != nil {
+		consuming, stopConsuming := context.WithCancel(context.Background())
+		consumed := make(chan error, 1)
+		go func() { consumed <- s.Consume(consuming) }()
+		t.Cleanup(func() {
+			stopConsuming()
+			if err := <-consumed; !errors.Is(err, context.Canceled) {
+				t.Errorf("consume ended with %v; want its context's end", err)
+			}
+		})
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() { served <- s.Serve(ctx, ln) }()

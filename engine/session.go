@@ -76,6 +76,15 @@ type sess struct {
 	subs       map[*subscriber]struct{}
 	recent     []ledger.Entry
 	recentFrom session.Seq
+	// loggedThrough is the session's tail as of the last events it
+	// logged (logged), published the Seq the bus has its events through
+	// (ledger.Session.Published), and publishing says its publisher runs
+	// (outboxLocked).
+	loggedThrough session.Seq
+	published     session.Seq
+	publishing    bool
+	// prompts is how many prompts the session took (rowPrompts).
+	prompts int
 }
 
 // errStopped is a run that stopped because the engine shut down.
@@ -99,6 +108,7 @@ func (s *sess) load(ctx context.Context) error {
 	var state *sessionState
 	var span telemetry.Carrier
 	var own []session.Row
+	var prompts int
 	pending := map[string]tacklr.Call{}
 	records := map[effectScope]map[string]tacklr.Effect{}
 	for _, row := range rows {
@@ -116,6 +126,8 @@ func (s *sess) load(ctx context.Context) error {
 			var e callEffect
 			err = decode(s.id, what, row.Value, &e)
 			records[e.effectScope] = tacklr.KeepEffect(records[e.effectScope], e.Effect)
+		case rowPrompts:
+			err = decode(s.id, what, row.Value, &prompts)
 		case rowCreate:
 		default:
 			own = append(own, row)
@@ -134,9 +146,10 @@ func (s *sess) load(ctx context.Context) error {
 	if state.Mail, err = mailbox(ctx, L, s.id, state.TakenThrough, rec.Tail); err != nil {
 		return err
 	}
-	s.rec, s.tail, s.state, s.span, s.st, s.pending, s.records = rec, rec.Tail, state, span, st, pending, records
+	s.rec, s.tail, s.state, s.span, s.st, s.pending, s.records, s.prompts = rec, rec.Tail, state, span, st, pending, records, prompts
 	s.stream.Lock()
-	s.recent, s.recentFrom = nil, rec.Tail+1
+	s.recent, s.recentFrom, s.loggedThrough = nil, rec.Tail+1, rec.Tail
+	s.published = max(s.published, rec.Published)
 	s.stream.Unlock()
 	return nil
 }
@@ -148,14 +161,14 @@ func (s *sess) busy() bool {
 	return len(s.state.Mail) > 0 || len(s.state.Writes) > 0 || s.state.Next.Kind != reqTake || !s.state.Next.Block || len(s.lost()) > 0
 }
 
-// evict forgets s once nothing keeps it in memory: no run, subscriber or
-// job. Its harness closes, and the next operation on the session reads it
+// evict forgets s once nothing keeps it in memory: no run, subscriber,
+// publisher or job. Its harness closes, and the next operation on the session reads it
 // again (Engine.own). Call it with s.mu held.
 func (s *sess) evict() {
 	s.stream.Lock()
-	subscribed := len(s.subs) > 0
+	kept := len(s.subs) > 0 || s.publishing
 	s.stream.Unlock()
-	if s.running || subscribed || len(s.jobs) > 0 {
+	if s.running || kept || len(s.jobs) > 0 {
 		return
 	}
 	s.closeHarness()
@@ -253,24 +266,38 @@ func (s *sess) commit(ctx context.Context, w ledger.Write, creates []ledger.Writ
 }
 
 // deliver logs w in the session's mailbox, in the trace of ctx, and
-// queues it. A wake to a session that ended is not found, except a close;
-// a session closes once it is delivered a close, and takes no wake after
-// it. A resume's answer must answer an ask the session's turn waits on
+// queues it; a wake of a command the session took (wake.command) is that
+// command delivered again, and does nothing. A wake to a session that
+// ended is not found, except a close; a session closes once it is
+// delivered a close, and takes no wake after it. A resume's answer must answer an ask the session's turn waits on
 // (tacklr.Round.Asked): it fails with tacklr.ErrInvalid. Call it with s.mu
 // held.
 func (s *sess) deliver(ctx context.Context, w wake) error {
+	n, prompt := w.Prompt.Number, w.Kind == wakePrompt
 	switch {
-	case s.state.closed():
+	case s.state.closed(),
+		prompt && n != 0 && n <= s.prompts,
+		w.Kind == wakeInterrupt && w.Interrupt.Prompt != 0 && w.Interrupt.Prompt < s.prompts,
+		w.Kind == wakeResume && s.state.Round.Answered(w.Resume.CallID):
 		return nil
 	case s.state.Ended && w.Kind != wakeClose:
 		return fmt.Errorf("%w: session %s ended", session.ErrNotFound, s.id)
+	case prompt && n > s.prompts+1:
+		return &PromptError{ID: s.id, Number: n, Took: s.prompts}
 	case w.Kind == wakeResume && w.Resume.CallID != "":
 		if _, err := s.state.Round.Asked(w.Resume.CallID, w.Resume.Answer); err != nil {
 			return err
 		}
 	}
-	if _, err := s.append(ctx, ledger.Write{Entries: []ledger.Entry{wakeEntry(w)}}); err != nil {
+	entry := wakeEntry(w)
+	if prompt {
+		entry.Changes = []session.RowChange{{Row: session.Row{Kind: rowPrompts, Value: encode(s.prompts + 1)}}}
+	}
+	if _, err := s.append(ctx, ledger.Write{Entries: []ledger.Entry{entry}}); err != nil {
 		return err
+	}
+	if prompt {
+		s.prompts++
 	}
 	s.queue(s.tail, w)
 	return nil

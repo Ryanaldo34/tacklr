@@ -156,6 +156,12 @@ const (
 	// which run again, by reason: its stream was lost, or what its
 	// registration configures could not be built.
 	MetricAgentHostFailures = "tacklr.agent_host.failure.total"
+	// MetricBusFailures counts the publishes on the engine's event bus
+	// that failed, which run again, by reason.
+	MetricBusFailures = "tacklr.bus.failure.total"
+	// MetricQueueFailures counts the receives and acks of the engine's
+	// command queue that failed, by op.
+	MetricQueueFailures = "tacklr.queue.failure.total"
 )
 
 // Metric label keys: closed enums and configuration ids only, never free

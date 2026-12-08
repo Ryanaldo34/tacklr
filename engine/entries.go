@@ -47,6 +47,9 @@ const (
 	// session.Create), which a host's create of a session that exists is
 	// compared with; a specialist a call started has none.
 	rowCreate = "create"
+	// rowPrompts is how many prompts the session took: the Number of its
+	// latest (session.Prompt.Number).
+	rowPrompts = "prompts"
 )
 
 // effectScope is whose side effects records are: a call's, or with Job

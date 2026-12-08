@@ -104,9 +104,11 @@ func TestStore_failsWithPostgresError(t *testing.T) {
 	_, stateErr := s.State(ctx, "s", 1)
 	_, ownedErr := s.Owned(ctx, "proc")
 	_, childrenErr := s.Children(ctx, "s")
+	_, unpublishedErr := s.Unpublished(ctx, "proc")
 	failed := map[string]error{
 		"setup": s.Setup(ctx), "an append": appendOne, "an append to two": appendTwo, "a session": sessionErr,
 		"a read": readErr, "a state": stateErr, "owned": ownedErr, "children": childrenErr, "a delete": s.Delete(ctx, "s"),
+		"unpublished": unpublishedErr, "a publish": s.Publish(ctx, "s", 1),
 	}
 
 	// Assert

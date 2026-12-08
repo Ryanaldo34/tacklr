@@ -51,6 +51,9 @@ type Session struct {
 	// Ended says the session ended: it runs no more, and Owned does not
 	// list it. A Write with End sets it, for good.
 	Ended bool
+	// Published is the Seq through which the engine's event bus has the
+	// session's events (Store.Publish); zero before any.
+	Published session.Seq
 }
 
 // Write is one session's part of an Append: Entries after the tail of
@@ -91,6 +94,13 @@ type Store interface {
 	// Owned is the IDs of the sessions addr owns that have not ended, in
 	// ID order.
 	Owned(ctx context.Context, addr string) ([]session.ID, error)
+	// Publish records that the engine's event bus has session id's events
+	// through through: its Published moves up to it, never down. It fails
+	// with session.ErrNotFound.
+	Publish(ctx context.Context, id session.ID, through session.Seq) error
+	// Unpublished is the IDs of the sessions addr owns, ended or not,
+	// whose Published is behind their Tail, in ID order.
+	Unpublished(ctx context.Context, addr string) ([]session.ID, error)
 	// Children is the IDs of the sessions whose parent is id, in ID order;
 	// none for a session that has none or does not exist.
 	Children(ctx context.Context, id session.ID) ([]session.ID, error)

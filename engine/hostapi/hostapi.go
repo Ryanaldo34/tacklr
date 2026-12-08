@@ -31,6 +31,7 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/engine"
+	"github.com/ryanaldo34/tacklr/engine/bus"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -54,6 +55,17 @@ type Config struct {
 	// headers say.
 	Gateways                    []string
 	SubjectHeader, ClaimsHeader string
+	// Queue, when set, is the queue of commands Consume takes: each
+	// message is a Command as JSON, whose caller its producer names in
+	// the message's attributes SubjectAttribute and ClaimsAttribute (a
+	// JSON object), trusted as the queue's access policy admits only
+	// trusted producers.
+	Queue                             bus.Queue
+	SubjectAttribute, ClaimsAttribute string
+	// Backoff is how long Consume waits after the queue failed before it
+	// receives again; it doubles after each further failure, up to 30
+	// seconds. Zero waits a second.
+	Backoff time.Duration
 }
 
 // Server serves the host API.
@@ -205,9 +217,12 @@ func rejection(err error) *session.Rejection {
 	}
 	r := &session.Rejection{Kind: session.RejectUnavailable, Text: err.Error()}
 	owner, owned := errors.AsType[*engine.OwnerError](err)
+	prompt, conflict := errors.AsType[*engine.PromptError](err)
 	switch {
 	case owned:
 		r.Owner = owner.Owner
+	case conflict:
+		r.Kind, r.Prompts = session.RejectConflict, prompt.Took
 	case errors.Is(err, session.ErrNotFound), errors.Is(err, tacklr.ErrNotFound), errors.Is(err, brain.ErrNotFound):
 		r.Kind = session.RejectNotFound
 	case errors.Is(err, tacklr.ErrInvalid), errors.Is(err, brain.ErrInvalid):
@@ -222,6 +237,7 @@ var status = map[session.RejectionKind]int{
 	session.RejectUnavailable:  http.StatusServiceUnavailable,
 	session.RejectUnauthorized: http.StatusForbidden,
 	session.RejectInvalid:      http.StatusBadRequest,
+	session.RejectConflict:     http.StatusConflict,
 }
 
 // serve serves the request r of action: the command of its path, query

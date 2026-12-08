@@ -158,6 +158,27 @@ func TestRound_anAnswerMustAnswerAnOpenAsk(t *testing.T) {
 	}
 }
 
+// TestRound_anAskIsAnsweredOnceItsUserAnswered: the ask of a call is
+// answered once the user's answer is on it, and not before.
+func TestRound_anAskIsAnsweredOnceItsUserAnswered(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	r := &tacklr.Round{Calls: []tacklr.Call{
+		{In: tacklr.CallIn{Tool: call("q", "ask_user", "{}")}, Out: tacklr.CallOut{Ask: &session.Ask{CallID: "q", Question: &session.QuestionAsk{Text: "?", Choices: []string{"a"}}}}},
+		{In: tacklr.CallIn{Tool: call("p", "gate", "{}")}, Out: tacklr.CallOut{Ask: &session.Ask{CallID: "p", Permission: &session.PermissionAsk{Tool: "gate"}}}},
+	}}
+
+	// Act
+	err := r.Answer("q", session.Answer{Choice: new(0)})
+
+	// Assert
+	var none *tacklr.Round
+	got := []bool{r.Answered("q"), r.Answered("p"), r.Answered(""), none.Answered("q")}
+	if err != nil || !slices.Equal(got, []bool{true, false, false, false}) {
+		t.Fatalf("answered q, p, no call, no round = %v (%v); want only q", got, err)
+	}
+}
+
 // TestRunCall_aCallTheUserInterruptedFailsInterruptedAndKeepsNoWrites: a
 // call whose context the user interrupts as it runs, or before it ran,
 // fails with the interrupted result the model sees, its state writes

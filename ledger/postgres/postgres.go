@@ -80,10 +80,12 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_sessions (
 	created_at timestamptz NOT NULL,
 	tail       bigint NOT NULL DEFAULT 0,
 	owner      text NOT NULL,
-	ended      boolean NOT NULL DEFAULT false
+	ended      boolean NOT NULL DEFAULT false,
+	published  bigint NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ledger_sessions_root ON {s}.ledger_sessions (root);
 CREATE INDEX IF NOT EXISTS ledger_sessions_owner ON {s}.ledger_sessions (owner) WHERE NOT ended;
+CREATE INDEX IF NOT EXISTS ledger_sessions_unpublished ON {s}.ledger_sessions (owner) WHERE published < tail;
 CREATE INDEX IF NOT EXISTS ledger_sessions_parent ON {s}.ledger_sessions (parent) WHERE parent <> '';
 
 CREATE TABLE IF NOT EXISTS {s}.ledger_entries (
@@ -116,18 +118,18 @@ CREATE TABLE IF NOT EXISTS {s}.ledger_values (
 
 func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, error) {
 	sess := ledger.Session{ID: id}
-	var tail uint64
+	var tail, published uint64
 	err := s.pool.QueryRow(ctx, s.sql(`
-		SELECT root, parent, created_at, tail, owner, ended
+		SELECT root, parent, created_at, tail, owner, ended, published
 		FROM {s}.ledger_sessions WHERE id = $1`), id).
-		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner, &sess.Ended)
+		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner, &sess.Ended, &published)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ledger.Session{}, session.ErrNotFound
 	}
 	if err != nil {
 		return ledger.Session{}, err
 	}
-	sess.Tail = session.Seq(tail)
+	sess.Tail, sess.Published = session.Seq(tail), session.Seq(published)
 	return sess, nil
 }
 
@@ -309,6 +311,22 @@ func (s *Store) State(ctx context.Context, id session.ID, at session.Seq, kinds 
 
 func (s *Store) Owned(ctx context.Context, addr string) ([]session.ID, error) {
 	rows, err := s.pool.Query(ctx, s.sql(`SELECT id FROM {s}.ledger_sessions WHERE owner = $1 AND NOT ended ORDER BY id`), addr)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[session.ID])
+}
+
+func (s *Store) Publish(ctx context.Context, id session.ID, through session.Seq) error {
+	tag, err := s.pool.Exec(ctx, s.sql(`UPDATE {s}.ledger_sessions SET published = GREATEST(published, $2) WHERE id = $1`), id, bigint(uint64(through)))
+	if err == nil && tag.RowsAffected() == 0 {
+		err = session.ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) Unpublished(ctx context.Context, addr string) ([]session.ID, error) {
+	rows, err := s.pool.Query(ctx, s.sql(`SELECT id FROM {s}.ledger_sessions WHERE owner = $1 AND published < tail ORDER BY id`), addr)
 	if err != nil {
 		return nil, err
 	}

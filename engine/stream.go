@@ -55,8 +55,9 @@ func (s *sess) publish(ev session.Event) {
 }
 
 // logged keeps events, the event entries of an append, among the
-// session's recent ones, and tells its subscribers that the log has events
-// through the session's tail. Call it with s.mu held.
+// session's recent ones, and tells its subscribers and its publisher
+// (outboxLocked) that the log has events through the session's tail. Call
+// it with s.mu held.
 func (s *sess) logged(events []ledger.Entry) {
 	s.stream.Lock()
 	defer s.stream.Unlock()
@@ -65,6 +66,7 @@ func (s *sess) logged(events []ledger.Entry) {
 		s.recentFrom = s.recent[drop-1].Seq + 1
 		s.recent = s.recent[drop:]
 	}
+	s.loggedThrough = s.tail
 	for sub := range s.subs {
 		if n := len(sub.queue); n > 0 && sub.queue[n-1].delta == nil {
 			sub.queue[n-1].upTo = s.tail
@@ -73,6 +75,7 @@ func (s *sess) logged(events []ledger.Entry) {
 		}
 		sub.signal()
 	}
+	s.outboxLocked()
 }
 
 // endSubscribers ends the session's subscriptions with err: the session
@@ -144,7 +147,7 @@ func (s *sess) follow(ctx context.Context, sub *subscriber, after session.Seq, o
 	}
 	for {
 		s.stream.Lock()
-		queue, recent, from := sub.queue, s.recent, s.recentFrom
+		queue := sub.queue
 		sub.queue = nil
 		s.stream.Unlock()
 		for _, it := range queue {
@@ -155,19 +158,9 @@ func (s *sess) follow(ctx context.Context, sub *subscriber, after session.Seq, o
 				continue
 			}
 			for after < it.upTo {
-				to := it.upTo
-				var entries []ledger.Entry
-				if after+1 >= from {
-					bySeq := func(en ledger.Entry, seq session.Seq) int { return cmp.Compare(en.Seq, seq) }
-					i, _ := slices.BinarySearchFunc(recent, after+1, bySeq)
-					j, _ := slices.BinarySearchFunc(recent, to+1, bySeq)
-					entries = recent[i:j]
-				} else {
-					to = min(to, after+recentEvents)
-					var err error
-					if entries, err = s.e.cfg.Ledger.Read(ctx, s.id, after+1, to, kindEvent); err != nil {
-						return cmp.Or(ctx.Err(), err)
-					}
+				entries, to, err := s.eventEntries(ctx, after, it.upTo)
+				if err != nil {
+					return cmp.Or(ctx.Err(), err)
 				}
 				for _, en := range entries {
 					ev, err := eventOf(s.id, en)
@@ -187,6 +180,15 @@ func (s *sess) follow(ctx context.Context, sub *subscriber, after session.Seq, o
 			return nil
 		}
 	}
+}
+
+// recentBetween is the entries of recent, which are in Seq order, after
+// after through to.
+func recentBetween(recent []ledger.Entry, after, to session.Seq) []ledger.Entry {
+	bySeq := func(en ledger.Entry, seq session.Seq) int { return cmp.Compare(en.Seq, seq) }
+	i, _ := slices.BinarySearchFunc(recent, after+1, bySeq)
+	j, _ := slices.BinarySearchFunc(recent, to+1, bySeq)
+	return recent[i:j]
 }
 
 // Subscription is one subscriber's events.

@@ -38,6 +38,11 @@ type Create struct {
 
 // Prompt is a prompt to a session.
 type Prompt struct {
+	// Number, when set, is the prompt's number in the session: 1 for its
+	// first prompt. A prompt whose Number the session took is that prompt
+	// delivered again, and does nothing; one past the next is refused as a
+	// conflict. Zero is not checked.
+	Number      int              `json:"number,omitempty"`
 	Text        string           `json:"text,omitempty"`
 	UserMessage *message.Message `json:"userMessage,omitempty"`
 	// MCPServers, when non-nil, replaces the session's MCP servers from its
@@ -66,6 +71,10 @@ type Prompt struct {
 
 // Interrupt is an interrupt of a session's turn.
 type Interrupt struct {
+	// Prompt, when set, is the Number of the prompt whose turn it
+	// interrupts: after the session took a later prompt, the interrupt is
+	// late, and does nothing. Zero interrupts whatever runs.
+	Prompt int `json:"prompt,omitempty"`
 	// Cancel ends the turn as cancelled, and drops the prompts queued for
 	// it. Without it the running turn parks as interrupted: the next
 	// prompt resumes it, steered by the prompt.

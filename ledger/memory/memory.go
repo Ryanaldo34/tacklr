@@ -74,7 +74,7 @@ func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq
 		r := s.sessions[w.ID]
 		if w.Create != nil {
 			sess := *w.Create
-			sess.ID, sess.Tail, sess.Ended = w.ID, 0, false
+			sess.ID, sess.Tail, sess.Ended, sess.Published = w.ID, 0, false, 0
 			r = &record{session: sess}
 			s.sessions[sess.ID] = r
 		}
@@ -164,6 +164,30 @@ func (s *Store) Owned(_ context.Context, addr string) ([]session.ID, error) {
 	var ids []session.ID
 	for id, r := range s.sessions {
 		if r.session.Owner == addr && !r.session.Ended {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+func (s *Store) Publish(_ context.Context, id session.ID, through session.Seq) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.sessions[id]
+	if !ok {
+		return session.ErrNotFound
+	}
+	r.session.Published = max(r.session.Published, through)
+	return nil
+}
+
+func (s *Store) Unpublished(_ context.Context, addr string) ([]session.ID, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []session.ID
+	for id, r := range s.sessions {
+		if r.session.Owner == addr && r.session.Published < r.session.Tail {
 			ids = append(ids, id)
 		}
 	}

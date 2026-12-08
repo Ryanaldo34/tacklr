@@ -49,6 +49,7 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/engine/bus"
 	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/ledger"
 	"github.com/ryanaldo34/tacklr/session"
@@ -73,10 +74,17 @@ type Config struct {
 	// restart. It is required.
 	Addr string
 	// Backoff is how long a session's run, or a job, the ledger, a brain
-	// write or its agent host stopped waits before it runs again from its
-	// log; it doubles after each further failure, up to 30 seconds. Zero
-	// waits a second.
+	// write, its agent host or the bus stopped waits before it runs again
+	// from its log; it doubles after each further failure, up to 30
+	// seconds. Zero waits a second.
 	Backoff time.Duration
+	// Bus, when set, is the event bus every logged event of the
+	// process's sessions is published on, at least once and in each
+	// session's order, keyed by the root of its tree, and the queue
+	// commands' rejections (Reject). The ledger is the outbox: it records
+	// how far each session's events are published, so publishing goes on
+	// from there after a restart.
+	Bus bus.Publisher
 }
 
 // ErrUnavailable is a request the engine cannot take while no agent host
@@ -95,6 +103,19 @@ type OwnerError struct {
 
 func (e *OwnerError) Error() string {
 	return fmt.Sprintf("engine: session %s is owned by %s", e.ID, e.Owner)
+}
+
+// PromptError is a prompt whose Number is past the next prompt of
+// session ID, which took Took prompts: the caller missed one, and sends
+// again from Took+1.
+type PromptError struct {
+	ID     session.ID
+	Number int
+	Took   int
+}
+
+func (e *PromptError) Error() string {
+	return fmt.Sprintf("engine: prompt %d of session %s is not its next: it took %d", e.Number, e.ID, e.Took)
 }
 
 // Engine runs sessions in this process: it is how a host creates
@@ -135,12 +156,20 @@ func New(cfg Config) (*Engine, error) {
 // owner of that have not ended, after a restart: each one with work (wakes
 // it did not take, a step it did not log, brain writes it did not carry
 // out) runs again from the state at its log's tail; the others stay in
-// the ledger until a wake. It fails with the errors of the sessions it
-// could not read, joined.
+// the ledger until a wake. With a bus, it takes back the sessions, ended
+// or not, whose events the bus does not have, and publishes them. It
+// fails with the errors of the sessions it could not read, joined.
 func (e *Engine) Recover(ctx context.Context) error {
 	ids, err := e.cfg.Ledger.Owned(ctx, e.cfg.Addr)
 	if err != nil {
 		return err
+	}
+	if e.cfg.Bus != nil {
+		behind, err := e.cfg.Ledger.Unpublished(ctx, e.cfg.Addr)
+		if err != nil {
+			return err
+		}
+		ids = slices.Compact(slices.Sorted(slices.Values(append(ids, behind...))))
 	}
 	var errs []error
 	for _, id := range ids {
@@ -243,6 +272,9 @@ func (e *Engine) own(ctx context.Context, id session.ID) (*sess, error) {
 		if s.busy() {
 			s.startLocked()
 		}
+		s.stream.Lock()
+		s.outboxLocked()
+		s.stream.Unlock()
 		return s, nil
 	}
 }

@@ -303,7 +303,7 @@ func stateAt(t *testing.T, L ledger.Store, id session.ID, seq session.Seq) tackl
 		t.Fatal(err)
 	}
 	rows = slices.DeleteFunc(rows, func(r session.Row) bool {
-		return slices.Contains([]string{"engine", "span", "call", "effect", "create"}, r.Kind)
+		return slices.Contains([]string{"engine", "span", "call", "effect", "create", "prompts"}, r.Kind)
 	})
 	st, err := tacklr.LoadState(rows)
 	if err != nil {

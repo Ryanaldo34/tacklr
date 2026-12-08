@@ -117,6 +117,8 @@ Tacklr's own diagnostics are `slog` records with their context (`slog.WarnContex
 | `tacklr.context.compress.total` | counter | `gen_ai.agent.name` |
 | `tacklr.commit.total` | counter | `outcome` |
 | `tacklr.agent_host.failure.total` | counter | `reason` (lost: the agent host's stream was lost; build: what its registration configures could not be built; scope, credentials: its host hook failed) |
+| `tacklr.bus.failure.total` | counter | `reason` (publish: the event bus refused a batch; ledger: the session's log could not be read or its published-through mark could not be kept; rejection: a queue command's rejection could not be published). The batch runs again |
+| `tacklr.queue.failure.total` | counter | `reason` (receive, ack: the command queue's receive or acknowledgement failed; the queue redelivers) |
 
 The engine records a turn's metrics with its span: a turn a run goes on with after a crash counts again, as kind `continue`.
 

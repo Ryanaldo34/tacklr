@@ -23,6 +23,7 @@ func Run(t *testing.T, open func(t *testing.T) ledger.Store) {
 		"a state is the newest value of each row as of an entry":                 aStateIsTheNewestValueOfEachRowAsOfAnEntry,
 		"owned lists the live sessions of an address":                            ownedListsTheLiveSessionsOfAnAddress,
 		"delete removes the whole tree":                                          deleteRemovesTheWholeTree,
+		"publish moves a session's mark up, and unpublished lists those behind":  publishMovesASessionsMarkUp,
 		"an unknown session is not found":                                        anUnknownSessionIsNotFound,
 	}
 	for name, test := range tests {
@@ -284,11 +285,40 @@ func anUnknownSessionIsNotFound(t *testing.T, s ledger.Store) {
 	_, getErr := s.Session(ctx, "nope")
 	_, readErr := s.Read(ctx, "nope", 1, 9)
 	_, stateErr := s.State(ctx, "nope", 9)
+	publishErr := s.Publish(ctx, "nope", 1)
 
-	for name, err := range map[string]error{"session": getErr, "read": readErr, "state": stateErr} {
+	for name, err := range map[string]error{"session": getErr, "read": readErr, "state": stateErr, "publish": publishErr} {
 		if !errors.Is(err, session.ErrNotFound) {
 			t.Errorf("%s of an unknown session %v; want ErrNotFound", name, err)
 		}
+	}
+}
+
+func publishMovesASessionsMarkUp(t *testing.T, s ledger.Store) {
+	ctx := t.Context()
+	for _, id := range []session.ID{"a", "b", "c", "ended"} {
+		create(t, s, id, id)
+		add(t, s, id, entry("event", `{}`), entry("event", `{}`))
+	}
+	if _, err := s.Append(ctx, newSession(ledger.Session{ID: "other", Root: "other", Created: created, Owner: "proc-b"}, entry("event", `{}`))); err != nil {
+		t.Fatal(err)
+	}
+	end := to("ended", entry("event", `{}`))
+	end.End = true
+	if _, err := s.Append(ctx, end); err != nil {
+		t.Fatal(err)
+	}
+
+	errs := errors.Join(s.Publish(ctx, "a", 2), s.Publish(ctx, "b", 2), s.Publish(ctx, "b", 1), s.Publish(ctx, "c", 1))
+	a, _ := s.Session(ctx, "a")
+	b, _ := s.Session(ctx, "b")
+	behind, err := s.Unpublished(ctx, owner)
+
+	if errs != nil || err != nil {
+		t.Fatalf("publish %v, unpublished %v", errs, err)
+	}
+	if a.Published != 2 || b.Published != 2 || !slices.Equal(behind, []session.ID{"c", "ended"}) {
+		t.Fatalf("a published through %d, b %d, behind %v; want 2, 2 (never down), and c and ended", a.Published, b.Published, behind)
 	}
 }
 

@@ -99,6 +99,14 @@ func (r *Round) Asked(id string, ans session.Answer) (int, error) {
 	return i, nil
 }
 
+// Answered reports whether the user answered the ask of call id of r:
+// a resume of it again is that answer delivered again.
+func (r *Round) Answered(id string) bool {
+	return r != nil && id != "" && slices.ContainsFunc(r.Calls, func(c Call) bool {
+		return c.Out.Ask != nil && c.Out.Ask.CallID == id && c.In.Answer != nil
+	})
+}
+
 // Answer gives ans to the call of r whose ask it answers (Asked), which
 // runs next with it. It fails as Asked does.
 func (r *Round) Answer(id string, ans session.Answer) error {
