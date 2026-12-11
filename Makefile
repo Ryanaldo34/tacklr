@@ -1,14 +1,19 @@
 # Requires Go 1.27 (go.mod).
-.PHONY: test vet lint fmt cover coverage check deadcode sandbox-image engine-image
+.PHONY: test integration vet lint fmt cover coverage check deadcode sandbox-image engine-image
 
-# The whole suite. It needs Linux, Docker and /dev/kvm: Testcontainers starts
-# Postgres (pgvector) and Helix, and the sandbox tests boot
-# Firecracker microVMs. -covermode=atomic is required with -race.
+# The unit tests: no Docker, no /dev/kvm.
 test:
-	go test -race -count=1 -covermode=atomic ./...
+	go test -race -count=1 ./...
+
+# The whole suite, the integration tests (build tag integration) included.
+# It needs Linux, Docker and /dev/kvm: Testcontainers starts Postgres
+# (pgvector), Helix, S3, Azurite, LocalStack and NATS, and the sandbox
+# tests boot Firecracker microVMs. -covermode=atomic is required with -race.
+integration:
+	go test -race -count=1 -covermode=atomic -tags integration ./...
 
 vet:
-	go vet ./...
+	go vet -tags integration ./...
 
 # Format all packages (gofmt + goimports if available).
 fmt:
@@ -30,7 +35,7 @@ engine-image:
 DEADCODE = $(CURDIR)/.bin/deadcode
 deadcode:
 	@GOBIN=$(CURDIR)/.bin go install golang.org/x/tools/cmd/deadcode@v0.52.0
-	@out=$$($(DEADCODE) -test ./...); \
+	@out=$$($(DEADCODE) -test -tags integration ./...); \
 	if [ -n "$$out" ]; then echo "$$out"; echo "unreachable code: delete it or cover it"; exit 1; fi
 
 # Static analysis via golangci-lint (config: .golangci.yml).
@@ -39,7 +44,7 @@ lint:
 
 # Profile + threshold gate (writes coverage.out for tools; no HTML).
 cover:
-	go test -race -count=1 -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
+	go test -race -count=1 -covermode=atomic -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
 	@go run github.com/vladopajic/go-test-coverage/v2@v2.21.0 --config=./.testcoverage.yml
 	@./scripts/coverage-summary.sh coverage.out
 	@./scripts/update-coverage-badge.sh coverage.out docs/badges/coverage.json

@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
@@ -20,6 +21,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/faultproxy"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
@@ -336,8 +338,11 @@ func TestAgentHost_stoppingTheJobsCancelsEachJobInTheAgentHost(t *testing.T) {
 func TestAgentHost_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	store, pool, schema := pgLedger(t)
-	restore := refuse(t, pool, schema, "job_end", "kind = 'wake' AND convert_from(value, 'UTF8') LIKE '%built%'")
+	var down atomic.Bool
+	down.Store(true)
+	store := refusing(func(_ session.ID, e ledger.Entry) bool {
+		return down.Load() && e.Kind == "wake" && bytes.Contains(e.Value, []byte("built"))
+	})
 	b := &building{again: make(chan struct{})}
 	e, _ := hostedWith(t, engine.Config{Ledger: store}, waitsForTheJob(t), tacklr.AgentHost{Tools: []*tacklr.Tool{b.tool()}})
 	id := create(t, e, session.Create{})
@@ -348,7 +353,7 @@ func TestAgentHost_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords(t *testin
 	<-b.again
 
 	// Act
-	restore()
+	down.Store(false)
 	evs := untilEnd(t, sub)
 
 	// Assert

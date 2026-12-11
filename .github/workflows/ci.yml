@@ -90,7 +90,7 @@ jobs:
           git diff --exit-code -- go.mod go.sum
 
       - name: Vet
-        run: go vet ./...
+        run: go vet -tags integration ./...
 
       - name: Build
         run: go build ./...
@@ -132,7 +132,7 @@ jobs:
 
       - name: Test (race + coverage)
         run: |
-          go test -race -count=1 -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
+          go test -race -count=1 -covermode=atomic -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -1
           go tool cover -html=coverage.out -o coverage.html
 

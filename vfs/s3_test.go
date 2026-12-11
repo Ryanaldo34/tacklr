@@ -1,3 +1,5 @@
+//go:build integration
+
 package vfs_test
 
 import (
@@ -9,40 +11,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/vfs/mount"
-
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/google/uuid"
 
+	"github.com/ryanaldo34/tacklr/internal/azuritetest"
 	"github.com/ryanaldo34/tacklr/internal/faultproxy"
 	"github.com/ryanaldo34/tacklr/internal/s3test"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/awss3"
 	"github.com/ryanaldo34/tacklr/vfs/azureblob"
+	"github.com/ryanaldo34/tacklr/vfs/internal/vfstest"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
-
-// TestS3_opensOnlyWithABucketAndACleanPrefix: S3 does not open without
-// a bucket or with a prefix that leaves it, and S3 and Blob take the
-// bucket or container of the binding over the default.
-func TestS3_opensOnlyWithABucketAndACleanPrefix(t *testing.T) {
-	t.Parallel()
-	opened := func(open vfs.Open, params map[string]string) error {
-		_, err := open(t.Context(), vfs.Slot{Binding: mount.Binding{Params: params}})
-		return err
-	}
-
-	noBucket := opened(vfs.S3(awss3.API{}, ""), nil)
-	badPrefix := opened(vfs.S3(awss3.API{}, "b"), map[string]string{"prefix": "a/../b"})
-	bucket := opened(vfs.S3(awss3.API{}, ""), map[string]string{"bucket": "b"})
-	container := opened(vfs.Blob(azureblob.API{}, ""), map[string]string{"container": "c"})
-
-	if noBucket == nil || !errors.Is(badPrefix, vfs.ErrInvalidPath) {
-		t.Errorf("no bucket = %v, prefix out of it = %v, want both refused", noBucket, badPrefix)
-	}
-	if bucket != nil || container != nil {
-		t.Errorf("binding's bucket = %v, binding's container = %v", bucket, container)
-	}
-}
 
 // TestS3_failingServerFailsTheOperation: when the S3 server fails or
 // answers "not found" to the request an operation sends, the operation
@@ -158,4 +139,34 @@ func putTyped(ctx context.Context, t *testing.T, client *s3.Client, bucket, key,
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestS3_contract: an S3 bucket meets the backend contract.
+func TestS3_contract(t *testing.T) {
+	t.Parallel()
+	client, bucket := s3test.Start(t)
+	vfstest.Run(t, func(t *testing.T) vfstest.Backend {
+		return prefixedBackend(t, vfs.S3(awss3.API{Client: client}, bucket))
+	})
+}
+
+// TestBlob_contract: an Azure Blob container meets the backend contract.
+func TestBlob_contract(t *testing.T) {
+	t.Parallel()
+	client, container := azuritetest.Start(t)
+	vfstest.Run(t, func(t *testing.T) vfstest.Backend {
+		return prefixedBackend(t, vfs.Blob(azureblob.API{Client: client}, container))
+	})
+}
+
+// prefixedBackend mounts open under a key prefix no other case uses.
+func prefixedBackend(t *testing.T, open vfs.Open) vfstest.Backend {
+	t.Helper()
+	ms, err := vfs.Tree(vfs.At("data", open))(t.Context(), "sess-contract", vfs.Request{
+		Bindings: []mount.Binding{{Writable: true, Params: map[string]string{mount.ParamName: "data", "prefix": uuid.NewString()}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vfstest.Backend{Session: ms, Root: "/workspace/data"}
 }

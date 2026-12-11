@@ -1,9 +1,11 @@
 package engine
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -131,6 +133,45 @@ func TestBrainOf_aMemoryGraphLinksTheRecordsOfItsRelations(t *testing.T) {
 	// Assert
 	if err != nil {
 		t.Fatalf("a link of Alpha about Bravo %v; want it linked", err)
+	}
+}
+
+// TestBrainOf_aHelixGraphOpensOnTheHelixItsDSNNames: knowledge on a
+// helixgraph graph opens a brain whose graph builds its indexes on the
+// Helix at the DSN of its secrets.
+func TestBrainOf_aHelixGraphOpensOnTheHelixItsDSNNames(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	var mu sync.Mutex
+	var asked []string
+	helix := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			QueryName string `json:"query_name"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		asked = append(asked, req.QueryName)
+		mu.Unlock()
+		_, _ = io.WriteString(w, "{}")
+	}))
+	t.Cleanup(helix.Close)
+	k := agenthost.Knowledge{
+		Store: agenthost.Backend{Kind: "memory"}, Graph: &agenthost.Backend{Kind: "helixgraph"},
+		Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}, Kinds: knowledge.KindCatalog{"note": {Kind: "note"}},
+	}
+
+	// Act
+	opened, closeBrain, err := brainOf(t.Context(), k, agenthost.BrainSecrets{Graph: &agenthost.DSN{DSN: helix.URL}})
+
+	// Assert
+	if err != nil || opened == nil {
+		t.Fatalf("brain %v %v; want it opened on the Helix", opened, err)
+	}
+	closeBrain()
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(asked, "brain_create_indexes") {
+		t.Fatalf("the Helix was asked %q; want the graph's indexes built", asked)
 	}
 }
 

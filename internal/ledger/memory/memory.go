@@ -17,6 +17,12 @@ import (
 
 // Store is a ledger.Store in memory. Its zero value is not usable; use New.
 type Store struct {
+	// Fault, when set before the Store is first used, is asked first by
+	// each call, with the call's method name, the session it names (none
+	// for Append, Owned and Unpublished) and an Append's writes: the error
+	// it returns fails the call, which changes nothing.
+	Fault func(method string, id session.ID, writes []ledger.Write) error
+
 	mu       sync.Mutex
 	sessions map[session.ID]*record
 	// values are each tree's row values by hash.
@@ -43,12 +49,23 @@ type hash = [sha256.Size]byte
 // row names one row of a State.
 type row struct{ kind, key string }
 
+// fault is the error Fault gives the call of method, if any.
+func (s *Store) fault(method string, id session.ID, writes []ledger.Write) error {
+	if s.Fault == nil {
+		return nil
+	}
+	return s.Fault(method, id, writes)
+}
+
 // New returns an empty Store.
 func New() *Store {
 	return &Store{sessions: map[session.ID]*record{}, values: map[session.ID]map[hash][]byte{}}
 }
 
 func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error) {
+	if err := s.fault("Session", id, nil); err != nil {
+		return ledger.Session{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
@@ -59,6 +76,9 @@ func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error
 }
 
 func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq, error) {
+	if err := s.fault("Append", "", writes); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, w := range writes {
@@ -110,6 +130,9 @@ func (s *Store) add(r *record, entries []ledger.Entry) {
 }
 
 func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq, kinds ...ledger.Kind) ([]ledger.Entry, error) {
+	if err := s.fault("Read", id, nil); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
@@ -131,6 +154,9 @@ func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq, kin
 }
 
 func (s *Store) State(_ context.Context, id session.ID, at session.Seq, kinds ...string) ([]session.Row, error) {
+	if err := s.fault("State", id, nil); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
@@ -159,6 +185,9 @@ func (s *Store) State(_ context.Context, id session.ID, at session.Seq, kinds ..
 }
 
 func (s *Store) Owned(_ context.Context, addr string) ([]session.ID, error) {
+	if err := s.fault("Owned", "", nil); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ids []session.ID
@@ -172,6 +201,9 @@ func (s *Store) Owned(_ context.Context, addr string) ([]session.ID, error) {
 }
 
 func (s *Store) Publish(_ context.Context, id session.ID, through session.Seq) error {
+	if err := s.fault("Publish", id, nil); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
@@ -183,6 +215,9 @@ func (s *Store) Publish(_ context.Context, id session.ID, through session.Seq) e
 }
 
 func (s *Store) Unpublished(_ context.Context, addr string) ([]session.ID, error) {
+	if err := s.fault("Unpublished", "", nil); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ids []session.ID
@@ -196,6 +231,9 @@ func (s *Store) Unpublished(_ context.Context, addr string) ([]session.ID, error
 }
 
 func (s *Store) Children(_ context.Context, id session.ID) ([]session.ID, error) {
+	if err := s.fault("Children", id, nil); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ids []session.ID
@@ -209,6 +247,9 @@ func (s *Store) Children(_ context.Context, id session.ID) ([]session.ID, error)
 }
 
 func (s *Store) Delete(_ context.Context, root session.ID) error {
+	if err := s.fault("Delete", root, nil); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, r := range s.sessions {

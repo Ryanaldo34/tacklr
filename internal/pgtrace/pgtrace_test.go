@@ -1,3 +1,5 @@
+//go:build integration
+
 package pgtrace_test
 
 import (

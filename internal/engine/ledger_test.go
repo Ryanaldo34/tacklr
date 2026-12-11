@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/message"
@@ -28,7 +30,11 @@ import (
 func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	L, pool, schema := pgLedger(t)
+	var down atomic.Bool
+	L := refusing(func(id session.ID, e ledger.Entry) bool {
+		return e.Kind == "event" && bytes.Contains(e.Value, []byte("a refused answer")) ||
+			down.Load() && (id == "late" || slices.Contains([]ledger.Kind{"call", "wake", "effect"}, e.Kind))
+	})
 	w := newWaiter("wait")
 	jobsGo := make(chan struct{})
 	var marks, notes atomic.Int32
@@ -82,8 +88,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 		}
 		return running == 2
 	})
-	refuse(t, pool, schema, "answer", "kind = 'event' AND convert_from(value, 'UTF8') LIKE '%a refused answer%'")
-	restore := refuse(t, pool, schema, "appends", "kind IN ('call', 'wake', 'effect') OR session_id = 'late'")
+	down.Store(true)
 
 	// Act
 	close(w.release)
@@ -93,7 +98,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	<-logs.logged(fmt.Sprintf("job=%s/n1/note", id))
 	steer := e.Prompt(ctx, id, session.Prompt{Text: "steer"})
 	_, refused := e.CreateSession(ctx, session.Create{ID: "late"})
-	restore()
+	down.Store(false)
 	<-marked
 	<-noted
 	end := last(untilEnd(t, sub))
@@ -127,24 +132,45 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 func TestEngine_aLedgerThatFailsFailsItsReadsAndWrites(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	L, pool, schema := pgLedger(t)
+	errRows, errEntries, errDown := errors.New("rows"), errors.New("entries"), errors.New("down")
+	var failing atomic.Value
+	failing.Store("")
+	L := memory.New()
+	L.Fault = func(method string, id session.ID, writes []ledger.Write) error {
+		switch phase := failing.Load(); {
+		case phase == "rows" && method == "State":
+			return errRows
+		case phase == "steps" || phase == "rows":
+			if slices.ContainsFunc(writes, func(w ledger.Write) bool {
+				return w.ID == "stopped" && slices.ContainsFunc(w.Entries, func(e ledger.Entry) bool { return e.Kind == "step" })
+			}) {
+				return errRefused
+			}
+		case phase == "entries":
+			if method == "Read" {
+				return errEntries
+			}
+		case phase == "down":
+			return errDown
+		}
+		return nil
+	}
 	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, nil), tacklr.AgentHost{})
 	ctx := t.Context()
 	stopped, watched, idle := create(t, e, session.Create{ID: "stopped"}), create(t, e, session.Create{}), create(t, e, session.Create{})
 	stoppedSub := subscribe(t, e, stopped)
 	subscribe(t, e, watched)
-	refuse(t, pool, schema, "steps", "session_id = 'stopped' AND kind = 'step'")
+	failing.Store("steps")
 
 	// Act
 	if err := e.Prompt(ctx, stopped, session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
-	exec(t, pool, "ALTER TABLE "+schema+".ledger_rows RENAME TO gone_rows")
+	failing.Store("rows")
 	for range stoppedSub.Events() {
 	}
 	promptErr := e.Prompt(ctx, idle, session.Prompt{Text: "go"})
-	exec(t, pool, "ALTER TABLE "+schema+".gone_rows RENAME TO ledger_rows")
-	exec(t, pool, "ALTER TABLE "+schema+".ledger_entries RENAME TO gone_entries")
+	failing.Store("entries")
 	_, statusErr := e.Status(ctx, watched)
 	sub, err := e.Subscribe(ctx, watched, 0)
 	if err != nil {
@@ -152,24 +178,23 @@ func TestEngine_aLedgerThatFailsFailsItsReadsAndWrites(t *testing.T) {
 	}
 	for range sub.Events() {
 	}
-	pool.Close()
+	failing.Store("down")
 	recoverErr := e.Recover(ctx)
 	deleteErr := e.Delete(ctx, watched)
 
 	// Assert
 	for name, tc := range map[string]struct {
-		err  error
-		want string
+		err, want error
 	}{
-		"the stopped session's subscriber": {stoppedSub.Err(), "ledger_rows"},
-		"a prompt":                         {promptErr, "ledger_rows"},
-		"a status":                         {statusErr, "ledger_entries"},
-		"a subscriber":                     {sub.Err(), "ledger_entries"},
-		"a recover":                        {recoverErr, "closed pool"},
-		"a delete":                         {deleteErr, "closed pool"},
+		"the stopped session's subscriber": {stoppedSub.Err(), errRows},
+		"a prompt":                         {promptErr, errRows},
+		"a status":                         {statusErr, errEntries},
+		"a subscriber":                     {sub.Err(), errEntries},
+		"a recover":                        {recoverErr, errDown},
+		"a delete":                         {deleteErr, errDown},
 	} {
-		if tc.err == nil || !strings.Contains(tc.err.Error(), tc.want) {
-			t.Errorf("%s = %v, want the ledger's error naming %s", name, tc.err, tc.want)
+		if !errors.Is(tc.err, tc.want) {
+			t.Errorf("%s = %v, want the ledger's error %v", name, tc.err, tc.want)
 		}
 	}
 }

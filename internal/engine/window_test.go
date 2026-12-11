@@ -8,7 +8,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
-	"github.com/ryanaldo34/tacklr/internal/pgtest"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -55,7 +54,9 @@ func TestEngine_whatAStepKeepsIsSavedOnceItIsLogged(t *testing.T) {
 // TestEngine_aCloseForgetsWhatTheSessionKeptBeforeItIsTold: a close
 // erases the messages the session's turns kept in the brain, under the
 // scope its last turn logged, before its subscribers are told it closed
-// and ended; a session closed before any turn closes too.
+// and ended, so a session later made with its id finds none of them,
+// where one made with the id of a session that was not closed finds its
+// messages; a session closed before any turn closes too.
 func TestEngine_aCloseForgetsWhatTheSessionKeptBeforeItIsTold(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -70,41 +71,35 @@ func TestEngine_aCloseForgetsWhatTheSessionKeptBeforeItIsTold(t *testing.T) {
 			return openaitest.Calls(openaitest.Call("c1", "complete_todo", `{"title":"A"}`))
 		case strings.Contains(last, "produce a handoff"):
 			return openaitest.Text("the handoff")
+		case last == "recall":
+			return openaitest.Calls(openaitest.Call("s1", "search", `{"query":"looked up"}`))
 		}
 		return openaitest.Text("done")
 	})
 	url, _ := embeddings(t)
-	k := notes(url)
-	k.Store = tacklr.KnowledgeBackend{Kind: "postgres", DSN: pgtest.Conn(t)}
-	e, _ := hosted(t, model, tacklr.AgentHost{Tools: []*tacklr.Tool{lookup}, Knowledge: k})
+	e, _ := hosted(t, model, tacklr.AgentHost{Tools: []*tacklr.Tool{lookup}, Knowledge: notes(url)})
 	ctx := t.Context()
-	kept := func(id session.ID) int {
-		var n int
-		if err := pgtest.Admin(t).QueryRow(ctx, `SELECT count(*) FROM tacklr.objects WHERE namespace @> jsonb_build_array(jsonb_build_object('name', 'session', 'value', $1::text))`, string(id)).Scan(&n); err != nil {
+	recalled := func(id session.ID) string {
+		if err := e.Delete(ctx, id); err != nil {
 			t.Fatal(err)
 		}
-		return n
+		return strings.Join(results(prompt(t, e, create(t, e, session.Create{ID: id}), "recall")), "")
 	}
-	closed := func(id session.ID) error {
-		sub := subscribe(t, e, id)
-		err := e.Close(ctx, id)
-		until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
-		return err
-	}
-	worked := create(t, e, session.Create{})
-	fresh := create(t, e, session.Create{})
-	end := last(prompt(t, e, worked, "go"))
-	before := kept(worked)
+	worked, kept, fresh := create(t, e, session.Create{ID: "worked"}), create(t, e, session.Create{ID: "kept"}), create(t, e, session.Create{})
+	ends := []session.Event{last(prompt(t, e, worked, "go")), last(prompt(t, e, kept, "go"))}
+	sub := subscribe(t, e, worked)
 
 	// Act
-	workedErr := closed(worked)
-	freshErr := closed(fresh)
+	workedErr := e.Close(ctx, worked)
+	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
+	freshErr := e.Close(ctx, fresh)
+	forgotten, remembered := recalled(worked), recalled(kept)
 
 	// Assert
-	if end.Type != session.EventComplete || before == 0 {
-		t.Fatalf("end %+v, %d messages kept; want the turn's handoff kept in the brain", end, before)
+	if ends[0].Type != session.EventComplete || ends[1].Type != session.EventComplete || workedErr != nil || freshErr != nil {
+		t.Fatalf("ends %+v, closes %v and %v; want both turns answered and both sessions closed", ends, workedErr, freshErr)
 	}
-	if after := kept(worked); workedErr != nil || freshErr != nil || after != 0 {
-		t.Fatalf("closes %v and %v, %d messages kept after; want both closed and the kept messages forgotten", workedErr, freshErr, after)
+	if strings.Contains(forgotten, "looked up") || !strings.Contains(remembered, "looked up") {
+		t.Fatalf("the closed session's id recalls %q, the open one's %q; want only the open one's kept messages found", forgotten, remembered)
 	}
 }

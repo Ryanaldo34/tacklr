@@ -1,3 +1,5 @@
+//go:build integration
+
 package vfs_test
 
 import (

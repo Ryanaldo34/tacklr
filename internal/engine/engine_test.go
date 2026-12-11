@@ -3,6 +3,7 @@ package engine_test
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,14 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
-	"github.com/ryanaldo34/tacklr/internal/ledger/postgres"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
-	"github.com/ryanaldo34/tacklr/internal/pgtest"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -39,50 +37,22 @@ func start(t *testing.T, cfg engine.Config) *engine.Engine {
 	return e
 }
 
-// pgLedger is a Postgres ledger in a schema of its own, its pool, traced
-// as a host's is (postgres.Configure), and the schema.
-func pgLedger(t *testing.T) (*postgres.Store, *pgxpool.Pool, string) {
-	t.Helper()
-	cfg, err := pgxpool.ParseConfig(pgtest.Conn(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	postgres.Configure(cfg)
-	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	schema := pgtest.Schema(t)
-	s, err := postgres.New(pool, postgres.Options{Schema: schema})
-	if err == nil {
-		err = s.Setup(t.Context())
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s, pool, schema
-}
+// errRefused is the error of a ledger call a test's ledger refuses.
+var errRefused = errors.New("refused")
 
-// exec runs sql on pool, failing the test when it fails.
-func exec(t *testing.T, pool *pgxpool.Pool, sql string) {
-	t.Helper()
-	if _, err := pool.Exec(t.Context(), sql); err != nil {
-		t.Fatal(err)
+// refusing is a memory ledger that refuses, with errRefused, each append
+// with an entry that refused holds for, given the entry's session.
+func refusing(refused func(id session.ID, e ledger.Entry) bool) *memory.Store {
+	s := memory.New()
+	s.Fault = func(_ string, _ session.ID, writes []ledger.Write) error {
+		for _, w := range writes {
+			if slices.ContainsFunc(w.Entries, func(e ledger.Entry) bool { return refused(w.ID, e) }) {
+				return errRefused
+			}
+		}
+		return nil
 	}
-}
-
-// refuse makes the ledger in schema refuse each entry cond holds for (SQL
-// over its session_id, kind and value), and so the whole write it is in,
-// until restore runs. name tells the refusals of one ledger apart.
-func refuse(t *testing.T, pool *pgxpool.Pool, schema, name, cond string) (restore func()) {
-	t.Helper()
-	fn := schema + ".refuse_" + name
-	exec(t, pool, "CREATE FUNCTION "+fn+"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "+
-		"IF EXISTS (SELECT FROM (SELECT NEW.*) e WHERE "+cond+") THEN RAISE EXCEPTION 'refused'; END IF; "+
-		"RETURN NEW; END $$")
-	exec(t, pool, "CREATE TRIGGER refused_"+name+" BEFORE INSERT ON "+schema+".ledger_entries FOR EACH ROW EXECUTE FUNCTION "+fn+"()")
-	return func() { exec(t, pool, "DROP TRIGGER refused_"+name+" ON "+schema+".ledger_entries") }
+	return s
 }
 
 // waiter is a tool whose first run waits until release closes; every later

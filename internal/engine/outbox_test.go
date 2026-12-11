@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/message"
@@ -198,7 +199,14 @@ func TestOutbox_aRestartedEnginePublishesFromWhereTheLedgerSaysTheBusHasEvents(t
 func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	L, pool, schema := pgLedger(t)
+	var unreadable atomic.Bool
+	L := memory.New()
+	L.Fault = func(_ string, id session.ID, _ []ledger.Write) error {
+		if unreadable.Load() && id == "unreadable" {
+			return errRefused
+		}
+		return nil
+	}
 	down := newBus()
 	down.setDown()
 	before, _ := hostedWith(t, engine.Config{Ledger: L, Bus: down}, hello(t), tacklr.AgentHost{})
@@ -208,8 +216,7 @@ func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
 	if err := before.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	exec(t, pool, "ALTER TABLE "+schema+".ledger_sessions ALTER COLUMN parent DROP NOT NULL")
-	exec(t, pool, "UPDATE "+schema+".ledger_sessions SET parent = NULL WHERE id = 'unreadable'")
+	unreadable.Store(true)
 	b := newBus()
 	after, _ := hostedWith(t, engine.Config{Ledger: L, Bus: b}, hello(t), tacklr.AgentHost{})
 
@@ -258,26 +265,30 @@ func TestOutbox_theEventsOfATreeDeletedWhileTheyPublishArrive(t *testing.T) {
 func TestOutbox_aLedgerThatCannotRecordWhatTheBusHasHasItsEventsPublishedAgain(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	L, pool, schema := pgLedger(t)
+	var failing atomic.Value
+	failing.Store("Publish")
+	L := memory.New()
+	L.Fault = func(method string, _ session.ID, _ []ledger.Write) error {
+		if failing.Load() == method {
+			return errRefused
+		}
+		return nil
+	}
 	b := newBus()
 	e, _ := hostedWith(t, engine.Config{Ledger: L, Bus: b}, hello(t), tacklr.AgentHost{})
 	id := create(t, e, session.Create{})
-	exec(t, pool, "CREATE FUNCTION "+schema+".refuse_mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "+
-		"IF NEW.published <> OLD.published THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$")
-	exec(t, pool, "CREATE TRIGGER refused_mark BEFORE UPDATE ON "+schema+".ledger_sessions FOR EACH ROW EXECUTE FUNCTION "+schema+".refuse_mark()")
 
 	// Act
 	err := e.Prompt(t.Context(), id, session.Prompt{Text: "hi"})
 	_, got := b.until(t, completes(2))
-	exec(t, pool, "DROP TRIGGER refused_mark ON "+schema+".ledger_sessions")
+	failing.Store("")
 	want := loggedSeqs(t, e, id)
-	exec(t, pool, "DROP INDEX "+schema+".ledger_sessions_unpublished")
-	exec(t, pool, "ALTER TABLE "+schema+".ledger_sessions ALTER COLUMN published TYPE text")
+	failing.Store("Unpublished")
 	recoverErr := e.Recover(t.Context())
 
 	// Assert
-	if err != nil || recoverErr == nil || !strings.Contains(recoverErr.Error(), "SQLSTATE") {
-		t.Fatalf("prompt %v, recover %v; want the recover to fail with Postgres's error", err, recoverErr)
+	if err != nil || !errors.Is(recoverErr, errRefused) {
+		t.Fatalf("prompt %v, recover %v; want the recover to fail with the ledger's error", err, recoverErr)
 	}
 	if deduped := slices.Compact(slices.Sorted(slices.Values(seqs(got, id)))); !slices.Equal(deduped, want) {
 		t.Fatalf("the bus has seqs %v; want the log's %v, deduped", seqs(got, id), want)
