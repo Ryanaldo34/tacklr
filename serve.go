@@ -375,6 +375,13 @@ func (s *hostStream) Recv() (agenthost.Envelope, error) {
 	return agenthost.Read(s.body)
 }
 
+// violate tells the engine, in ctx's trace, that it broke the protocol
+// and why, and logs it.
+func (s *hostStream) violate(ctx context.Context, text string) {
+	slog.WarnContext(ctx, "the engine broke the protocol", "area", telemetry.AreaAgentHost, "violation", text)
+	_ = s.Send(agenthost.New(agenthost.TypeViolation, telemetry.Inject(ctx), agenthost.Violation{Text: text}))
+}
+
 // serve registers manifest and secrets with the engine at link and runs
 // handle on every stream the engine asks for, until ctx ends. When the
 // registration hangs up, or cannot be made, serve waits link's backoff and
@@ -424,7 +431,9 @@ func register(ctx context.Context, client *http.Client, url, name string, manife
 	defer cancel()
 	var streams sync.WaitGroup
 	defer streams.Wait()
-	res, send, err := open(control, client, url+agenthost.PathRegister, agenthost.New(agenthost.TypeRegister, telemetry.Inject(ctx), agenthost.Register{Protocol: agenthost.Protocol, Manifest: manifest, Secrets: secrets}))
+	req := agenthost.New(agenthost.TypeRegister, telemetry.Inject(ctx), agenthost.Register{Protocol: agenthost.Protocol, Manifest: manifest, Secrets: secrets})
+	req.ID = 1
+	res, send, err := open(control, client, url+agenthost.PathRegister, req)
 	if err != nil {
 		span.SetStatus(codes.Error, telemetry.OutcomeError)
 		span.End()

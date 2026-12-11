@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/ryanaldo34/tacklr/credential"
@@ -24,17 +25,22 @@ import (
 // sent; so does the call's deadline, which the engine enforces too.
 func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Credentials, s *hostStream) {
 	first, err := s.Recv()
-	var open agenthost.Open
-	if err != nil || first.Type != agenthost.TypeOpen || first.Decode(&open) != nil {
+	if err != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(telemetry.Carrier(first.Trace).Context(ctx))
 	defer cancel()
+	var open agenthost.Open
+	if first.Type != agenthost.TypeOpen || first.Decode(&open) != nil {
+		s.violate(ctx, fmt.Sprintf("a call stream must start with an open, not %q", first.Type))
+		_, _ = s.Recv()
+		return
+	}
 	h := &hookClient{stream: s, waiting: map[uint64]chan agenthost.Envelope{}, queued: map[string]func(context.Context, *JobContext) (string, error){}, cancels: map[string]context.CancelFunc{}}
 	read := make(chan struct{})
 	go func() {
 		defer close(read)
-		h.read(cancel)
+		h.read(ctx, cancel)
 	}()
 	defer func() { <-read }()
 	call, info := open.Call, open.Session
@@ -82,14 +88,20 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 // the middleware of the agent host's tool it names, of tools by qualified
 // name: every Before of the tool for before, else each of its Afters in
 // order, and answers with what they gave, or with the error of the first
-// that failed. The engine then ends the stream.
+// that failed. The engine then ends the stream. A first frame that is
+// no invocation is a protocol violation.
 func serveMiddleware(ctx context.Context, tools map[string]*Tool, s *hostStream) {
 	e, err := s.Recv()
-	var inv agenthost.Invocation
-	if err != nil || e.Decode(&inv) != nil {
+	if err != nil {
 		return
 	}
 	ctx = telemetry.Carrier(e.Trace).Context(ctx)
+	var inv agenthost.Invocation
+	if e.Type != agenthost.TypeBefore && e.Type != agenthost.TypeAfter || e.Decode(&inv) != nil {
+		s.violate(ctx, fmt.Sprintf("a middleware stream must start with before or after, not %q", e.Type))
+		_, _ = s.Recv()
+		return
+	}
 	name := message.QualifiedName(inv.Namespace, inv.Tool)
 	var mws []Middleware
 	if t := tools[name]; t != nil {
@@ -142,10 +154,12 @@ type hookClient struct {
 	cancels map[string]context.CancelFunc
 }
 
-// read takes the engine's frames: an answer goes to the request that waits
-// for it, and job.cancel cancels its job. Once the stream ends it cancels
-// the call's context.
-func (h *hookClient) read(cancel context.CancelFunc) {
+// read takes the engine's frames until the stream ends, and then cancels
+// the call's context, ctx: an answer goes to the request that waits for
+// it, job.cancel cancels its job, and the engine's violation cancels the
+// call. Any other frame, an answer to no request or a second answer to
+// one included, is a protocol violation, which cancels the call too.
+func (h *hookClient) read(ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
 	for {
 		e, err := h.stream.Recv()
@@ -153,14 +167,25 @@ func (h *hookClient) read(cancel context.CancelFunc) {
 			return
 		}
 		h.mu.Lock()
-		if answer, ok := h.waiting[e.Re]; ok {
-			answer <- e
-			delete(h.waiting, e.Re)
-		}
-		if stop := h.cancels[e.Job]; e.Type == agenthost.TypeJobCancel && stop != nil {
-			stop()
-		}
+		answer, waiting := h.waiting[e.Re]
+		delete(h.waiting, e.Re)
+		stop := h.cancels[e.Job]
 		h.mu.Unlock()
+		var violation agenthost.Violation
+		switch {
+		case waiting && (e.Type == agenthost.TypeResult || e.Type == agenthost.TypeError):
+			answer <- e
+		case e.Type == agenthost.TypeJobCancel:
+			if stop != nil {
+				stop()
+			}
+		case e.Type == agenthost.TypeViolation && e.Decode(&violation) == nil:
+			slog.WarnContext(ctx, "the engine found the agent host broke the protocol", "area", telemetry.AreaAgentHost, "violation", violation.Text)
+			cancel()
+		default:
+			cancel()
+			h.stream.violate(ctx, fmt.Sprintf("a call stream cannot take %q answering request %d", e.Type, e.Re))
+		}
 	}
 }
 
@@ -173,7 +198,8 @@ func (h *hookClient) notify(ctx context.Context, job, typ string, body any) {
 
 // request sends a request of typ for the job (empty: the call) and decodes
 // the engine's result into out. It fails with the error the engine
-// answers, and with ctx's once ctx ends first.
+// answers, and with ctx's once ctx ends first; the engine's answer that
+// comes after that is dropped.
 func (h *hookClient) request(ctx context.Context, job, typ string, body, out any) error {
 	answer := make(chan agenthost.Envelope, 1)
 	h.mu.Lock()
@@ -186,9 +212,6 @@ func (h *hookClient) request(ctx context.Context, job, typ string, body, out any
 	_ = h.stream.Send(e)
 	select {
 	case <-ctx.Done():
-		h.mu.Lock()
-		delete(h.waiting, id)
-		h.mu.Unlock()
 		return ctx.Err()
 	case got := <-answer:
 		var failed agenthost.Error

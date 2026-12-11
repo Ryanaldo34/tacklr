@@ -86,6 +86,39 @@ func TestAStreamThatDoesNotStartWithItsFrameIsAViolation(t *testing.T) {
 	}
 }
 
+func TestTheEngineAnswersRegisterByItsRequestID(t *testing.T) {
+	manifest, err := json.Marshal(agenthost.Manifest{
+		AgentHost: agenthost.Info{Name: "acme-agents"},
+		Models:    []agenthost.Model{{Name: "main", Provider: "claude", Model: "claude-opus-5-5"}},
+		Agents:    []agenthost.Agent{{Name: "support", Model: "main"}},
+	})
+	require.NoError(t, err)
+	secrets := agenthost.Secrets{Providers: map[string]agenthost.Provider{"claude": {Kind: "anthropic"}}}
+	cases := map[string]struct {
+		protocol int
+		answer   string
+	}{
+		"installed": {agenthost.Protocol, agenthost.TypeResult},
+		"refused":   {agenthost.Protocol + 1, agenthost.TypeError},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			var body bytes.Buffer
+			req := agenthost.New(agenthost.TypeRegister, nil, agenthost.Register{Protocol: c.protocol, Manifest: manifest, Secrets: secrets})
+			req.ID = 3
+			require.NoError(t, agenthost.Write(&body, req))
+			rec := httptest.NewRecorder()
+
+			New(Config{}).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, agenthost.PathRegister, &body))
+			answer, err := agenthost.Read(rec.Body)
+
+			require.NoError(t, err)
+			require.Equal(t, c.answer, answer.Type)
+			require.Equal(t, uint64(3), answer.Re)
+		})
+	}
+}
+
 func TestCurrentWaitsForARegistrationUntilItsContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

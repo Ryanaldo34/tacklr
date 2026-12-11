@@ -198,7 +198,7 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 // queued one job, and runs the job on l, and is how it ended.
 func runJob(t *testing.T, l *callStream, queued []Job) (output string, err error) {
 	t.Helper()
-	l.logged(true, queued)
+	l.logged(t.Context(), true, queued)
 	ctx, stop := context.WithCancelCause(t.Context())
 	defer stop(nil)
 	_ = l.job(ctx, queued[0].Name, stop, func(out string, end error) error {
@@ -219,7 +219,7 @@ func replayed(t *testing.T, h *harness, s *sess, tc message.ToolCall) []Job {
 		t.Fatal(err)
 	}
 	if l != nil {
-		l.logged(false, nil)
+		l.logged(t.Context(), false, nil)
 	}
 	return queued
 }

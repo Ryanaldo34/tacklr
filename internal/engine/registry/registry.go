@@ -260,11 +260,12 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	if err == nil && first.Type == agenthost.TypeRegister {
 		err = first.Decode(&req)
 	}
+	ctx := telemetry.Carrier(first.Trace).Context(r.Context())
 	if err != nil || first.Type != agenthost.TypeRegister {
-		violation(w, "the control stream must start with register")
+		violation(ctx, w, "the control stream must start with register")
 		return
 	}
-	ctx, span := telemetry.Tracer().Start(telemetry.Carrier(first.Trace).Context(r.Context()), telemetry.SpanRegister, trace.WithSpanKind(trace.SpanKindServer))
+	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanRegister, trace.WithSpanKind(trace.SpanKindServer))
 	registrations, _ := telemetry.Meter().Int64Counter(telemetry.MetricAgentHostRegistrations, metric.WithDescription("Agent host registrations by outcome"))
 	registered, _ := telemetry.Meter().Int64Gauge(telemetry.MetricAgentHostRegistered, metric.WithDescription("1 while an agent host is registered"))
 	manifest, err := s.check(req)
@@ -276,7 +277,9 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		registrations.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, telemetry.OutcomeRefused)))
 		slog.WarnContext(ctx, "the engine refused an agent host's registration", "area", telemetry.AreaAgentHost, "agent_host", manifest.AgentHost.Name, "error", err)
 		w.WriteHeader(http.StatusOK)
-		_ = agenthost.Write(w, agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.Error{Kind: agenthost.KindInvalid, Text: err.Error()}))
+		refused := agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.Error{Kind: agenthost.KindInvalid, Text: err.Error()})
+		refused.Re = first.ID
+		_ = agenthost.Write(w, refused)
 		return
 	}
 	regCtx, cancel := context.WithCancelCause(context.WithoutCancel(r.Context()))
@@ -286,7 +289,9 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	stream := http.NewResponseController(w)
-	_ = agenthost.Write(w, agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), agenthost.Registered{Digest: reg.Digest}))
+	answer := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), agenthost.Registered{Digest: reg.Digest})
+	answer.Re = first.ID
+	_ = agenthost.Write(w, answer)
 	_ = stream.Flush()
 	s.install(reg)
 	span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRegistered))
@@ -308,7 +313,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 			_ = stream.Flush()
 		case <-done:
 			done = nil
-			_ = agenthost.Write(w, agenthost.New(agenthost.TypeReplaced, nil, struct{}{}))
+			_ = agenthost.Write(w, agenthost.New(agenthost.TypeReplaced, telemetry.Inject(ctx), struct{}{}))
 			_ = stream.Flush()
 			registrations.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, telemetry.OutcomeReplaced)))
 		case <-gone:
@@ -384,8 +389,9 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint a
 	if err == nil && first.Type == agenthost.TypeAttach {
 		err = first.Decode(&attach)
 	}
+	ctx := telemetry.Carrier(first.Trace).Context(r.Context())
 	if err != nil || first.Type != agenthost.TypeAttach {
-		violation(w, "the stream must start with attach")
+		violation(ctx, w, "the stream must start with attach")
 		return
 	}
 	s.mu.Lock()
@@ -396,7 +402,7 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint a
 	}
 	s.mu.Unlock()
 	if !ok {
-		violation(w, fmt.Sprintf("ticket %q is not one this agent host may attach to %s", attach.Ticket, endpoint))
+		violation(ctx, w, fmt.Sprintf("ticket %q is not one this agent host may attach to %s", attach.Ticket, endpoint))
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -421,10 +427,10 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint a
 }
 
 // violation answers a stream that broke the protocol with a violation
-// naming why, and ends it.
-func violation(w http.ResponseWriter, text string) {
+// naming why, in ctx's trace, and ends it.
+func violation(ctx context.Context, w http.ResponseWriter, text string) {
 	w.WriteHeader(http.StatusOK)
-	_ = agenthost.Write(w, agenthost.New(agenthost.TypeViolation, nil, agenthost.Violation{Text: text}))
+	_ = agenthost.Write(w, agenthost.New(agenthost.TypeViolation, telemetry.Inject(ctx), agenthost.Violation{Text: text}))
 }
 
 // peer is the client certificate of r's connection.

@@ -664,7 +664,7 @@ func (r *run) runCall(ctx context.Context, h *harness, bindings []mount.Binding,
 		s.mu.Unlock()
 	}
 	if l != nil {
-		l.logged(err == nil, out.Queued)
+		l.logged(ctx, err == nil, out.Queued)
 	}
 	if err != nil {
 		return err

@@ -114,15 +114,18 @@ func serveHost(ctx context.Context, hooks map[string]hookFunc, s *hostStream) {
 		return
 	}
 	ctx = telemetry.Carrier(e.Trace).Context(ctx)
-	reply := agenthost.New(agenthost.TypeViolation, nil, agenthost.Violation{Text: fmt.Sprintf("the agent host has no host hook %q", e.Type)})
-	if hook := hooks[e.Type]; hook != nil {
-		body, err := hook(ctx, e)
-		reply = agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
-		if err != nil {
-			reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.ErrorOf(err))
-		}
-		reply.Re = e.ID
+	hook := hooks[e.Type]
+	if hook == nil {
+		s.violate(ctx, fmt.Sprintf("the agent host has no host hook %q", e.Type))
+		_, _ = s.Recv()
+		return
 	}
+	body, err := hook(ctx, e)
+	reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
+	if err != nil {
+		reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.ErrorOf(err))
+	}
+	reply.Re = e.ID
 	_ = s.Send(reply)
 	_, _ = s.Recv()
 }

@@ -79,7 +79,7 @@ func (r *run) resume() error {
 				return err
 			}
 			if l != nil {
-				l.logged(true, queued)
+				l.logged(ctx, true, queued)
 			}
 			for _, j := range queued {
 				streams[j.ID] = l

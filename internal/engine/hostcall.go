@@ -201,8 +201,7 @@ func exchange(ctx context.Context, reg *registry.Registration, endpoint agenthos
 	case got.Type == agenthost.TypeError && got.Decode(&failed) == nil:
 		return failed.Err()
 	case got.Type != agenthost.TypeResult || got.Re != req.ID || got.Decode(out) != nil:
-		_ = stream.Send(agenthost.New(agenthost.TypeViolation, nil, agenthost.Violation{Text: fmt.Sprintf("%s cannot be answered with %q", typ, got.Type)}))
-		return fmt.Errorf("%w: protocol violation: the agent host answered %s with %q", fault.ErrFailed, typ, got.Type)
+		return violate(ctx, stream, fmt.Sprintf("the agent host answered %s with %q", typ, got.Type))
 	}
 	return nil
 }
@@ -328,11 +327,11 @@ func (l *callStream) finish(reset bool) {
 	<-l.gone
 }
 
-// violate tells the agent host it broke the protocol, and ends the stream. It
-// is the error the run fails with.
-func (l *callStream) violate(text string) error {
-	_ = l.stream.Send(agenthost.New(agenthost.TypeViolation, nil, agenthost.Violation{Text: text}))
-	slog.Warn("the agent host broke the protocol", "area", telemetry.AreaAgentHost, "violation", text)
+// violate tells the agent host on stream, in ctx's trace, that it broke
+// the protocol and why, and logs it. It is the error the run fails with.
+func violate(ctx context.Context, stream *registry.Stream, text string) error {
+	_ = stream.Send(agenthost.New(agenthost.TypeViolation, telemetry.Inject(ctx), agenthost.Violation{Text: text}))
+	slog.WarnContext(ctx, "the agent host broke the protocol", "area", telemetry.AreaAgentHost, "violation", text)
 	return fmt.Errorf("%w: protocol violation: %s", fault.ErrFailed, text)
 }
 
@@ -366,7 +365,7 @@ func (l *callStream) call(ctx context.Context, cc *callContext, r *route) (strin
 				l.finish(false)
 				return "", errNoTool
 			case !l.take(ctx, &cc.runContext, cc, r, e):
-				err := l.violate(fmt.Sprintf("a call cannot send %q", e.Type))
+				err := violate(ctx, l.stream, fmt.Sprintf("a call cannot send %q", e.Type))
 				r.stop()
 				l.finish(false)
 				return "", err
@@ -375,11 +374,11 @@ func (l *callStream) call(ctx context.Context, cc *callContext, r *route) (strin
 	}
 }
 
-// logged answers the call's end once its outcome is logged (ok): with the
-// keys of the jobs it queued, which run on the stream from now on, or it
-// ends the stream when there are none. An outcome that is not logged
-// resets it.
-func (l *callStream) logged(ok bool, queued []Job) {
+// logged answers the call's end, in ctx's trace, once its outcome is
+// logged (ok): with the keys of the jobs it queued, which run on the
+// stream from now on, or it ends the stream when there are none. An
+// outcome that is not logged resets it.
+func (l *callStream) logged(ctx context.Context, ok bool, queued []Job) {
 	if !ok {
 		l.finish(true)
 		return
@@ -391,7 +390,7 @@ func (l *callStream) logged(ok bool, queued []Job) {
 		l.routes[j.Name] = newRoute()
 	}
 	l.mu.Unlock()
-	reply := agenthost.New(agenthost.TypeResult, nil, agenthost.Logged{Start: start})
+	reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), agenthost.Logged{Start: start})
 	reply.Re = l.end
 	_ = l.stream.Send(reply)
 	if len(start) == 0 {
@@ -420,10 +419,10 @@ func (l *callStream) job(ctx context.Context, key string, stop context.CancelCau
 	for {
 		select {
 		case <-ctx.Done():
-			l.leave(key, r, true)
+			l.leave(ctx, key, r, true)
 			return context.Cause(ctx)
 		case <-l.gone:
-			l.leave(key, r, false)
+			l.leave(ctx, key, r, false)
 			return l.lost
 		case e := <-r.frames:
 			var body agenthost.End
@@ -431,27 +430,27 @@ func (l *callStream) job(ctx context.Context, key string, stop context.CancelCau
 			case e.Type == agenthost.TypeJobEnd && e.Decode(&body) == nil:
 				r.hooks.Wait()
 				if err := end(jc.result(body.Output, body.Error.Err())); err != nil {
-					l.leave(key, r, true)
+					l.leave(ctx, key, r, true)
 					return err
 				}
 				reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), struct{}{})
 				reply.Re, reply.Job = e.ID, key
 				_ = l.stream.Send(reply)
-				l.leave(key, r, false)
+				l.leave(ctx, key, r, false)
 				return nil
 			case !l.take(ctx, jc, nil, r, e):
-				err := end("", l.violate(fmt.Sprintf("job %s cannot send %q", key, e.Type)))
-				l.leave(key, r, false)
+				err := end("", violate(ctx, l.stream, fmt.Sprintf("job %s cannot send %q", key, e.Type)))
+				l.leave(ctx, key, r, false)
 				return err
 			}
 		}
 	}
 }
 
-// leave ends the job key's route r: the last one ends the stream, reset
-// when the job was cancelled; else a cancelled job is cancelled on the
-// stream alone.
-func (l *callStream) leave(key string, r *route, cancelled bool) {
+// leave ends the job key's route r, of the job's run in ctx: the last one
+// ends the stream, reset when the job was cancelled; else a cancelled job
+// is cancelled on the stream alone, in ctx's trace.
+func (l *callStream) leave(ctx context.Context, key string, r *route, cancelled bool) {
 	r.stop()
 	l.mu.Lock()
 	delete(l.routes, key)
@@ -461,7 +460,7 @@ func (l *callStream) leave(key string, r *route, cancelled bool) {
 	case last:
 		l.finish(cancelled)
 	case cancelled:
-		cancel := agenthost.New(agenthost.TypeJobCancel, nil, struct{}{})
+		cancel := agenthost.New(agenthost.TypeJobCancel, telemetry.Inject(ctx), struct{}{})
 		cancel.Job = key
 		_ = l.stream.Send(cancel)
 	}
