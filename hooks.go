@@ -36,7 +36,7 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 		_, _ = s.Recv()
 		return
 	}
-	h := &hookClient{stream: s, waiting: map[uint64]chan agenthost.Envelope{}, queued: map[string]func(context.Context, *JobContext) (string, error){}, cancels: map[string]context.CancelFunc{}}
+	h := &hookClient{ctx: ctx, stream: s, waiting: map[uint64]chan agenthost.Envelope{}, jobs: map[string]queuedJob{}}
 	read := make(chan struct{})
 	go func() {
 		defer close(read)
@@ -79,7 +79,7 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 	}
 	var jobs sync.WaitGroup
 	for _, key := range logged.Start {
-		jobs.Go(func() { h.runJob(ctx, cc, key) })
+		jobs.Go(func() { h.runJob(cc, key) })
 	}
 	jobs.Wait()
 }
@@ -141,17 +141,26 @@ func protect(run func() (string, error)) (out string, err error) {
 	return run()
 }
 
-// hookClient is an agent host's side of one call stream: the requests its runs
-// wait answers for, by id, and the jobs the call queued, by key, with the
-// cancels of the ones that run.
+// hookClient is an agent host's side of one call stream, whose context is
+// ctx: the requests its runs wait answers for, by id, and the jobs the
+// call queued, by key.
 type hookClient struct {
+	ctx    context.Context
 	stream *hostStream
 
 	mu      sync.Mutex
 	sent    uint64
 	waiting map[uint64]chan agenthost.Envelope
-	queued  map[string]func(context.Context, *JobContext) (string, error)
-	cancels map[string]context.CancelFunc
+	jobs    map[string]queuedJob
+}
+
+// queuedJob is a job a call queued: its function, and the context it runs
+// in from the moment it is queued, so job.cancel stops it whenever it
+// comes.
+type queuedJob struct {
+	run    func(context.Context, *JobContext) (string, error)
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // read takes the engine's frames until the stream ends, and then cancels
@@ -169,15 +178,15 @@ func (h *hookClient) read(ctx context.Context, cancel context.CancelFunc) {
 		h.mu.Lock()
 		answer, waiting := h.waiting[e.Re]
 		delete(h.waiting, e.Re)
-		stop := h.cancels[e.Job]
+		job, queued := h.jobs[e.Job]
 		h.mu.Unlock()
 		var violation agenthost.Violation
 		switch {
 		case waiting && (e.Type == agenthost.TypeResult || e.Type == agenthost.TypeError):
 			answer <- e
 		case e.Type == agenthost.TypeJobCancel:
-			if stop != nil {
-				stop()
+			if queued {
+				job.cancel()
 			}
 		case e.Type == agenthost.TypeViolation && e.Decode(&violation) == nil:
 			slog.WarnContext(ctx, "the engine found the agent host broke the protocol", "area", telemetry.AreaAgentHost, "violation", violation.Text)
@@ -228,22 +237,27 @@ func (h *hookClient) queue(cc *CallContext, key string, fn func(context.Context,
 	var got agenthost.Queued
 	err := h.request(cc.ctx, "", agenthost.TypeJobQueue, agenthost.Key{Key: key}, &got)
 	if err == nil && !got.Ended {
+		ctx, cancel := context.WithCancel(h.ctx)
 		h.mu.Lock()
-		h.queued[key] = fn
+		h.jobs[key] = queuedJob{run: fn, ctx: ctx, cancel: cancel}
 		h.mu.Unlock()
 	}
 	return Job{ID: got.ID, Name: key}, err
 }
 
 // runJob runs the job key of cc's call, which the engine started, and
-// sends its end, unless the engine cancelled it or reset the stream.
-func (h *hookClient) runJob(ctx context.Context, cc *CallContext, key string) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+// sends its end, unless the engine cancelled it or reset the stream. A
+// start of a job the call did not queue is a protocol violation.
+func (h *hookClient) runJob(cc *CallContext, key string) {
 	h.mu.Lock()
-	fn := h.queued[key]
-	h.cancels[key] = cancel
+	job, queued := h.jobs[key]
 	h.mu.Unlock()
+	if !queued {
+		h.stream.violate(h.ctx, fmt.Sprintf("the engine started job %q, which the call did not queue", key))
+		return
+	}
+	ctx, fn := job.ctx, job.run
+	defer job.cancel()
 	jc := &JobContext{runContext{ctx: ctx, sessionID: cc.sessionID, root: cc.root, creds: cc.creds, bindings: cc.bindings, callID: cc.callID, hooks: h, job: key}}
 	out, err := jc.result(protect(func() (string, error) { return fn(ctx, jc) }))
 	if ctx.Err() != nil {

@@ -82,3 +82,48 @@ func TestACallStreamCancelsItsRunOnAFrameItCannotTake(t *testing.T) {
 		t.Fatalf("the run ended with %v and the call answered %+v %v; want it cancelled and a violation", runErr, answer, err)
 	}
 }
+
+// TestAQueuedJobStopsOnJobCancelSentWithItsStart: job.cancel stops a job
+// however soon after logged starts it, and a start of a job the call did
+// not queue is answered with a violation.
+func TestAQueuedJobStopsOnJobCancelSentWithItsStart(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	stopped := make(chan error, 1)
+	queue := NewTool(ToolConfig{Name: "queue", Handler: func(_ context.Context, cc *CallContext) (string, error) {
+		_, err := cc.Queue("j", func(ctx context.Context, _ *JobContext) (string, error) {
+			<-ctx.Done()
+			stopped <- ctx.Err()
+			return "", ctx.Err()
+		})
+		return "queued", err
+	}})
+	w, r := engineSide(t, func(s *hostStream) { serveCall(t.Context(), map[string]*Tool{"queue": queue}, nil, s) })
+	_ = agenthost.Write(w, agenthost.New(agenthost.TypeOpen, nil, agenthost.Open{Call: agenthost.Call{ID: "c1", Tool: "queue", Arguments: "{}"}}))
+	answer := func(typ string, body any) {
+		req, err := agenthost.Read(r)
+		if err != nil || req.Type != typ {
+			t.Fatalf("the agent host sent %+v %v; want %s", req, err, typ)
+		}
+		res := agenthost.New(agenthost.TypeResult, nil, body)
+		res.Re = req.ID
+		_ = agenthost.Write(w, res)
+	}
+	if opened, err := agenthost.Read(r); err != nil || opened.Type != agenthost.TypeOpened {
+		t.Fatalf("open answered %+v %v; want opened", opened, err)
+	}
+	answer(agenthost.TypeJobQueue, agenthost.Queued{ID: "j1"})
+
+	// Act
+	answer(agenthost.TypeEnd, agenthost.Logged{Start: []string{"j", "ghost"}})
+	cancel := agenthost.New(agenthost.TypeJobCancel, nil, struct{}{})
+	cancel.Job = "j"
+	_ = agenthost.Write(w, cancel)
+	violation, err := agenthost.Read(r)
+	jobErr := <-stopped
+
+	// Assert
+	if !errors.Is(jobErr, context.Canceled) || err != nil || violation.Type != agenthost.TypeViolation {
+		t.Fatalf("the job ended with %v and the ghost start was answered %+v %v; want it cancelled and a violation", jobErr, violation, err)
+	}
+}
