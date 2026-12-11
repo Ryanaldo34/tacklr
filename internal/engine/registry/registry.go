@@ -30,7 +30,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -70,9 +69,8 @@ type Config struct {
 
 // Server serves the agent host link's registration and attach endpoints.
 type Server struct {
-	attach   time.Duration
-	builtins builtins.Data
-	mux      *http.ServeMux
+	attach time.Duration
+	mux    *http.ServeMux
 
 	mu sync.Mutex
 	// active is the registration that takes new work, if any; ready is
@@ -86,11 +84,10 @@ type Server struct {
 // New returns a server of config.
 func New(config Config) *Server {
 	s := &Server{
-		attach:   cmp.Or(config.AttachTimeout, 10*time.Second),
-		builtins: builtins.Load(),
-		mux:      http.NewServeMux(),
-		ready:    make(chan struct{}),
-		tickets:  map[string]*pending{},
+		attach:  cmp.Or(config.AttachTimeout, 10*time.Second),
+		mux:     http.NewServeMux(),
+		ready:   make(chan struct{}),
+		tickets: map[string]*pending{},
 	}
 	s.mux.HandleFunc("POST "+agenthost.PathRegister, s.register)
 	for _, e := range []agenthost.Endpoint{agenthost.EndpointCall, agenthost.EndpointMiddleware, agenthost.EndpointHost} {
@@ -343,27 +340,6 @@ func (s *Server) check(req agenthost.Register) (agenthost.Manifest, error) {
 		}
 		if k.Graph != nil && !slices.Contains(graphKinds, k.Graph.Kind) {
 			errs = append(errs, fmt.Errorf("knowledge.graph.kind %q is none of %v", k.Graph.Kind, graphKinds))
-		}
-	}
-	has := map[string]bool{
-		"knowledge":   m.Knowledge != nil,
-		"graph":       m.Knowledge != nil && m.Knowledge.Graph != nil,
-		"write_kinds": m.Knowledge != nil && len(m.Knowledge.WriteKinds) > 0,
-		"sandbox":     m.Sandbox,
-		"specialists": len(m.Specialists) > 0,
-	}
-	for i, tool := range m.Tools {
-		if tool.Builtin == "" {
-			continue
-		}
-		group, ok := s.builtins.Groups[tool.Builtin]
-		if !ok {
-			errs = append(errs, fmt.Errorf("tools[%d]: built-in group %q is not known", i, tool.Builtin))
-		}
-		for _, need := range slices.Concat(group.Requires, group.ToolRequires[tool.Name]) {
-			if present, known := has[need]; known && !present {
-				errs = append(errs, fmt.Errorf("tools[%d]: built-in %s needs %s", i, tool.Name, need))
-			}
 		}
 	}
 	return m, errors.Join(errs...)

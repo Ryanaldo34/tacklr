@@ -72,6 +72,6 @@ func wireTool(t *Tool) agenthost.Tool {
 	return agenthost.Tool{
 		Name: t.name, Namespace: t.namespace, Title: t.displayName, Description: t.description,
 		Category: string(t.category), Access: accessNames(t.access), TimeoutMS: int(t.timeout / time.Millisecond),
-		Parallel: !t.alone, Strict: t.strict, Schema: t.parameters, Middleware: wireMiddleware(t.middleware), Builtin: t.builtin,
+		Parallel: !t.alone, Strict: t.strict, Schema: t.parameters, Middleware: wireMiddleware(t.middleware), Sandbox: t.sandbox,
 	}
 }

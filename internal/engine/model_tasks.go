@@ -11,7 +11,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
@@ -160,7 +159,7 @@ Relevant Context for Remaining Todos: Only information the next todos are likely
 </required_sections>
 <current_plan>
 `
-	plan := builtins.FormatPlan(st.Todos)
+	plan := formatPlan(st.Todos)
 	reply, streamErr := a.call(ctx, phaseHandoff, a.request(append(slices.Clone(st.Window), &message.Message{Role: message.RoleDeveloper, Content: handoffPreamble + plan + "\n</current_plan>"}), st.prefix()), nil)
 	handoff := replyText(reply)
 	if streamErr != nil || strings.TrimSpace(handoff) == "" {
@@ -169,4 +168,18 @@ Relevant Context for Remaining Todos: Only information the next todos are likely
 		return "Handoff (fallback — model handoff stream failed or was empty).\nThis is work in progress; complete the remaining todos of the plan document and this list.\n\n" + plan, true
 	}
 	return handoff, false
+}
+
+// formatPlan is todos as a handoff quotes them: numbered, each todo with
+// its status and description.
+func formatPlan(todos []agenthost.Todo) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Active plan (%d todos):\n", len(todos))
+	for i, todo := range todos {
+		fmt.Fprintf(&b, "%d. [%s] %s\n", i+1, todo.Status, todo.Title)
+		if todo.Description != "" {
+			fmt.Fprintf(&b, "   Description: %s\n", todo.Description)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

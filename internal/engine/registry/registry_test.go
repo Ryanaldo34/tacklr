@@ -23,7 +23,7 @@ func TestCheckRefusesWhatTheEngineCannotRun(t *testing.T) {
 	valid := agenthost.Manifest{
 		AgentHost: agenthost.Info{Name: "acme-agents"},
 		Models:    []agenthost.Model{{Name: "main", Provider: "claude", Model: "claude-opus-5-5"}},
-		Tools:     []agenthost.Tool{{Name: "web_search", Schema: schema, Builtin: "web"}, {Name: "save", Schema: schema, Builtin: "knowledge"}},
+		Tools:     []agenthost.Tool{{Name: "lookup", Schema: schema}},
 		Knowledge: &agenthost.Knowledge{
 			Store: agenthost.Backend{Kind: "postgres"}, Namespace: knowledge.Namespace{{Name: "tenant", Value: "acme"}},
 		},
@@ -40,8 +40,6 @@ func TestCheckRefusesWhatTheEngineCannotRun(t *testing.T) {
 	}
 	unsupported := valid
 	unsupported.Knowledge = &agenthost.Knowledge{Store: agenthost.Backend{Kind: "sqlite"}, Graph: &agenthost.Backend{Kind: "neo4j"}, Namespace: valid.Knowledge.Namespace}
-	unknown := valid
-	unknown.Tools = []agenthost.Tool{{Name: "x", Schema: schema, Builtin: "gadgets"}}
 	cases := []struct {
 		name string
 		req  agenthost.Register
@@ -49,12 +47,8 @@ func TestCheckRefusesWhatTheEngineCannotRun(t *testing.T) {
 	}{
 		{"another protocol and a manifest that does not decode", agenthost.Register{Protocol: 2, Manifest: json.RawMessage(`{"extra":1}`)},
 			"protocol 2 is not the engine's 1\nmanifest: frame: body: json: unknown field \"extra\""},
-		{"a built-in whose requirement is missing", register(agenthost.Protocol, valid),
-			"tools[1]: built-in save needs write_kinds"},
 		{"store and graph kinds the engine cannot open", register(agenthost.Protocol, unsupported),
-			"knowledge.graph and secrets.brain.graph are not both set\nknowledge.store.kind \"sqlite\" is none of [memory postgres]\nknowledge.graph.kind \"neo4j\" is none of [helixgraph memory]\ntools[1]: built-in save needs write_kinds"},
-		{"a built-in group that is not known", register(agenthost.Protocol, unknown),
-			"tools[0]: built-in group \"gadgets\" is not known"},
+			"knowledge.graph and secrets.brain.graph are not both set\nknowledge.store.kind \"sqlite\" is none of [memory postgres]\nknowledge.graph.kind \"neo4j\" is none of [helixgraph memory]"},
 	}
 	s := New(Config{})
 	for _, c := range cases {

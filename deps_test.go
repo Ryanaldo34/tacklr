@@ -52,3 +52,37 @@ func TestRoot_linksNoEngineCode(t *testing.T) {
 		t.Fatalf("the root links %q; want %q", got, want)
 	}
 }
+
+// TestBuiltins_areTheRootsAlone: the built-ins' definitions are the SDK
+// root's alone; the engine and every other package import none of them.
+func TestBuiltins_areTheRootsAlone(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	const module = "github.com/ryanaldo34/tacklr"
+	builtins := []string{module + "/internal/builtins", module + "/protocol"}
+	want := []string{
+		module + " imports " + module + "/internal/builtins",
+		module + "/internal/builtins imports " + module + "/protocol",
+	}
+
+	// Act
+	out, err := exec.CommandContext(t.Context(), "go", "list", "-f", `{{.ImportPath}}{{range .Imports}} {{.}}{{end}}`, "./...").Output()
+
+	// Assert
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for line := range strings.Lines(string(out)) {
+		fields := strings.Fields(line)
+		for _, imported := range fields[1:] {
+			if slices.Contains(builtins, imported) {
+				got = append(got, fields[0]+" imports "+imported)
+			}
+		}
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("the built-ins' importers are %q; want %q", got, want)
+	}
+}

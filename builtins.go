@@ -40,11 +40,6 @@ func builtin[A any](d builtins.Data, name string, run func(ctx context.Context, 
 		name: name, displayName: def.Title, description: def.Description, category: message.ToolCategory(def.Category),
 		access: accessOf(def.Access), timeout: agenthost.Duration(def.TimeoutMS), alone: !def.Parallel, parameters: def.Schema, strict: def.Strict,
 	}
-	for group, g := range d.Groups {
-		if slices.Contains(g.Tools, name) {
-			t.builtin = group
-		}
-	}
 	t.handler = func(ctx context.Context, raw json.RawMessage, cc *CallContext) (string, error) {
 		var args A
 		if len(raw) > 0 {
@@ -177,8 +172,22 @@ func listPlanTool(d builtins.Data) *Tool {
 		if len(plan) == 0 {
 			return "", errors.New("no plan exists yet; call create_plan first")
 		}
-		return builtins.FormatPlan(wirePlan(Plan{Todos: plan}).Todos), nil
+		return formatPlan(plan), nil
 	})
+}
+
+// formatPlan is todos as list_plan returns them: numbered, each todo
+// with its status and description.
+func formatPlan(todos []Todo) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Active plan (%d todos):\n", len(todos))
+	for i, todo := range todos {
+		fmt.Fprintf(&b, "%d. [%s] %s\n", i+1, todo.Status, todo.Title)
+		if todo.Description != "" {
+			fmt.Fprintf(&b, "   Description: %s\n", todo.Description)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func completeTodoTool(d builtins.Data) *Tool {
@@ -359,7 +368,7 @@ func cancelChildTool(d builtins.Data) *Tool {
 // host renews them. It asks no permission itself: a host that wants one
 // disables it and defines its own.
 func runCommandTool(d builtins.Data) *Tool {
-	return builtin(d, "run_command", func(_ context.Context, args struct {
+	t := builtin(d, "run_command", func(_ context.Context, args struct {
 		Command string `json:"command"`
 	}, cc *CallContext) (string, error) {
 		command := strings.TrimSpace(args.Command)
@@ -379,6 +388,8 @@ func runCommandTool(d builtins.Data) *Tool {
 		}
 		return fmt.Sprintf("exit=%d truncated=%v\n--- stdout ---\n%s--- stderr ---\n%s", out.Exit, out.Truncated, stdout, out.Stderr), nil
 	})
+	t.sandbox = true
+	return t
 }
 
 // readSkillTool is read_skill, which reads a skill of the catalog from p.

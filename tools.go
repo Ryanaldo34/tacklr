@@ -53,9 +53,9 @@ type Tool struct {
 	// strict is whether parameters is a strict schema (schemaOf), which a
 	// provider may enforce.
 	strict bool
-	// builtin is the built-in group of a built-in tool; empty for any
-	// other.
-	builtin string
+	// sandbox is whether its calls may run scripts on the session's
+	// sandbox (ToolConfig.Sandbox).
+	sandbox bool
 }
 
 // Name is the tool's name, without its namespace.
@@ -98,6 +98,10 @@ type ToolConfig struct {
 	// ask its user first, or deny it, and what its result is (see
 	// Middleware). None: each call runs its handler.
 	Middleware []Middleware
+	// Sandbox is whether the tool's calls may run scripts on the
+	// session's sandbox (CallContext.RunScript). A tool with it needs the
+	// agent host's Sandbox.
+	Sandbox bool
 
 	// Handler is a Go function. Close over clients in the constructor that
 	// calls NewTool. It takes, in order and each optional, a
@@ -167,6 +171,7 @@ func NewTool(cfg ToolConfig) *Tool {
 		middleware:  slices.Clone(cfg.Middleware),
 		parameters:  map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false, "required": []string{}},
 		strict:      true,
+		sandbox:     cfg.Sandbox,
 	}
 	if argsType != nil {
 		t.parameters, t.strict = schemaOf(argsType, 0)

@@ -89,7 +89,7 @@ func (h *hosted) tool(def agenthost.Tool) *tool {
 		strict:      def.Strict,
 	}
 	t.handler = func(ctx context.Context, _ json.RawMessage, cc *callContext) (string, error) {
-		return h.call(ctx, cc)
+		return h.call(ctx, cc, def.Sandbox)
 	}
 	return t
 }
@@ -207,20 +207,21 @@ func exchange(ctx context.Context, reg *registry.Registration, endpoint agenthos
 	return nil
 }
 
-// call runs cc's call in the agent host: it opens a call stream, sends
-// the call, serves the hooks of its run until the agent host ends it (a call
-// of a tool the agent host refused is the unknown-tool correction), and
-// returns how it ended; the stream then waits for the call's outcome to be
-// logged (callContext.logged). A ctx that ends resets the stream and
-// returns ctx's error; a stream that ends before the call does fails with
+// call runs cc's call, of a tool that may use the sandbox or not, in the
+// agent host: it opens a call stream, sends the call, serves the hooks of
+// its run until the agent host ends it (a call of a tool the agent host
+// refused is the unknown-tool correction), and returns how it ended; the
+// stream then waits for the call's outcome to be logged
+// (callContext.logged). A ctx that ends resets the stream and returns
+// ctx's error; a stream that ends before the call does fails with
 // registry.ErrLost.
-func (h *hosted) call(ctx context.Context, cc *callContext) (string, error) {
+func (h *hosted) call(ctx context.Context, cc *callContext, sandbox bool) (string, error) {
 	stream, err := h.reg.Open(ctx, agenthost.EndpointCall)
 	if err != nil {
 		return "", cmp.Or(ctx.Err(), err)
 	}
 	r := newRoute()
-	l := &callStream{hosted: h, callRun: &cc.runContext, tool: message.QualifiedName(cc.in.Tool.Namespace, cc.in.Tool.Name), scope: cc.st.Scope, stream: stream, gone: make(chan struct{}), routes: map[string]*route{"": r}}
+	l := &callStream{hosted: h, callRun: &cc.runContext, tool: message.QualifiedName(cc.in.Tool.Namespace, cc.in.Tool.Name), sandboxed: sandbox, scope: cc.st.Scope, stream: stream, gone: make(chan struct{}), routes: map[string]*route{"": r}}
 	go l.read()
 	_ = stream.Send(agenthost.New(agenthost.TypeOpen, telemetry.Inject(ctx), opening(ctx, h.info, cc)))
 	return l.call(ctx, cc, r)
@@ -245,19 +246,21 @@ func opening(ctx context.Context, info agenthost.Session, cc *callContext) agent
 }
 
 // callStream is the engine's side of a call stream of hosted, for the run
-// of a call (callRun) of tool, by its qualified name, in a turn whose
-// knowledge scope is scope, which the call's jobs use too: the agent
-// host's frames, which read routes by the job they belong to (the call's
-// own under ""), until the stream ends (gone, and lost says why), and the
-// id of the call's end, which logged answers.
+// of a call (callRun) of tool, by its qualified name, whose runs may use
+// the sandbox or not (sandboxed), in a turn whose knowledge scope is
+// scope, which the call's jobs use too: the agent host's frames, which
+// read routes by the job they belong to (the call's own under ""), until
+// the stream ends (gone, and lost says why), and the id of the call's
+// end, which logged answers.
 type callStream struct {
 	*hosted
-	callRun *runContext
-	tool    string
-	scope   brain.Scope
-	stream  *registry.Stream
-	gone    chan struct{}
-	lost    error
+	callRun   *runContext
+	tool      string
+	sandboxed bool
+	scope     brain.Scope
+	stream    *registry.Stream
+	gone      chan struct{}
+	lost      error
 
 	mu     sync.Mutex
 	routes map[string]*route
@@ -475,12 +478,11 @@ var (
 	knowledgeHooks = []string{agenthost.TypeKnowledgeSearch, agenthost.TypeKnowledgeOpen, agenthost.TypeKnowledgeRelated, agenthost.TypeKnowledgeSave, agenthost.TypeKnowledgeLink}
 )
 
-// allows reports whether the agent host's configuration turns on the hook
-// typ: the knowledge hooks with knowledge, and sandbox.run with the
-// sandbox.
-func (h *hosted) allows(typ string) bool {
-	m := h.reg.Manifest
-	return m.Knowledge != nil && slices.Contains(knowledgeHooks, typ) || m.Sandbox && typ == agenthost.TypeSandboxRun
+// allows reports whether the call's tool may use the hook typ: the
+// knowledge hooks with the agent host's knowledge, and sandbox.run with
+// the tool's sandbox.
+func (l *callStream) allows(typ string) bool {
+	return l.reg.Manifest.Knowledge != nil && slices.Contains(knowledgeHooks, typ) || l.sandboxed && typ == agenthost.TypeSandboxRun
 }
 
 // take takes frame e of run rc, which is cc's call or, with a nil cc, a

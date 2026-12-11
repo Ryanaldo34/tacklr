@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -122,14 +123,12 @@ func TestTheEngineRefusesAnInvalidManifestWithEveryFailure(t *testing.T) {
 	manifest, secrets := testManifest("1")
 	manifest.AgentHost.Name = ""
 	manifest.Agents[0].Model = "unknown"
-	manifest.Tools = append(manifest.Tools, agenthost.Tool{Name: "search", Schema: manifest.Tools[0].Schema, Builtin: "knowledge"})
 
 	err := <-startAgentHost(t, l.url.String(), l.client, manifest, secrets).served
 
 	require.ErrorIs(t, err, ErrInvalid)
 	require.ErrorContains(t, err, "agent_host.name is required")
 	require.ErrorContains(t, err, `agents[0]: model "unknown" is none of models`)
-	require.ErrorContains(t, err, "tools[1]: built-in search needs knowledge")
 }
 
 func TestALaterRegistrationReplacesTheActiveOneWhichDrains(t *testing.T) {
@@ -487,10 +486,49 @@ func TestManifestGivesEachSessionTheBuiltinsItsAgentHostConfiguresAndItDoesNotDi
 	require.Contains(t, tools["link"].description, "- about (note → any): What a note is about.")
 	require.Equal(t, &agenthost.EmbedderSecrets{Endpoint: "http://embed", APIKey: "ek"}, s.Brain.Embedder)
 	require.Equal(t, []any{"note"}, tools["save"].parameters["properties"].(map[string]any)["kind"].(map[string]any)["enum"])
+	require.True(t, m.Tools[slices.IndexFunc(m.Tools, func(t agenthost.Tool) bool { return t.Name == "run_command" })].Sandbox)
 	require.True(t, m.Sandbox)
 	require.Equal(t, []agenthost.Supervisor{{Address: "supervisor:7443"}}, s.Sandbox.Supervisors)
 	require.False(t, off.Sandbox)
 	require.Nil(t, offSecrets.Sandbox)
+}
+
+func TestManifestLeavesOutEachBuiltinWhoseRequirementItsAgentHostLacks(t *testing.T) {
+	// Arrange
+	b := AgentHost{
+		Knowledge: &Knowledge{Store: KnowledgeBackend{Kind: "postgres", DSN: "postgres://brain"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}},
+		Agents:    []HostedAgent{{Name: "support", Default: true, Model: "main"}},
+	}
+
+	// Act
+	m, _, _ := manifestOf(t, b)
+
+	// Assert
+	require.Equal(t, []string{"ask_user", "list_children", "cancel_child", "search", "open", "related", "create_plan", "edit_plan", "complete_todo", "list_plan"}, m.Agents[0].Tools)
+}
+
+func TestManifestGivesTheSandboxToEachToolThatUsesIt(t *testing.T) {
+	// Arrange
+	shell := NewTool(ToolConfig{Name: "shell", Sandbox: true, Handler: func() (string, error) { return "", nil }})
+	b := AgentHost{
+		Tools:   []*Tool{shell},
+		Sandbox: &Sandbox{Supervisors: []SandboxSupervisor{{Address: "supervisor:7443"}}},
+		Agents:  []HostedAgent{{Name: "support", Default: true, Model: "main", Tools: []string{"shell"}, BuiltinsDisabled: []string{"run_command"}}},
+	}
+
+	// Act
+	m, s, _ := manifestOf(t, b)
+
+	// Assert
+	var sandboxed []string
+	for _, tool := range m.Tools {
+		if tool.Sandbox {
+			sandboxed = append(sandboxed, tool.Name)
+		}
+	}
+	require.Equal(t, []string{"shell"}, sandboxed)
+	require.True(t, m.Sandbox)
+	require.Equal(t, []agenthost.Supervisor{{Address: "supervisor:7443"}}, s.Sandbox.Supervisors)
 }
 
 func TestServeFailsWithTheErrorOfSkillsItCannotList(t *testing.T) {

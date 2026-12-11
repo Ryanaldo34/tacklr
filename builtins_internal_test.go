@@ -134,3 +134,16 @@ func TestReadSkill_readsTheSkillsInstructions(t *testing.T) {
 		t.Fatalf("read_skill = %q, want the instructions", got)
 	}
 }
+
+// TestFormatPlan_numbersEachTodoWithItsStatusAndDescription: list_plan
+// lists the plan numbered, each todo with its status, and its
+// description when it has one.
+func TestFormatPlan_numbersEachTodoWithItsStatusAndDescription(t *testing.T) {
+	t.Parallel()
+
+	got := formatPlan([]Todo{{Title: "Look", Status: TodoStatusCompleted}, {Title: "Ship", Status: TodoStatusInProgress, Description: "finish"}})
+
+	if want := "Active plan (2 todos):\n1. [completed] Look\n2. [in_progress] Ship\n   Description: finish"; got != want {
+		t.Fatalf("plan = %q, want %q", got, want)
+	}
+}

@@ -4,7 +4,6 @@
 package builtins
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
@@ -96,18 +95,4 @@ func (d Data) Prompt(on map[string]bool, values map[string]string) []agenthost.S
 		sections = append(sections, agenthost.Section{Name: name, Text: text})
 	}
 	return sections
-}
-
-// FormatPlan is todos as list_plan returns them and a handoff quotes
-// them: numbered, each todo with its status and description.
-func FormatPlan(todos []agenthost.Todo) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Active plan (%d todos):\n", len(todos))
-	for i, todo := range todos {
-		fmt.Fprintf(&b, "%d. [%s] %s\n", i+1, todo.Status, todo.Title)
-		if todo.Description != "" {
-			fmt.Fprintf(&b, "   Description: %s\n", todo.Description)
-		}
-	}
-	return strings.TrimRight(b.String(), "\n")
 }

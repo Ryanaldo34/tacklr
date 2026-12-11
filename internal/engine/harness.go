@@ -56,7 +56,7 @@ type harness struct {
 }
 
 // newHarness is the harness of turn's session, labeled label, with tools,
-// whose spawn_specialist may start specialists, on profile with its system
+// whose calls may start specialists, on profile with its system
 // prompt. The prompt is the same for every request and every build from
 // the same inputs, so a provider's prompt cache holds across requests and
 // rebuilds: it computes the request prefix once.

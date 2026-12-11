@@ -79,8 +79,8 @@ func (r *runContext) LinkKnowledge(ctx context.Context, q KnowledgeLink) (from, 
 }
 
 // RunScript runs the bash script on the session's sandbox worker, with
-// the turn's mounts as its workspace. Only an agent host that turns on
-// run_command has it. It fails with a *credential.Expired naming the
+// the turn's mounts as its workspace. Only a tool with
+// ToolConfig.Sandbox has it. It fails with a *credential.Expired naming the
 // folders whose credentials lapsed. It is not a side effect itself: a run
 // that must not run its script twice runs it in one (SideEffect).
 func (r *runContext) RunScript(ctx context.Context, script string) (ScriptOutput, error) {

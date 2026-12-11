@@ -2,7 +2,6 @@ package agenthost
 
 import (
 	"errors"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -20,7 +19,7 @@ func full() (Manifest, Secrets) {
 		Tools: []Tool{
 			{Name: "lookup", Schema: schema},
 			{Name: "lookup", Namespace: "crm2", Schema: schema},
-			{Name: RunCommand, Schema: schema, Builtin: "sandbox"},
+			{Name: "run_command", Schema: schema, Sandbox: true},
 		},
 		MCP: []MCP{{Server: MCPServer{Name: "crm", Type: "http", URL: "https://crm.example/mcp"}}},
 		Knowledge: &Knowledge{
@@ -32,7 +31,7 @@ func full() (Manifest, Secrets) {
 			WriteKinds: []string{"note"},
 		},
 		Sandbox:     true,
-		Agents:      []Agent{{Name: "support", Default: true, Model: "main", Tools: []string{"lookup", RunCommand}, MCP: []string{"crm"}, Specialists: []string{"researcher"}}},
+		Agents:      []Agent{{Name: "support", Default: true, Model: "main", Tools: []string{"lookup", "run_command"}, MCP: []string{"crm"}, Specialists: []string{"researcher"}}},
 		Specialists: []Specialist{{Name: "researcher", Model: "main", Tools: []string{"lookup"}}},
 	}, Secrets{
 		Providers: map[string]Provider{"claude": {Kind: "anthropic", APIKey: "sk-secret"}},
@@ -80,9 +79,7 @@ func TestValidateRefusesEachBrokenRuleNamingNoSecret(t *testing.T) {
 		{"a write kind that is no kind", func(m *Manifest, _ *Secrets) { m.Knowledge.WriteKinds = []string{"memo"} }, `knowledge.write_kinds: "memo" is none of knowledge.kinds`},
 		{"a graph without its secret", func(_ *Manifest, s *Secrets) { s.Brain.Graph = nil }, "knowledge.graph and secrets.brain.graph are not both set"},
 		{"an embedder without its secret", func(_ *Manifest, s *Secrets) { s.Brain.Embedder = nil }, "knowledge.embedder and secrets.brain.embedder are not both set"},
-		{"no agent", func(m *Manifest, s *Secrets) {
-			m.Agents, m.Sandbox, s.Sandbox = nil, false, nil
-		}, "agents: at least one agent is required"},
+		{"no agent", func(m *Manifest, _ *Secrets) { m.Agents = nil }, "agents: at least one agent is required"},
 		{"two agents of one name", func(m *Manifest, _ *Secrets) {
 			m.Agents = append(m.Agents, m.Agents[0])
 			m.Agents[1].Default = false
@@ -97,11 +94,11 @@ func TestValidateRefusesEachBrokenRuleNamingNoSecret(t *testing.T) {
 		{"an agent of an unknown specialist", func(m *Manifest, _ *Secrets) { m.Agents[0].Specialists = []string{"coder"} }, `agents[0]: specialist "coder" is none of specialists`},
 		{"two specialists of one name", func(m *Manifest, _ *Secrets) { m.Specialists = append(m.Specialists, m.Specialists[0]) }, `specialists[1]: name "researcher" is empty or another specialist's`},
 		{"a specialist of an unknown tool", func(m *Manifest, _ *Secrets) { m.Specialists[0].Tools = []string{"lookup2"} }, `specialists[0]: tool "lookup2" is none of tools`},
-		{"run_command without sandbox", func(m *Manifest, s *Secrets) { m.Sandbox = false; s.Sandbox = nil }, "sandbox is false, but the run_command built-in is in an agent's or specialist's tools: true"},
+		{"a sandbox tool without sandbox", func(m *Manifest, s *Secrets) { m.Sandbox = false; s.Sandbox = nil }, "sandbox is false, but a tool uses the sandbox: true"},
+		{"sandbox without a sandbox tool", func(m *Manifest, _ *Secrets) { m.Tools[2].Sandbox = false }, "sandbox is true, but a tool uses the sandbox: false"},
 		{"sandbox without supervisors", func(_ *Manifest, s *Secrets) { s.Sandbox = nil }, "sandbox has no secrets.sandbox.supervisors"},
 		{"sandbox secrets without sandbox", func(m *Manifest, _ *Secrets) {
-			m.Agents[0].Tools = []string{"lookup"}
-			m.Sandbox = false
+			m.Tools[2].Sandbox, m.Sandbox = false, false
 		}, "secrets.sandbox is set without sandbox"},
 	}
 	for _, c := range cases {
@@ -129,21 +126,8 @@ func TestSessionIsTheNamedAgentOrTheDefaultAndTheNamedSpecialist(t *testing.T) {
 	require.NoError(t, errors.Join(agentErr, namedErr, researcherErr))
 	require.Equal(t, m.Agents[0], agent)
 	require.Equal(t, m.Agents[0], named)
-	require.Equal(t, Specialist{Name: "support", Model: "main", Tools: []string{"lookup", RunCommand}, Specialists: []string{"researcher"}}, asSpecialist)
+	require.Equal(t, Specialist{Name: "support", Model: "main", Tools: []string{"lookup", "run_command"}, Specialists: []string{"researcher"}}, asSpecialist)
 	require.Equal(t, m.Specialists[0], researcher)
 	require.EqualError(t, ghostAgent, "agent ghost is not in agent host acme-agents 1")
 	require.EqualError(t, ghostSpecialist, "specialist ghost is not in agent host acme-agents 1")
-}
-
-func TestValidateLetsAUserToolNamedRunCommandRunWithoutASandbox(t *testing.T) {
-	// Arrange
-	m, s := full()
-	m.Tools[slices.IndexFunc(m.Tools, func(tool Tool) bool { return tool.Name == RunCommand })].Builtin = ""
-	m.Sandbox, s.Sandbox = false, nil
-
-	// Act
-	err := Validate(m, s)
-
-	// Assert
-	require.NoError(t, err)
 }

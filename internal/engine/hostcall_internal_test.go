@@ -18,6 +18,7 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/testtls"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
@@ -233,6 +234,29 @@ func TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall(t *testing
 		if err != nil || !strings.Contains(got, c.want) {
 			t.Errorf("%s: %q %v; want the probe failed with %q", name, got, err, c.want)
 		}
+	}
+}
+
+// TestHostedTools_onlyAToolThatUsesTheSandboxRunsScripts: on an agent
+// host with a sandbox, a script run of a tool that does not use the
+// sandbox is a protocol violation that fails its call.
+func TestHostedTools_onlyAToolThatUsesTheSandboxRunsScripts(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	ca := testtls.NewAuthority(t)
+	cert, key := ca.ClientPEM(t)
+	peek := tacklr.NewTool(tacklr.ToolConfig{Name: "peek", Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
+		_, err := cc.RunScript(ctx, "ls")
+		return "", err
+	}})
+	r := hostedIn(t, tacklr.AgentHost{Tools: []*tacklr.Tool{peek}, Sandbox: &tacklr.Sandbox{Supervisors: []tacklr.SandboxSupervisor{{Address: "sbx-1:7443", CA: ca.PEM(), Cert: cert, Key: key}}}}, nil)
+
+	// Act
+	_, _, got, err := runIn(t, r, state{}, tc("p1", "peek", "{}"), recording(t))
+
+	// Assert
+	if err != nil || !strings.Contains(got, `protocol violation: a call cannot send "sandbox.run"`) {
+		t.Fatalf("peek = %q %v; want the call failed with the violation", got, err)
 	}
 }
 

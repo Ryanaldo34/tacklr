@@ -74,9 +74,10 @@ type Retry struct {
 	FailOn       []string `json:"fail_on,omitzero"`
 }
 
-// Tool is one tool the agent host serves, a built-in or the user's. Builtin
-// names its built-in group, empty for a user tool. Title is the call's
-// title for clients, with {param} filled from the call's arguments.
+// Tool is one tool the agent host serves. Title is the call's title for
+// clients, with {param} filled from the call's arguments. Sandbox is
+// whether its runs may run scripts on the session's sandbox
+// (sandbox.run).
 type Tool struct {
 	Name        string         `json:"name"`
 	Namespace   string         `json:"namespace,omitempty"`
@@ -89,7 +90,7 @@ type Tool struct {
 	Strict      bool           `json:"strict"`
 	Schema      map[string]any `json:"schema"`
 	Middleware  Middleware     `json:"middleware"`
-	Builtin     string         `json:"builtin,omitempty"`
+	Sandbox     bool           `json:"sandbox,omitempty"`
 }
 
 // QualifiedName is the name the model calls the tool by.
@@ -194,17 +195,15 @@ type Relation struct {
 
 // Agent is an agent a session runs. Tools are qualified tool names, MCP
 // server names and Specialists specialist names, each of the manifest's.
-// BuiltinsDisabled names the built-in tools and groups the SDK left out.
 type Agent struct {
-	Name             string    `json:"name"`
-	Default          bool      `json:"default,omitempty"`
-	Model            string    `json:"model"`
-	Prompt           []Section `json:"prompt"`
-	Tools            []string  `json:"tools"`
-	MCP              []string  `json:"mcp,omitempty"`
-	Specialists      []string  `json:"specialists,omitempty"`
-	PlanLock         bool      `json:"plan_lock,omitempty"`
-	BuiltinsDisabled []string  `json:"builtins_disabled,omitempty"`
+	Name        string    `json:"name"`
+	Default     bool      `json:"default,omitempty"`
+	Model       string    `json:"model"`
+	Prompt      []Section `json:"prompt"`
+	Tools       []string  `json:"tools"`
+	MCP         []string  `json:"mcp,omitempty"`
+	Specialists []string  `json:"specialists,omitempty"`
+	PlanLock    bool      `json:"plan_lock,omitempty"`
 }
 
 // Specialist is an agent an agent or specialist starts as a child session.
@@ -296,9 +295,6 @@ var (
 	reasoningSummaries = []string{"auto", "concise", "detailed"}
 )
 
-// RunCommand is the name of the sandbox's built-in tool.
-const RunCommand = "run_command"
-
 // Validate checks the manifest and its secrets against each other and
 // returns every failure, joined: the SDK before it builds an agent host, and the
 // engine on every register. A failure names a secret by its path, never
@@ -365,13 +361,13 @@ func Validate(m Manifest, s Secrets) error {
 		}
 	}
 
-	tools, sandboxed := map[string]bool{}, map[string]bool{}
+	tools := map[string]bool{}
 	for i, tool := range m.Tools {
 		name := tool.QualifiedName()
 		if tool.Name == "" || tools[name] {
 			fail("tools[%d]: name %q is empty or another tool's", i, name)
 		}
-		tools[name], sandboxed[name] = true, tool.Builtin == "sandbox"
+		tools[name] = true
 		if tool.Schema["type"] != "object" {
 			fail("tools[%d]: %s's schema is not a JSON Schema object", i, name)
 		}
@@ -417,7 +413,6 @@ func Validate(m Manifest, s Secrets) error {
 			}
 		}
 	}
-	commands := false
 	if len(m.Agents) == 0 {
 		fail("agents: at least one agent is required")
 	}
@@ -437,7 +432,6 @@ func Validate(m Manifest, s Secrets) error {
 				fail("%s: MCP server %q is none of mcp", path, name)
 			}
 		}
-		commands = commands || slices.ContainsFunc(a.Tools, func(name string) bool { return sandboxed[name] })
 	}
 	if defaults > 1 {
 		fail("agents: %d agents are the default; at most one may be", defaults)
@@ -450,12 +444,11 @@ func Validate(m Manifest, s Secrets) error {
 		}
 		specialists[sp.Name] = true
 		refs(path, sp.Model, sp.Tools, sp.Specialists)
-		commands = commands || slices.ContainsFunc(sp.Tools, func(name string) bool { return sandboxed[name] })
 	}
 
-	switch {
-	case m.Sandbox != commands:
-		fail("sandbox is %v, but the %s built-in is in an agent's or specialist's tools: %v", m.Sandbox, RunCommand, commands)
+	switch sandboxed := slices.ContainsFunc(m.Tools, func(t Tool) bool { return t.Sandbox }); {
+	case m.Sandbox != sandboxed:
+		fail("sandbox is %v, but a tool uses the sandbox: %v", m.Sandbox, sandboxed)
 	case m.Sandbox && (s.Sandbox == nil || len(s.Sandbox.Supervisors) == 0):
 		fail("sandbox has no secrets.sandbox.supervisors")
 	case !m.Sandbox && s.Sandbox != nil:

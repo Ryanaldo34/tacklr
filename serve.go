@@ -300,7 +300,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		prompt, names, lock := sessionOf(fmt.Sprintf("agents[%d]", i), a.Instructions, a.Tools, a.Specialists, a.BuiltinsDisabled)
 		m.Agents = append(m.Agents, agenthost.Agent{
 			Name: a.Name, Default: a.Default, Model: a.Model, Prompt: prompt, Tools: names, MCP: a.MCP,
-			Specialists: a.Specialists, PlanLock: lock, BuiltinsDisabled: a.BuiltinsDisabled,
+			Specialists: a.Specialists, PlanLock: lock,
 		})
 	}
 	for i, sp := range b.Specialists {
@@ -326,7 +326,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 	if k := b.Knowledge; k != nil {
 		m.Knowledge, s.Brain = k.wire()
 	}
-	if m.Sandbox = slices.ContainsFunc(m.Tools, func(t agenthost.Tool) bool { return t.Builtin == "sandbox" }); m.Sandbox {
+	if m.Sandbox = slices.ContainsFunc(m.Tools, func(t agenthost.Tool) bool { return t.Sandbox }); m.Sandbox && b.Sandbox != nil {
 		s.Sandbox = &agenthost.SandboxSecrets{}
 		for _, sup := range b.Sandbox.Supervisors {
 			s.Sandbox.Supervisors = append(s.Sandbox.Supervisors, agenthost.Supervisor(sup))
