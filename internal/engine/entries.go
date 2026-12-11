@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -37,7 +36,7 @@ const (
 	// which each step, job and specialist the turn starts runs in.
 	rowSpan = "span"
 	// rowCall is one call of the Tools step the session waits on that ran
-	// (a harness.Call), keyed by its id; the step's own entry deletes them.
+	// (a roundCall), keyed by its id; the step's own entry deletes them.
 	rowCall = "call"
 	// rowEffect is the record of one side effect of a call of the open
 	// round or with a running job (a callEffect), keyed by effectScope.key;
@@ -67,11 +66,11 @@ func (sc effectScope) key(key string) string {
 // callEffect is a row of a side effect: its scope and its record.
 type callEffect struct {
 	effectScope
-	Effect harness.Effect `json:"effect"`
+	Effect effect `json:"effect"`
 }
 
 // effectEntry is the entry that logs rec, a record of sc.
-func effectEntry(sc effectScope, rec harness.Effect) ledger.Entry {
+func effectEntry(sc effectScope, rec effect) ledger.Entry {
 	row := session.Row{Kind: rowEffect, Key: sc.key(rec.Key), Value: encode(callEffect{effectScope: sc, Effect: rec})}
 	return ledger.Entry{Kind: kindEffect, Changes: []session.RowChange{{Row: row}}}
 }

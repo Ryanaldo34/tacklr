@@ -192,6 +192,37 @@ func TestOutbox_aRestartedEnginePublishesFromWhereTheLedgerSaysTheBusHasEvents(t
 	}
 }
 
+// TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead: a session
+// whose read fails in the ledger is left for its next wake, and a recover
+// takes back the others, publishing the events the bus did not take.
+func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	L, pool, schema := pgLedger(t)
+	down := newBus()
+	down.setDown()
+	before, _ := hostedWith(t, engine.Config{Ledger: L, Bus: down}, hello(t), tacklr.AgentHost{})
+	create(t, before, session.Create{ID: "unreadable"})
+	id := create(t, before, session.Create{})
+	prompt(t, before, id, "hi")
+	if err := before.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, pool, "ALTER TABLE "+schema+".ledger_sessions ALTER COLUMN parent DROP NOT NULL")
+	exec(t, pool, "UPDATE "+schema+".ledger_sessions SET parent = NULL WHERE id = 'unreadable'")
+	b := newBus()
+	after, _ := hostedWith(t, engine.Config{Ledger: L, Bus: b}, hello(t), tacklr.AgentHost{})
+
+	// Act
+	err := after.Recover(t.Context())
+	_, published := b.until(t, completes(1))
+
+	// Assert
+	if want := loggedSeqs(t, after, id); err != nil || !slices.Equal(seqs(published, id), want) {
+		t.Fatalf("recover %v; the bus has seqs %v, want the log's %v", err, seqs(published, id), want)
+	}
+}
+
 // TestOutbox_theEventsOfATreeDeletedWhileTheyPublishArrive: the events a
 // publish holds as their tree is deleted reach the bus, and its publisher
 // ends.

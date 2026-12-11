@@ -1,7 +1,6 @@
 package tacklr
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,9 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/session"
 )
 
 // exaAt is an Exa client of a test server that answers with handler.
@@ -26,16 +23,11 @@ func exaAt(t *testing.T, handler http.HandlerFunc) *Exa {
 	return client
 }
 
-// runWeb runs a call of the web tool name with args on client, and returns
-// its result's text.
+// runWeb is the result of a call of the web tool name with args on
+// client.
 func runWeb(t *testing.T, client *Exa, name, args string) string {
 	t.Helper()
-	r := Linked(t, AgentHost{Exa: client}, Linking{Turn: harness.Turn{ID: "s"}})
-	out, _, err := r.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: message.ToolCall{ID: "c", Name: name, Arguments: args}}, harness.Effects{Record: func(context.Context, harness.Effect) error { return nil }}, func(session.Event) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return out.Result.Content
+	return called(t, AgentHost{Exa: client}, message.ToolCall{ID: "c", Name: name, Arguments: args})
 }
 
 // TestSearchRequest_movesSiteOperatorsAndBoundsTheCount: a site: operator

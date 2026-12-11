@@ -9,7 +9,6 @@ import (
 	"slices"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
@@ -62,10 +61,10 @@ const (
 
 // request is the step a session asks for, whose result is its next input.
 type request struct {
-	Kind   requestKind      `json:"kind"`
-	Block  bool             `json:"block,omitempty"`
-	Commit harness.CommitIn `json:"commit,omitzero"`
-	Calls  []harness.CallIn `json:"calls,omitempty"`
+	Kind   requestKind `json:"kind"`
+	Block  bool        `json:"block,omitempty"`
+	Commit commitIn    `json:"commit,omitzero"`
+	Calls  []callIn    `json:"calls,omitempty"`
 }
 
 // brainWrite is a write a step asks of the agent's brain: a record to
@@ -73,7 +72,7 @@ type request struct {
 // logged, and again after a crash until the next entry: each is
 // idempotent.
 type brainWrite struct {
-	Keep *harness.Keep `json:"keep,omitempty"`
+	Keep *keep `json:"keep,omitempty"`
 }
 
 // output is what a step does, in order: an event it emits, the start or
@@ -87,9 +86,9 @@ type output struct {
 	Begin    *starting
 	EndTurn  string
 	Err      *session.Failure
-	Start    *harness.JobStart
+	Start    *jobStart
 	Cancel   *jobRef
-	Deliver  *harness.JobEnd
+	Deliver  *jobEnd
 	Children *wake
 	Root     *wake
 }
@@ -99,8 +98,8 @@ type output struct {
 // Err is why the others did not. Scoped says the step asked the turn's
 // knowledge scope.
 type input struct {
-	Round  *harness.Round
-	Calls  []harness.Call
+	Round  *round
+	Calls  []roundCall
 	Err    error
 	Scoped bool
 }
@@ -146,7 +145,7 @@ type sessionState struct {
 	// them into the session's user state.
 	HostState map[string]any `json:"hostState,omitempty"`
 	// Round is the open round: each call's last outcome.
-	Round *harness.Round `json:"round,omitempty"`
+	Round *round `json:"round,omitempty"`
 	// Finished says the model ended the running turn, which waits on its
 	// jobs.
 	Finished bool `json:"finished,omitempty"`
@@ -163,7 +162,7 @@ type sessionState struct {
 	// prompt's that named some.
 	MCP []session.MCPServer `json:"mcp,omitempty"`
 	// AutoApprove is the session's auto-approve, which each call it runs
-	// gets (harness.CallIn.AutoApprove).
+	// gets (callIn.AutoApprove).
 	AutoApprove bool `json:"autoApprove,omitempty"`
 
 	// Result is how the last turn ended: its answer, or its failure's
@@ -213,7 +212,7 @@ func (t *sessionState) closed() bool {
 // resume of a call already answered, and any wake once the session was
 // delivered a close. A wake to a session that ended is not found, except
 // a close; a prompt past the next is a *PromptError; a resume's answer
-// must answer an ask the session's turn waits on (harness.Round.Asked): it
+// must answer an ask the session's turn waits on (round.asked): it
 // fails with fault.ErrInvalid.
 func (t *sessionState) admit(prompts int, w wake) (bool, error) {
 	n, prompt := w.Prompt.Number, w.Kind == wakePrompt
@@ -221,14 +220,14 @@ func (t *sessionState) admit(prompts int, w wake) (bool, error) {
 	case t.closed(),
 		prompt && n != 0 && n <= prompts,
 		w.Kind == wakeInterrupt && w.Interrupt.Prompt != 0 && w.Interrupt.Prompt < prompts,
-		w.Kind == wakeResume && t.Round.Answered(w.Resume.CallID):
+		w.Kind == wakeResume && t.Round.answered(w.Resume.CallID):
 		return false, nil
 	case t.Ended && w.Kind != wakeClose:
 		return false, fmt.Errorf("%w: session %s ended", session.ErrNotFound, t.SessionID)
 	case prompt && n > prompts+1:
 		return false, &PromptError{ID: t.SessionID, Number: n, Took: prompts}
 	case w.Kind == wakeResume && w.Resume.CallID != "":
-		if _, err := t.Round.Asked(w.Resume.CallID, w.Resume.Answer); err != nil {
+		if _, err := t.Round.asked(w.Resume.CallID, w.Resume.Answer); err != nil {
 			return false, err
 		}
 	}
@@ -254,7 +253,7 @@ const (
 
 // jobRef is one job or specialist the session runs. A queued job has the
 // call that queued it, whose tool runs again to get the job back after a
-// restart (harness.Harness.Replay); its Name is its key. Expired is the
+// restart (harness.replay); its Name is its key. Expired is the
 // credentials a job waits for once they lapsed in it.
 type jobRef struct {
 	ID      session.ID          `json:"id"`
@@ -272,7 +271,7 @@ func (t *sessionState) status() session.Status {
 		Specialist:  t.Specialist,
 		State:       session.Running,
 		Result:      t.Result,
-		Asks:        t.Round.Asks(),
+		Asks:        t.Round.asks(),
 		Expired:     t.expired(),
 		Interrupted: t.Phase == phaseInterrupted,
 		AutoApprove: t.AutoApprove,
@@ -326,10 +325,10 @@ func (t *sessionState) outcome() string {
 }
 
 // jobs are the running jobs and specialists, in start order.
-func (t *sessionState) jobs() []harness.Job {
-	out := make([]harness.Job, len(t.Jobs))
+func (t *sessionState) jobs() []Job {
+	out := make([]Job, len(t.Jobs))
 	for i, j := range t.Jobs {
-		out[i] = harness.Job{ID: string(j.ID), Name: j.Name}
+		out[i] = Job{ID: string(j.ID), Name: j.Name}
 	}
 	return out
 }
@@ -415,7 +414,7 @@ func (t *stepper) between() request {
 		t.Ended = true
 		t.emit(session.Event{Type: session.EventEnded})
 		if t.Task {
-			end := harness.JobEnd{Job: harness.Job{ID: string(t.SessionID), Name: t.Specialist}, Output: t.Result, Failed: t.Terminal == session.Failed}
+			end := jobEnd{Job: Job{ID: string(t.SessionID), Name: t.Specialist}, Output: t.Result, Failed: t.Terminal == session.Failed}
 			t.outs = append(t.outs, output{Deliver: &end})
 		}
 	}
@@ -511,7 +510,7 @@ func (t *stepper) apply(w wake) request {
 		t.steer(p)
 	case wakeResume:
 		r := w.Resume
-		if err := t.Round.Answer(r.CallID, r.Answer); err == nil && (t.Phase == phaseParked || t.Phase == phaseInterrupted) {
+		if err := t.Round.answer(r.CallID, r.Answer); err == nil && (t.Phase == phaseParked || t.Phase == phaseInterrupted) {
 			return t.begin(starting{Kind: wakeResume, Auth: r.Auth, State: r.State, Link: w.Trace})
 		}
 		t.Mounts = r.Auth.Apply(t.Mounts)
@@ -592,7 +591,7 @@ func (t *stepper) begin(s starting) request {
 	t.Mounts = s.Auth.Apply(t.Mounts)
 	t.Terminal, t.Err, t.Result, t.Finished = "", nil, "", false
 	t.Phase = phaseRunning
-	var first harness.CommitIn
+	var first commitIn
 	if s.User != nil {
 		first.Users = []*message.Message{s.User}
 		first.Round, t.Round = t.Round, nil
@@ -610,13 +609,13 @@ func (t *stepper) begin(s starting) request {
 // waits on its jobs and specialists) and check how the turn goes on.
 func (t *stepper) loop() request {
 	rd := t.Round
-	runs := rd.Next()
+	runs := rd.next()
 	switch {
 	case rd == nil:
 		return request{Kind: reqTake, Block: t.Finished && len(t.Jobs) > 0}
-	case rd.Complete():
-		return t.commit(harness.CommitIn{Round: rd}, commitRound)
-	case len(runs) == 0 && rd.Waits():
+	case rd.complete():
+		return t.commit(commitIn{Round: rd}, commitRound)
+	case len(runs) == 0 && rd.waits():
 		return request{Kind: reqTake, Block: true}
 	case len(runs) == 0:
 		t.Phase = phaseParked
@@ -636,7 +635,7 @@ func (t *stepper) check() request {
 	case len(t.Inbox) > 0:
 		users := t.Inbox
 		t.Inbox = nil
-		return t.commit(harness.CommitIn{Users: users}, commitInbox)
+		return t.commit(commitIn{Users: users}, commitInbox)
 	case t.Finished && len(t.Jobs) == 0:
 		t.Terminal = session.Complete
 		t.emit(session.Event{Type: session.EventComplete})
@@ -648,7 +647,7 @@ func (t *stepper) check() request {
 }
 
 // commit asks to commit in, with the host values not committed yet.
-func (t *stepper) commit(in harness.CommitIn, why commitFor) request {
+func (t *stepper) commit(in commitIn, why commitFor) request {
 	in.State, t.For = t.HostState, why
 	return request{Kind: reqCommit, Commit: in}
 }
@@ -673,10 +672,10 @@ func (t *stepper) committed(err error) request {
 }
 
 // failed fails the turn with the error a step ended with. A step the
-// user interrupted ends with harness.ErrInterrupted: the turn takes its
+// user interrupted ends with errInterrupted: the turn takes its
 // wakes, and the one that interrupted decides how it goes on.
 func (t *stepper) failed(err error) request {
-	if errors.Is(err, harness.ErrInterrupted) {
+	if errors.Is(err, errInterrupted) {
 		return request{Kind: reqTake}
 	}
 	return t.fail(failure(err))
@@ -723,9 +722,9 @@ func (t *stepper) emit(ev session.Event) {
 // of each one that asks its user, records the specialists each one starts
 // and the jobs it queued, which run already, and stops the ones it
 // cancels.
-func (t *stepper) record(calls []harness.Call) {
+func (t *stepper) record(calls []roundCall) {
 	for _, c := range calls {
-		t.Round.Record(c.In, c.Out)
+		t.Round.record(c.In, c.Out)
 		if ask := c.Out.Ask; ask != nil {
 			t.emit(session.Event{Type: session.EventAsk, Ask: ask})
 		}
@@ -749,14 +748,14 @@ func (t *stepper) record(calls []harness.Call) {
 // jobEnded takes end, the end of a job or a specialist the session runs:
 // the result of the call that waits on the specialist, or else an inbox
 // message. One the session no longer runs is dropped.
-func (t *stepper) jobEnded(end harness.JobEnd) {
+func (t *stepper) jobEnded(end jobEnd) {
 	i := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return string(j.ID) == end.ID })
 	if i < 0 {
 		return
 	}
 	t.Jobs = slices.Delete(t.Jobs, i, i+1)
 	t.emit(session.Event{Type: session.EventDelivered, Job: end.ID, Content: end.Output})
-	if t.Round.Deliver(end) {
+	if t.Round.deliver(end) {
 		return
 	}
 	verb := "completed"

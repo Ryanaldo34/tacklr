@@ -38,6 +38,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"slices"
@@ -46,7 +47,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
@@ -152,7 +152,7 @@ func New(cfg Config) (*Engine, error) {
 		return nil, errors.New("engine: Config.Addr is required")
 	}
 	run, stop := context.WithCancel(context.Background())
-	creds := harness.HostCredentials{Registry: cfg.Registry}
+	creds := hostCredentials{Registry: cfg.Registry}
 	return &Engine{cfg: cfg, live: newLive(cfg.Registry, creds), creds: creds, ctx: run, stop: stop, sessions: map[session.ID]*sess{}}, nil
 }
 
@@ -161,8 +161,10 @@ func New(cfg Config) (*Engine, error) {
 // it did not take, a step it did not log, brain writes it did not carry
 // out) runs again from the state at its log's tail; the others stay in
 // the ledger until a wake. With a bus, it takes back the sessions, ended
-// or not, whose events the bus does not have, and publishes them. It
-// fails with the errors of the sessions it could not read, joined.
+// or not, whose events the bus does not have, and publishes them. A
+// session it cannot take back is logged, and the others go on: the next
+// wake of that session reads it again. It fails only when the ledger
+// cannot list the sessions to take back.
 func (e *Engine) Recover(ctx context.Context) error {
 	ids, err := e.cfg.Ledger.Owned(ctx, e.cfg.Addr)
 	if err != nil {
@@ -175,17 +177,16 @@ func (e *Engine) Recover(ctx context.Context) error {
 		}
 		ids = slices.Compact(slices.Sorted(slices.Values(append(ids, behind...))))
 	}
-	var errs []error
 	for _, id := range ids {
 		s, err := e.own(ctx, id)
 		if err != nil {
-			errs = append(errs, err)
+			slog.ErrorContext(ctx, "the engine could not take back a session; it is read again at its next wake", "area", telemetry.AreaRuntime, "session", id, "error", err)
 			continue
 		}
 		s.evict()
 		s.mu.Unlock()
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 // Shutdown stops every session's goroutine and waits for them, or for ctx,
@@ -362,7 +363,7 @@ func check(servers []session.MCPServer, state map[string]any) error {
 			return fmt.Errorf("%w: session state %q: %w", fault.ErrInvalid, key, err)
 		}
 	}
-	return harness.CheckMCP(servers)
+	return checkMCP(servers)
 }
 
 // CreateSession creates a session of req.Agent, of the active
@@ -425,7 +426,7 @@ func (e *Engine) Prompt(ctx context.Context, id session.ID, p session.Prompt) er
 // turn, its mounts and state. A session that waits for credentials runs
 // the step that lapsed again. It fails with fault.ErrInvalid for an
 // answer to no call that waits on its user, or one that does not answer
-// its ask (harness.Round.Asked).
+// its ask (round.asked).
 func (e *Engine) Resume(ctx context.Context, id session.ID, r session.Resume) error {
 	if err := check(nil, r.State); err != nil {
 		return err
@@ -509,7 +510,7 @@ func (e *Engine) Status(ctx context.Context, id session.ID) (session.Status, err
 // the ones its tools list (list_children). A specialist waiting on its
 // user still runs; read its status with Status. A child a host created
 // with a Parent is not one of them. It fails as Status does.
-func (e *Engine) Jobs(ctx context.Context, id session.ID) ([]harness.Job, error) {
+func (e *Engine) Jobs(ctx context.Context, id session.ID) ([]Job, error) {
 	st, err := e.state(ctx, id)
 	if err != nil {
 		return nil, err
@@ -627,5 +628,5 @@ func (e *Engine) Authorize(ctx context.Context, a agenthost.Authorize) (agenthos
 	if reg == nil {
 		return agenthost.Decision{}, ErrUnavailable
 	}
-	return harness.HostAuthorize(ctx, reg, a)
+	return hostAuthorize(ctx, reg, a)
 }

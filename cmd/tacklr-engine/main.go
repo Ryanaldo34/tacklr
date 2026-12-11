@@ -36,8 +36,11 @@
 //
 // AWS credentials come from the standard sources: the environment, a web
 // identity token, the container credentials endpoint, then the instance
-// metadata service. On SIGTERM or SIGINT the engine stops its sessions,
-// which run again from their logs at its next start, and exits.
+// metadata service. At its start the engine takes back the sessions it
+// owns; one it cannot read is logged and left for its next wake, and the
+// engine exits only when the ledger cannot list them. On SIGTERM or
+// SIGINT the engine stops its sessions, which run again from their logs
+// at its next start, and exits.
 package main
 
 import (
@@ -183,7 +186,7 @@ func run(ctx context.Context, cfg config) error {
 		wg.Go(func() { _ = api.Consume(serving) })
 	}
 	if err := e.Recover(serving); err != nil {
-		fail(fmt.Errorf("recover the sessions the engine owns: %w", err))
+		fail(fmt.Errorf("list the sessions the engine owns: %w", err))
 	} else {
 		slog.InfoContext(ctx, "the engine serves", "addr", cfg.addr, "agent_hosts", agentHosts.Addr().String(), "host_api", apps.Addr().String(), "bus", cfg.bus)
 	}

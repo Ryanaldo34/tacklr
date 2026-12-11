@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -14,7 +15,6 @@ import (
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine"
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
@@ -295,22 +295,28 @@ func TestEngine_cancelChildStopsAJobAndASpecialist(t *testing.T) {
 	}
 }
 
-// stateAt is the session's State as of entry seq of its log, without the
-// engine's own rows.
-func stateAt(t *testing.T, L ledger.Store, id session.ID, seq session.Seq) harness.State {
+// stateAt is the contents of the session's context window and its user
+// state, as of entry seq of its log.
+func stateAt(t *testing.T, L ledger.Store, id session.ID, seq session.Seq) (window []string, values map[string]string) {
 	t.Helper()
 	rows, err := L.State(t.Context(), id, seq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows = slices.DeleteFunc(rows, func(r session.Row) bool {
-		return slices.Contains([]string{"engine", "span", "call", "effect", "create", "prompts"}, r.Kind)
-	})
-	st, err := harness.LoadState(rows)
-	if err != nil {
-		t.Fatal(err)
+	values = map[string]string{}
+	for _, r := range rows {
+		switch r.Kind {
+		case "message":
+			var m message.Message
+			if err := json.Unmarshal(r.Value, &m); err != nil {
+				t.Fatal(err)
+			}
+			window = append(window, m.Content)
+		case "state":
+			values[r.Key] = string(r.Value)
+		}
 	}
-	return st
+	return window, values
 }
 
 // TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState: a
@@ -358,24 +364,21 @@ func TestEngine_aForkedSpecialistStartsFromItsParentsWindowAndState(t *testing.T
 	}
 
 	// Assert
-	parent := stateAt(t, L, id, calls[1].Seq)
-	var window []string
-	for _, m := range parent.Window {
-		window = append(window, m.Content)
-	}
+	window, values := stateAt(t, L, id, calls[1].Seq)
 	mu.Lock()
 	defer mu.Unlock()
 	if end.Type != session.EventComplete || !slices.Equal(asked["forked-task"], append(window, "forked-task")) || !slices.Equal(asked["fresh-task"], []string{"fresh-task"}) {
 		t.Fatalf("end %+v, the forked specialist got %q, the fresh one %q; want the parent's window %q and its task, and the task alone", end, asked["forked-task"], asked["fresh-task"], window)
 	}
-	var forked harness.State
+	var forked []string
+	var forkedValues map[string]string
 	for _, c := range children {
-		if st := stateAt(t, L, c, 1); len(st.Window) > 0 {
-			forked = st
+		if w, v := stateAt(t, L, c, 1); len(w) > 0 {
+			forked, forkedValues = w, v
 		}
 	}
-	if len(forked.Window) != len(parent.Window) || string(forked.Values["tier"]) != `"pro"` {
-		t.Fatalf("the forked specialist started from %+v, the parent was at %+v; want the parent's window and state", forked, parent)
+	if !slices.Equal(forked, window) || forkedValues["tier"] != `"pro"` || values["tier"] != `"pro"` {
+		t.Fatalf("the forked specialist started from %q %v, the parent was at %q %v; want the parent's window and state", forked, forkedValues, window, values)
 	}
 }
 

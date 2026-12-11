@@ -19,7 +19,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/session"
@@ -48,17 +47,17 @@ type run struct {
 	// events are the durable events of the step that runs, and keeps the
 	// brain writes it asked for.
 	events buffer
-	keeps  []harness.Keep
+	keeps  []keep
 	// span is the turn's span when this run runs it, and spanMoved says
 	// the step started it: its entry logs its context (rowSpan).
 	span      *turnSpan
 	spanMoved bool
 	// st is the session's State as the step that runs staged it; its entry
 	// logs the rows it changed.
-	st harness.State
+	st state
 	// done are the calls of the Tools step that ran, by id, under s.mu:
 	// the step runs the others, and its entry deletes their call rows.
-	done map[string]harness.Call
+	done map[string]roundCall
 }
 
 // buffer collects the durable events of a step, for its append.
@@ -119,7 +118,7 @@ func (r *run) write(in input) error {
 			task := wake{Kind: wakePrompt, Prompt: session.Prompt{Text: out.Start.Task}, Trace: s.span}
 			var rows []session.RowChange
 			if out.Start.Fork {
-				rows = harness.Rows(harness.State{}, r.st.Fork())
+				rows = stateRows(state{}, r.st.fork())
 			}
 			id := session.ID(out.Start.ID)
 			creates = append(creates, r.e.newSession(id, ledger.Session{Root: s.rec.Root, Parent: s.id}, newState(id, ident, nil), rows, task))
@@ -138,13 +137,13 @@ func (r *run) write(in input) error {
 	for _, k := range r.keeps {
 		next.Writes = append(next.Writes, brainWrite{Keep: &k})
 	}
-	rows := harness.Rows(s.st, r.st)
+	rows := stateRows(s.st, r.st)
 	for id := range r.done {
 		rows = append(rows, session.RowChange{Row: session.Row{Kind: rowCall, Key: id}, Delete: true})
 	}
 	var drop []effectScope
 	for sc, recs := range s.records {
-		open := next.Round != nil && slices.ContainsFunc(next.Round.Calls, func(c harness.Call) bool { return c.In.Tool.ID == sc.Call && !c.Out.Done() })
+		open := next.Round != nil && slices.ContainsFunc(next.Round.Calls, func(c roundCall) bool { return c.In.Tool.ID == sc.Call && !c.Out.done() })
 		if open || slices.ContainsFunc(next.Jobs, func(j jobRef) bool { return j.Kind == jobQueued && j.Call.ID == sc.Call }) {
 			continue
 		}
@@ -176,7 +175,7 @@ func (r *run) write(in input) error {
 	}
 	if err == nil {
 		next.Mail = slices.DeleteFunc(s.state.Mail, func(q queued) bool { return q.Seq <= next.TakenThrough })
-		s.state, s.st, r.keeps, r.done, r.spanMoved = next, r.st, nil, map[string]harness.Call{}, false
+		s.state, s.st, r.keeps, r.done, r.spanMoved = next, r.st, nil, map[string]roundCall{}, false
 		for _, sc := range drop {
 			delete(s.records, sc)
 		}
@@ -265,10 +264,10 @@ func (r *run) stepContext() context.Context {
 }
 
 // wait runs fn in a step's context, which a wake that interrupts stops
-// with harness.ErrInterrupted as its cause, and so does one already in the
+// with errInterrupted as its cause, and so does one already in the
 // mailbox; a call whose append failed stops it with the ledger's error,
 // and the engine's shutdown with context.Canceled. It returns fn's error,
-// harness.ErrInterrupted for a step the user interrupted, and any other
+// errInterrupted for a step the user interrupted, and any other
 // cause, which stops the run.
 func (r *run) wait(fn func(ctx context.Context) error) (err, stop error) {
 	ctx, cancel := context.WithCancelCause(r.stepContext())
@@ -277,7 +276,7 @@ func (r *run) wait(fn func(ctx context.Context) error) (err, stop error) {
 	s.mu.Lock()
 	s.stepCancel = cancel
 	if slices.ContainsFunc(s.state.Mail, func(q queued) bool { return q.Wake.interrupts() }) {
-		cancel(harness.ErrInterrupted)
+		cancel(errInterrupted)
 	}
 	s.mu.Unlock()
 	err = fn(ctx)
@@ -293,7 +292,7 @@ func (r *run) wait(fn func(ctx context.Context) error) (err, stop error) {
 // stopped is why ctx, a step's, ended, unless the user interrupted it:
 // the run stops then.
 func stopped(ctx context.Context) error {
-	if cause := context.Cause(ctx); !errors.Is(cause, harness.ErrInterrupted) {
+	if cause := context.Cause(ctx); !errors.Is(cause, errInterrupted) {
 		return cause
 	}
 	return nil
@@ -315,7 +314,7 @@ func (r *run) emitter(b *buffer) func(session.Event) {
 // the engine built for it (live). It fails with ctx's error, and with why
 // what the registration configures could not be built, which it logs and
 // counts: the step runs again after a backoff.
-func (r *run) registered(ctx context.Context) (*harness.Registered, error) {
+func (r *run) registered(ctx context.Context) (*registered, error) {
 	reg, err := r.e.cfg.Registry.Current(ctx)
 	if err != nil {
 		return nil, err
@@ -337,15 +336,15 @@ var errUnbuilt = errors.New("engine: the agent host's registration could not be 
 var errHook = errors.New("engine: the agent host's host hook failed")
 
 // scope asks the knowledge scope of the session's turn, which the step's
-// entry logs (harness.State.Scope), at the turn's first step: that of the
-// registration its harness was built of (harness.TurnScope). It stops with
+// entry logs (State.Scope), at the turn's first step: that of the
+// registration its harness was built of (turnScope). It stops with
 // the hook's error, which runs the step again.
 func (r *run) scope(ctx context.Context) error {
 	s := r.s
 	s.mu.Lock()
 	parent, ident := s.state.Parent, s.state.identity
 	s.mu.Unlock()
-	scope, err := harness.TurnScope(ctx, s.reg, harness.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist})
+	scope, err := turnScope(ctx, s.reg, turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist})
 	if err != nil {
 		failed(ctx, s.id, "scope", err)
 		return fmt.Errorf("%w: %w", errHook, err)
@@ -371,7 +370,7 @@ func failed(ctx context.Context, id session.ID, reason string, err error) {
 // the step, or lapses it for an expiry, and stops with registered's, and
 // with an agent host that failed to give a credential, which run it
 // again.
-func (r *run) harness(ctx context.Context) (h *harness.Harness, bindings []mount.Binding, err, stop error) {
+func (r *run) harness(ctx context.Context) (h *harness, bindings []mount.Binding, err, stop error) {
 	s := r.s
 	s.mu.Lock()
 	servers, bindings, parent, ident := s.state.MCP, s.state.Mounts, s.state.Parent, s.state.identity
@@ -382,7 +381,7 @@ func (r *run) harness(ctx context.Context) (h *harness.Harness, bindings []mount
 	}
 	if s.h == nil || registered.Registration != s.reg || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
 		s.closeHarness()
-		h, err := registered.Harness(ctx, harness.Turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist, MCP: servers, Credentials: r.e.creds})
+		h, err := registered.harness(ctx, turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist, MCP: servers, Credentials: r.e.creds})
 		_, host := errors.AsType[*fault.EffectError](err)
 		switch {
 		case host || errors.Is(err, registry.ErrLost):
@@ -554,8 +553,8 @@ func (r *run) steps() (err error) {
 
 // commit is a commit step; the commit metric counts how it ended. A
 // cancel does not stop it.
-func (r *run) commit(h *harness.Harness, in harness.CommitIn) error {
-	st, keeps, err := h.Commit(r.stepContext(), r.st, in, r.emitter(&r.events))
+func (r *run) commit(h *harness, in commitIn) error {
+	st, keeps, err := h.commit(r.stepContext(), r.st, in, r.emitter(&r.events))
 	outcome := telemetry.OutcomeOK
 	if err != nil {
 		outcome = telemetry.OutcomeError
@@ -569,17 +568,17 @@ func (r *run) commit(h *harness.Harness, in harness.CommitIn) error {
 
 // infer is a model request step. An interrupt drops its reply and the
 // events it made.
-func (r *run) infer(h *harness.Harness) (*harness.Round, error) {
-	var round *harness.Round
-	var st harness.State
-	var keeps []harness.Keep
+func (r *run) infer(h *harness) (*round, error) {
+	var round *round
+	var st state
+	var keeps []keep
 	err, _ := r.wait(func(ctx context.Context) error {
 		var err error
-		round, st, keeps, err = h.Infer(ctx, r.st, r.emitter(&r.events))
+		round, st, keeps, err = h.infer(ctx, r.st, r.emitter(&r.events))
 		return err
 	})
 	switch {
-	case errors.Is(err, harness.ErrInterrupted):
+	case errors.Is(err, errInterrupted):
 		r.events.take()
 		return nil, err
 	case err == nil:
@@ -592,12 +591,12 @@ func (r *run) infer(h *harness.Harness) (*harness.Round, error) {
 // maxToolCalls at once, except the calls that ran before. A call appends
 // its entry and its events when it ran, so a step that runs again runs
 // only the calls that did not; once the user interrupted it, each call
-// that did not end ends interrupted (harness.Harness.RunCall). It
+// that did not end ends interrupted (harness.runCall). It
 // returns the calls that ran, why the others did not (the interrupt, or
 // the failure of the first call of the reply that failed), and why the
 // run stops: the ledger's error when a call's append failed, or the
 // shutdown.
-func (r *run) tools(h *harness.Harness, bindings []mount.Binding, calls []harness.CallIn) ([]harness.Call, error, error) {
+func (r *run) tools(h *harness, bindings []mount.Binding, calls []callIn) ([]roundCall, error, error) {
 	s := r.s
 	errs := make([]error, len(calls))
 	err, stop := r.wait(func(ctx context.Context) error {
@@ -621,7 +620,7 @@ func (r *run) tools(h *harness.Harness, bindings []mount.Binding, calls []harnes
 	})
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]harness.Call, 0, len(r.done))
+	out := make([]roundCall, 0, len(r.done))
 	for _, in := range calls {
 		if c, ok := r.done[in.Tool.ID]; ok {
 			out = append(out, c)
@@ -631,56 +630,49 @@ func (r *run) tools(h *harness.Harness, bindings []mount.Binding, calls []harnes
 }
 
 // runCall runs the call in on the session's State with the turn's
-// bindings and the records of its side effects, each of which it appends
-// as its own entry as the call goes, and once it ran appends its entry,
-// with its input and outcome as a call row, and its events, and starts
-// the jobs it queued. A call the user interrupted is logged with its
-// interrupted result. It fails for a call whose step stopped meanwhile,
-// which reports why, not what its tool returned, and for one whose run
-// failed, which runs again with its step and fails the same way; a call
-// whose agent host was lost stops the step, which runs again from its log.
-func (r *run) runCall(ctx context.Context, h *harness.Harness, bindings []mount.Binding, in harness.CallIn) error {
+// bindings and the records of its side effects, each of which the session
+// appends as its own entry as the call goes, and once it ran appends its
+// entry, with its input and outcome as a call row, and its events, and
+// starts the jobs it queued on its agent host stream. A call the user
+// interrupted is logged with its interrupted result. It fails for a call
+// whose step stopped meanwhile, which reports why, not what its tool
+// returned, and for one whose run failed, which runs again with its step
+// and fails the same way; a call whose agent host was lost stops the
+// step, which runs again from its log, and so does an append that fails
+// (wait).
+func (r *run) runCall(ctx context.Context, h *harness, bindings []mount.Binding, in callIn) error {
 	s := r.s
 	s.mu.Lock()
-	effects := s.sideEffects(effectScope{Call: in.Tool.ID}, r.appendCall)
+	stop := s.stepCancel
 	s.mu.Unlock()
 	var b buffer
-	out, logged, err := h.RunCall(ctx, r.st, bindings, in, effects, r.emitter(&b))
-	if err := cmp.Or(stopped(ctx), err); err != nil {
-		logged(false)
-		if errors.Is(err, registry.ErrLost) {
-			failed(ctx, s.id, "lost", err)
-			s.mu.Lock()
-			s.stepCancel(err)
-			s.mu.Unlock()
+	out, l, err := h.runCall(ctx, s, stop, r.st, bindings, in, r.emitter(&b))
+	err = cmp.Or(stopped(ctx), err)
+	switch {
+	case errors.Is(err, registry.ErrLost):
+		failed(ctx, s.id, "lost", err)
+		stop(err)
+	case err == nil:
+		c := roundCall{In: in, Out: out}
+		entry := ledger.Entry{Kind: kindCall, Changes: []session.RowChange{{Row: session.Row{Kind: rowCall, Key: in.Tool.ID, Value: encode(c)}}}}
+		s.mu.Lock()
+		if _, err = s.append(ctx, ledger.Write{Entries: append(b.take(), entry)}); err != nil {
+			stop(err)
+		} else {
+			r.done[in.Tool.ID] = c
 		}
+		s.mu.Unlock()
+	}
+	if l != nil {
+		l.logged(err == nil, out.Queued)
+	}
+	if err != nil {
 		return err
 	}
-	c := harness.Call{In: in, Out: out}
-	entry := ledger.Entry{Kind: kindCall, Changes: []session.RowChange{{Row: session.Row{Kind: rowCall, Key: in.Tool.ID, Value: encode(c)}}}}
-	if err := r.appendCall(ctx, append(b.take(), entry), func() { r.done[in.Tool.ID] = c }); err != nil {
-		logged(false)
-		return err
-	}
-	runs := logged(true)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, j := range out.Queued {
-		s.startJob(jobRef{ID: session.ID(j.ID), Name: j.Name, Kind: jobQueued, Call: &in.Tool}, runs[j.ID])
+		s.startJob(jobRef{ID: session.ID(j.ID), Name: j.Name, Kind: jobQueued, Call: &in.Tool}, l, nil)
 	}
-	return nil
-}
-
-// appendCall appends entries of a call, then runs appended, under s.mu.
-// A failed append stops the step, and the run with it (wait).
-func (r *run) appendCall(ctx context.Context, entries []ledger.Entry, appended func()) error {
-	s := r.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, err := s.append(ctx, ledger.Write{Entries: entries}); err != nil {
-		s.stepCancel(err)
-		return err
-	}
-	appended()
 	return nil
 }

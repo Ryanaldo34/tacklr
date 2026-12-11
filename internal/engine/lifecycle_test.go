@@ -164,8 +164,7 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 }
 
 // TestEngine_aLogItCannotReadIsNotRun: a session whose log the engine did
-// not write is not run: Recover names it, and a prompt, a status and a
-// subscriber fail with the decode error of its state, a wake in its
+// not write is not run: a prompt, a status and a subscriber fail with the decode error of its state, a wake in its
 // mailbox, a row of its State or an event, and so does a page of its
 // events; a log with no state is not found, nor are the events of a
 // session that is not there.
@@ -195,7 +194,6 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, nil), tacklr.AgentHost{})
 
 	// Act
-	recoverErr := e.Recover(ctx)
 	_, stateStatus := e.Status(ctx, "state")
 	_, wakeStatus := e.Status(ctx, "wake")
 	_, emptyStatus := e.Status(ctx, "empty")
@@ -217,11 +215,6 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 	for name, err := range unreadable {
 		if err == nil || errors.Is(err, session.ErrNotFound) || !strings.Contains(err.Error(), "session ") {
 			t.Errorf("%s: %v; want the decode error naming the session", name, err)
-		}
-	}
-	for _, id := range []string{"state", "wake", "row"} {
-		if recoverErr == nil || !strings.Contains(recoverErr.Error(), "session "+id+":") {
-			t.Errorf("recover: %v; want it to name session %s", recoverErr, id)
 		}
 	}
 	_, noEvents := e.Events(ctx, "nobody", 0, 0)

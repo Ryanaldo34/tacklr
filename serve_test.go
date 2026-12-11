@@ -4,21 +4,19 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/stretchr/testify/require"
 
-	"github.com/ryanaldo34/tacklr/internal/harness"
+	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
+	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/faultproxy"
@@ -212,20 +210,70 @@ func TestServeRefusesAnAgentHostTheEngineWouldRefuseWithEveryFailure(t *testing.
 	require.ErrorContains(t, err, `agents[0]: model "main" is none of models`)
 }
 
-// peer registers testManifest's agent host with an engine and runs handle on
-// each stream the engine opens, and is the harness of its agent for
-// session s1.
-func peer(t *testing.T, handle workHandler) *harness.Harness {
+// saying is the URL of a model provider that answers the prompt "go" with
+// a call of tc, and anything else with the content of the last message
+// it got.
+func saying(t *testing.T, tc message.ToolCall) string {
 	t.Helper()
-	l := startEngine(t, registry.Config{})
-	manifest, secrets := testManifest("1")
-	return peerVia(t, l, l.url.String(), manifest, secrets, handle)
+	return openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
+		if last := openaitest.LastMessage(msgs); last.Role != message.RoleUser || last.Content != "go" {
+			return openaitest.Text(last.Content)
+		}
+		return openaitest.Calls(tc)
+	})
 }
 
-// peerVia is peer of an agent host of manifest and secrets with l's
-// engine, which the agent host reaches at url.
-func peerVia(t *testing.T, l link, url string, manifest agenthost.Manifest, secrets agenthost.Secrets, handle workHandler) *harness.Harness {
+// turnOf is the result of one turn, prompted "go", of a session of an
+// engine on a memory ledger over l's registry.
+func turnOf(t *testing.T, l link) string {
 	t.Helper()
+	e, err := engine.New(engine.Config{Ledger: memory.New(), Registry: l.registry, Addr: "proc", Backoff: time.Millisecond})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Shutdown(context.Background())) })
+	ctx := t.Context()
+	id, err := e.CreateSession(ctx, session.Create{})
+	require.NoError(t, err)
+	sub, err := e.Subscribe(ctx, id, 0)
+	require.NoError(t, err)
+	require.NoError(t, e.Prompt(ctx, id, session.Prompt{Text: "go"}))
+	for ev := range sub.Events() {
+		if ev.Type == session.EventComplete || ev.Type == session.EventError {
+			break
+		}
+	}
+	st, err := e.Status(ctx, id)
+	require.NoError(t, err)
+	return st.Result
+}
+
+// called is the result of a call tc in one turn of a session of an engine
+// whose agent host is b, which serves the call with its built-ins, but
+// the plan's, on the default agent.
+func called(t *testing.T, b AgentHost, tc message.ToolCall) string {
+	t.Helper()
+	l := startEngine(t, registry.Config{})
+	b.Name = "acme"
+	b.Models = []ModelProfile{{Name: "main", Kind: "openai", Endpoint: saying(t, tc), APIKey: "sk-test", Model: "gpt-4o", Window: 8192}}
+	b.Agents = []HostedAgent{{Name: "support", Default: true, Model: "main", BuiltinsDisabled: []string{"plan"}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- Serve(ctx, Link{URL: l.url.String(), TLS: l.client, Backoff: time.Millisecond}, b) }()
+	t.Cleanup(func() {
+		cancel()
+		<-served
+	})
+	_, err := l.registry.Current(t.Context())
+	require.NoError(t, err)
+	return turnOf(t, l)
+}
+
+// lookedUp is the result of a call of the agent host's lookup tool in one
+// turn of a session of an engine at l whose agent host of manifest, linked
+// at url, runs handle on each stream the engine opens.
+func lookedUp(t *testing.T, l link, url string, manifest agenthost.Manifest, handle workHandler) string {
+	t.Helper()
+	_, secrets := testManifest("1")
+	secrets.Providers["claude"] = agenthost.Provider{Kind: "openai", Endpoint: saying(t, message.ToolCall{ID: "c1", Name: "lookup", Arguments: "{}"}), APIKey: "sk-test"}
 	ctx, cancel := context.WithCancel(t.Context())
 	served := make(chan error, 1)
 	go func() {
@@ -235,44 +283,38 @@ func peerVia(t *testing.T, l link, url string, manifest agenthost.Manifest, secr
 		cancel()
 		<-served
 	})
-	reg, err := l.registry.Current(t.Context())
+	_, err := l.registry.Current(t.Context())
 	require.NoError(t, err)
-	h, err := (&harness.Registered{Registration: reg}).Harness(t.Context(), harness.Turn{ID: "s1"})
-	require.NoError(t, err)
-	t.Cleanup(h.Close)
-	return h
+	return turnOf(t, l)
 }
 
-// lookup runs a call of the agent host's lookup tool with r, and is its
-// outcome and Logged.
-func lookup(t *testing.T, r *harness.Harness) (harness.CallOut, harness.Logged) {
-	t.Helper()
-	out, logged, err := lookupIn(t.Context(), r, "c1")
-	require.NoError(t, err)
-	return out, logged
-}
-
-// lookupIn runs a call id of the agent host's lookup tool with r in ctx.
-func lookupIn(ctx context.Context, r *harness.Harness, id string) (harness.CallOut, harness.Logged, error) {
-	effects := harness.Effects{Record: func(context.Context, harness.Effect) error { return nil }}
-	return r.RunCall(ctx, harness.State{}, nil, harness.CallIn{Tool: message.ToolCall{ID: id, Name: "lookup", Arguments: "{}"}}, effects, func(session.Event) {})
+// serveTools serves a stream the engine opens as the agent host of tools
+// does.
+func serveTools(tools map[string]*Tool) workHandler {
+	return func(ctx context.Context, w agenthost.Work, s *hostStream) {
+		if w.Endpoint == agenthost.EndpointCall {
+			serveCall(ctx, tools, nil, s)
+		}
+	}
 }
 
 func TestACallOfAToolTheAgentHostDoesNotHaveIsTheUnknownToolCorrection(t *testing.T) {
 	// Arrange
-	r := peer(t, func(ctx context.Context, _ agenthost.Work, s *hostStream) { serveCall(ctx, nil, nil, s) })
+	manifest, _ := testManifest("1")
 
 	// Act
-	out, _ := lookup(t, r)
+	l := startEngine(t, registry.Config{})
+	got := lookedUp(t, l, l.url.String(), manifest, serveTools(nil))
 
 	// Assert
-	require.Equal(t, "lookup: not found. That is not a registered tool. Use a name from the available tools", out.Result.Content)
+	require.Equal(t, "lookup: not found. That is not a registered tool. Use a name from the available tools", got)
 }
 
 func TestAnAgentHostThatBreaksTheCallProtocolFailsTheCall(t *testing.T) {
 	// Arrange
 	answers := make(chan agenthost.Envelope, 2)
-	r := peer(t, func(_ context.Context, _ agenthost.Work, s *hostStream) {
+	manifest, _ := testManifest("1")
+	handle := func(_ context.Context, _ agenthost.Work, s *hostStream) {
 		if _, err := s.Recv(); err != nil {
 			return
 		}
@@ -286,13 +328,14 @@ func TestAnAgentHostThatBreaksTheCallProtocolFailsTheCall(t *testing.T) {
 		if e, err := s.Recv(); err == nil {
 			answers <- e
 		}
-	})
+	}
 
 	// Act
-	out, _ := lookup(t, r)
+	l := startEngine(t, registry.Config{})
+	got := lookedUp(t, l, l.url.String(), manifest, handle)
 
 	// Assert
-	require.Contains(t, out.Result.Content, `protocol violation: a call cannot send "teleport"`)
+	require.Contains(t, got, `protocol violation: a call cannot send "teleport"`)
 	require.Equal(t, agenthost.TypeError, (<-answers).Type)
 	require.Equal(t, agenthost.TypeViolation, (<-answers).Type)
 }
@@ -300,7 +343,8 @@ func TestAnAgentHostThatBreaksTheCallProtocolFailsTheCall(t *testing.T) {
 func TestAnAgentHostThatBreaksTheProtocolInAJobFailsTheJob(t *testing.T) {
 	// Arrange
 	violation := make(chan agenthost.Envelope, 1)
-	r := peer(t, func(_ context.Context, _ agenthost.Work, s *hostStream) {
+	manifest, _ := testManifest("1")
+	handle := func(_ context.Context, _ agenthost.Work, s *hostStream) {
 		request := func(typ string, body any, id uint64) {
 			e := agenthost.New(typ, nil, body)
 			e.ID = id
@@ -318,73 +362,71 @@ func TestAnAgentHostThatBreaksTheProtocolInAJobFailsTheJob(t *testing.T) {
 		if e, err := s.Recv(); err == nil {
 			violation <- e
 		}
-	})
-	out, logged := lookup(t, r)
-	run := logged(true)[out.Queued[0].ID]
+	}
 
 	// Act
-	var ended error
-	err := run(t.Context(), harness.Effects{}, func(session.Event) {}, func(_ string, err error) error {
-		ended = err
-		return nil
-	})
+	l := startEngine(t, registry.Config{})
+	got := lookedUp(t, l, l.url.String(), manifest, handle)
 
 	// Assert
-	require.NoError(t, err)
-	require.ErrorContains(t, ended, `protocol violation: job ci cannot send "teleport"`)
+	require.Contains(t, got, `protocol violation: job ci cannot send "teleport"`)
 	require.Equal(t, agenthost.TypeViolation, (<-violation).Type)
 }
 
-func TestACallWhoseAgentHostDoesNotAttachIsLost(t *testing.T) {
+func TestACallWhoseAgentHostDoesNotAttachRunsAgain(t *testing.T) {
 	// Arrange
 	l := startEngine(t, registry.Config{AttachTimeout: 50 * time.Millisecond})
 	p := l.proxy(t)
-	p.Set(faultproxy.Rule{Match: func(r *http.Request) bool { return r.URL.Path == agenthost.EndpointCall.Path() }, Fault: faultproxy.Answer(http.StatusServiceUnavailable, "attach refused")})
-	manifest, secrets := testManifest("1")
-	r := peerVia(t, l, p.URL(), manifest, secrets, func(context.Context, agenthost.Work, *hostStream) {})
+	p.Set(faultproxy.Rule{Match: func(r *http.Request) bool { return r.URL.Path == agenthost.EndpointCall.Path() }, Fault: faultproxy.Answer(http.StatusServiceUnavailable, "attach refused"), Once: true})
+	manifest, _ := testManifest("1")
+	handle := func(_ context.Context, _ agenthost.Work, s *hostStream) {
+		if _, err := s.Recv(); err != nil {
+			return
+		}
+		end := agenthost.New(agenthost.TypeEnd, nil, agenthost.End{Output: "found"})
+		end.ID = 1
+		_ = s.Send(end)
+		_, _ = s.Recv()
+	}
 
 	// Act
-	_, logged, err := lookupIn(t.Context(), r, "c1")
+	got := lookedUp(t, l, p.URL(), manifest, handle)
 
 	// Assert
-	require.ErrorIs(t, err, registry.ErrLost)
-	require.Empty(t, logged(false))
+	require.Equal(t, "found", got)
 }
 
 func TestAnAgentHostThatBreaksTheMiddlewareProtocolFailsTheCall(t *testing.T) {
 	// Arrange
-	answers := []agenthost.Envelope{
-		agenthost.New(agenthost.TypeResult, nil, agenthost.Instructions{Instructions: []agenthost.Instruction{{Kind: "maybe"}}}),
-		agenthost.New("teleport", nil, struct{}{}),
+	for name, tc := range map[string]struct {
+		answer agenthost.Envelope
+		want   string
+	}{
+		"an unknown instruction": {agenthost.New(agenthost.TypeResult, nil, agenthost.Instructions{Instructions: []agenthost.Instruction{{Kind: "maybe"}}}), `protocol violation: the agent host's middleware gave instruction "maybe"`},
+		"a wrong answer":         {agenthost.New("teleport", nil, struct{}{}), `protocol violation: the agent host answered before with "teleport"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest, _ := testManifest("1")
+			manifest.Tools[0].Middleware = agenthost.Middleware{Before: true}
+			handle := func(_ context.Context, _ agenthost.Work, s *hostStream) {
+				e, err := s.Recv()
+				if err != nil {
+					return
+				}
+				answer := tc.answer
+				answer.Re = e.ID
+				_ = s.Send(answer)
+				_, _ = s.Recv()
+			}
+
+			// Act
+			l := startEngine(t, registry.Config{})
+			got := lookedUp(t, l, l.url.String(), manifest, handle)
+
+			// Assert
+			require.Contains(t, got, tc.want)
+		})
 	}
-	var served atomic.Int32
-	l := startEngine(t, registry.Config{})
-	manifest, secrets := testManifest("1")
-	manifest.Tools[0].Middleware = agenthost.Middleware{Before: true}
-	r := peerVia(t, l, l.url.String(), manifest, secrets, func(_ context.Context, _ agenthost.Work, s *hostStream) {
-		e, err := s.Recv()
-		if i := int(served.Add(1)) - 1; err == nil && i < len(answers) {
-			answer := answers[i]
-			answer.Re = e.ID
-			_ = s.Send(answer)
-			_, _ = s.Recv()
-		}
-	})
-	ended, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	// Act
-	unknownKind, _, unknownErr := lookupIn(t.Context(), r, "c1")
-	wrongAnswer, _, wrongErr := lookupIn(t.Context(), r, "c2")
-	_, _, hungUp := lookupIn(t.Context(), r, "c3")
-	cancelled, _, cancelledErr := lookupIn(ended, r, "c4")
-
-	// Assert
-	require.NoError(t, errors.Join(unknownErr, wrongErr, cancelledErr))
-	require.Contains(t, unknownKind.Result.Content, `protocol violation: the agent host's middleware gave instruction "maybe"`)
-	require.Contains(t, wrongAnswer.Result.Content, `protocol violation: the agent host answered before with "teleport"`)
-	require.ErrorIs(t, hungUp, registry.ErrLost)
-	require.Contains(t, cancelled.Result.Content, context.Canceled.Error())
 }
 
 // manifestOf is b's manifest and secrets, with the main model, and the
@@ -462,34 +504,4 @@ func TestServeFailsWithTheErrorOfSkillsItCannotList(t *testing.T) {
 
 	// Assert
 	require.ErrorContains(t, err, "tacklr: list the agent host's skills: ")
-}
-
-func TestAHostedMCPServerConnectsWithItsSecretHeaders(t *testing.T) {
-	// Arrange
-	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "kb", Version: "v0.0.1"}, nil)
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{Name: "search"}, func(context.Context, *mcpsdk.CallToolRequest, struct{}) (*mcpsdk.CallToolResult, struct{}, error) {
-		return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "found"}}}, struct{}{}, nil
-	})
-	handler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
-	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Tenant") != "acme" {
-			http.Error(w, "unknown tenant", http.StatusUnauthorized)
-			return
-		}
-		handler.ServeHTTP(w, r)
-	}))
-	t.Cleanup(hs.Close)
-	kb := session.MCPServer{Name: "kb", Type: session.MCPHTTP, URL: hs.URL, Headers: []session.MCPHeader{{Name: "X-Tenant", Value: "acme"}}}
-	h := Linked(t, AgentHost{
-		MCP:    []HostedMCP{{Server: kb, Retry: &Retry{Attempts: 2}}},
-		Agents: []HostedAgent{{Name: "support", Default: true, Model: "main", MCP: []string{"kb"}, BuiltinsDisabled: []string{"plan", "ask", "children"}}},
-	}, Linking{Turn: harness.Turn{ID: "s"}})
-	effects := harness.Effects{Record: func(context.Context, harness.Effect) error { return nil }}
-
-	// Act
-	out, _, err := h.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: "{}"}}, effects, func(session.Event) {})
-
-	// Assert
-	require.NoError(t, err)
-	require.Equal(t, "found", out.Result.Content)
 }

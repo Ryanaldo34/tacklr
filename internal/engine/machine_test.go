@@ -11,7 +11,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -88,16 +87,16 @@ func asking() *probe {
 
 // reply is the model's reply with calls ids.
 func reply(ids ...string) input {
-	r := &harness.Round{}
+	r := &round{}
 	for _, id := range ids {
-		r.Calls = append(r.Calls, harness.Call{In: harness.CallIn{Tool: message.ToolCall{ID: id, Name: id}}})
+		r.Calls = append(r.Calls, roundCall{In: callIn{Tool: message.ToolCall{ID: id, Name: id}}})
 	}
 	return input{Round: r}
 }
 
 // parked is call id asking its user a question.
 func parked(id string) input {
-	return input{Calls: []harness.Call{{In: harness.CallIn{Tool: message.ToolCall{ID: id, Name: id}}, Out: harness.CallOut{Ask: &session.Ask{CallID: id, Question: &session.QuestionAsk{Text: "?"}}}}}}
+	return input{Calls: []roundCall{{In: callIn{Tool: message.ToolCall{ID: id, Name: id}}, Out: callOut{Ask: &session.Ask{CallID: id, Question: &session.QuestionAsk{Text: "?"}}}}}}
 }
 
 // TestAdvance_aResumeWithoutAnAnswerBringsItsMountsAndState: a resume
@@ -138,7 +137,7 @@ func TestAdvance_anInterruptDoesWhatTheTurnsPhaseSays(t *testing.T) {
 	cancel := wake{Kind: wakeInterrupt, Interrupt: session.Interrupt{Cancel: true}}
 	phases := map[string](func(wake) *probe){
 		"running": func(w wake) *probe {
-			return asking().post(w).feed(input{Err: harness.ErrInterrupted}, input{})
+			return asking().post(w).feed(input{Err: errInterrupted}, input{})
 		},
 		"parked": func(w wake) *probe {
 			return asking().feed(reply("c1"), parked("c1")).post(w).feed(input{})
@@ -147,7 +146,7 @@ func TestAdvance_anInterruptDoesWhatTheTurnsPhaseSays(t *testing.T) {
 			return asking().feed(reply("c1"), input{Err: &credential.Expired{Credentials: []string{"crm"}}}).post(w).feed(input{})
 		},
 		"interrupted": func(w wake) *probe {
-			return asking().post(park).feed(input{Err: harness.ErrInterrupted}, input{}).post(w).feed(input{})
+			return asking().post(park).feed(input{Err: errInterrupted}, input{}).post(w).feed(input{})
 		},
 		"idle": func(w wake) *probe {
 			return drive(newState("s", identity{}, nil), w).feed(input{})
@@ -208,7 +207,7 @@ func TestAdvance_aSteerCommitsItsPromptAfterTheCallsItInterrupted(t *testing.T) 
 
 	// Assert
 	commit := p.st.Next.Commit
-	if commit.Round == nil || commit.Round.Complete() || len(commit.Users) != 1 || commit.Users[0].Content != "now" {
+	if commit.Round == nil || commit.Round.complete() || len(commit.Users) != 1 || commit.Users[0].Content != "now" {
 		t.Fatalf("commit %+v; want the round with its asking call, then the prompt", commit)
 	}
 }
@@ -237,7 +236,7 @@ func TestAdvance_stopJobsStopsTheSessionsJobsAndSpecialists(t *testing.T) {
 func TestAdvance_aCloseEndsTheRunningTurnAndTheSessionAtOnce(t *testing.T) {
 	t.Parallel()
 	// Act
-	p := asking().post(wake{Kind: wakeClose}).feed(input{Err: harness.ErrInterrupted}, input{}, input{})
+	p := asking().post(wake{Kind: wakeClose}).feed(input{Err: errInterrupted}, input{}, input{})
 
 	// Assert
 	types := make([]session.EventType, len(p.events))
@@ -340,7 +339,7 @@ func TestAdvance_aTurnAsksItsScopeAtItsFirstStepOnly(t *testing.T) {
 	// Act
 	p.feed(input{Scoped: true})
 	later := p.st.AskScope
-	p.to(reqInfer).feed(input{Round: &harness.Round{Messages: []*message.Message{{Role: message.RoleAssistant, Content: "done"}}}}).settle().post(said("again")).feed(input{})
+	p.to(reqInfer).feed(input{Round: &round{Messages: []*message.Message{{Role: message.RoleAssistant, Content: "done"}}}}).settle().post(said("again")).feed(input{})
 
 	// Assert
 	if !first || later || !p.st.AskScope {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"slices"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
@@ -28,15 +26,6 @@ const (
 	operationRunJob = "run_job"
 	attrJobKey      = "tacklr.job.key"
 )
-
-// sideEffects are the records of the side effects of sc, and their
-// Record, which logs one through add and keeps it once it is logged. Call
-// it with s.mu held.
-func (s *sess) sideEffects(sc effectScope, add func(ctx context.Context, entries []ledger.Entry, appended func()) error) harness.Effects {
-	return harness.Effects{Recorded: maps.Clone(s.records[sc]), Record: func(ctx context.Context, rec harness.Effect) error {
-		return add(ctx, []ledger.Entry{effectEntry(sc, rec)}, func() { s.records[sc] = harness.KeepEffect(s.records[sc], rec) })
-	}}
-}
 
 // lost are the session's jobs that run in no goroutine of this process,
 // have not ended and wait for no credentials: a restart stopped them, or
@@ -56,12 +45,13 @@ func (s *sess) lost() []jobRef {
 }
 
 // resume runs again the jobs a restart or a lost agent host stream stopped
-// (lost): the tool of each one's call runs again (harness.Harness.Replay)
-// and gives back the job's run, which starts. A job the tool did not queue
-// again, and each one when the session's harness cannot be built, runs to
-// fail with why. It fails with registry.ErrLost when a replay's agent host was
-// lost, and with why the harness's registration could not be had, which
-// stops the run: the next one resumes them.
+// (lost): the tool of each one's call runs again (harness.replay) and
+// gives back the agent host stream the job runs on, where it starts. A job
+// the tool did not queue again, and each one when the session's harness
+// cannot be built, runs to fail with why. It fails with registry.ErrLost
+// when a replay's agent host was lost, and with why the harness's
+// registration could not be had, which stops the run: the next one
+// resumes them.
 func (r *run) resume() error {
 	s := r.s
 	s.mu.Lock()
@@ -74,45 +64,47 @@ func (r *run) resume() error {
 	for _, j := range lost {
 		calls[j.Call.ID] = *j.Call
 	}
-	ctx := r.stepContext()
-	h, bindings, err, stop := r.harness(ctx)
-	if stop != nil {
-		return stop
+	ctx, stop := context.WithCancelCause(r.stepContext())
+	defer stop(nil)
+	h, bindings, err, stopped := r.harness(ctx)
+	if stopped != nil {
+		return stopped
 	}
-	runs := map[string]harness.JobRun{}
-	for id, call := range calls {
+	streams := map[string]*callStream{}
+	for _, call := range calls {
 		if err == nil {
-			s.mu.Lock()
-			recorded := maps.Clone(s.records[effectScope{Call: id}])
-			s.mu.Unlock()
-			replayed, err := h.Replay(ctx, r.st, bindings, call, recorded)
+			l, queued, err := h.replay(ctx, s, stop, r.st, bindings, call)
 			if err != nil {
 				failed(ctx, s.id, "lost", err)
 				return err
 			}
-			maps.Copy(runs, replayed)
+			if l != nil {
+				l.logged(true, queued)
+			}
+			for _, j := range queued {
+				streams[j.ID] = l
+			}
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, j := range lost {
-		run := runs[string(j.ID)]
-		if run == nil {
-			why := cmp.Or(err, fmt.Errorf("job %s did not run again after a restart: the tool of call %s did not queue %q when it ran again. A tool must queue each of its jobs, with the same key, on every run", j.ID, j.Call.ID, j.Name))
-			run = func(_ context.Context, _ harness.Effects, _ func(session.Event), end func(string, error) error) error {
-				return end("", why)
-			}
+		l := streams[string(j.ID)]
+		var why error
+		if l == nil {
+			why = cmp.Or(err, fmt.Errorf("job %s did not run again after a restart: the tool of call %s did not queue %q when it ran again. A tool must queue each of its jobs, with the same key, on every run", j.ID, j.Call.ID, j.Name))
 		}
-		s.startJob(j, run)
+		s.startJob(j, l, why)
 	}
 	return nil
 }
 
-// startJob runs job ref with run in the background, in the span of the
-// session's turn, until it ends (runJob), a cancel stops it (stopJob), or
-// the engine shuts down. An append that fails runs it again from its log
-// after a backoff (retry). Call it with s.mu held.
-func (s *sess) startJob(ref jobRef, run harness.JobRun) {
+// startJob runs job ref on l, the agent host stream of the call that
+// queued it, in the background, in the span of the session's turn, until
+// it ends (runJob), a cancel stops it (stopJob), or the engine shuts down;
+// a job with why ends failed with it at once. An append that fails runs
+// it again from its log after a backoff (retry). Call it with s.mu held.
+func (s *sess) startJob(ref jobRef, l *callStream, why error) {
 	ctx, cancel := context.WithCancel(s.span.Context(s.e.ctx))
 	if s.jobs == nil {
 		s.jobs = map[session.ID]context.CancelFunc{}
@@ -127,35 +119,24 @@ func (s *sess) startJob(ref jobRef, run harness.JobRun) {
 			attribute.String(attrJobKey, ref.Name),
 		))
 		defer span.End()
-		if err := retry(ctx, s.e.cfg.Backoff, func() error { return s.runJob(ctx, ref, run) }); err != nil {
+		if err := retry(ctx, s.e.cfg.Backoff, func() error { return s.runJob(ctx, ref, l, why) }); err != nil {
 			span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeCancelled))
 		}
 	})
 }
 
-// runJob is one run of job ref: run, on the job's side effects as the
-// session's log holds them, which ends the job: its end (endJob). A cancel
-// ends it with nothing logged. A job whose credentials lapsed (a
-// *credential.Expired naming them) logs its lapse to the session, and
-// waits for them: the session runs it again once they are renewed. A job
-// whose agent host stream was lost runs in no goroutine: the session runs it
-// again (resume). It fails with the ledger's error.
-func (s *sess) runJob(ctx context.Context, ref jobRef, run harness.JobRun) error {
+// runJob is one run of job ref on l (callStream.job), whose side effects
+// the session logs and keeps, which ends the job: its end (endJob); a job
+// with why ends with it. A cancel ends it with nothing logged. A job whose
+// credentials lapsed (a *credential.Expired naming them) logs its lapse
+// to the session, and waits for them: the session runs it again once they
+// are renewed. A job whose agent host stream was lost runs in no
+// goroutine: the session runs it again (resume). It fails with the
+// ledger's error.
+func (s *sess) runJob(ctx context.Context, ref jobRef, l *callStream, why error) error {
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	s.mu.Lock()
-	effects := s.sideEffects(effectScope{Call: ref.Call.ID, Job: ref.Name}, func(ctx context.Context, entries []ledger.Entry, appended func()) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if _, err := s.append(ctx, ledger.Write{Entries: entries}); err != nil {
-			stop(err)
-			return err
-		}
-		appended()
-		return nil
-	})
-	s.mu.Unlock()
-	err := run(ctx, effects, s.publish, func(out string, err error) error {
+	end := func(out string, err error) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if cause := context.Cause(ctx); cause != nil {
@@ -166,14 +147,18 @@ func (s *sess) runJob(ctx context.Context, ref jobRef, run harness.JobRun) error
 		switch {
 		case lapsed:
 			trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
-			return s.wakeFromJob(ctx, ref, wake{Kind: wakeLapsed, Job: harness.JobEnd{Job: harness.Job{ID: string(ref.ID), Name: ref.Name}}, Expired: exp, Trace: telemetry.Inject(ctx)})
+			return s.wakeFromJob(ctx, ref, wake{Kind: wakeLapsed, Job: jobEnd{Job: Job{ID: string(ref.ID), Name: ref.Name}}, Expired: exp, Trace: telemetry.Inject(ctx)})
 		case err != nil:
 			outcome = telemetry.OutcomeError
 			trace.SpanFromContext(ctx).SetStatus(codes.Error, err.Error())
 		}
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
 		return s.endJob(ctx, ref, out, err)
-	})
+	}
+	if why != nil {
+		return end("", why)
+	}
+	err := l.job(ctx, ref.Name, stop, end)
 	if errors.Is(err, registry.ErrLost) {
 		slog.Warn("the agent host's job stream was lost; the job runs again", "area", telemetry.AreaRuntime, "session", s.id, "call", ref.Call.ID, "job", ref.ID, "error", err)
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeLost))
@@ -191,7 +176,7 @@ func (s *sess) runJob(ctx context.Context, ref jobRef, run harness.JobRun) error
 // append; the session then takes the wake. It fails with the ledger's
 // error. Call it with s.mu held.
 func (s *sess) endJob(ctx context.Context, ref jobRef, out string, err error) error {
-	rec, end := harness.Effect{Key: ref.Name, Value: encode(out)}, harness.JobEnd{Job: harness.Job{ID: string(ref.ID), Name: ref.Name}, Output: out}
+	rec, end := effect{Key: ref.Name, Value: encode(out)}, jobEnd{Job: Job{ID: string(ref.ID), Name: ref.Name}, Output: out}
 	if err != nil {
 		rec.Value, rec.Err = nil, &fault.EffectError{Text: err.Error(), Kind: fault.KindOf(err)}
 		end.Output, end.Failed = err.Error(), true
@@ -200,7 +185,7 @@ func (s *sess) endJob(ctx context.Context, ref jobRef, out string, err error) er
 	if err := s.wakeFromJob(ctx, ref, wake{Kind: wakeJob, Job: end, Trace: telemetry.Inject(ctx)}, effectEntry(sc, rec)); err != nil {
 		return err
 	}
-	s.records[sc] = harness.KeepEffect(s.records[sc], rec)
+	s.records.keep(sc, rec)
 	return nil
 }
 

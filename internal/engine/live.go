@@ -15,8 +15,6 @@ import (
 	helix "github.com/helixdb/helix-db/sdks/go"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/ryanaldo34/tacklr/internal/harness"
-
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/brain/embedder"
@@ -65,8 +63,8 @@ func newLive(r *registry.Server, creds credential.Credentials) *live {
 // registered is reg with what its sessions run on, built from its
 // manifest and secrets. It fails naming the secret of what it cannot
 // build, never its value; the step that asked runs again.
-func (l *live) registered(ctx context.Context, reg *registry.Registration) (*harness.Registered, error) {
-	out := &harness.Registered{Registration: reg, Models: map[string]model.Model{}, MCP: mcp.Client{}}
+func (l *live) registered(ctx context.Context, reg *registry.Registration) (*registered, error) {
+	out := &registered{Registration: reg, Models: map[string]model.Model{}, MCP: mcp.Client{}}
 	for _, n := range l.needs(reg, out) {
 		v, err := l.get(ctx, reg, n.key, n.build)
 		if err != nil {
@@ -87,7 +85,7 @@ type need struct {
 
 // needs are what reg's sessions run on, which out keeps: a client of each
 // model, the brain of its knowledge, and the client of its sandbox.
-func (l *live) needs(reg *registry.Registration, out *harness.Registered) []need {
+func (l *live) needs(reg *registry.Registration, out *registered) []need {
 	var ns []need
 	for _, m := range reg.Manifest.Models {
 		p := reg.Secrets.Providers[m.Provider]

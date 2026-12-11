@@ -13,7 +13,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/session"
@@ -56,16 +55,16 @@ type sess struct {
 	// run takes. records are the records of the side effects of the open
 	// round's calls and of the calls with running jobs, by scope and key,
 	// under mu.
-	st      harness.State
-	pending map[string]harness.Call
-	records map[effectScope]map[string]harness.Effect
+	st      state
+	pending map[string]roundCall
+	records effectRecords
 	// jobs stop the jobs of the session that run in this process, by id.
 	jobs map[session.ID]context.CancelFunc
 	// h is the session's harness, mcp the MCP servers it connected and
 	// reg the registration whose agent host serves its agent host tools. Its run
 	// builds and uses it, again when the session's servers or the active
 	// registration change; it closes when the session leaves memory.
-	h   *harness.Harness
+	h   *harness
 	mcp []session.MCPServer
 	reg *registry.Registration
 
@@ -110,8 +109,8 @@ func (s *sess) load(ctx context.Context) error {
 	var span telemetry.Carrier
 	var own []session.Row
 	var prompts int
-	pending := map[string]harness.Call{}
-	records := map[effectScope]map[string]harness.Effect{}
+	pending := map[string]roundCall{}
+	records := effectRecords{}
 	for _, row := range rows {
 		what := "row " + row.Kind + " " + row.Key
 		switch row.Kind {
@@ -120,13 +119,13 @@ func (s *sess) load(ctx context.Context) error {
 		case rowSpan:
 			err = decode(s.id, what, row.Value, &span)
 		case rowCall:
-			var c harness.Call
+			var c roundCall
 			err = decode(s.id, what, row.Value, &c)
 			pending[row.Key] = c
 		case rowEffect:
 			var e callEffect
 			err = decode(s.id, what, row.Value, &e)
-			records[e.effectScope] = harness.KeepEffect(records[e.effectScope], e.Effect)
+			records.keep(e.effectScope, e.Effect)
 		case rowPrompts:
 			err = decode(s.id, what, row.Value, &prompts)
 		case rowCreate:
@@ -140,7 +139,7 @@ func (s *sess) load(ctx context.Context) error {
 	if state == nil {
 		return fmt.Errorf("%w: session %s has no state", session.ErrNotFound, s.id)
 	}
-	st, err := harness.LoadState(own)
+	st, err := loadState(own)
 	if err != nil {
 		return fmt.Errorf("session %s: %w", s.id, err)
 	}
@@ -294,7 +293,7 @@ func (s *sess) deliver(ctx context.Context, w wake) error {
 func (s *sess) queue(seq session.Seq, w wake) {
 	s.state.Mail = append(s.state.Mail, queued{Seq: seq, Wake: w})
 	if w.interrupts() && s.stepCancel != nil {
-		s.stepCancel(harness.ErrInterrupted)
+		s.stepCancel(errInterrupted)
 	}
 	s.startLocked()
 }
@@ -313,7 +312,7 @@ func (s *sess) startLocked() {
 // on the session's goroutine.
 func (s *sess) closeHarness() {
 	if s.h != nil {
-		s.h.Close()
+		s.h.close()
 		s.h = nil
 	}
 }
@@ -363,7 +362,7 @@ func (s *sess) loop() {
 func (s *sess) runOnce() error {
 	s.mu.Lock()
 	r := &run{e: s.e, s: s, st: s.st, done: s.pending}
-	s.pending = map[string]harness.Call{}
+	s.pending = map[string]roundCall{}
 	s.mu.Unlock()
 	return r.steps()
 }

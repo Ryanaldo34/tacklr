@@ -2,7 +2,6 @@ package engine
 
 import (
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -37,14 +36,14 @@ type wake struct {
 	Prompt    session.Prompt      `json:"prompt,omitzero"`
 	Resume    session.Resume      `json:"resume,omitzero"`
 	Interrupt session.Interrupt   `json:"interrupt,omitzero"`
-	Job       harness.JobEnd      `json:"job,omitzero"`
+	Job       jobEnd              `json:"job,omitzero"`
 	Renewed   []string            `json:"renewed,omitempty"`
 	Expired   *credential.Expired `json:"expired,omitempty"`
 	Trace     telemetry.Carrier   `json:"trace,omitempty"`
 }
 
 // interrupts reports whether w interrupts the running turn: the step that
-// runs stops at once (harness.ErrInterrupted), and the session takes it.
+// runs stops at once (errInterrupted), and the session takes it.
 // An interrupt, a close and a prompt sent with Interrupt do; any other
 // wake waits for the next take.
 func (w wake) interrupts() bool {
