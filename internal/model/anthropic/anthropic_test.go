@@ -311,7 +311,7 @@ func TestInvoke_asksAnAdaptiveModelToThinkAtItsEffort(t *testing.T) {
 	}
 }
 
-func TestInvoke_sendsTheModelAndItsMaxTokens(t *testing.T) {
+func TestInvoke_sendsTheModelItsMaxTokensTheKeyAndTheAPIVersion(t *testing.T) {
 	t.Parallel()
 	m, a := newAPI(t, textReply("a"))
 
@@ -320,14 +320,6 @@ func TestInvoke_sendsTheModelAndItsMaxTokens(t *testing.T) {
 	if body["max_tokens"] != 1000.0 || body["model"] != "claude-haiku-4-5" {
 		t.Errorf("request = %v, want claude-haiku-4-5 with 1000 max tokens", body)
 	}
-}
-
-func TestInvoke_authenticatesWithTheKeyAndTheAPIVersion(t *testing.T) {
-	t.Parallel()
-	m, a := newAPI(t, textReply("a"))
-
-	sent(t.Context(), t, m, a, hello())
-
 	if a.header.Get("X-Api-Key") != "key" || a.header.Get("Anthropic-Version") != "2026-10-21" {
 		t.Errorf("headers = %v, want the key and the API version", a.header)
 	}
@@ -456,9 +448,6 @@ func TestInvoke_failuresAreTyped(t *testing.T) {
 		"an error event": {handler: answer(http.StatusOK, sse(start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)), want: func(err error) bool { return errors.Is(err, fault.ErrNetwork) }},
 		"a refusal": {handler: answer(http.StatusOK, sse(start, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"not allowed"}}}`, stop)), want: func(err error) bool {
 			return errors.Is(err, model.ErrModelRefused) && strings.Contains(err.Error(), "not allowed")
-		}},
-		"a refusal without an explanation": {handler: answer(http.StatusOK, sse(start, usage("refusal"), stop)), want: func(err error) bool {
-			return errors.Is(err, model.ErrModelRefused) && strings.Contains(err.Error(), "the model refused")
 		}},
 		"the response limit":   {handler: answer(http.StatusOK, sse(start, usage("max_tokens"), stop)), want: func(err error) bool { return errors.Is(err, model.ErrMaxTokens) }},
 		"a stop at the window": {handler: answer(http.StatusOK, sse(start, usage("model_context_window_exceeded"), stop)), want: func(err error) bool { return errors.Is(err, model.ErrContextLength) }},

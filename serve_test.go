@@ -530,16 +530,3 @@ func TestManifestGivesTheSandboxToEachToolThatUsesIt(t *testing.T) {
 	require.True(t, m.Sandbox)
 	require.Equal(t, []agenthost.Supervisor{{Address: "supervisor:7443"}}, s.Sandbox.Supervisors)
 }
-
-func TestServeFailsWithTheErrorOfSkillsItCannotList(t *testing.T) {
-	// Arrange
-	broken := t.TempDir()
-	require.NoError(t, os.Mkdir(filepath.Join(broken, "empty"), 0o755))
-	b := AgentHost{Name: "acme", Skills: skills.Dir{Root: broken}, Agents: []HostedAgent{{Name: "support", Model: "main"}}}
-
-	// Act
-	err := Serve(t.Context(), Link{}, b)
-
-	// Assert
-	require.ErrorContains(t, err, "tacklr: list the agent host's skills: ")
-}

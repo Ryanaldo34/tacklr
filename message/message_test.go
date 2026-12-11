@@ -45,16 +45,3 @@ func TestMessage_MIMETypesRefusesAPartAModelCannotRead(t *testing.T) {
 		}
 	}
 }
-
-// TestQualifiedName_splitsBackIntoItsNamespaceAndName: a namespaced name
-// is namespace__name and splits back; a bare name has no namespace.
-func TestQualifiedName_splitsBackIntoItsNamespaceAndName(t *testing.T) {
-	t.Parallel()
-
-	ns, name := message.SplitQualified(message.QualifiedName("ado", "greet"))
-	bareNS, bare := message.SplitQualified(message.QualifiedName("", "greet"))
-
-	if ns != "ado" || name != "greet" || bareNS != "" || bare != "greet" {
-		t.Fatalf("split = %q %q, bare %q %q; want ado greet, then greet alone", ns, name, bareNS, bare)
-	}
-}

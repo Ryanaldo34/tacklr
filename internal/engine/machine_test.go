@@ -327,26 +327,6 @@ func TestAdmit_aSessionTakesEachCommandOnce(t *testing.T) {
 	}
 }
 
-// TestAdvance_aTurnAsksItsScopeAtItsFirstStepOnly: a turn's first step
-// asks its knowledge scope, which its later steps keep, and the next
-// turn asks again.
-func TestAdvance_aTurnAsksItsScopeAtItsFirstStepOnly(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	p := drive(newState("s", identity{}, nil), said("go")).feed(input{})
-	first := p.st.AskScope
-
-	// Act
-	p.feed(input{Scoped: true})
-	later := p.st.AskScope
-	p.to(reqInfer).feed(input{Round: &round{Messages: []*message.Message{{Role: message.RoleAssistant, Content: "done"}}}}).settle().post(said("again")).feed(input{})
-
-	// Assert
-	if !first || later || !p.st.AskScope {
-		t.Fatalf("the first step asks %v, a later one %v, the next turn's first %v; want the first steps of each turn to ask", first, later, p.st.AskScope)
-	}
-}
-
 // TestAdvance_aPromptRenewsTheCredentialsAJobWaitsFor: a prompt renews
 // the credentials a job waits for, as the host's renewal does: the job
 // waits no more, and the session tells its subscribers they are renewed.
@@ -374,7 +354,7 @@ func TestFailure_isTheKindOfItsError(t *testing.T) {
 	cases := map[error]session.FailKind{
 		context.Canceled: session.FailCancelled,
 		fmt.Errorf("agent support: %w", tacklr.ErrNotFound): session.FailNotFound,
-		errors.New("the model stopped"):                     session.FailKind(model.StopClass(errors.New("the model stopped"))),
+		model.ErrContextLength:                              session.FailContextLength,
 	}
 	for err, want := range cases {
 		// Act

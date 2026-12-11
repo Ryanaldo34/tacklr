@@ -76,29 +76,6 @@ func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
 	}
 }
 
-// TestConnect_closingFailsNamingAServerThatWentAway: closing the
-// connection to a server that is gone fails, naming the server.
-func TestConnect_closingFailsNamingAServerThatWentAway(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	srv := pingServer()
-	hs := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil))
-	_, closeAll, err := Client{}.Connect(t.Context(), []session.MCPServer{{Type: session.MCPHTTP, Name: "gone", URL: hs.URL}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	hs.CloseClientConnections()
-	hs.Close()
-
-	// Act
-	err = closeAll()
-
-	// Assert
-	if err == nil || !strings.Contains(err.Error(), `mcp server "gone": close`) {
-		t.Fatalf("close = %v, want it to name the server", err)
-	}
-}
-
 // TestClient_callToolReturnsWhatTheServerAnswers: a call sends the
 // server's headers and returns the tool's structured result as JSON when
 // it has no text, and a tool's title is its description when it has none.

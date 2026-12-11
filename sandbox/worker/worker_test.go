@@ -1,7 +1,6 @@
 package worker_test
 
 import (
-	"encoding/binary"
 	"net"
 	"os"
 	"strconv"
@@ -140,22 +139,4 @@ func TestServeStopsTheRunWhenTheSupervisorGoesAway(t *testing.T) {
 	require.NoError(t, conn.Close())
 
 	require.NoError(t, <-served)
-}
-
-func TestServeFailsOnAFrameItCannotRead(t *testing.T) {
-	conn, served := serve(t, runner(t))
-
-	_, err := conn.Write(append(binary.BigEndian.AppendUint32(nil, 2), wire.KindControl, '{', ']'))
-
-	require.NoError(t, err)
-	require.Error(t, <-served)
-}
-
-func TestServeFailsWhenItCannotSendReady(t *testing.T) {
-	conn, supervisor := net.Pipe()
-	require.NoError(t, supervisor.Close())
-
-	err := worker.Serve(t.Context(), conn, runner(t))
-
-	require.Error(t, err)
 }

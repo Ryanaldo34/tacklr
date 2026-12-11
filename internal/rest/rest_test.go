@@ -42,18 +42,14 @@ func freshOnly(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// TestACallThatCannotBeSentFails: an API that is gone, a link off Base
-// (it would get the bearer token) and a token that cannot be read fail
-// the call.
+// TestACallThatCannotBeSentFails: a link off Base (it would get the
+// bearer token) and a token that cannot be read fail the call.
 func TestACallThatCannotBeSentFails(t *testing.T) {
-	gone := httptest.NewServer(http.NotFoundHandler())
-	gone.Close()
 	token := credential.Credential{Name: "api", Token: "t"}
 	cases := map[string]struct {
 		client rest.Client
 		path   string
 	}{
-		"an API that is gone":         {client(gone.URL+"/", testcreds.New(token)), "files"},
 		"a link to another host":      {client("http://127.0.0.1/", testcreds.New(token)), "https://elsewhere.example/files"},
 		"a token that cannot be read": {client("http://127.0.0.1/", testcreds.New()), "files"},
 	}

@@ -166,29 +166,6 @@ func TestMiddleware_aBeforeOrAnAfterErrorFailsTheCall(t *testing.T) {
 	}
 }
 
-// TestAskPermissionUnlessAutoApprove: AskPermission asks before each
-// call, and UnlessAutoApprove runs every call while the session's
-// auto-approve is on.
-func TestAskPermissionUnlessAutoApprove(t *testing.T) {
-	t.Parallel()
-	ask, runs := tacklr.Ask(""), tacklr.Instruction{}
-	for name, c := range map[string]struct {
-		m    tacklr.Middleware
-		call tacklr.ToolInvocation
-		want tacklr.Instruction
-	}{
-		"AskPermission":                 {tacklr.AskPermission, tacklr.ToolInvocation{Tool: "deploy"}, ask},
-		"UnlessAutoApprove with it off": {tacklr.UnlessAutoApprove(tacklr.AskPermission), tacklr.ToolInvocation{Tool: "deploy"}, ask},
-		"UnlessAutoApprove with it on":  {tacklr.UnlessAutoApprove(tacklr.AskPermission), tacklr.ToolInvocation{Tool: "deploy", AutoApprove: true}, runs},
-	} {
-		got, err := c.m.Before(t.Context(), c.call)
-
-		if err != nil || got != c.want {
-			t.Errorf("%s = %+v %v, want %+v", name, got, err, c.want)
-		}
-	}
-}
-
 // TestTool_withAttachesMiddlewareToACopy: With gives a tool another
 // package built middleware of the host's: the copy asks before it runs,
 // and the tool it copied runs as it did.

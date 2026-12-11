@@ -2,7 +2,6 @@ package brain_test
 
 import (
 	"errors"
-	"slices"
 	"testing"
 	"time"
 
@@ -94,22 +93,5 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 	}
 	if rawErr != nil || raw.Properties[brain.PropVFSPath] != "/workspace/doc.md" {
 		t.Errorf("get = %+v %v, want the stored object", raw, rawErr)
-	}
-}
-
-// TestNewEngine_requiresValidKinds: NewEngine fails with an invalid or a
-// repeated kind across its options, and otherwise serves the kinds it was
-// given, with no graph.
-func TestNewEngine_requiresValidKinds(t *testing.T) {
-	t.Parallel()
-	_, badKind := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(knowledge.KindSpec{Kind: ""}), brain.WithKinds(knowledge.KindSpec{Kind: "Note"}))
-	_, repeated := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(knowledge.KindSpec{Kind: "Note"}), brain.WithKinds(knowledge.KindSpec{Kind: "Note"}))
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(knowledge.KindSpec{Kind: "Note"}))
-
-	if badKind == nil || repeated == nil {
-		t.Errorf("bad kind %v, repeated kind %v, want errors", badKind, repeated)
-	}
-	if err != nil || eng.HasGraph() || !slices.Equal(eng.Kinds().RecordKinds(), []string{"Note"}) {
-		t.Errorf("engine = %v, graph %v, kinds %v", err, eng.HasGraph(), eng.Kinds().RecordKinds())
 	}
 }

@@ -13,76 +13,35 @@ import (
 	"github.com/ryanaldo34/tacklr/skills"
 )
 
-// TestCreatePlanChange_refusesAPlanItCannotInstall: a plan with no
-// document or with no todos names what is wrong.
-func TestCreatePlanChange_refusesAPlanItCannotInstall(t *testing.T) {
-	t.Parallel()
-	for want, tc := range map[string]struct {
-		existing []Todo
-		args     createTodosArgs
-	}{
-		"plan document text is required": {nil, createTodosArgs{Plan: "  ", Todos: []Todo{{Title: "a"}}}},
-		"at least one todo":              {nil, createTodosArgs{Plan: "valid"}},
-	} {
-		t.Run(want, func(t *testing.T) {
-			t.Parallel()
-
-			_, _, _, _, err := createPlanChange(tc.args)(tc.existing, "")
-
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("create = %v, want %q", err, want)
-			}
-		})
-	}
-}
-
-// TestEditPlanChange_refusesAnEditThatDoesNotApply: an edit with no plan,
-// an unchanged document, an order out of bounds, a title not in the plan,
-// or a completed todo to delete names what is wrong.
-func TestEditPlanChange_refusesAnEditThatDoesNotApply(t *testing.T) {
+// TestPlanChanges_refuseWhatTheyCannotApply: a plan with no document or
+// no todos, an edit with no plan, an unchanged document, an order out of
+// bounds, a title not in the plan or a completed todo to delete, and a
+// completion of a title not in the plan or of a completed todo name what
+// is wrong.
+func TestPlanChanges_refuseWhatTheyCannotApply(t *testing.T) {
 	t.Parallel()
 	plan := []Todo{{Title: "a"}, {Title: "b", Status: TodoStatusCompleted}}
 	for want, tc := range map[string]struct {
-		plan []Todo
-		args editTodosArgs
+		plan   []Todo
+		change planChange
 	}{
-		"no plan exists":                    {nil, editTodosArgs{ToDelete: []string{"a"}}},
-		"plan document is unchanged":        {plan, editTodosArgs{Plan: " doc "}},
-		"order 3 is out of bounds":          {plan, editTodosArgs{ToAdd: []todoEdit{{Todo: Todo{Title: "x"}, Order: 3}}}},
-		`todo "x" not found`:                {plan, editTodosArgs{ToDelete: []string{"x"}}},
-		`cannot delete completed todo: "b"`: {plan, editTodosArgs{ToDelete: []string{"a", "b"}}},
+		"plan document text is required":    {nil, createPlanChange(createTodosArgs{Plan: "  ", Todos: []Todo{{Title: "a"}}})},
+		"at least one todo":                 {nil, createPlanChange(createTodosArgs{Plan: "valid"})},
+		"no plan exists":                    {nil, editPlanChange(editTodosArgs{ToDelete: []string{"a"}})},
+		"plan document is unchanged":        {plan, editPlanChange(editTodosArgs{Plan: " doc "})},
+		"order 3 is out of bounds":          {plan, editPlanChange(editTodosArgs{ToAdd: []todoEdit{{Todo: Todo{Title: "x"}, Order: 3}}})},
+		`todo "x" not found`:                {plan, editPlanChange(editTodosArgs{ToDelete: []string{"x"}})},
+		`cannot delete completed todo: "b"`: {plan, editPlanChange(editTodosArgs{ToDelete: []string{"a", "b"}})},
+		`todo "z" not found`:                {plan, completeTodoChange(completeTodoArgs{Title: "z"})},
+		`todo "b" is already completed`:     {plan, completeTodoChange(completeTodoArgs{Title: "b"})},
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			_, _, _, _, err := editPlanChange(tc.args)(slices.Clone(tc.plan), "doc")
+			_, _, _, _, err := tc.change(slices.Clone(tc.plan), "doc")
 
 			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("edit = %v, want %q", err, want)
-			}
-		})
-	}
-}
-
-// TestCompleteTodoChange_refusesATodoItCannotComplete: a completion of a
-// title not in the plan, or of a completed todo, names what is wrong.
-func TestCompleteTodoChange_refusesATodoItCannotComplete(t *testing.T) {
-	t.Parallel()
-	plan := []Todo{{Title: "A"}, {Title: "B", Status: TodoStatusCompleted}}
-	for want, tc := range map[string]struct {
-		plan  []Todo
-		title string
-	}{
-		`todo "Z" not found`:            {plan, "Z"},
-		`todo "B" is already completed`: {plan, "B"},
-	} {
-		t.Run(want, func(t *testing.T) {
-			t.Parallel()
-
-			_, _, _, _, err := completeTodoChange(completeTodoArgs{Title: tc.title})(slices.Clone(tc.plan), "doc")
-
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("complete = %v, want %q", err, want)
+				t.Fatalf("change = %v, want %q", err, want)
 			}
 		})
 	}

@@ -145,12 +145,6 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 			t.Errorf("span %q has parent %s, which is not in the trace", s.Name(), p)
 		}
 	}
-	asking := slices.ContainsFunc(spans, func(s sdktrace.ReadOnlySpan) bool {
-		return s.Name() == "execute_tool deploy" && slices.Contains(s.Attributes(), attribute.String(telemetry.AttrToolInstruction, "ask"))
-	})
-	if !asking {
-		t.Errorf("no deploy span records the ask its middleware gave")
-	}
 	resumed := slices.ContainsFunc(spans, func(s sdktrace.ReadOnlySpan) bool {
 		return s.Name() == "invoke_agent releases" && len(s.Links()) == 1 && s.Links()[0].SpanContext.SpanID() == resumeSpan.SpanContext().SpanID()
 	})

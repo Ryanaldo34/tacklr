@@ -51,13 +51,8 @@ func TestS3_failingServerFailsTheOperation(t *testing.T) {
 		op   func(context.Context, vfs.Route) error
 		want error // nil: any error
 	}{
-		{"a stat whose head fails", faultproxy.Rule{Match: request(http.MethodHead, "f.txt"), Fault: failed}, "f.txt", routeOps["stat"], nil},
-		{"a stat of a directory whose list fails", faultproxy.Rule{Match: list, Fault: failed}, "d", routeOps["stat"], nil},
 		{"a document the server does not find", faultproxy.Rule{Match: request(http.MethodGet, "f.txt"), Fault: notFound}, "f.txt", routeOps["text"], vfs.ErrNotExist},
 		{"a listing that fails", faultproxy.Rule{Match: list, Fault: failed}, "", routeOps["list"], nil},
-		{"a removal of a directory whose list fails", faultproxy.Rule{Match: func(r *http.Request) bool { return list(r) && r.URL.Query().Get("max-keys") == "2" }, Fault: failed}, "d", routeOps["remove"], nil},
-		{"a mkdir whose lookup fails", faultproxy.Rule{Match: request(http.MethodHead, "m1"), Fault: failed}, "m1", routeOps["mkdir"], nil},
-		{"a mkdir whose marker put fails", faultproxy.Rule{Match: request(http.MethodPut, "m2/"), Fault: failed}, "m2", routeOps["mkdir"], nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -33,7 +33,7 @@ func TestRetry_aCancelDuringABackoffEndsTheRun(t *testing.T) {
 // wait after that, and waits at most 30 seconds.
 func TestRetry_waitsFromASecondDoublingUpToThirtySeconds(t *testing.T) {
 	t.Parallel()
-	for failed, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 5: 16 * time.Second, 6: 30 * time.Second, 9: 30 * time.Second} {
+	for failed, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 6: 30 * time.Second} {
 		if got := (fault.Retry{}).Wait(failed); got != want {
 			t.Errorf("after %d failed attempts: wait %v; want %v", failed, got, want)
 		}

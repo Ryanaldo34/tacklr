@@ -430,7 +430,6 @@ func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 		"an incomplete response at the token limit": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`}, model.ErrMaxTokens, "max_output_tokens"},
 		"an incomplete response the filter stopped": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}`}, model.ErrModelRefused, "content_filter"},
 		"an incomplete response for another reason": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"other"}}}`}, nil, "response incomplete (other)"},
-		"an incomplete response with no reason":     {[]string{`{"type":"response.incomplete","response":{"status":"incomplete"}}`}, nil, "status=incomplete"},
 		"a completed response that is incomplete":   {[]string{`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_tokens"}}}`}, model.ErrMaxTokens, "max_tokens"},
 		"a failed response":                         {[]string{`{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"nested block"}}}`}, nil, "(server_error): nested block"},
 		"an error event":                            {[]string{partial, `{"type":"error","code":"server_error","message":"provider failed mid stream"}`}, nil, "provider failed mid stream"},

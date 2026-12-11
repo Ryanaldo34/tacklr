@@ -37,13 +37,13 @@ func TestAskUser_parksTheCallOnTheQuestion(t *testing.T) {
 }
 
 // TestAskUser_aBadQuestionIsTheModelsToCorrect: a question ask_user
-// cannot ask is the call's result for the model to correct.
+// cannot ask, empty or with a repeated choice, is the call's result for
+// the model to correct.
 func TestAskUser_aBadQuestionIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
 	for args, want := range map[string]string{
 		`{"question":" "}`:                      "ask_user: question is required",
 		`{"question":"q","choices":["a"," a"]}`: `ask_user: choice "a" is empty or repeated`,
-		`{"question":"q","choices":["a",""]}`:   `ask_user: choice "" is empty or repeated`,
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()

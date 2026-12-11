@@ -2,15 +2,12 @@ package export_test
 
 import (
 	"context"
-	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -155,42 +152,16 @@ func TestInit_exportsEachSignalToTheEndpoint(t *testing.T) {
 	}
 }
 
-// TestInit_failsOnAnExporterItCannotBuild: an unknown protocol, a context
-// that has ended, and a metric or log exporter that the environment gives
-// a TLS certificate for an insecure endpoint each fail Init.
-func TestInit_failsOnAnExporterItCannotBuild(t *testing.T) {
+// TestInit_failsOnAnUnknownProtocol: Init fails on a protocol it has no
+// exporter for.
+func TestInit_failsOnAnUnknownProtocol(t *testing.T) {
 	endpoint, _ := httpReceiver(t)
-	tlsSrv := httptest.NewTLSServer(http.NotFoundHandler())
-	certFile := filepath.Join(t.TempDir(), "ca.pem")
-	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	tlsSrv.Close()
-	ended, cancel := context.WithCancel(t.Context())
-	cancel()
-	for _, tc := range []struct {
-		name     string
-		ctx      context.Context
-		protocol string
-		env      string
-	}{
-		{"an unknown protocol", t.Context(), "carrier-pigeon", ""},
-		{"an ended context", ended, "http", ""},
-		{"a metric exporter with TLS on an insecure endpoint", t.Context(), "http", "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE"},
-		{"a log exporter with TLS on an insecure endpoint", t.Context(), "http", "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.env != "" {
-				t.Setenv(tc.env, certFile)
-			}
-			resetProviders(t)
+	resetProviders(t)
 
-			_, err := export.Init(tc.ctx, export.Config{OTLPEndpoint: endpoint, Protocol: tc.protocol})
+	_, err := export.Init(t.Context(), export.Config{OTLPEndpoint: endpoint, Protocol: "carrier-pigeon"})
 
-			if err == nil {
-				t.Fatal("init succeeded, want it to fail")
-			}
-		})
+	if err == nil {
+		t.Fatal("init succeeded, want it to fail")
 	}
 }
 

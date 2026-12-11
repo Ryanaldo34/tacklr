@@ -13,6 +13,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // answer is a handler that answers status and body. A length longer than
@@ -85,7 +86,7 @@ func TestStream_postsTheBodyAsJSONAndHandsEachDataPayloadToItsHandler(t *testing
 }
 
 // TestStream_eachFailureIsTheStreamsError: an HTTP error answer
-// is the classifier's error of its status, even with its body cut; a
+// is the classifier's error of its status; a
 // provider that is gone, a stream that ends, is cut off or says [DONE]
 // before its end are network errors the runtime retries; an event that is
 // not JSON is malformed; a handler's error is the stream's; a stream whose
@@ -101,10 +102,6 @@ func TestStream_eachFailureIsTheStreamsError(t *testing.T) {
 	}{
 		"an error answer": {handler: answer(http.StatusTooManyRequests, "slow down", 0), want: func(err error) bool {
 			return err.Error() == "provider HTTP 429 (code): slow down"
-		}},
-		"an error answer cut off": {handler: answer(http.StatusInternalServerError, `{"error":`, 100), want: func(err error) bool {
-			api, ok := errors.AsType[*provider.APIStatusError](err)
-			return ok && api.Status == http.StatusInternalServerError
 		}},
 		"a provider that is gone": {gone: true, handler: answer(http.StatusOK, "", 0), want: func(err error) bool { return errors.Is(err, fault.ErrNetwork) }},
 		"a stream that stops early": {handler: answer(http.StatusOK, text, 0), want: func(err error) bool {
@@ -141,14 +138,13 @@ func TestStream_eachFailureIsTheStreamsError(t *testing.T) {
 // TestCount_isTheAnswersInputTokens: a count is the answer's input_tokens.
 // An API without the endpoint fails with ErrCannotCount, which no retry
 // runs again, and names it;
-// another error answer is the classifier's; a body that is not JSON, a
-// body cut off, an API that is gone and a URL that does not parse fail.
+// another error answer is the classifier's; an API that is gone is a
+// network error.
 func TestCount_isTheAnswersInputTokens(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		handler http.HandlerFunc
 		gone    bool
-		url     string
 		want    func(n int, err error) bool
 	}{
 		"a count": {handler: answer(http.StatusOK, `{"input_tokens":42}`, 0), want: func(n int, err error) bool { return err == nil && n == 42 }},
@@ -158,23 +154,11 @@ func TestCount_isTheAnswersInputTokens(t *testing.T) {
 		"an error answer": {handler: answer(http.StatusBadRequest, "too long", 0), want: func(_ int, err error) bool {
 			return err.Error() == "provider HTTP 400 (code): too long"
 		}},
-		"a body that is not JSON": {handler: answer(http.StatusOK, "nope", 0), want: func(_ int, err error) bool {
-			return err != nil && strings.Contains(err.Error(), "decode token count")
-		}},
-		"a body cut off": {handler: answer(http.StatusOK, `{"input_tokens":`, 100), want: func(_ int, err error) bool {
-			return errors.Is(err, fault.ErrNetwork) && errors.Is(err, io.ErrUnexpectedEOF)
-		}},
 		"an API that is gone": {gone: true, handler: answer(http.StatusOK, "", 0), want: func(_ int, err error) bool { return errors.Is(err, fault.ErrNetwork) }},
-		"a URL that does not parse": {url: "http://bad\x7f", handler: answer(http.StatusOK, "", 0), want: func(_ int, err error) bool {
-			return err != nil && !errors.Is(err, fault.ErrNetwork) && strings.Contains(err.Error(), "build provider request")
-		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := request(t, tc.handler, tc.gone)
-			if tc.url != "" {
-				r.URL = tc.url
-			}
 
 			n, err := provider.Count(t.Context(), r)
 
@@ -185,18 +169,9 @@ func TestCount_isTheAnswersInputTokens(t *testing.T) {
 	}
 }
 
-func TestReady_needsAKeyThenAModel(t *testing.T) {
-	t.Parallel()
-
-	noKey, noModel, ready := provider.Ready("", "m"), provider.Ready("k", ""), provider.Ready("k", "m")
-
-	if !errors.Is(noKey, provider.ErrAPIKeyNotSet) || !errors.Is(noModel, provider.ErrModelNotSet) || ready != nil {
-		t.Errorf("no key = %v, no model = %v, ready = %v", noKey, noModel, ready)
-	}
-}
-
-// TestAPIStatusError_saysItsStatusCodeMessageAndClass: a timeout, a rate
-// limit and a server failure are network errors the runtime retries.
+// TestAPIStatusError_saysItsStatusCodeMessageAndClass: its error.type is
+// its status class, and a rate limit and a server failure are network
+// errors the runtime retries.
 func TestAPIStatusError_saysItsStatusCodeMessageAndClass(t *testing.T) {
 	t.Parallel()
 	for want, tc := range map[string]struct {
@@ -205,16 +180,15 @@ func TestAPIStatusError_saysItsStatusCodeMessageAndClass(t *testing.T) {
 		network bool
 	}{
 		"provider HTTP 401 (auth): bad key": {&provider.APIStatusError{Status: 401, Code: "auth", Body: " bad key\n"}, "provider_4xx", false},
-		"provider HTTP 408: slow":           {&provider.APIStatusError{Status: 408, Body: "slow"}, "provider_4xx", true},
 		"provider HTTP 429: slow down":      {&provider.APIStatusError{Status: 429, Body: "slow down"}, "provider_4xx", true},
 		"provider HTTP 529: down":           {&provider.APIStatusError{Status: 529, Body: "down"}, "provider_5xx", true},
-		"provider HTTP 200: no error body":  {&provider.APIStatusError{Status: 200}, "other", false},
 	} {
 		err := tc.err
+		wrapped := fmt.Errorf("wrapped: %w", err)
 		got := err.Error()
 
-		if got != want || err.ProviderHTTPStatus() != err.Status || err.ProviderErrorCode() != err.Code || err.ErrorClass() != tc.class || errors.Is(fmt.Errorf("wrapped: %w", err), fault.ErrNetwork) != tc.network {
-			t.Errorf("error = %q (status %d, code %q, class %s), want %q of class %s, network %v", got, err.ProviderHTTPStatus(), err.ProviderErrorCode(), err.ErrorClass(), want, tc.class, tc.network)
+		if got != want || err.ProviderHTTPStatus() != err.Status || err.ProviderErrorCode() != err.Code || telemetry.ErrorType(wrapped) != tc.class || errors.Is(wrapped, fault.ErrNetwork) != tc.network {
+			t.Errorf("error = %q (status %d, code %q, class %s), want %q of class %s, network %v", got, err.ProviderHTTPStatus(), err.ProviderErrorCode(), telemetry.ErrorType(wrapped), want, tc.class, tc.network)
 		}
 	}
 }

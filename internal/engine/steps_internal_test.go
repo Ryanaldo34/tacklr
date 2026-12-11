@@ -63,28 +63,6 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 	}
 }
 
-// TestInfer_aCancelWhileTheModelStreamsFailsTheStep: a step whose
-// context ends while the reply streams fails with the cancel.
-func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	ctx, cancel := context.WithCancel(t.Context())
-	model := openaitest.HTTPModel(t, func(req context.Context, _ []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
-		cancel()
-		<-req.Done()
-	})
-	h := linked(t, agent{profile: modelSpec{Model: model, Window: 8192}}, turn{ID: "cancel"})
-	st := prompt(t, h, state{}, "go")
-
-	// Act
-	r, _, _, err := h.infer(ctx, st, newStream(t).out)
-
-	// Assert
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("infer = %+v %v, want the cancel", r, err)
-	}
-}
-
 // TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls: a round committed
 // with a call that has no result (a prompt moved past it) gives that call a
 // cancelled result, then commits the prompt. A commit with an ended

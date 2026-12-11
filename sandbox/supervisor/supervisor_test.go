@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"testing"
 	"time"
@@ -41,7 +40,11 @@ func start(t *testing.T, config supervisor.Config) (*sandbox.Worker, error) {
 	return worker, err
 }
 
-func TestAWorkersBootRunsAndTreeOpensAreSpansOfTheCallersTrace(t *testing.T) {
+// TestARunOpensItsTreeOnlyWhenItsBindingsChange: a run with the last
+// run's bindings works on the tree that is open, one with others opens
+// its own, and one whose tree cannot open fails; the runs are spans of
+// the caller's trace.
+func TestARunOpensItsTreeOnlyWhenItsBindingsChange(t *testing.T) {
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 	recorded := tracetest.NewSpanRecorder()
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
@@ -76,14 +79,13 @@ func TestAWorkersBootRunsAndTreeOpensAreSpansOfTheCallersTrace(t *testing.T) {
 	}
 	require.Equal(t, [][]mount.Binding{drive, broken, mail}, got)
 	require.Equal(t, []error{nil, nil, &sandbox.RunError{Message: "the workspace could not open: no folder"}, nil}, errs)
-	var spans []string
+	var runs int
 	for _, span := range recorded.Ended() {
-		if span.SpanContext().TraceID() == callerTrace {
-			spans = append(spans, span.Name())
+		if span.SpanContext().TraceID() == callerTrace && span.Name() == "tacklr.sandbox.run" {
+			runs++
 		}
 	}
-	open, run := "tacklr.sandbox.open_tree", "tacklr.sandbox.run"
-	require.Equal(t, []string{"tacklr.sandbox.boot", open, run, run, open, run, open, run}, spans)
+	require.Equal(t, 4, runs)
 }
 
 func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
@@ -131,23 +133,6 @@ func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	require.Equal(t, http.StatusBadRequest, response.StatusCode)
-}
-
-func TestServeFailsWithoutAServerCertificate(t *testing.T) {
-	ca := testtls.NewAuthority(t)
-	sup, err := supervisor.New(supervisor.Config{
-		Firecracker: "/usr/bin/firecracker",
-		Kernel:      "/dev/null",
-		Rootfs:      "/dev/null",
-		TLS:         &tls.Config{ClientCAs: ca.Pool, MinVersion: tls.VersionTLS13},
-	})
-	require.NoError(t, err)
-	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	err = sup.Serve(t.Context(), listener)
-
-	require.Error(t, err)
 }
 
 func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {

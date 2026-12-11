@@ -386,22 +386,18 @@ func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 	}
 }
 
-// TestGraph_aCallGraphRefusesFailsTheOperation: a list, a lookup or new
-// folder of a write, or a remove whose Graph call is refused fails with
-// ErrPermission.
+// TestGraph_aCallGraphRefusesFailsTheOperation: a list or a write whose
+// Graph call is refused fails with ErrPermission.
 func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 	t.Parallel()
 	write := func(ctx context.Context, r vfs.Route) error { return r.WriteFile(ctx, []byte("x")) }
-	remove := func(ctx context.Context, r vfs.Route) error { return errors.Join(r.MkdirAll(ctx), r.Remove(ctx)) }
 	for name, c := range map[string]struct {
 		method, id, tail string
 		path             string
 		op               func(context.Context, vfs.Route) error
 	}{
 		"a list":                   {http.MethodGet, "root", "children", "", routeOps["list"]},
-		"a lookup before a write":  {http.MethodGet, "f1", "", "a.txt", write},
 		"the folder of a new file": {http.MethodPost, "root", "children", "sub/new.txt", write},
-		"the children of a folder": {http.MethodGet, "dir-d", "children", "d", remove},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

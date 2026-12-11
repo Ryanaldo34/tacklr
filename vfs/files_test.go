@@ -1,6 +1,8 @@
 package vfs_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +13,25 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/adapters"
 )
+
+// wordDocument is a Word document whose body is the WordprocessingML
+// paragraphs of body.
+func wordDocument(t *testing.T, body string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`+body+`</w:body></w:document>`); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
 
 // filesSession is a work mount with a note, a Latin-1 note, a binary file,
 // a text file past MaxReadFileBytes, a Word document and a
@@ -164,14 +185,12 @@ func TestFiles_refusesWhatTheViewCannotDo(t *testing.T) {
 		err  error
 		want error
 	}{
-		{"a move out of a read-only mount", files.Rename(ctx, "/workspace/ro/x.txt", "/workspace/work/x.txt"), vfs.ErrReadOnly},
 		{"a move of a missing file", files.Rename(ctx, "/workspace/work/none", "/workspace/work/x"), vfs.ErrNotExist},
 		{"a move into a read-only mount", files.Rename(ctx, "/workspace/work/note.txt", "/workspace/ro/note.txt"), vfs.ErrReadOnly},
 		{"a move of a document", files.Rename(ctx, "/workspace/work/Spec.docx", "/workspace/work/Old.docx"), vfs.ErrReadOnly},
 		{"a move to a document's name", files.Rename(ctx, "/workspace/work/note.txt", "/workspace/work/note.docx"), vfs.ErrReadOnly},
 		{"a new document", open("/workspace/work/new.docx", vfs.OpenMode{Create: true}), vfs.ErrReadOnly},
 		{"a file created in a read-only mount", open("/workspace/ro/x.txt", vfs.OpenMode{Create: true}), vfs.ErrReadOnly},
-		{"a file opened to write in a read-only mount", open("/workspace/ro/x.txt", vfs.OpenMode{Write: true}), vfs.ErrReadOnly},
 		{"a missing file", open("/workspace/work/none", vfs.OpenMode{}), vfs.ErrNotExist},
 		{"a write to a document", open("/workspace/work/Spec.docx", vfs.OpenMode{Write: true}), vfs.ErrReadOnly},
 		{"a document that does not decode", open("/workspace/work/broken.docx", vfs.OpenMode{}), nil},

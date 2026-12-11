@@ -10,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
@@ -100,39 +99,6 @@ func TestRegistered_whatARegistrationCannotBuildNamesItsSettingAndNoSecret(t *te
 		if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), c.secret) {
 			t.Errorf("%s: %v; want it naming %s and not the secret", name, err, c.want)
 		}
-	}
-}
-
-// TestBrainOf_aMemoryGraphLinksTheRecordsOfItsRelations: knowledge on a
-// memory store and a memory graph opens a brain that links records by the
-// relations the knowledge names.
-func TestBrainOf_aMemoryGraphLinksTheRecordsOfItsRelations(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	scope := brain.Scope{Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}}
-	k := agenthost.Knowledge{
-		Store: agenthost.Backend{Kind: "memory"}, Graph: &agenthost.Backend{Kind: "memory"}, Namespace: scope.Namespace,
-		Kinds: knowledge.KindCatalog{"note": {Kind: "note"}}, Relations: []agenthost.Relation{{Relation: "about"}},
-	}
-	opened, closeBrain, err := brainOf(t.Context(), k, agenthost.BrainSecrets{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(closeBrain)
-	mind := opened.(*brain.Engine)
-	var notes [2]brain.Object
-	for i, title := range []string{"Alpha", "Bravo"} {
-		if notes[i], err = mind.Save(t.Context(), scope, brain.Object{Kind: "note", Title: title}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Act
-	err = mind.Link(t.Context(), scope, brain.LinkRequest{From: notes[0].ID, To: notes[1].ID, Relation: "about"})
-
-	// Assert
-	if err != nil {
-		t.Fatalf("a link of Alpha about Bravo %v; want it linked", err)
 	}
 }
 

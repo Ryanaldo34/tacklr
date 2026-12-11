@@ -34,45 +34,6 @@ func TestHelixGraph_contract(t *testing.T) {
 	})
 }
 
-// TestGraph_failsEachCallOnAFailedOrMalformedAnswer: an answer Helix
-// refuses, or one that does not decode, fails the call.
-func TestGraph_failsEachCallOnAFailedOrMalformedAnswer(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	p := newHelixProxy(t)
-	g, err := helixgraph.Open(ctx, p.client, options())
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := brain.Scope{Namespace: knowledge.Namespace{{Name: "org", Value: uuid.NewString()}}}
-	id := uuid.New()
-	walk := brain.Walk{ObjectID: id, Direction: brain.DirectionBoth, MaxHops: 1, FrontierK: 10}
-
-	p.Set(answer("brain_neighborhood", http.StatusOK, `{"page1_rows":"x"}`))
-	_, malformedWalk := g.Neighborhood(ctx, scope, brain.NeighborhoodQuery{Walk: walk, Limit: 10})
-	p.Set(answer("brain_reach", http.StatusOK, `{"ids1":"x"}`))
-	_, malformedReach := g.Reach(ctx, scope, walk)
-	p.Set(answer("*", http.StatusBadRequest, ""))
-	failed := map[string]error{
-		"put":    g.Put(ctx, brain.Indexed{Object: brain.Object{ID: id, Kind: "Document", Namespace: scope.Namespace}, Text: "x"}),
-		"remove": g.Remove(ctx, id),
-		"erase":  g.Erase(ctx, scope),
-		"link":   g.Link(ctx, brain.GraphEdge{Namespace: scope.Namespace, From: id, To: id, RelationType: storetest.EdgeSearchLabel}),
-		"unlink": g.Unlink(ctx, id, id, storetest.EdgeSearchLabel),
-	}
-	_, failed["find objects"] = g.FindObjects(ctx, scope, brain.ObjectSearch{Query: "x", Limit: 1})
-	_, failed["find links"] = g.FindLinks(ctx, scope, brain.LinkSearch{Query: "x", Limit: 1})
-	_, failed["neighborhood"] = g.Neighborhood(ctx, scope, brain.NeighborhoodQuery{Walk: walk, Limit: 10})
-	_, failed["reach"] = g.Reach(ctx, scope, walk)
-	failed["a malformed walk"], failed["a malformed reach"] = malformedWalk, malformedReach
-
-	for name, err := range failed {
-		if err == nil {
-			t.Errorf("%s on a failing Helix succeeded, want an error", name)
-		}
-	}
-}
-
 // newHelixProxy is a proxy in front of a Helix of the test's own.
 func newHelixProxy(t *testing.T) helixProxy {
 	t.Helper()

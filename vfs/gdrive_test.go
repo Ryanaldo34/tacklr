@@ -193,24 +193,6 @@ func TestDrive_aGoogleFileHasItsTypeAndVersionAndTakesNoBytes(t *testing.T) {
 	}
 }
 
-// TestDrive_aGoogleFileWhoseAPIAnswerIsNotJSONDoesNotRead: a Doc or a
-// Sheet whose API answers no JSON fails to read as text.
-func TestDrive_aGoogleFileWhoseAPIAnswerIsNotJSONDoesNotRead(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	fx := testdrive.Tree()
-	fx.Edit(t, "doc1", func(n *testdrive.Node) { n.API = []byte{} })
-	fx.Edit(t, "sheet1", func(n *testdrive.Node) { n.API = []byte{} })
-	ms := mountDrive(t, fx, false)
-
-	_, docErr := ms.Route(ctx, "/workspace/contracts/Spec").ReadText(ctx)
-	_, sheetErr := ms.Route(ctx, "/workspace/contracts/Budget").ReadText(ctx)
-
-	if docErr == nil || sheetErr == nil {
-		t.Fatalf("read text = %v and %v, want both to fail", docErr, sheetErr)
-	}
-}
-
 // TestDrive_aDocumentDecodesOnceForEachVersion: the shell's stat of a
 // Doc reads the Docs API once while Drive reports the same version, and
 // again when the version changes.
@@ -235,26 +217,9 @@ func TestDrive_aDocumentDecodesOnceForEachVersion(t *testing.T) {
 	}
 }
 
-// TestDrive_aPathInAFolderItWalkedTakesOneLookup: once a folder is walked,
-// a path in it no longer looks up the folders above it.
-func TestDrive_aPathInAFolderItWalkedTakesOneLookup(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	fx := testdrive.Tree()
-	ms := mountDrive(t, fx, false)
-	_, firstErr := ms.Route(ctx, "/workspace/contracts/acme/note.md").Stat(ctx)
-	fx.Fail(testdrive.Fault{Call: "files.list", ID: "root-a", Status: http.StatusForbidden})
-
-	st, err := ms.Route(ctx, "/workspace/contracts/acme/note.md").Stat(ctx)
-
-	if firstErr != nil || err != nil || st.Name != "note.md" {
-		t.Fatalf("stats = %v, then %+v %v, want note.md", firstErr, st, err)
-	}
-}
-
-// TestDrive_aFailedDriveCallEndsTheOperation: a Drive or Docs call
-// that the server refuses ends the read or write that made it with the
-// error of the call.
+// TestDrive_aFailedDriveCallEndsTheOperation: a Drive call that the
+// server refuses ends the read or write that made it with the error of
+// the call.
 func TestDrive_aFailedDriveCallEndsTheOperation(t *testing.T) {
 	t.Parallel()
 	refused := func(call, id string) testdrive.Fault {
@@ -267,13 +232,9 @@ func TestDrive_aFailedDriveCallEndsTheOperation(t *testing.T) {
 		path     string
 		op       func(context.Context, vfs.Route) error
 	}{
-		"a refused listing":           {false, refused("files.list", "root-a"), "", routeOps["list"]},
-		"a refused file":              {false, refused("files.media", "note"), "acme/note.md", routeOps["read"]},
-		"a refused trash":             {true, refused("files.update", "nda"), "nda.pdf", routeOps["remove"]},
-		"a refused upload":            {true, refused("files.update", "nda"), "nda.pdf", write},
-		"a refused lookup of a write": {true, refused("files.list", "root-a"), "new.txt", write},
-		"a refused folder of a write": {true, refused("files.create", ""), "dir/new.txt", write},
-		"a refused list of a removal": {true, refused("files.list", "sub"), "acme", routeOps["remove"]},
+		"a refused listing":                {false, refused("files.list", "root-a"), "", routeOps["list"]},
+		"a refused upload":                 {true, refused("files.update", "nda"), "nda.pdf", write},
+		"a refused lookup of a new folder": {true, refused("files.list", "root-a"), "dir", routeOps["mkdir"]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

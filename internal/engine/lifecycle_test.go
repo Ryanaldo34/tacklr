@@ -165,7 +165,7 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 
 // TestEngine_aLogItCannotReadIsNotRun: a session whose log the engine did
 // not write is not run: a prompt, a status and a subscriber fail with the decode error of its state, a wake in its
-// mailbox, a row of its State or an event, and so does a page of its
+// mailbox, a row of its State or of a kind it does not know, or an event, and so does a page of its
 // events; a log with no state is not found, nor are the events of a
 // session that is not there.
 func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
@@ -179,10 +179,13 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 	idle := state(`{"sessionId":"s","next":{"kind":"take","block":true}}`)
 	row := idle
 	row.Changes = append(row.Changes, session.RowChange{Row: session.Row{Kind: "message", Key: "0", Value: json.RawMessage(`1`)}})
+	kind := idle
+	kind.Changes = append(kind.Changes, session.RowChange{Row: session.Row{Kind: "bogus", Value: json.RawMessage(`1`)}})
 	logs := map[session.ID][]ledger.Entry{
 		"state": {state(`1`)},
 		"wake":  {idle, {Kind: "wake", Value: json.RawMessage(`1`)}},
 		"row":   {row},
+		"kind":  {kind},
 		"event": {idle, {Kind: "event", Value: json.RawMessage(`1`)}},
 		"empty": nil,
 	}
@@ -208,7 +211,8 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 		"a page of its events":  eventsErr,
 		"a status of its state": stateStatus, "a status of its mailbox": wakeStatus,
 		"a prompt of its state": e.Prompt(ctx, "state", session.Prompt{Text: "go"}), "a prompt of its mailbox": e.Prompt(ctx, "wake", session.Prompt{Text: "go"}),
-		"a prompt of its State": e.Prompt(ctx, "row", session.Prompt{Text: "go"}), "a subscriber": sub.Err(),
+		"a prompt of its State": e.Prompt(ctx, "row", session.Prompt{Text: "go"}), "a prompt of a row it does not know": e.Prompt(ctx, "kind", session.Prompt{Text: "go"}),
+		"a subscriber": sub.Err(),
 	}
 
 	// Assert

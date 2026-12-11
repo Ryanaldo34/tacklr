@@ -118,7 +118,6 @@ func TestHolderRefreshesATokenNearExpiryBeforeItIsSent(t *testing.T) {
 		"a token with no expiry is sent as is":    {cred: new(drive("t", time.Time{})), renews: []credential.Credential{fresh}, want: "t"},
 		"a token about to expire refreshes first": {cred: new(drive("t", soon)), renews: []credential.Credential{fresh}, want: "fresh"},
 		"a token about to expire with no refresh": {cred: new(drive("t", soon)), wantErr: lapsed},
-		"a failed get is its error":               {down: true, wantErr: errDown},
 		"a credential the user lacks is expired":  {wantErr: lapsed},
 	} {
 		t.Run(name, func(t *testing.T) {

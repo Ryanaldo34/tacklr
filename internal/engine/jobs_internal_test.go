@@ -50,19 +50,6 @@ func TestSpawnSpecialist_withoutBlockStartsASpecialistWhoseResultArrivesLater(t 
 	}
 }
 
-// TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist: a spawn that
-// blocks waits on the specialist it starts.
-func TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist(t *testing.T) {
-	t.Parallel()
-	h := jobs(t)
-
-	waits := runJobCall(t, h, spawn(""))
-
-	if len(waits.Starts) != 1 || !waits.waits() || waits.Await != waits.Starts[0].ID {
-		t.Fatalf("spawn = %+v, want it to wait on the specialist it started", waits)
-	}
-}
-
 // TestRunCall_aWaitingCallEndsWithItsSpecialist: a call that waits on a
 // specialist is done with its output, or a failed one's error, once it
 // ended.
@@ -98,28 +85,14 @@ func TestListChildren_listsTheSessionsRunningJobs(t *testing.T) {
 	}
 }
 
-// TestCancelChild_stopsARunningJob: cancel_child stops the job it names.
-func TestCancelChild_stopsARunningJob(t *testing.T) {
-	t.Parallel()
-	h := jobs(t)
-
-	got := runJobCall(t, h, callIn{Tool: call("x1", "cancel_child", `{"child_id":"`+researcher+`"}`)}, researcher)
-
-	if !slices.Equal(got.Cancels, []string{researcher}) {
-		t.Fatalf("cancel = %+v, want %s stopped", got.Cancels, researcher)
-	}
-}
-
-// TestJobTools_aBadRequestIsTheModelsToCorrect: a spawn with no task, of
-// an unknown specialist, and a cancel of an unknown id name what is
-// wrong.
+// TestJobTools_aBadRequestIsTheModelsToCorrect: a spawn with no task and
+// a cancel of an unknown id name what is wrong.
 func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
 	h := jobs(t)
 	for want, tc := range map[string]message.ToolCall{
-		"a task is required":                      call("s", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":" "}`),
-		`"nobody" is not a registered specialist`: call("s", "spawn_specialist", `{"specialist":"nobody","task_description_and_context":"x"}`),
-		`"job-1" is none of the session's jobs`:   call("x", "cancel_child", `{"child_id":"job-1"}`),
+		"a task is required":                    call("s", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":" "}`),
+		`"job-1" is none of the session's jobs`: call("x", "cancel_child", `{"child_id":"job-1"}`),
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()

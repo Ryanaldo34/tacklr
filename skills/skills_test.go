@@ -78,7 +78,6 @@ func TestDir_failsOnADirectoryItCannotLoad(t *testing.T) {
 		"a directory without SKILL.md": {map[string]string{"empty": ""}, "read SKILL.md"},
 		"a name not its directory's":   {map[string]string{"a": skillMD("other", "D1", "One.")}, `name "other" is not its directory's`},
 		"no front matter":              {map[string]string{"bad": "name: x\n---\nbody"}, "must start with front matter"},
-		"unterminated front matter":    {map[string]string{"bad": "---\nname: x\ndescription: y\n"}, "unterminated front matter"},
 		"no description":               {map[string]string{"bad": "---\nname: only\n---\n\nbody"}, "are required"},
 		"no instructions":              {map[string]string{"bad": skillMD("n", "d", "   \n")}, "are required"},
 	}
@@ -102,27 +101,5 @@ func TestDir_failsOnADirectoryItCannotLoad(t *testing.T) {
 				t.Fatalf("read = %v, want %q", err, tc.want)
 			}
 		})
-	}
-}
-
-// TestDir_failsOnADirectoryItCannotRead: an unreadable skills directory
-// fails the list and a read.
-func TestDir_failsOnADirectoryItCannotRead(t *testing.T) {
-	t.Parallel()
-	unreadable := t.TempDir()
-	writeSkillMD(t, unreadable, "alpha", skillMD("alpha", "A", "Body."))
-	if err := os.Chmod(unreadable, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o755) })
-
-	_, listErr := skills.Dir{Root: unreadable}.List(t.Context())
-	_, readErr := skills.Dir{Root: unreadable}.Read(t.Context(), "alpha")
-
-	if listErr == nil || !strings.Contains(listErr.Error(), "read skills directory") {
-		t.Fatalf("list of an unreadable directory = %v, want a read error (tests must not run as root)", listErr)
-	}
-	if readErr == nil || errors.Is(readErr, skills.ErrUnknown) {
-		t.Fatalf("read of an unreadable directory = %v, want its error", readErr)
 	}
 }

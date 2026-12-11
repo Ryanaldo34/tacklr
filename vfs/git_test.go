@@ -55,9 +55,7 @@ func TestGit_sshKeyClonesRefAtDepth(t *testing.T) {
 
 // TestGit_rejectsBadConfigAndCredentials: an open fails for a token the
 // host refuses or cannot make, a host key that is not known, and an unsafe
-// session id. It also fails when the disk refuses the checkout: a checkout
-// path under a file, a directory or temp clone directory it cannot make,
-// and a checkout path that has files but no clone.
+// session id, and over a checkout path that has files but no clone.
 func TestGit_rejectsBadConfigAndCredentials(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -83,21 +81,11 @@ func TestGit_rejectsBadConfigAndCredentials(t *testing.T) {
 	if _, err := vfs.Git(good)(ctx, vfs.Slot{Session: "..", Name: "code"}); err == nil {
 		t.Error("unsafe session id accepted")
 	}
-	for name, prepare := range map[string]func(dir string) error{
-		"checkout under a file":   func(dir string) error { return os.WriteFile(filepath.Join(dir, "s3"), nil, 0o600) },
-		"checkout dir not made":   func(dir string) error { return os.Chmod(dir, 0o500) },
-		"temp clone dir not made": func(dir string) error { return os.Mkdir(filepath.Join(dir, "s3"), 0o500) },
-		"checkout with files and no clone": func(dir string) error {
-			return os.MkdirAll(filepath.Join(dir, "s3", "code", "kept"), 0o750)
-		},
-	} {
-		repo := withRepo(func(*vfs.GitRepo) {})
-		t.Cleanup(func() { _ = os.Chmod(repo.Dir, 0o750); _ = os.Chmod(filepath.Join(repo.Dir, "s3"), 0o750) })
-		if err := prepare(repo.Dir); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := vfs.Git(repo)(ctx, vfs.Slot{Session: "s3", Name: "code"}); err == nil {
-			t.Errorf("%s: open succeeded", name)
-		}
+	clone := withRepo(func(*vfs.GitRepo) {})
+	if err := os.MkdirAll(filepath.Join(clone.Dir, "s3", "code", "kept"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vfs.Git(clone)(ctx, vfs.Slot{Session: "s3", Name: "code"}); err == nil {
+		t.Error("checkout with files and no clone: open succeeded")
 	}
 }

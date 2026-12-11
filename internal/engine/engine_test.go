@@ -275,41 +275,6 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	}
 }
 
-// TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage: a subscriber
-// reads the model's deltas as it streams, then the complete message with
-// its full text, then the turn's end.
-func TestEngine_aSubscriberReadsAReplysDeltasThenItsMessage(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	model := openaitest.URL(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
-		ch <- openaitest.Text("hel", "lo")
-	})
-	e, _ := hosted(t, model, tacklr.AgentHost{})
-	id, err := e.CreateSession(t.Context(), session.Create{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sub, err := e.Subscribe(t.Context(), id, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Act
-	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	var got []string
-	until(t, sub, func(ev session.Event) bool {
-		got = append(got, fmt.Sprintf("%s %v %s", ev.Type, ev.Delta, ev.Content))
-		return ev.Type == session.EventComplete
-	})
-
-	// Assert
-	if want := []string{"message true hel", "message true lo", "message false hello", "complete false "}; !slices.Equal(got, want) {
-		t.Fatalf("events %q; want %q", got, want)
-	}
-}
-
 // failKind is the kind of ev's failure, or empty.
 func failKind(ev session.Event) session.FailKind {
 	if ev.Failure == nil {

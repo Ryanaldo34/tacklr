@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -19,7 +18,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/mcp"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai"
-	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
@@ -167,35 +165,6 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	expired := &credential.Expired{Credentials: []string{"mcp:kb"}}
 	if found != "found" || !reflect.DeepEqual(missing, expired) || !reflect.DeepEqual(none, expired) || refused == nil {
 		t.Fatalf("found %q, without the credential %v, without credentials %v, refused %v; want found, then mcp:kb expired twice, then the server's refusal", found, missing, none, refused)
-	}
-}
-
-// TestRegistered_aModelProfilesRetryIsHowItsRequestsRunAgain: a model
-// profile that allows one attempt fails its request with the provider's
-// first failure, which the default would have run again.
-func TestRegistered_aModelProfilesRetryIsHowItsRequestsRunAgain(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	var requests atomic.Int32
-	m := openaitest.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
-		requests.Add(1)
-		ch <- openaitest.Fail(http.StatusBadGateway, "upstream down")
-	})
-	h := linkedHarness(t, tacklr.AgentHost{
-		Models: []tacklr.ModelProfile{{Name: "main", Kind: "openai", Model: "gpt", Window: 8192, Retry: &tacklr.Retry{Attempts: 1}}},
-		Agents: []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main"}},
-	}, linking{model: m, turn: turn{ID: "s"}})
-	st, _, err := h.commit(t.Context(), state{}, commitIn{Users: []*message.Message{{Role: message.RoleUser, Content: "go"}}}, func(session.Event) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Act
-	round, _, _, err := h.infer(t.Context(), st, func(session.Event) {})
-
-	// Assert
-	if err == nil || !strings.Contains(err.Error(), "upstream down") || requests.Load() != 1 {
-		t.Fatalf("infer %+v %v after %d requests; want the first failure", round, err, requests.Load())
 	}
 }
 

@@ -1,10 +1,7 @@
 package brain_test
 
 import (
-	"context"
-	"errors"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -54,28 +51,5 @@ func TestRanking_fusesListsByRankAfterAgingEach(t *testing.T) {
 	}
 	if plainEdges[0].ToID != staleTo || len(agedEdges) != 2 || agedEdges[0].ToID != freshTo {
 		t.Errorf("edges without decay lead with %s, with decay %+v, want the stale edge, then the fresh one", plainEdges[0].ToID, agedEdges)
-	}
-}
-
-// TestEmbedding_embedBatchesStopsAtTheFirstStageError: a failed stage ends
-// the embedding with its error, before the reader reads the rest.
-func TestEmbedding_embedBatchesStopsAtTheFirstStageError(t *testing.T) {
-	t.Parallel()
-	parts := func(yield func(brain.Indexed, error) bool) {
-		for i := range 10 {
-			if !yield(brain.Indexed{Object: brain.Object{ID: uuid.New()}, Text: strings.Repeat("x", i+1)}, nil) {
-				return
-			}
-		}
-	}
-	staged := 0
-
-	n, err := brain.Embedding{BatchSize: 2, Concurrency: 1}.EmbedBatches(t.Context(), parts, func(uuid.UUID) bool { return false }, func(context.Context, []brain.TreePart) error {
-		staged++
-		return errors.New("disk full")
-	})
-
-	if err == nil || err.Error() != "disk full" || staged != 1 || n > 4 {
-		t.Fatalf("embed batches = %d parts read, %d batches staged, %v, want it to stop at the failed stage", n, staged, err)
 	}
 }

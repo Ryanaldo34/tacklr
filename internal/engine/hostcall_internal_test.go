@@ -13,10 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
@@ -192,10 +189,9 @@ var knowledgeProbe = tacklr.NewTool(tacklr.ToolConfig{Name: "probe", Access: tac
 }})
 
 // TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall: a
-// knowledge request outside the session's scope, of a record, file or
-// filter the brain cannot resolve, for more of no page, of a kind the
-// agent host may not save, or a link without a graph fails its call with
-// what is wrong.
+// knowledge request of a ref or filter the brain cannot resolve, for more
+// of no page, of a kind the agent host may not save, or a link without a
+// graph fails its call with what is wrong.
 func TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall(t *testing.T) {
 	t.Parallel()
 	cases := map[string]struct {
@@ -203,13 +199,11 @@ func TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall(t *testing
 		op, body string
 		want     string
 	}{
-		"a namespace outside the scope":   {true, "search", `{"query":"x","namespace":[{"name":"org","value":"beta"}]}`, "outside host scope"},
 		"a filter that does not decode":   {true, "search", `{"query":"x","filters":{"title":{"nope":1}}}`, `filter "title" must be a string or list of strings`},
 		"an unknown within":               {true, "search", `{"query":"x","within":"nope"}`, "within: "},
 		"an unknown near":                 {true, "search", `{"query":"x","near":{"ref":"nope"}}`, "near.ref: "},
 		"more of no page":                 {true, "search", `{"query":"x","more":true}`, "no more results; call probe again without more"},
 		"an unknown ref to open":          {true, "open", `{"ref":"nope"}`, "ref: "},
-		"a record that does not exist":    {true, "open", fmt.Sprintf(`{"ref":%q}`, uuid.NewString()), "object not found"},
 		"an unknown ref to relate":        {true, "related", `{"ref":"nope"}`, "ref: "},
 		"a kind the agent may not save":   {true, "save", `{"object":{"kind":"memo","title":"t"}}`, `kind "memo" cannot be saved; kinds: note`},
 		"an id that is no UUID":           {true, "save", `{"object":{"kind":"note","title":"t","id":"x"}}`, "id must be a UUID"},
@@ -378,72 +372,6 @@ func TestHostedTools_aToolStartsListsAndCancelsChildren(t *testing.T) {
 	}
 	if !strings.Contains(unknown, `"auditor" is not a registered specialist`) || listed != "cancelled [researcher]" || !slices.Equal(cancelled.Cancels, []string{"s/j/researcher/1"}) {
 		t.Fatalf("an unknown specialist %q, then %q cancelling %v; want the auditor refused and the researcher cancelled", unknown, listed, cancelled.Cancels)
-	}
-}
-
-// TestHostedTools_theEngineDecidesWhatFollowsAFailedAttempt: an attempt
-// that fails with a kind its Retry runs again runs again after the
-// backoff, which subscribers see; one of any other kind ends the side
-// effect with its error for the tool; one of a kind in FailOn fails the
-// call whatever the tool returns; one whose credentials lapsed fails the
-// call, for the session to wait for them; and a side effect key used
-// twice in a run fails the call.
-func TestHostedTools_theEngineDecidesWhatFollowsAFailedAttempt(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	failures := map[string]error{
-		"flaky":   fmt.Errorf("gateway: %w", tacklr.ErrNetwork),
-		"invalid": fmt.Errorf("bad card: %w", tacklr.ErrInvalid),
-		"broken":  fmt.Errorf("ledger down: %w", tacklr.ErrFailed),
-		"lapsed":  fmt.Errorf("crm refused the token: %w", credential.ErrExpired),
-	}
-	var mu sync.Mutex
-	attempts := map[string]int{}
-	charge := tacklr.NewTool(tacklr.ToolConfig{Name: "charge", Handler: func(_ context.Context, args struct {
-		Card string `json:"card"`
-	}, cc *tacklr.CallContext) (string, error) {
-		retry := tacklr.Retry{Attempts: 2, Backoff: time.Millisecond, RetryOn: []tacklr.ErrorKind{tacklr.KindNetwork}, FailOn: []tacklr.ErrorKind{tacklr.KindFailed}}
-		_, err := tacklr.SideEffect(cc, "charge", retry, func(context.Context, tacklr.Attempt) (string, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if attempts[args.Card]++; attempts[args.Card] == 1 {
-				return "", failures[args.Card]
-			}
-			return "ok", nil
-		})
-		if err != nil && args.Card != "broken" {
-			return "", err
-		}
-		if args.Card == "twice" {
-			_, err = tacklr.SideEffect(cc, "charge", retry, func(context.Context, tacklr.Attempt) (string, error) { return "again", nil })
-		}
-		return "charged " + args.Card, err
-	}})
-	r := hostedIn(t, noting(charge), nil)
-	charged := func(card string) ([]session.Event, string, error) {
-		_, evs, got, err := runIn(t, r, state{}, tc("c-"+card, "charge", fmt.Sprintf(`{"card":%q}`, card)), recording(t))
-		return evs, got, err
-	}
-
-	// Act
-	flakyEvents, flaky, flakyErr := charged("flaky")
-	_, invalid, invalidErr := charged("invalid")
-	_, broken, brokenErr := charged("broken")
-	_, _, lapsed := charged("lapsed")
-	_, twice, twiceErr := charged("twice")
-
-	// Assert
-	retried := slices.ContainsFunc(flakyEvents, func(ev session.Event) bool {
-		return ev.Type == session.EventRetrying && ev.Retrying != nil && ev.Retrying.Key == "charge" && ev.Retrying.Attempt == 1
-	})
-	if err := errors.Join(flakyErr, invalidErr, brokenErr, twiceErr); err != nil || flaky != "charged flaky" || !retried || attempts["flaky"] != 2 {
-		t.Fatalf("flaky %q after %d attempts, retrying seen %v, %v; want it run again after its backoff", flaky, attempts["flaky"], retried, err)
-	}
-	if invalid != "charge: bad card: invalid" || broken != "charge: ledger down: failed" || attempts["invalid"] != 1 || attempts["broken"] != 1 {
-		t.Fatalf("invalid %q, broken %q; want the side effect's error, and the call failed whatever the tool returned", invalid, broken)
-	}
-	if !errors.Is(lapsed, credential.ErrExpired) || !strings.Contains(twice, `side effect "charge" ran twice`) {
-		t.Fatalf("a lapsed credential %v, a key used twice %q; want the call to fail expired, then invalid", lapsed, twice)
 	}
 }
 

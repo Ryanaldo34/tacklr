@@ -1,8 +1,9 @@
 package engine
 
 import (
+	"cmp"
 	"encoding/json"
-	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"testing"
@@ -15,92 +16,60 @@ import (
 )
 
 // TestRows_loadBackAsTheStateTheyWrite: the rows that take an empty
-// State to one with every part load back as that State, and a State with
-// one more message writes only that message's row, and its count's.
+// State to one with every part load back as that State, and the rows that
+// take it on to a State whose window, plan, user state, permissions and
+// rests changed or shrank, applied to them, load back as the next one.
 func TestRows_loadBackAsTheStateTheyWrite(t *testing.T) {
 	t.Parallel()
+	// Arrange
 	var rest brain.Rest
 	if err := json.Unmarshal([]byte(`{"refs":[{"id":"6f1c0c34-6a46-4e4c-9a55-1d5f0d0e5c11","score":0.5}]}`), &rest); err != nil {
 		t.Fatal(err)
 	}
+	goal := userMsg("goal")
 	st := state{
-		Window:      []*message.Message{userMsg("goal"), {Role: message.RoleAssistant, Content: "on it"}},
+		Window:      []*message.Message{goal, {Role: message.RoleAssistant, Content: "on it"}, userMsg("more")},
 		Values:      map[string]json.RawMessage{"tier": json.RawMessage(`"pro"`)},
 		Todos:       []agenthost.Todo{{Title: "check", Status: agenthost.TodoInProgress}},
 		Document:    "plan",
-		Count:       tokenCount{Tokens: 40, Messages: 2},
+		Count:       tokenCount{Tokens: 40, Messages: 3},
 		Permissions: map[string]session.PermissionOption{"gate": session.AllowAlways},
 		Rests:       map[string]brain.Rest{"search": rest},
 		Scope:       brain.Scope{Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}, Principals: []string{"alice"}},
 	}
-	next := st
-	next.Window = append(slices.Clone(st.Window), userMsg("more"))
-	next.Count = tokenCount{Tokens: 50, Messages: 3}
-
-	var rows []session.Row
-	for _, c := range stateRows(state{}, st) {
-		rows = append(rows, c.Row)
+	next := state{
+		Window:      []*message.Message{goal, userMsg("instead")},
+		Values:      map[string]json.RawMessage{"k": json.RawMessage(`1`)},
+		Permissions: map[string]session.PermissionOption{},
+		Rests:       map[string]brain.Rest{},
+		Scope:       st.Scope,
 	}
-	loaded, err := loadState(rows)
-	var appended []string
-	for _, c := range stateRows(st, next) {
-		appended = append(appended, c.Kind+" "+c.Key)
+	rows := map[[2]string]session.Row{}
+	apply := func(prev, to state) (state, error) {
+		for _, c := range stateRows(prev, to) {
+			if c.Delete {
+				delete(rows, [2]string{c.Kind, c.Key})
+			} else {
+				rows[[2]string{c.Kind, c.Key}] = c.Row
+			}
+		}
+		keys := slices.SortedFunc(maps.Keys(rows), func(a, b [2]string) int { return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1])) })
+		var ordered []session.Row
+		for _, k := range keys {
+			ordered = append(ordered, rows[k])
+		}
+		return loadState(ordered)
 	}
 
+	// Act
+	loaded, err := apply(state{}, st)
+	moved, movedErr := apply(st, next)
+
+	// Assert
 	if err != nil || !reflect.DeepEqual(loaded, st) {
 		t.Fatalf("loaded %+v (%v); want %+v", loaded, err, st)
 	}
-	if !slices.Equal(appended, []string{"count ", "message 00000002"}) {
-		t.Fatalf("rows of an appended message %q; want its row and the count's", appended)
-	}
-}
-
-// TestRows_deleteWhatTheNextStateNoLongerHolds: a State whose window,
-// count, plan and user state shrank deletes the rows of what it dropped,
-// and writes nothing for what it shares.
-func TestRows_deleteWhatTheNextStateNoLongerHolds(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	goal := userMsg("goal")
-	prev, err := loadState([]session.Row{{Kind: "count", Value: []byte(`{"tokens":9,"messages":3}`)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	prev.Window = []*message.Message{goal, userMsg("b"), userMsg("c")}
-	prev.Values = map[string]json.RawMessage{"k": json.RawMessage(`1`), "old": json.RawMessage(`2`)}
-	prev.Todos, prev.Document = []agenthost.Todo{{Title: "a"}, {Title: "b"}}, "plan"
-	next := state{Window: []*message.Message{goal}, Values: map[string]json.RawMessage{"k": json.RawMessage(`1`)}, Todos: []agenthost.Todo{{Title: "a"}}}
-
-	// Act
-	rows := stateRows(prev, next)
-
-	// Assert
-	var got []string
-	for _, r := range rows {
-		got = append(got, fmt.Sprintf("%s %s %v", r.Kind, r.Key, r.Delete))
-	}
-	want := []string{"count  true", "message 00000001 true", "message 00000002 true", "plan  true", "state old true", "todo 00000001 true"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("rows %q; want %q", got, want)
-	}
-}
-
-// TestLoadState_refusesRowsItCannotRead: a corrupt row, or a row of a
-// kind it does not know, is not a State.
-func TestLoadState_refusesRowsItCannotRead(t *testing.T) {
-	t.Parallel()
-	for name, row := range map[string]session.Row{
-		"a corrupt message":        {Kind: "message", Key: "00000000", Value: []byte("x")},
-		"a row of an unknown kind": {Kind: "bogus", Value: []byte("x")},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			_, err := loadState([]session.Row{row})
-
-			if err == nil {
-				t.Fatalf("rows with %s loaded", name)
-			}
-		})
+	if movedErr != nil || !reflect.DeepEqual(moved, next) {
+		t.Fatalf("loaded %+v (%v) after the next rows; want %+v", moved, movedErr, next)
 	}
 }

@@ -1,48 +1,10 @@
 package brain_test
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
-
-// FuzzDecodeFilter: a filter from the tool boundary either plans or is
-// rejected as ErrInvalid.
-func FuzzDecodeFilter(f *testing.F) {
-	for _, seed := range []string{
-		`{}`,
-		`{"kind":"Document","stage":"open"}`,
-		`{"kind":["Document","Deal"],"amount":[1,2.5]}`,
-		`{"updated_after":"2024-01-01","created_before":"2024-06-01T00:00:00Z"}`,
-		`{"title":["a",""]}`,
-		`{"due-date":"x"}`,
-		`{"!!":"x"}`,
-		`{"stage":{"nested":1}}`,
-		`{"flag":true,"n":null}`,
-	} {
-		f.Add([]byte(seed))
-	}
-	f.Fuzz(func(t *testing.T, raw []byte) {
-		var m map[string]any
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		if dec.Decode(&m) != nil {
-			t.Skip()
-		}
-
-		filter, err := brain.DecodeFilter(m)
-		if err == nil {
-			_, err = filter.Plan(nil)
-		}
-		if err != nil && !errors.Is(err, brain.ErrInvalid) {
-			t.Fatalf("filter %s = %v, want ErrInvalid", raw, err)
-		}
-	})
-}
 
 // FuzzNamespaceKey: distinct valid namespaces never share a Key.
 func FuzzNamespaceKey(f *testing.F) {

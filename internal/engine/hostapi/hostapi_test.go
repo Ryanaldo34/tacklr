@@ -185,12 +185,13 @@ func logged(evs []session.Event) []session.Event {
 // redelivery would, is one session, and another request for its id is
 // invalid; a prompt runs its turn, its status is complete with the
 // answer, and its logged events read page by page are the ones its
-// socket streamed. The Go Client renews, lists jobs, interrupts, resumes
-// and closes a session, closes one from its socket, and deletes a tree,
+// socket streamed. The Go Client renews, lists jobs, interrupts and
+// resumes a session over HTTP and its socket, closes it, closes one from
+// its socket, and deletes a tree,
 // which ends its socket as not found. A socket to a session another
 // engine process owns is unavailable with that owner, a request for a
-// socket that does not upgrade is refused, and an ingest of an agent host
-// with no knowledge is invalid.
+// socket that does not upgrade is refused, a delete on a socket and an
+// ingest of an agent host with no knowledge are invalid.
 func TestHostAPI_theClientDrivesASessionOverHTTPAndItsSocketToItsDeletion(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -235,6 +236,9 @@ func TestHostAPI_theClientDrivesASessionOverHTTPAndItsSocketToItsDeletion(t *tes
 	jobs, jobsErr := a.client.Jobs(ctx, "s1")
 	interruptErr := a.client.Interrupt(ctx, "s1", session.Interrupt{})
 	resumeErr := a.client.Resume(ctx, "s1", session.Resume{})
+	socketResumeErr := s1.Resume(ctx, session.Resume{})
+	socketInterruptErr := s1.Interrupt(ctx, session.Interrupt{})
+	deleted := command(t, a, "s1", wire.Command{ID: "d1", Action: wire.ActionDelete})
 	closeErr := a.client.Close(ctx, "s1")
 	closed := until(t, s1, func(ev session.Event) bool { return ev.Type == session.EventClosed })
 	socketCloseErr := s2.CloseSession(ctx)
@@ -259,7 +263,7 @@ func TestHostAPI_theClientDrivesASessionOverHTTPAndItsSocketToItsDeletion(t *tes
 	if headErr != nil || pageErr != nil || page.Through != head || !slices.EqualFunc(paged, logged(streamed), func(a, b session.Event) bool { return a.Seq == b.Seq && a.Type == b.Type && a.Content == b.Content }) {
 		t.Fatalf("paged %+v through %d (head %d) %v %v; want the logged events streamed %+v", paged, page.Through, head, headErr, pageErr, logged(streamed))
 	}
-	if err := errors.Join(renewErr, jobsErr, interruptErr, resumeErr, closeErr, socketCloseErr, deleteErr); err != nil || len(jobs) != 0 || len(closed) == 0 {
+	if err := errors.Join(renewErr, jobsErr, interruptErr, resumeErr, socketResumeErr, socketInterruptErr, closeErr, socketCloseErr, deleteErr); err != nil || len(jobs) != 0 || len(closed) == 0 {
 		t.Fatalf("the commands %v, jobs %+v; want each done and none running", err, jobs)
 	}
 	if r, ok := errors.AsType[*session.Rejection](s2.Err()); !ok || r.Kind != session.RejectNotFound || afterErr == nil {
@@ -270,6 +274,9 @@ func TestHostAPI_theClientDrivesASessionOverHTTPAndItsSocketToItsDeletion(t *tes
 	}
 	if r, ok := errors.AsType[*session.Rejection](noKnowledge); !ok || r.Kind != session.RejectInvalid || res.StatusCode != http.StatusUpgradeRequired {
 		t.Fatalf("an ingest with no knowledge %v, a socket not upgraded %d; want it invalid, and 426", noKnowledge, res.StatusCode)
+	}
+	if deleted.Type != wire.MessageRejected || deleted.Rejection.Kind != session.RejectInvalid {
+		t.Fatalf("a delete on a socket was answered %+v; want it invalid", deleted)
 	}
 }
 
@@ -292,47 +299,6 @@ func command(t *testing.T, a api, id session.ID, c wire.Command) wire.Message {
 		if m.ID == c.ID {
 			return m
 		}
-	}
-}
-
-// TestHostAPI_aSocketPromptsResumesAndInterruptsItsSession: a prompt on
-// the socket runs a call that waits, a resume with no answer brings only
-// state, and an interrupt with a cancel ends the turn cancelled; a
-// delete on a socket is invalid.
-func TestHostAPI_aSocketPromptsResumesAndInterruptsItsSession(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	wait := tacklr.NewTool(tacklr.ToolConfig{Name: "wait", Handler: func(ctx context.Context) (string, error) {
-		<-ctx.Done()
-		return "", ctx.Err()
-	}})
-	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
-		if openaitest.LastMessage(msgs).Content == "go" {
-			return openaitest.Calls(openaitest.Call("w1", "wait", `{}`))
-		}
-		return openaitest.Text("done")
-	})
-	a := serve(t, m, tacklr.AgentHost{Tools: []*tacklr.Tool{wait}})
-	ctx := t.Context()
-	if _, err := a.client.Create(ctx, session.Create{ID: "s1"}); err != nil {
-		t.Fatal(err)
-	}
-	s := socket(t, a.client, "s1", 0)
-
-	// Act
-	promptErr := s.Prompt(ctx, session.Prompt{Text: "go"})
-	until(t, s, func(ev session.Event) bool { return ev.Type == session.EventFunctionCall })
-	resumeErr := s.Resume(ctx, session.Resume{State: map[string]any{"tier": "gold"}})
-	interruptErr := s.Interrupt(ctx, session.Interrupt{Cancel: true})
-	evs := until(t, s, ended)
-	deleted := command(t, a, "s1", wire.Command{ID: "d1", Action: wire.ActionDelete})
-
-	// Assert
-	if promptErr != nil || resumeErr != nil || interruptErr != nil || evs[len(evs)-1].Type != session.EventCancelled {
-		t.Fatalf("prompt %v, resume %v, interrupt %v, then %+v; want the turn cancelled", promptErr, resumeErr, interruptErr, evs)
-	}
-	if deleted.Type != wire.MessageRejected || deleted.Rejection.Kind != session.RejectInvalid {
-		t.Fatalf("a delete on the socket was answered %+v; want it invalid", deleted)
 	}
 }
 

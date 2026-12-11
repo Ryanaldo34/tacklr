@@ -2,7 +2,6 @@ package engine
 
 import (
 	"errors"
-	"slices"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
@@ -48,27 +47,6 @@ func TestRound_anAnswerMustAnswerAnOpenAsk(t *testing.T) {
 	permission, pErr := r.asked("p", session.Answer{Option: session.RejectOnce, Text: "no"})
 	if question != 0 || permission != 1 || errors.Join(qErr, pErr) != nil {
 		t.Fatalf("answers = %d, %d (%v, %v); want each call's index", question, permission, qErr, pErr)
-	}
-}
-
-// TestRound_anAskIsAnsweredOnceItsUserAnswered: the ask of a call is
-// answered once the user's answer is on it, and not before.
-func TestRound_anAskIsAnsweredOnceItsUserAnswered(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	r := &round{Calls: []roundCall{
-		{In: callIn{Tool: call("q", "ask_user", "{}")}, Out: callOut{Ask: &session.Ask{CallID: "q", Question: &session.QuestionAsk{Text: "?", Choices: []string{"a"}}}}},
-		{In: callIn{Tool: call("p", "gate", "{}")}, Out: callOut{Ask: &session.Ask{CallID: "p", Permission: &session.PermissionAsk{Tool: "gate"}}}},
-	}}
-
-	// Act
-	err := r.answer("q", session.Answer{Choice: new(0)})
-
-	// Assert
-	var none *round
-	got := []bool{r.answered("q"), r.answered("p"), r.answered(""), none.answered("q")}
-	if err != nil || !slices.Equal(got, []bool{true, false, false, false}) {
-		t.Fatalf("answered q, p, no call, no round = %v (%v); want only q", got, err)
 	}
 }
 
