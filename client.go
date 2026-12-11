@@ -15,8 +15,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"github.com/ryanaldo34/tacklr/brain"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -159,7 +159,7 @@ func (c *Client) Events(ctx context.Context, id session.ID, after session.Seq, l
 // host's brain, in its knowledge namespace narrowed by f.Namespace; it
 // returns the record's id. The knowledge tools find the record, and name
 // it by its path.
-func (c *Client) Ingest(ctx context.Context, f brain.File) (string, error) {
+func (c *Client) Ingest(ctx context.Context, f knowledge.File) (string, error) {
 	var out wire.Ingested
 	err := c.call(ctx, http.MethodPut, wire.PathFiles, "", nil, f, &out)
 	return out.ID, err
@@ -181,10 +181,15 @@ func (c *Client) Subscribe(ctx context.Context, id session.ID, after session.Seq
 	}
 	conn.SetReadLimit(maxMessage)
 	ctx, cancel := context.WithCancel(ctx)
-	s := &Socket{conn: conn, cancel: cancel, events: make(chan session.Event), replies: map[string]chan *session.Rejection{}, done: make(chan struct{})}
+	s := &Socket{conn: conn, cancel: cancel, events: make(chan session.Event), replies: map[string]chan *session.Rejection{}, done: make(chan struct{}), wake: make(chan struct{}, 1)}
 	go s.read(ctx)
+	go s.pump(ctx)
 	return s, nil
 }
+
+// socketDeltas is how many deltas a socket's reader of Events can be
+// behind before it misses them, as the engine's subscribers do.
+const socketDeltas = 256
 
 // Socket is a subscription to a session, on which its commands go too.
 type Socket struct {
@@ -197,12 +202,17 @@ type Socket struct {
 	mu      sync.Mutex
 	next    int
 	replies map[string]chan *session.Rejection
+
+	qmu    sync.Mutex
+	queue  []session.Event
+	deltas int
+	wake   chan struct{}
 }
 
-// read passes the socket's events to Events and its commands' answers to
-// the commands that wait, until the socket ends.
+// read queues the socket's events for Events and passes its commands'
+// answers to the commands that wait, until the socket ends. It never
+// waits on Events being read, so a command's answer always arrives.
 func (s *Socket) read(ctx context.Context) {
-	defer close(s.events)
 	defer close(s.done)
 	for {
 		var m wire.Message
@@ -214,11 +224,7 @@ func (s *Socket) read(ctx context.Context) {
 		}
 		switch {
 		case m.Type == wire.MessageEvent:
-			select {
-			case s.events <- *m.Event:
-			case <-ctx.Done():
-				return
-			}
+			s.enqueue(*m.Event)
 		case m.ID == "":
 			s.err = m.Rejection
 		default:
@@ -231,8 +237,63 @@ func (s *Socket) read(ctx context.Context) {
 	}
 }
 
+// enqueue queues ev for Events: a logged event always, a live one
+// (session.Event.Live) unless socketDeltas of them wait.
+func (s *Socket) enqueue(ev session.Event) {
+	s.qmu.Lock()
+	if live := ev.Live(); !live || s.deltas < socketDeltas {
+		s.queue = append(s.queue, ev)
+		if live {
+			s.deltas++
+		}
+	}
+	s.qmu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// pump sends the queued events to Events, in order, and closes it once
+// the socket ended and none wait.
+func (s *Socket) pump(ctx context.Context) {
+	defer close(s.events)
+	for {
+		s.qmu.Lock()
+		if len(s.queue) == 0 {
+			s.qmu.Unlock()
+			select {
+			case <-s.wake:
+			case <-s.done:
+				s.qmu.Lock()
+				empty := len(s.queue) == 0
+				s.qmu.Unlock()
+				if empty {
+					return
+				}
+			}
+			continue
+		}
+		ev := s.queue[0]
+		s.queue = s.queue[1:]
+		s.qmu.Unlock()
+		select {
+		case s.events <- ev:
+		case <-ctx.Done():
+			return
+		}
+		if ev.Live() {
+			s.qmu.Lock()
+			s.deltas--
+			s.qmu.Unlock()
+		}
+	}
+}
+
 // Events are the session's events: a logged one has its Seq, a delta
-// none. The channel closes when the socket ends; Err says why.
+// none. A reader socketDeltas deltas behind misses deltas, never logged
+// events; commands never wait on Events being read. The channel closes
+// when the socket ends; Err says why.
 func (s *Socket) Events() <-chan session.Event { return s.events }
 
 // Err is why Events closed: nil when the socket was closed, else the
@@ -267,8 +328,8 @@ func (s *Socket) CloseSession(ctx context.Context) error {
 }
 
 // send sends cmd on the socket and waits for its answer: nil once it is
-// done, its rejection, or the socket's end. Read Events meanwhile: the
-// answer comes after the events before it.
+// done, its rejection, or the socket's end. The events before the answer
+// wait in Events.
 func (s *Socket) send(ctx context.Context, cmd wire.Command) error {
 	reply := make(chan *session.Rejection, 1)
 	s.mu.Lock()

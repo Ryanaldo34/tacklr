@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
 // full is a valid manifest that uses every part of the manifest, and its
@@ -27,8 +27,8 @@ func full() (Manifest, Secrets) {
 			Store:      Backend{Kind: "postgres"},
 			Graph:      &Backend{Kind: "helixgraph"},
 			Embedder:   &Embedder{Model: "text-embedding-3-small", Dimensions: 1536},
-			Namespace:  brain.Namespace{{Name: "tenant", Value: "acme"}},
-			Kinds:      brain.KindCatalog{"note": {Kind: "note"}},
+			Namespace:  knowledge.Namespace{{Name: "tenant", Value: "acme"}},
+			Kinds:      knowledge.KindCatalog{"note": {Kind: "note"}},
 			WriteKinds: []string{"note"},
 		},
 		Sandbox:     true,

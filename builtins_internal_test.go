@@ -9,18 +9,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/internal/builtins"
+	"github.com/ryanaldo34/tacklr/internal/harness"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 )
 
 // ask is the outcome of an ask_user call with args, answered by answer.
-func ask(t *testing.T, args string, answer *session.Answer) CallOut {
+func ask(t *testing.T, args string, answer *session.Answer) harness.CallOut {
 	t.Helper()
-	r := NewToolRunner(Turn{ID: "s"}, "", []*Tool{askUserTool(builtins.Load())})
-	out, _, err := r.RunCall(t.Context(), State{}, nil, CallIn{Tool: message.ToolCall{ID: "q1", Name: "ask_user", Arguments: args}, Answer: answer}, Effects{}, func(session.Event) {})
+	h := Linked(t, AgentHost{Agents: []HostedAgent{{Name: "support", Default: true, Model: "main", BuiltinsDisabled: []string{"plan", "children"}}}}, Linking{Turn: harness.Turn{ID: "s"}})
+	out, _, err := h.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: message.ToolCall{ID: "q1", Name: "ask_user", Arguments: args}, Answer: answer}, harness.Effects{}, func(session.Event) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,12 +157,15 @@ func TestCompleteTodoChange_refusesATodoItCannotComplete(t *testing.T) {
 	}
 }
 
-// called is the outcome of a call of tool with args, in process.
-func called(t *testing.T, tool *Tool, args string) CallOut {
+// called is the outcome of a call of tool with args, served by an agent
+// host of b with tool its own and no built-in.
+func called(t *testing.T, b AgentHost, tool *Tool, args string) harness.CallOut {
 	t.Helper()
-	r := NewToolRunner(Turn{ID: "s"}, "", []*Tool{tool})
-	effects := Effects{Record: func(context.Context, Effect) error { return nil }}
-	out, _, err := r.RunCall(t.Context(), State{}, nil, CallIn{Tool: message.ToolCall{ID: "c1", Name: tool.name, Arguments: args}}, effects, func(session.Event) {})
+	b.Tools = []*Tool{tool}
+	b.Agents = []HostedAgent{{Name: "support", Default: true, Model: "main", Tools: []string{tool.name}, BuiltinsDisabled: []string{"plan", "ask", "children", "knowledge", "sandbox", "skills"}}}
+	h := Linked(t, b, Linking{Turn: harness.Turn{ID: "s"}})
+	effects := harness.Effects{Record: func(context.Context, harness.Effect) error { return nil }}
+	out, _, err := h.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: message.ToolCall{ID: "c1", Name: tool.name, Arguments: args}}, effects, func(session.Event) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,26 +173,25 @@ func called(t *testing.T, tool *Tool, args string) CallOut {
 }
 
 // TestBuiltins_aCallTheyCannotServeIsTheModelsToCorrect: a built-in's
-// arguments that do not decode, run_command without a command, save
-// without a title, and a hook outside an agent host's run name what is
-// wrong.
+// arguments that do not decode, run_command without a command, and save
+// without a title name what is wrong.
 func TestBuiltins_aCallTheyCannotServeIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
 	d := builtins.Load()
-	k := &Knowledge{Kinds: brain.KindCatalog{"note": {Kind: "note"}}, WriteKinds: []string{"note"}}
+	k := &Knowledge{Store: KnowledgeBackend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}, Kinds: knowledge.KindCatalog{"note": {Kind: "note"}}, WriteKinds: []string{"note"}}
 	for want, tc := range map[string]struct {
+		host AgentHost
 		tool *Tool
 		args string
 	}{
-		"ask_user: the arguments do not fit the tool's schema":    {askUserTool(d), `{"question":3}`},
-		"run_command: command is required":                        {runCommandTool(d), `{"command":" "}`},
-		"run_command: invalid: sandbox.run is a hook of an agent": {runCommandTool(d), `{"command":"ls"}`},
-		"save: title is required":                                 {saveTool(d, k), `{"kind":"note","title":" "}`},
+		"ask_user: the arguments do not fit the tool's schema": {AgentHost{}, askUserTool(d), `{"question":3}`},
+		"run_command: command is required":                     {AgentHost{Sandbox: &Sandbox{Supervisors: []SandboxSupervisor{{Address: "sbx-1:7443"}}}}, runCommandTool(d), `{"command":" "}`},
+		"save: title is required":                              {AgentHost{Knowledge: k}, saveTool(d, k), `{"kind":"note","title":" "}`},
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			out := called(t, tc.tool, tc.args)
+			out := called(t, tc.host, tc.tool, tc.args)
 
 			if out.Result == nil || !strings.HasPrefix(out.Result.Content, want) {
 				t.Fatalf("call = %+v, want %q", out.Result, want)
@@ -209,7 +212,7 @@ func TestReadSkill_readsTheSkillsInstructions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := called(t, readSkillTool(builtins.Load(), skills.Dir{Root: root}), `{"name":"research"}`)
+	out := called(t, AgentHost{}, readSkillTool(builtins.Load(), skills.Dir{Root: root}), `{"name":"research"}`)
 
 	if out.Result == nil || !strings.Contains(out.Result.Content, "Verify claims.") {
 		t.Fatalf("read_skill = %+v, want the instructions", out.Result)
@@ -223,18 +226,17 @@ func TestReadSkill_readsTheSkillsInstructions(t *testing.T) {
 func TestPlanLock_writeToolsRunOnceThePlanExists(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	d := builtins.Load()
 	mutate := NewTool(ToolConfig{Name: "mutate", Access: ToolWriteAccess, Handler: func(context.Context) (string, error) { return "mutated", nil }})
-	r := NewToolRunner(Turn{ID: "s"}, "support", []*Tool{mutate, createPlanTool(d), listPlanTool(d)})
-	r.planLock = true
+	r := Linked(t, AgentHost{Tools: []*Tool{mutate}, Agents: []HostedAgent{{Name: "support", Default: true, Model: "main", Tools: []string{"mutate"}, BuiltinsDisabled: []string{"ask", "children"}}}}, Linking{Turn: harness.Turn{ID: "s"}})
 	results := map[string]string{}
-	st := State{}
+	st := harness.State{}
 	run := func(id, tool, args string) {
-		out, _, content, err := runIn(t, r, st, tc(id, tool, args), &records{})
+		in := tc(id, tool, args)
+		out, _, content, err := runIn(t, r, st, in, &records{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		results[id], st = content, st.apply(out.Writes)
+		results[id], st = content, committed(t, r, st, in, out)
 	}
 
 	// Act

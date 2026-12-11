@@ -3,12 +3,10 @@ package tacklr
 import (
 	"context"
 	"fmt"
-	"slices"
 
-	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -23,7 +21,7 @@ type ScopeRequest struct {
 // its knowledge tools reach, which they may only narrow, and the
 // principals whose records it reads.
 type KnowledgeScope struct {
-	Namespace  brain.Namespace
+	Namespace  knowledge.Namespace
 	Principals []string
 }
 
@@ -36,7 +34,7 @@ type KnowledgeScope struct {
 type Authorization struct {
 	Caller                AuthCaller
 	Action, Session, Root string
-	Namespace             brain.Namespace
+	Namespace             knowledge.Namespace
 }
 
 // AuthCaller is who calls the engine's host API: the subject of its
@@ -121,7 +119,7 @@ func serveHost(ctx context.Context, hooks map[string]hookFunc, s *hostStream) {
 		body, err := hook(ctx, e)
 		reply = agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
 		if err != nil {
-			reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), wireError(err))
+			reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.ErrorOf(err))
 		}
 		reply.Re = e.ID
 	}
@@ -129,76 +127,11 @@ func serveHost(ctx context.Context, hooks map[string]hookFunc, s *hostStream) {
 	_, _ = s.Recv()
 }
 
-// HostCredentials is the engine's source of its users' credentials: the
-// credentials host hook of the active registration's agent host, which it
-// waits for. Each Get and Refresh is one host stream, and it keeps
-// nothing; the token lives only in what reads it (a connection, a
-// folder's credential.Holder). An agent host with no credentials hook has
-// none: every read is credential.ErrExpired. A user the agent host has no
-// credential for, or who must reconnect, is credential.ErrExpired; any
-// other error is transient, registry.ErrLost among them.
-type HostCredentials struct {
-	Registry *registry.Server
-}
-
-// Get implements credential.Credentials.
-func (c HostCredentials) Get(ctx context.Context, root, name string) (credential.Credential, error) {
-	var got agenthost.Credential
-	err := c.ask(ctx, agenthost.TypeCredentialsGet, agenthost.CredentialsGet{Root: root, Name: name}, &got)
-	return credential.Credential(got), err
-}
-
-// Refresh implements credential.Credentials.
-func (c HostCredentials) Refresh(ctx context.Context, root string, stale credential.Credential) (credential.Credential, error) {
-	var got agenthost.Credential
-	err := c.ask(ctx, agenthost.TypeCredentialsRefresh, agenthost.CredentialsRefresh{Root: root, Stale: agenthost.Credential(stale)}, &got)
-	return credential.Credential(got), err
-}
-
-// ask asks the active registration's agent host the credentials hook typ
-// with body, and decodes its credential into out (credentialHook).
-func (c HostCredentials) ask(ctx context.Context, typ string, body, out any) error {
-	reg, err := c.Registry.Current(ctx)
-	if err != nil {
-		return err
+// hookOf is fn's result on the body of e, which must decode as a T.
+func hookOf[T any](e agenthost.Envelope, fn func(T) (any, error)) (any, error) {
+	var body T
+	if err := e.Decode(&body); err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrInvalid, e.Type, err)
 	}
-	return credentialHook(ctx, reg, typ, body, out)
-}
-
-// credentialHook asks reg's agent host the credentials hook typ with
-// body, and decodes its credential into out. An agent host with no
-// credentials hook has none: every read is credential.ErrExpired.
-func credentialHook(ctx context.Context, reg *registry.Registration, typ string, body, out any) error {
-	if !reg.Manifest.HostHooks.Credentials {
-		return credential.ErrExpired
-	}
-	return hostHook(ctx, reg, typ, body, out)
-}
-
-// TurnScope is the knowledge scope of turn's session for its turn, of
-// reg's agent host: its scope hook's answer, else its knowledge's
-// namespace and principals; none for an agent host with no knowledge. It
-// fails with the hook's error.
-func TurnScope(ctx context.Context, reg *registry.Registration, turn Turn) (brain.Scope, error) {
-	k := reg.Manifest.Knowledge
-	switch {
-	case k == nil:
-		return brain.Scope{}, nil
-	case !reg.Manifest.HostHooks.Scope:
-		return brain.Scope{Namespace: k.Namespace.Clone(), Principals: slices.Clone(k.Principals)}, nil
-	}
-	var got agenthost.ScopeOf
-	err := hostHook(ctx, reg, agenthost.TypeScope, agenthost.ScopeRequest{Session: turn.ID, Root: turn.Root, Agent: turn.Agent, Specialist: turn.Specialist}, &got)
-	return brain.Scope{Namespace: got.Namespace, Principals: got.Principals}, err
-}
-
-// HostAuthorize is what the authorize hook of reg's agent host decides of
-// a: allowed for an agent host with none. It fails with the hook's error.
-func HostAuthorize(ctx context.Context, reg *registry.Registration, a Authorization) (Decision, error) {
-	if !reg.Manifest.HostHooks.Authorize {
-		return Decision{Allow: true}, nil
-	}
-	var got agenthost.Decision
-	err := hostHook(ctx, reg, agenthost.TypeAuthorize, agenthost.Authorize{Caller: agenthost.Caller(a.Caller), Action: a.Action, Session: a.Session, Root: a.Root, Namespace: a.Namespace}, &got)
-	return Decision(got), err
+	return fn(body)
 }

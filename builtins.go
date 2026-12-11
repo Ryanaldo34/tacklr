@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/builtins"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
@@ -19,9 +20,9 @@ import (
 type TodoStatus string
 
 const (
-	TodoStatusPending    TodoStatus = "pending"
-	TodoStatusCompleted  TodoStatus = "completed"
-	TodoStatusInProgress TodoStatus = "in_progress"
+	TodoStatusPending    TodoStatus = agenthost.TodoPending
+	TodoStatusCompleted  TodoStatus = agenthost.TodoCompleted
+	TodoStatusInProgress TodoStatus = agenthost.TodoInProgress
 )
 
 // Todo is one item of the session's plan.
@@ -37,7 +38,7 @@ func builtin[A any](d builtins.Data, name string, run func(ctx context.Context, 
 	def := d.Tools[name]
 	t := &Tool{
 		name: name, displayName: def.Title, description: def.Description, category: message.ToolCategory(def.Category),
-		access: accessOf(def.Access), timeout: duration(def.TimeoutMS), alone: !def.Parallel, parameters: def.Schema, strict: def.Strict,
+		access: accessOf(def.Access), timeout: agenthost.Duration(def.TimeoutMS), alone: !def.Parallel, parameters: def.Schema, strict: def.Strict,
 	}
 	for group, g := range d.Groups {
 		if slices.Contains(g.Tools, name) {
@@ -176,7 +177,7 @@ func listPlanTool(d builtins.Data) *Tool {
 		if len(plan) == 0 {
 			return "", errors.New("no plan exists yet; call create_plan first")
 		}
-		return formatPlan(plan), nil
+		return builtins.FormatPlan(wirePlan(Plan{Todos: plan}).Todos), nil
 	})
 }
 
@@ -190,20 +191,6 @@ func editPlanTool(d builtins.Data) *Tool {
 	return builtin(d, "edit_plan", func(_ context.Context, args editTodosArgs, cc *CallContext) (string, error) {
 		return changePlan(cc, editPlanChange(args))
 	})
-}
-
-// formatPlan is plan as list_plan returns it: numbered, each todo with its
-// status and description.
-func formatPlan(plan []Todo) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Active plan (%d todos):\n", len(plan))
-	for i, todo := range plan {
-		fmt.Fprintf(&b, "%d. [%s] %s\n", i+1, todo.Status, todo.Title)
-		if todo.Description != "" {
-			fmt.Fprintf(&b, "   Description: %s\n", todo.Description)
-		}
-	}
-	return strings.TrimRight(b.String(), "\n")
 }
 
 // planChange maps the plan to the new plan, the window effect it asks

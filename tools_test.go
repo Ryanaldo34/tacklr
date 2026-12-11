@@ -10,6 +10,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -59,7 +60,7 @@ func TestNewTool_runsAHandlerOfEachShape(t *testing.T) {
 		{ended, "waits", "", "waits: context canceled"},
 	}
 	for _, tc := range cases {
-		out, _, err := r.RunCall(tc.ctx, tacklr.State{}, nil, tacklr.CallIn{Tool: call("c", tc.name, tc.args)}, tacklr.Effects{}, func(session.Event) {})
+		out, _, err := r.RunCall(tc.ctx, harness.State{}, nil, harness.CallIn{Tool: call("c", tc.name, tc.args)}, harness.Effects{}, func(session.Event) {})
 		if err != nil || !out.Done() || !strings.Contains(text(out), tc.want) {
 			t.Errorf("%s(%s) = %q %v, want %q", tc.name, tc.args, text(out), err, tc.want)
 		}
@@ -116,10 +117,10 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 	)
 	updates := newStream(t)
 
-	_, _, progressErr := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("p1", "progress", "{}")}, tacklr.Effects{}, updates.out)
-	failed := run(t, r, tacklr.State{}, tacklr.CallIn{Tool: call("b1", "boom", "{}")})
-	missing := run(t, r, tacklr.State{}, tacklr.CallIn{Tool: message.ToolCall{ID: "x1", Name: "missing", Namespace: "ns"}})
-	_, _, expiredErr := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("e1", "expired", "{}")}, tacklr.Effects{}, func(session.Event) {})
+	_, _, progressErr := r.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: call("p1", "progress", "{}")}, harness.Effects{}, updates.out)
+	failed := run(t, r, harness.State{}, harness.CallIn{Tool: call("b1", "boom", "{}")})
+	missing := run(t, r, harness.State{}, harness.CallIn{Tool: message.ToolCall{ID: "x1", Name: "missing", Namespace: "ns"}})
+	_, _, expiredErr := r.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: call("e1", "expired", "{}")}, harness.Effects{}, func(session.Event) {})
 
 	if evs := updates.events(); progressErr != nil || len(evs) != 2 || evs[0].Type != session.EventToolUpdate || evs[0].Content != "half way" || evs[0].MessageID != "p1" ||
 		evs[1].Type != session.EventToolResult || evs[1].Content != "done" || evs[1].ToolCalls[0].Failed {

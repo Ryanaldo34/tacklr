@@ -8,30 +8,32 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/message"
 )
 
 // jobs is the runner of session "jobs" with the children built-ins, which
 // may start the researcher specialist.
-func jobs() *tacklr.ToolRunner {
-	return tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", tacklr.ChildTools(), "researcher")
+func jobs(t *testing.T) *harness.Harness {
+	t.Helper()
+	return linked(t, agent{profile: profile{Window: 8192}, builtins: []string{"children"}, specialists: []string{"researcher"}}, harness.Turn{ID: "jobs"})
 }
 
 // runJobCall runs in on r with the session's running jobs.
-func runJobCall(t *testing.T, r *tacklr.ToolRunner, in tacklr.CallIn, running ...string) tacklr.CallOut {
+func runJobCall(t *testing.T, r *harness.Harness, in harness.CallIn, running ...string) harness.CallOut {
 	t.Helper()
 	for _, id := range running {
-		in.Running = append(in.Running, tacklr.Job{ID: id})
+		in.Running = append(in.Running, harness.Job{ID: id})
 	}
-	return run(t, r, tacklr.State{}, in)
+	return run(t, r, harness.State{}, in)
 }
 
 // researcher is the id of a running researcher of session "jobs".
 const researcher = "jobs/j/researcher/1"
 
 // spawn is a spawn_specialist call of researcher.
-func spawn(more string) tacklr.CallIn {
-	return tacklr.CallIn{Tool: call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look"`+more+`}`)}
+func spawn(more string) harness.CallIn {
+	return harness.CallIn{Tool: call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look"`+more+`}`)}
 }
 
 // TestSpawnSpecialist_withoutBlockStartsASpecialistWhoseResultArrivesLater:
@@ -39,7 +41,7 @@ func spawn(more string) tacklr.CallIn {
 // id, forked when it asks, and is done at once.
 func TestSpawnSpecialist_withoutBlockStartsASpecialistWhoseResultArrivesLater(t *testing.T) {
 	t.Parallel()
-	h := jobs()
+	h := jobs(t)
 
 	got := runJobCall(t, h, spawn(`,"block":false,"fork":true`))
 
@@ -53,7 +55,7 @@ func TestSpawnSpecialist_withoutBlockStartsASpecialistWhoseResultArrivesLater(t 
 // blocks waits on the specialist it starts.
 func TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist(t *testing.T) {
 	t.Parallel()
-	h := jobs()
+	h := jobs(t)
 
 	waits := runJobCall(t, h, spawn(""))
 
@@ -67,10 +69,10 @@ func TestSpawnSpecialist_aBlockingSpawnWaitsOnItsSpecialist(t *testing.T) {
 // ended.
 func TestRunCall_aWaitingCallEndsWithItsSpecialist(t *testing.T) {
 	t.Parallel()
-	h := jobs()
-	ended := func(output string, failed bool) tacklr.CallIn {
+	h := jobs(t)
+	ended := func(output string, failed bool) harness.CallIn {
 		c := spawn("")
-		c.JobEnd = &tacklr.JobEnd{Job: tacklr.Job{ID: researcher, Name: "researcher"}, Output: output, Failed: failed}
+		c.JobEnd = &harness.JobEnd{Job: harness.Job{ID: researcher, Name: "researcher"}, Output: output, Failed: failed}
 		return c
 	}
 
@@ -87,10 +89,10 @@ func TestRunCall_aWaitingCallEndsWithItsSpecialist(t *testing.T) {
 // are none, or lists each running one.
 func TestListChildren_listsTheSessionsRunningJobs(t *testing.T) {
 	t.Parallel()
-	h := tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", tacklr.ChildTools())
+	h := linked(t, agent{profile: profile{Window: 8192}, builtins: []string{"children"}}, harness.Turn{ID: "jobs"})
 
-	none := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l1", "list_children", "{}")}))
-	listed := text(runJobCall(t, h, tacklr.CallIn{Tool: call("l2", "list_children", "{}")}, "jobs/c1/compile"))
+	none := text(runJobCall(t, h, harness.CallIn{Tool: call("l1", "list_children", "{}")}))
+	listed := text(runJobCall(t, h, harness.CallIn{Tool: call("l2", "list_children", "{}")}, "jobs/c1/compile"))
 
 	if none != "No jobs." || !strings.Contains(listed, "id=jobs/c1/compile") {
 		t.Fatalf("list = %q, then %q; want no jobs, then the running job", none, listed)
@@ -100,9 +102,9 @@ func TestListChildren_listsTheSessionsRunningJobs(t *testing.T) {
 // TestCancelChild_stopsARunningJob: cancel_child stops the job it names.
 func TestCancelChild_stopsARunningJob(t *testing.T) {
 	t.Parallel()
-	h := jobs()
+	h := jobs(t)
 
-	got := runJobCall(t, h, tacklr.CallIn{Tool: call("x1", "cancel_child", `{"child_id":"`+researcher+`"}`)}, researcher)
+	got := runJobCall(t, h, harness.CallIn{Tool: call("x1", "cancel_child", `{"child_id":"`+researcher+`"}`)}, researcher)
 
 	if !slices.Equal(got.Cancels, []string{researcher}) {
 		t.Fatalf("cancel = %+v, want %s stopped", got.Cancels, researcher)
@@ -114,7 +116,7 @@ func TestCancelChild_stopsARunningJob(t *testing.T) {
 // wrong.
 func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
-	h := jobs()
+	h := jobs(t)
 	for want, tc := range map[string]message.ToolCall{
 		"a task is required":                      call("s", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":" "}`),
 		`"nobody" is not a registered specialist`: call("s", "spawn_specialist", `{"specialist":"nobody","task_description_and_context":"x"}`),
@@ -123,7 +125,7 @@ func TestJobTools_aBadRequestIsTheModelsToCorrect(t *testing.T) {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			got := text(runJobCall(t, h, tacklr.CallIn{Tool: tc}))
+			got := text(runJobCall(t, h, harness.CallIn{Tool: tc}))
 
 			if !strings.Contains(got, want) {
 				t.Fatalf("result = %q, want %q", got, want)
@@ -163,18 +165,18 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 		})
 		return "queued", err
 	})
-	r := tacklr.NewToolRunner(tacklr.Turn{ID: "jobs"}, "", []*tacklr.Tool{build, doomed})
+	r := linked(t, agent{profile: profile{Window: 8192}, tools: []*tacklr.Tool{build, doomed}}, harness.Turn{ID: "jobs"})
 	calls, jobLog := &effectLog{}, &effectLog{}
 
-	out, logged, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
+	out, logged, err := r.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: call("c1", "build", "{}")}, calls.effects(), newStream(t).out)
 	output, jobErr := runJob(t, logged(true)["jobs/c1/compile"], jobLog)
-	replayed, _ := r.Replay(t.Context(), tacklr.State{}, nil, call("c1", "build", "{}"), calls.recorded)
-	gone, _ := r.Replay(t.Context(), tacklr.State{}, nil, call("c3", "removed", "{}"), calls.recorded)
-	unrecorded, _ := r.Replay(t.Context(), tacklr.State{}, nil, call("c4", "build", "{}"), nil)
-	_, doomedLogged, _ := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c5", "doomed", "{}")}, (&effectLog{}).effects(), newStream(t).out)
+	replayed, _ := r.Replay(t.Context(), harness.State{}, nil, call("c1", "build", "{}"), calls.recorded)
+	gone, _ := r.Replay(t.Context(), harness.State{}, nil, call("c3", "removed", "{}"), calls.recorded)
+	unrecorded, _ := r.Replay(t.Context(), harness.State{}, nil, call("c4", "build", "{}"), nil)
+	_, doomedLogged, _ := r.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: call("c5", "doomed", "{}")}, (&effectLog{}).effects(), newStream(t).out)
 	_, fatalErr := runJob(t, doomedLogged(true)["jobs/c5/charge"], &effectLog{})
 
-	if err != nil || text(out) != "started jobs/c1/compile" || !slices.Equal(out.Queued, []tacklr.Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
+	if err != nil || text(out) != "started jobs/c1/compile" || !slices.Equal(out.Queued, []harness.Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
 		t.Fatalf("call %+v %v; want the job's id at once", out, err)
 	}
 	if jobErr != nil || output != "built" {
@@ -193,7 +195,7 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 
 // runJob runs a job's run with the side effects log holds, and returns how
 // it ended.
-func runJob(t *testing.T, run tacklr.JobRun, log *effectLog) (output string, err error) {
+func runJob(t *testing.T, run harness.JobRun, log *effectLog) (output string, err error) {
 	t.Helper()
 	_ = run(t.Context(), log.effects(), newStream(t).out, func(out string, end error) error {
 		output, err = out, end

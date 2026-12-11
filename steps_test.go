@@ -10,8 +10,9 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/harness"
+	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -34,8 +35,8 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 		openaitest.Text("hel", "lo"),
 		openaitest.Calls(message.ToolCall{ID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
 	})
-	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup()}}, tacklr.Turn{ID: "infer"})
-	st := prompt(t, h, tacklr.State{}, "go")
+	h := linked(t, agent{profile: profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup()}}, harness.Turn{ID: "infer"})
+	st := prompt(t, h, harness.State{}, "go")
 	s := newStream(t)
 
 	got, _, _, err := h.Infer(t.Context(), st, s.out)
@@ -73,8 +74,8 @@ func TestInfer_aCancelWhileTheModelStreamsFailsTheStep(t *testing.T) {
 		cancel()
 		<-req.Done()
 	})
-	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 8192}}, tacklr.Turn{ID: "cancel"})
-	st := prompt(t, h, tacklr.State{}, "go")
+	h := linked(t, agent{profile: profile{Model: model, Window: 8192}}, harness.Turn{ID: "cancel"})
+	st := prompt(t, h, harness.State{}, "go")
 
 	// Act
 	r, _, _, err := h.Infer(ctx, st, newStream(t).out)
@@ -94,10 +95,10 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	t.Parallel()
 	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
 	free := tacklr.NewTool(tacklr.ToolConfig{Name: "free", Handler: func(context.Context) (string, error) { return "free-ok", nil }})
-	h := harness(t, agent{profile: tacklr.Profile{Model: openaitest.TextHTTPModel(t, nil), Window: 8192}, tools: []*tacklr.Tool{gate, free}}, tacklr.Turn{ID: "cancel-round"})
-	st := prompt(t, h, tacklr.State{}, "go")
+	h := linked(t, agent{profile: profile{Model: openaitest.TextHTTPModel(t, nil), Window: 8192}, tools: []*tacklr.Tool{gate, free}}, harness.Turn{ID: "cancel-round"})
+	st := prompt(t, h, harness.State{}, "go")
 	out := newStream(t).out
-	r := round(t, h.ToolRunner, st, call("g1", "gate", "{}"), call("f1", "free", "{}"))
+	r := round(t, h, st, call("g1", "gate", "{}"), call("f1", "free", "{}"))
 	asks, complete := r.Asks(), r.Complete()
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -105,14 +106,14 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 		Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png;base64,AAAA"},
 	}}}
 	imageless := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{{Type: message.ContentTypeInputImage}}}
-	in := tacklr.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}
+	in := harness.CommitIn{Round: r, Users: []*message.Message{userMsg("instead")}}
 
 	var failures []error
 	var unchanged []string
 	for _, c := range []struct {
 		ctx context.Context
-		in  tacklr.CommitIn
-	}{{ended, in}, {t.Context(), tacklr.CommitIn{Users: []*message.Message{image}}}, {t.Context(), tacklr.CommitIn{Users: []*message.Message{imageless}}}} {
+		in  harness.CommitIn
+	}{{ended, in}, {t.Context(), harness.CommitIn{Users: []*message.Message{image}}}, {t.Context(), harness.CommitIn{Users: []*message.Message{imageless}}}} {
 		failed, _, err := h.Commit(c.ctx, st, c.in, out)
 		failures, unchanged = append(failures, err), append(unchanged, contents(failed.Window)...)
 	}
@@ -132,10 +133,10 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 func TestCommit_failsARoundTooLargeWithNoResultToCut(t *testing.T) {
 	t.Parallel()
 	model, _ := counted(t, windowTokens)
-	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 500}}, tacklr.Turn{ID: "too-large"})
-	st := prompt(t, h, tacklr.State{}, "go")
+	h := linked(t, agent{profile: profile{Model: model, Window: 500}}, harness.Turn{ID: "too-large"})
+	st := prompt(t, h, harness.State{}, "go")
 
-	_, _, err := h.Commit(t.Context(), st, tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)
+	_, _, err := h.Commit(t.Context(), st, harness.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)
 
 	if err == nil || !strings.Contains(err.Error(), "the round needs") {
 		t.Fatalf("commit = %v, want it refused", err)

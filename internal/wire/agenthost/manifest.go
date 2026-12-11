@@ -6,7 +6,7 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -162,14 +162,14 @@ type MCPServer struct {
 // the default scope (Namespace and Principals), its kind and relation
 // catalogs, and the kinds its agents may save.
 type Knowledge struct {
-	Store      Backend           `json:"store"`
-	Graph      *Backend          `json:"graph,omitempty"`
-	Embedder   *Embedder         `json:"embedder,omitempty"`
-	Namespace  brain.Namespace   `json:"namespace"`
-	Principals []string          `json:"principals,omitempty"`
-	Kinds      brain.KindCatalog `json:"kinds,omitempty"`
-	Relations  []Relation        `json:"relations,omitempty"`
-	WriteKinds []string          `json:"write_kinds,omitempty"`
+	Store      Backend               `json:"store"`
+	Graph      *Backend              `json:"graph,omitempty"`
+	Embedder   *Embedder             `json:"embedder,omitempty"`
+	Namespace  knowledge.Namespace   `json:"namespace"`
+	Principals []string              `json:"principals,omitempty"`
+	Kinds      knowledge.KindCatalog `json:"kinds,omitempty"`
+	Relations  []Relation            `json:"relations,omitempty"`
+	WriteKinds []string              `json:"write_kinds,omitempty"`
 }
 
 // Backend is a store or graph by its kind.

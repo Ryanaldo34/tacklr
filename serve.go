@@ -19,7 +19,9 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
+
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
@@ -178,10 +180,10 @@ type Knowledge struct {
 	Store      KnowledgeBackend
 	Graph      *KnowledgeBackend
 	Embedder   *KnowledgeEmbedder
-	Namespace  brain.Namespace
+	Namespace  knowledge.Namespace
 	Principals []string
-	Kinds      brain.KindCatalog
-	Relations  []brain.RelationSpec
+	Kinds      knowledge.KindCatalog
+	Relations  []knowledge.RelationSpec
 	WriteKinds []string
 }
 
@@ -260,7 +262,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 			MaxTokens: p.MaxTokens, Effort: p.Effort, ReasoningLevel: p.ReasoningLevel, ReasoningSummary: p.ReasoningSummary, ProviderOnly: p.ProviderOnly,
 		}}
 		if p.Retry != nil {
-			retry := wireRetry(*p.Retry)
+			retry := agenthost.RetryOf(fault.Retry(*p.Retry))
 			model.Retry = &retry
 		}
 		m.Models = append(m.Models, model)
@@ -272,11 +274,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 			return
 		}
 		tools[t.qualifiedName()] = t
-		m.Tools = append(m.Tools, agenthost.Tool{
-			Name: t.name, Namespace: t.namespace, Title: t.displayName, Description: t.description,
-			Category: string(t.category), Access: accessNames(t.access), TimeoutMS: ms(t.timeout),
-			Parallel: !t.alone, Strict: t.strict, Schema: t.parameters, Middleware: wireMiddleware(t.middleware), Builtin: t.builtin,
-		})
+		m.Tools = append(m.Tools, wireTool(t))
 	}
 	for _, t := range b.Tools {
 		add(t)
@@ -313,7 +311,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		srv := server.Server
 		entry := agenthost.MCP{Server: agenthost.MCPServer{Name: srv.Name, Type: srv.Type, URL: srv.URL, Credential: srv.Credential}}
 		if server.Retry != nil {
-			retry := wireRetry(*server.Retry)
+			retry := agenthost.RetryOf(fault.Retry(*server.Retry))
 			entry.Retry = &retry
 		}
 		m.MCP = append(m.MCP, entry)

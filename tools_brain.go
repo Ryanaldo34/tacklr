@@ -6,8 +6,8 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr/brain"
 	"github.com/ryanaldo34/tacklr/internal/builtins"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
 // searchTool is search over the knowledge hooks, its kind one of k's
@@ -44,13 +44,13 @@ func relatedTool(d builtins.Data, k *Knowledge) *Tool {
 }
 
 type saveArgs struct {
-	Namespace  brain.Namespace `json:"namespace"`
-	Kind       string          `json:"kind"`
-	Title      string          `json:"title"`
-	Summary    string          `json:"summary"`
-	Content    string          `json:"content"`
-	Properties map[string]any  `json:"properties"`
-	ID         string          `json:"id"`
+	Namespace  knowledge.Namespace `json:"namespace"`
+	Kind       string              `json:"kind"`
+	Title      string              `json:"title"`
+	Summary    string              `json:"summary"`
+	Content    string              `json:"content"`
+	Properties map[string]any      `json:"properties"`
+	ID         string              `json:"id"`
 }
 
 // saveTool is save over the knowledge hooks, one side effect, so a call
@@ -67,7 +67,7 @@ func saveTool(d builtins.Data, k *Knowledge) *Tool {
 			ID: strings.TrimSpace(args.ID), Kind: strings.TrimSpace(args.Kind), Title: title,
 			Summary: strings.TrimSpace(args.Summary), Content: args.Content, Properties: args.Properties,
 		}}
-		saved, err := SideEffect(cc, "save", Retry{}, func(ctx context.Context, _ Attempt) (brain.RichObject, error) {
+		saved, err := SideEffect(cc, "save", Retry{}, func(ctx context.Context, _ Attempt) (knowledge.RichObject, error) {
 			return cc.SaveKnowledge(ctx, save)
 		})
 		return indented(saved), err
@@ -111,7 +111,7 @@ func linkTool(d builtins.Data, k *Knowledge) *Tool {
 
 // kindGuide describes each kind the save tool writes, each one of
 // catalog's: what a record of it holds and its fields.
-func kindGuide(catalog brain.KindCatalog, kinds []string) string {
+func kindGuide(catalog knowledge.KindCatalog, kinds []string) string {
 	var sb strings.Builder
 	sb.WriteString("\n\nKinds you may save:")
 	for _, kind := range kinds {
@@ -144,7 +144,7 @@ func kindGuide(catalog brain.KindCatalog, kinds []string) string {
 
 // relationGuide describes each relation the link tool writes, with the
 // kinds at each end. No relations: any label goes.
-func relationGuide(relations []brain.RelationSpec) string {
+func relationGuide(relations []knowledge.RelationSpec) string {
 	if len(relations) == 0 {
 		return ""
 	}

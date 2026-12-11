@@ -1,25 +1,20 @@
-// Package tacklr is the harness: Harness runs one session's steps (a
-// model request through its model.Model, a tool call on its ToolRunner
-// with its CallContext, a commit into the window) on the session's State,
-// and the root package owns tool registration, the window and plan, the
-// State's row encoding, and the brain and MCP tools. Other packages:
-//   - model is the contract with a model provider (Model, Request, Reply).
+// Package tacklr is the Go SDK of an agent host: an agent host defines its
+// models, tools, agents and specialists, knowledge and sandbox (AgentHost),
+// and serves them to an engine over an mTLS link (Serve); the engine runs
+// every session and calls back into the agent host for each tool call
+// (CallContext, JobContext, SideEffect), its middleware and its host
+// hooks. Client is the engine's host API for an app. The package links no
+// engine code: the engine's packages live under internal and only the
+// engine's executable wires them. Other packages:
 //   - message holds the conversation data (Message, ContentPart, ToolCall).
-//   - session is what the packages share: session ids, Event, the failure
-//     kinds, mount recipes and MCP server configuration; engine runs
-//     sessions and decides each of their steps.
-//   - ledger is the durable record of sessions; ledger/memory and
-//     ledger/postgres are its stores.
-//   - brain owns knowledge retrieval; brain/postgres and brain/helixgraph
-//     are the store and graph adapters.
-//   - vfs owns virtual filesystem mounts and the backend constructors;
-//     vfs/mount holds the mount bindings a client sends and the host's
-//     Credentials interface.
-//   - anthropic and openai are the model clients (Claude, and OpenAI-compatible
-//     endpoints); web and sandbox hold optional host tools.
-//   - mcp owns MCP connection configuration.
+//   - session is what the SDK and the engine share: session ids, Event,
+//     the failure kinds, mount recipes and MCP server configuration.
+//   - credential is the users' credentials an agent host keeps.
+//   - vfs owns virtual filesystem mounts; vfs/mount holds the mount
+//     bindings a client sends.
+//   - skills lists and reads an agent host's skills.
+//   - telemetry is the shared spans, metrics and logs.
 //
-// New APIs should use the canonical domain packages and must not add server
-// transport, wire protocol, persistence backend, or provider-client details
-// here.
+// New APIs must not add server transport, wire protocol, persistence
+// backend, or provider-client details here.
 package tacklr

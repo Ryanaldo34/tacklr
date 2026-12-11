@@ -13,7 +13,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/httpstatus"
 	"github.com/ryanaldo34/tacklr/internal/rest"
-	"github.com/ryanaldo34/tacklr/model"
 )
 
 const (
@@ -65,7 +64,7 @@ func (c *Exa) post(ctx context.Context, op string, req, out any) error {
 			failed := fmt.Errorf("exa %s: %w: %s", op, e, cmp.Or(strings.TrimSpace(string(e.Body)), http.StatusText(e.Code)))
 			switch {
 			case httpstatus.Retryable(e.Code):
-				return model.Network(fmt.Errorf("the search provider failed: %w", failed))
+				return Network(fmt.Errorf("the search provider failed: %w", failed))
 			case e.Code/100 == 4 && e.Code != http.StatusUnauthorized && e.Code != http.StatusForbidden:
 				return Correction(failed, "the search provider rejected that request. Simplify the query or drop include_domains and retry")
 			}
@@ -74,7 +73,7 @@ func (c *Exa) post(ctx context.Context, op string, req, out any) error {
 	}
 	err := api.Call(ctx, http.MethodPost, op, nil, req, out)
 	if _, sent := errors.AsType[*url.Error](err); sent {
-		return model.Network(fmt.Errorf("exa %s: the search provider failed: %w", op, err))
+		return Network(fmt.Errorf("exa %s: the search provider failed: %w", op, err))
 	}
 	if _, replied := errors.AsType[*rest.Error](err); err == nil || replied {
 		return err

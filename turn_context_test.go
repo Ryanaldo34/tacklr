@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/harness"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -39,12 +41,12 @@ func probe() *tacklr.Tool {
 func TestCallContext_givesAToolItsSessionMountsAndPlan(t *testing.T) {
 	t.Parallel()
 	bindings := []mount.Binding{{Provider: "google", Params: map[string]string{mount.ParamName: "mail"}}}
-	r := tacklr.NewToolRunner(tacklr.Turn{ID: "sess-7", Root: "sess-1"}, "", []*tacklr.Tool{probe()})
-	st := tacklr.State{Todos: []tacklr.Todo{{Title: "read mail", Status: tacklr.TodoStatusInProgress}}}
+	r := linked(t, agent{profile: profile{Window: 8192}, tools: []*tacklr.Tool{probe()}}, harness.Turn{ID: "sess-7", Root: "sess-1"})
+	st := harness.State{Todos: []agenthost.Todo{{Title: "read mail", Status: agenthost.TodoInProgress}}}
 
 	var first, second turnView
 	for _, v := range []*turnView{&first, &second} {
-		out, _, err := r.RunCall(t.Context(), st, bindings, tacklr.CallIn{Tool: call("p", "probe", `{}`)}, tacklr.Effects{}, newStream(t).out)
+		out, _, err := r.RunCall(t.Context(), st, bindings, harness.CallIn{Tool: call("p", "probe", `{}`)}, harness.Effects{}, newStream(t).out)
 		if err != nil {
 			t.Fatal(err)
 		}

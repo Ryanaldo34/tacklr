@@ -14,6 +14,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 )
 
@@ -27,8 +28,8 @@ func runOn(t *testing.T, tool *tacklr.Tool, log *effectLog) (string, error) {
 // runWith is runOn in a session of root's tree whose host keeps creds.
 func runWith(t *testing.T, tool *tacklr.Tool, log *effectLog, creds credential.Credentials) (string, error) {
 	t.Helper()
-	r := tacklr.NewToolRunner(tacklr.Turn{ID: "effects", Root: "root", Credentials: creds}, "", []*tacklr.Tool{tool})
-	out, _, err := r.RunCall(t.Context(), tacklr.State{}, nil, tacklr.CallIn{Tool: call("c1", tool.Name(), `{}`)}, log.effects(), newStream(t).out)
+	r := linked(t, agent{profile: profile{Window: 8192}, tools: []*tacklr.Tool{tool}, creds: creds}, harness.Turn{ID: "effects", Root: "root"})
+	out, _, err := r.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: call("c1", tool.Name(), `{}`)}, log.effects(), newStream(t).out)
 	if err != nil {
 		return "", err
 	}
@@ -94,7 +95,7 @@ func TestSideEffect_runsAgainOnTheKindsItRetriesUntilItsAttemptsRanOut(t *testin
 			return "", fmt.Errorf("send: %w", tacklr.ErrNetwork)
 		})
 	})
-	resumed := &effectLog{recorded: map[string]tacklr.Effect{"send": {Key: "send", Failed: 2}}}
+	resumed := &effectLog{recorded: map[string]harness.Effect{"send": {Key: "send", Failed: 2}}}
 
 	// Act
 	result, err := runOn(t, send, &effectLog{})
@@ -126,7 +127,7 @@ func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 				return 0, fmt.Errorf("card: %w", tacklr.ErrFailed)
 			})
 		}, "card: failed"},
-		"a fatal error in the log": {&effectLog{recorded: map[string]tacklr.Effect{"charge": {Key: "charge", Err: &tacklr.EffectError{Text: "card declined", Kind: tacklr.KindFailed, Fatal: true}}}}, func(cc *tacklr.CallContext) {
+		"a fatal error in the log": {&effectLog{recorded: map[string]harness.Effect{"charge": {Key: "charge", Err: &tacklr.EffectError{Text: "card declined", Kind: tacklr.KindFailed, Fatal: true}}}}, func(cc *tacklr.CallContext) {
 			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 1, nil })
 		}, "card declined"},
 		"a key used twice": {&effectLog{}, func(cc *tacklr.CallContext) {
@@ -137,7 +138,7 @@ func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 		"a value JSON cannot hold": {&effectLog{}, func(cc *tacklr.CallContext) {
 			_, _ = tacklr.SideEffect(cc, "open", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (chan int, error) { return nil, nil })
 		}, "its value cannot be logged"},
-		"a record that does not decode": {&effectLog{recorded: map[string]tacklr.Effect{"charge": {Key: "charge", Value: []byte(`"x"`)}}}, func(cc *tacklr.CallContext) {
+		"a record that does not decode": {&effectLog{recorded: map[string]harness.Effect{"charge": {Key: "charge", Value: []byte(`"x"`)}}}, func(cc *tacklr.CallContext) {
 			_, _ = tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int, error) { return 1, nil })
 		}, "its record is not a int"},
 		"an expiry that names no credential": {&effectLog{}, func(cc *tacklr.CallContext) {

@@ -10,10 +10,13 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/harness"
+	"github.com/ryanaldo34/tacklr/internal/model"
+	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/model"
-	"github.com/ryanaldo34/tacklr/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -99,27 +102,53 @@ func userMsg(content string) *message.Message {
 	return &message.Message{Role: message.RoleUser, Content: content}
 }
 
-// agent is what a harness of the tests runs: its model profile, its tools,
-// in process, and the scope of its turn, where the messages that leave
-// its window are kept (empty: none).
-type agent struct {
-	profile tacklr.Profile
-	tools   []*tacklr.Tool
-	scope   brain.Scope
+// profile is the model profile main an agent runs on: its model, its
+// window in tokens, and how its requests run again.
+type profile struct {
+	Model  model.Model
+	Window uint
+	Retry  fault.Retry
 }
 
-// harness is the harness of turn's session of a, which closes with the
-// test.
-func harness(t *testing.T, a agent, turn tacklr.Turn) *tacklr.Harness {
+// agent is what a harness of the tests runs: its model profile, its tools,
+// served by an agent host over a link, the built-in groups it turns on
+// (none: no built-in), the specialists it may spawn, its agent host's
+// credentials, and the scope of its turn, where the messages that
+// leave its window are kept (empty: none).
+type agent struct {
+	profile     profile
+	tools       []*tacklr.Tool
+	builtins    []string
+	specialists []string
+	creds       credential.Credentials
+	scope       brain.Scope
+}
+
+// linked is the harness of turn's session of a, its agent host linked to
+// the engine until the test ends.
+func linked(t *testing.T, a agent, turn harness.Turn) *harness.Harness {
 	t.Helper()
-	h := tacklr.NewHarness(tacklr.NewToolRunner(turn, "test", a.tools), a.profile)
-	t.Cleanup(h.Close)
-	return h
+	retry := tacklr.Retry(a.profile.Retry)
+	b := tacklr.AgentHost{Tools: a.tools, Credentials: a.creds, Models: []tacklr.ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk-test", Model: "gpt-4o", Window: int(a.profile.Window), Retry: &retry}}}
+	support := tacklr.HostedAgent{Name: "support", Default: true, Model: "main", Specialists: a.specialists}
+	for _, name := range a.specialists {
+		b.Specialists = append(b.Specialists, tacklr.HostedSpecialist{Name: name, Model: "main"})
+	}
+	for _, group := range []string{"plan", "ask", "children"} {
+		if !slices.Contains(a.builtins, group) {
+			support.BuiltinsDisabled = append(support.BuiltinsDisabled, group)
+		}
+	}
+	for _, tool := range a.tools {
+		support.Tools = append(support.Tools, tool.Name())
+	}
+	b.Agents = []tacklr.HostedAgent{support}
+	return tacklr.Linked(t, b, tacklr.Linking{Model: a.profile.Model, Turn: turn})
 }
 
 // commit commits in to st, and is the next State and the brain writes it
 // asks for.
-func commit(t *testing.T, h *tacklr.Harness, st tacklr.State, in tacklr.CommitIn) (tacklr.State, []tacklr.Keep) {
+func commit(t *testing.T, h *harness.Harness, st harness.State, in harness.CommitIn) (harness.State, []harness.Keep) {
 	t.Helper()
 	st, keeps, err := h.Commit(t.Context(), st, in, newStream(t).out)
 	if err != nil {
@@ -129,55 +158,55 @@ func commit(t *testing.T, h *tacklr.Harness, st tacklr.State, in tacklr.CommitIn
 }
 
 // prompt commits a user message of content to st.
-func prompt(t *testing.T, h *tacklr.Harness, st tacklr.State, content string) tacklr.State {
+func prompt(t *testing.T, h *harness.Harness, st harness.State, content string) harness.State {
 	t.Helper()
-	st, _ = commit(t, h, st, tacklr.CommitIn{Users: []*message.Message{userMsg(content)}})
+	st, _ = commit(t, h, st, harness.CommitIn{Users: []*message.Message{userMsg(content)}})
 	return st
 }
 
 // round is the round of a model reply that asked for tcs, each call run
 // by r on st.
-func round(t *testing.T, r *tacklr.ToolRunner, st tacklr.State, tcs ...message.ToolCall) *tacklr.Round {
+func round(t *testing.T, r *harness.Harness, st harness.State, tcs ...message.ToolCall) *harness.Round {
 	t.Helper()
-	out := &tacklr.Round{Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: tcs}}}
+	out := &harness.Round{Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: tcs}}}
 	for _, tc := range tcs {
-		out.Calls = append(out.Calls, tacklr.Call{In: tacklr.CallIn{Tool: tc}, Out: run(t, r, st, tacklr.CallIn{Tool: tc})})
+		out.Calls = append(out.Calls, harness.Call{In: harness.CallIn{Tool: tc}, Out: run(t, r, st, harness.CallIn{Tool: tc})})
 	}
 	return out
 }
 
-// runner is the ToolRunner of session "s" with tools.
-func runner(t *testing.T, tools ...*tacklr.Tool) *tacklr.ToolRunner {
+// runner is the harness of session "s" with tools, which runs no step.
+func runner(t *testing.T, tools ...*tacklr.Tool) *harness.Harness {
 	t.Helper()
-	return tacklr.NewToolRunner(tacklr.Turn{ID: "s", Specialist: "test"}, "test", tools)
+	return linked(t, agent{profile: profile{Window: 8192}, tools: tools}, harness.Turn{ID: "s"})
 }
 
 // effectLog is the side effects a session's log keeps, by key: Record
 // keeps each one, and a rerun reads them back. fail makes Record fail.
 type effectLog struct {
 	mu       sync.Mutex
-	recorded map[string]tacklr.Effect
+	recorded map[string]harness.Effect
 	fail     error
 }
 
 // effects are the log's records and its Record.
-func (l *effectLog) effects() tacklr.Effects {
+func (l *effectLog) effects() harness.Effects {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return tacklr.Effects{Recorded: maps.Clone(l.recorded), Record: func(_ context.Context, e tacklr.Effect) error {
+	return harness.Effects{Recorded: maps.Clone(l.recorded), Record: func(_ context.Context, e harness.Effect) error {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if l.fail != nil {
 			return l.fail
 		}
-		l.recorded = tacklr.KeepEffect(l.recorded, e)
+		l.recorded = harness.KeepEffect(l.recorded, e)
 		return nil
 	}}
 }
 
 // run runs the call in on r with st, no bindings and a log of its own,
 // and is its outcome.
-func run(t *testing.T, r *tacklr.ToolRunner, st tacklr.State, in tacklr.CallIn) tacklr.CallOut {
+func run(t *testing.T, r *harness.Harness, st harness.State, in harness.CallIn) harness.CallOut {
 	t.Helper()
 	out, _, err := r.RunCall(t.Context(), st, nil, in, (&effectLog{}).effects(), func(session.Event) {})
 	if err != nil {
@@ -187,13 +216,13 @@ func run(t *testing.T, r *tacklr.ToolRunner, st tacklr.State, in tacklr.CallIn) 
 }
 
 // result is the result text of one run of tc by r on st.
-func result(t *testing.T, r *tacklr.ToolRunner, st tacklr.State, tc message.ToolCall) string {
+func result(t *testing.T, r *harness.Harness, st harness.State, tc message.ToolCall) string {
 	t.Helper()
-	return text(run(t, r, st, tacklr.CallIn{Tool: tc}))
+	return text(run(t, r, st, harness.CallIn{Tool: tc}))
 }
 
 // text is the result text of a done call, else empty.
-func text(out tacklr.CallOut) string {
+func text(out harness.CallOut) string {
 	if out.Result == nil {
 		return ""
 	}

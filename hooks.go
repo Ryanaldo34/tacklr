@@ -4,9 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"slices"
 	"sync"
-	"time"
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
@@ -55,7 +53,7 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 	runCtx, span := telemetry.StartToolSpan(runCtx, telemetry.Tool{Name: call.Tool, Namespace: call.Namespace, CallID: call.ID, Type: telemetry.ToolTypeFunction, Session: info.ID, Agent: cmp.Or(info.Specialist, info.Agent)})
 	cc := &CallContext{runContext: runContext{ctx: runCtx, sessionID: info.ID, root: info.Root, creds: creds, bindings: info.Mounts, callID: call.ID, hooks: h}}
 	if a := open.Answer; a != nil {
-		cc.in.Answer = &session.Answer{Choice: a.Choice, Text: a.Text}
+		cc.answer = &session.Answer{Choice: a.Choice, Text: a.Text}
 	}
 	out, err := cc.ended(protect(func() (string, error) { return tool.handler(runCtx, []byte(call.Arguments), cc) }))
 	if runCtx.Err() != nil {
@@ -65,7 +63,7 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 	end := agenthost.End{Output: out}
 	if err != nil {
 		span.End(telemetry.OutcomeError, err)
-		end = agenthost.End{Error: wireError(err)}
+		end = agenthost.End{Error: agenthost.ErrorOf(err)}
 	} else {
 		span.End(telemetry.OutcomeOK, nil)
 	}
@@ -97,7 +95,7 @@ func serveMiddleware(ctx context.Context, tools map[string]*Tool, s *hostStream)
 	if t := tools[name]; t != nil {
 		mws = t.middleware
 	}
-	call := ToolInvocation{Tool: name, ID: inv.CallID, Arguments: inv.Arguments, State: State{Values: inv.Values, Todos: todosOf(inv.Todos)}, AutoApprove: inv.AutoApprove}
+	call := ToolInvocation{Tool: name, ID: inv.CallID, Arguments: inv.Arguments, Values: inv.Values, Todos: todosOf(inv.Todos), AutoApprove: inv.AutoApprove}
 	var body any
 	if e.Type == agenthost.TypeBefore {
 		var ins []Instruction
@@ -114,7 +112,7 @@ func serveMiddleware(ctx context.Context, tools map[string]*Tool, s *hostStream)
 	}
 	reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
 	if err != nil {
-		reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), wireError(err))
+		reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.ErrorOf(err))
 	}
 	reply.Re = e.ID
 	_ = s.Send(reply)
@@ -195,35 +193,10 @@ func (h *hookClient) request(ctx context.Context, job, typ string, body, out any
 	case got := <-answer:
 		var failed agenthost.Error
 		if got.Type == agenthost.TypeError && got.Decode(&failed) == nil {
-			return errorOf(&failed)
+			return failed.Err()
 		}
 		return got.Decode(out)
 	}
-}
-
-// begin is effect.begin of side effect key of run r under retry.
-func (h *hookClient) begin(r *runContext, key string, retry Retry) (effectStart, error) {
-	var got agenthost.EffectStart
-	err := h.request(r.ctx, r.job, agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: key, Retry: wireRetry(retry)}, &got)
-	switch {
-	case err != nil:
-		return effectStart{}, err
-	case got.Record != nil:
-		return effectStart{Ended: &Effect{Key: key, Value: got.Record.Value, Err: effectErrorOf(got.Record.Error)}}, nil
-	}
-	return effectStart{Stable: got.Go.StableKey, Timeout: duration(got.Go.TimeoutMS), Refresh: got.Go.Refresh}, nil
-}
-
-// fail is effect.fail of side effect key of run r, whose attempt failed
-// with err: the engine logs it and decides what follows (verdict.then),
-// after the backoff when it runs again.
-func (h *hookClient) fail(r *runContext, key string, err error) (time.Duration, error) {
-	w := wireError(err)
-	var got agenthost.Verdict
-	if reqErr := h.request(r.ctx, r.job, agenthost.TypeEffectFail, agenthost.EffectFail{Key: key, Kind: w.Kind, Text: w.Text, Expired: w.Expired}, &got); reqErr != nil {
-		return 0, reqErr
-	}
-	return verdict(slices.Index(verdicts[:], got.Verdict)).then(0, effectErrorOf(got.Error), err)
 }
 
 // queue is job.queue of the job key of cc's call, which runs fn once the
@@ -255,7 +228,7 @@ func (h *hookClient) runJob(ctx context.Context, cc *CallContext, key string) {
 	}
 	end := agenthost.End{Output: out}
 	if err != nil {
-		end = agenthost.End{Error: wireError(err)}
+		end = agenthost.End{Error: agenthost.ErrorOf(err)}
 	}
 	_ = h.request(ctx, key, agenthost.TypeJobEnd, end, new(struct{}))
 }

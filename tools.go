@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/model"
 )
 
 type ToolPermission uint8
@@ -76,13 +74,6 @@ func (t *Tool) With(m ...Middleware) *Tool {
 // for a namespaced tool, else its name.
 func (t *Tool) qualifiedName() string {
 	return message.QualifiedName(t.namespace, t.name)
-}
-
-// def is the tool as a model request offers it: strict when NewTool made
-// it a strict schema (schemaOf); an MCP server's schema is its own, and
-// never strict.
-func (t *Tool) def() model.ToolDef {
-	return model.ToolDef{Name: t.qualifiedName(), Description: t.description, Parameters: t.parameters, Strict: t.strict}
 }
 
 type ToolConfig struct {
@@ -221,24 +212,6 @@ func NewTool(cfg ToolConfig) *Tool {
 // tool's.
 func badArguments(err error) error {
 	return Correctionf(ErrInvalid, "the arguments do not fit the tool's schema (%v). Check the schema and retry with a JSON object", err)
-}
-
-// titleParam matches a {param} placeholder of a DisplayName.
-var titleParam = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
-
-// title is the title of a call of t with args, for clients: its
-// DisplayName with each {param} filled from args' top-level string
-// arguments (empty when there is none), else its qualified name.
-func (t *Tool) title(args string) string {
-	if t.displayName == "" {
-		return t.qualifiedName()
-	}
-	var values map[string]any
-	_ = json.Unmarshal([]byte(args), &values)
-	return titleParam.ReplaceAllStringFunc(t.displayName, func(m string) string {
-		s, _ := values[m[1:len(m)-1]].(string)
-		return s
-	})
 }
 
 // schemaOf is the JSON Schema of rt, as encoding/json gives it, and

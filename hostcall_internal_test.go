@@ -1,13 +1,12 @@
 package tacklr
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -17,144 +16,57 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/harness"
+
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// enginePipe is the engine's side of an agent host's stream held in
-// memory: it writes the agent host's frames to w and reads its own from r.
-type enginePipe struct {
-	w *io.PipeWriter
-	r *io.PipeReader
-}
-
-// streamPipe is an agent host's stream (hostStream) whose engine side is
-// in memory.
-func streamPipe() (*hostStream, enginePipe) {
-	toHost, fromEngine := io.Pipe()
-	toEngine, fromHost := io.Pipe()
-	return &hostStream{send: fromHost, body: toHost}, enginePipe{w: fromEngine, r: toEngine}
-}
-
-func (p enginePipe) send(e agenthost.Envelope) { _ = agenthost.Write(p.w, e) }
-
-func (p enginePipe) recv() (agenthost.Envelope, error) { return agenthost.Read(p.r) }
-
-// reply answers the request e with body, or with err.
-func (p enginePipe) reply(e agenthost.Envelope, body any, err error) {
-	answer := agenthost.New(agenthost.TypeResult, nil, body)
-	if err != nil {
-		answer = agenthost.New(agenthost.TypeError, nil, wireError(err))
-	}
-	answer.Re, answer.Job = e.ID, e.Job
-	p.send(answer)
-}
-
-// inProcess is an agent host's session as the engine serves its tools
-// (hosted): an agent host of b with its knowledge in brain, whose calls
-// run over a stream held in memory instead of a registry stream.
-type inProcess struct {
-	h     *hosted
-	tools map[string]*Tool
-}
-
-// hostedIn is the agent host of b, named acme, on a model main, serving
-// session s's tools with its knowledge in mind (nil: none).
-func hostedIn(t *testing.T, b AgentHost, mind *brain.Engine) inProcess {
+// hostedIn is the harness of session s of an agent host of b, linked to
+// an engine whose brain is mind (nil: none).
+func hostedIn(t *testing.T, b AgentHost, mind *brain.Engine) *harness.Harness {
 	t.Helper()
-	b.Name, b.Models = "acme", []ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk", Model: "gpt"}}
-	m, s, tools, err := b.manifest(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return inProcess{h: &hosted{reg: &registry.Registration{Manifest: m, Secrets: s}, info: agenthost.Session{ID: "s", Root: "s", Agent: "support"}, brain: mind}, tools: tools}
-}
-
-// runner is the runner of the session's agent: each of its tools is the
-// engine's (hosted.tool), whose call runs in the agent host (serveCall)
-// and asks the engine's hooks (callStream.hook).
-func (p inProcess) runner(t *testing.T) *ToolRunner {
-	t.Helper()
-	_, spec, err := p.h.reg.Manifest.Session("", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tools := p.h.tools(spec)
-	for _, tool := range tools {
-		tool.handler = func(ctx context.Context, _ json.RawMessage, cc *CallContext) (string, error) { return p.call(ctx, cc) }
-	}
-	return NewToolRunner(Turn{ID: "s", Root: "s"}, "support", tools, spec.Specialists...)
-}
-
-// call runs cc's call in the agent host over a stream in memory, as
-// hosted.call does over a registry stream: it opens the call, gives each
-// update to cc and answers each hook with the engine's hook, until the
-// agent host ends the call, which it answers with no job to start. A ctx
-// that ends resets the stream.
-func (p inProcess) call(ctx context.Context, cc *CallContext) (string, error) {
-	host, engine := streamPipe()
-	served := make(chan struct{})
-	go func() {
-		defer close(served)
-		serveCall(ctx, p.tools, nil, host)
-		_ = host.send.Close()
-	}()
-	defer func() {
-		_ = engine.w.Close()
-		<-served
-	}()
-	defer context.AfterFunc(ctx, func() { _ = engine.w.CloseWithError(ctx.Err()) })()
-	l := &callStream{hosted: p.h, tool: message.QualifiedName(cc.in.Tool.Namespace, cc.in.Tool.Name), scope: cc.st.Scope}
-	engine.send(agenthost.New(agenthost.TypeOpen, nil, opening(ctx, p.h.info, cc)))
-	r := newRoute()
-	for {
-		e, err := engine.recv()
-		var end agenthost.End
-		var update agenthost.Update
-		switch {
-		case err != nil:
-			return "", cmp.Or(ctx.Err(), err)
-		case e.Type == agenthost.TypeOpened:
-		case e.Type == agenthost.TypeRefused:
-			return "", errNoTool
-		case e.Type == agenthost.TypeUpdate && e.Decode(&update) == nil:
-			cc.emit(session.Event{Type: session.EventToolUpdate, Content: update.Message, MessageID: cc.callID})
-		case e.Type == agenthost.TypeEnd && e.Decode(&end) == nil:
-			engine.reply(e, agenthost.Logged{Start: []string{}}, nil)
-			return end.Output, errorOf(end.Error)
-		default:
-			body, err := l.hook(ctx, &cc.runContext, cc, r, e)
-			engine.reply(e, body, err)
-		}
-	}
+	return Linked(t, b, Linking{Brain: mind, Turn: harness.Turn{ID: "s"}})
 }
 
 // records are the side effects a session's log keeps, by key.
 type records struct {
 	mu   sync.Mutex
-	kept map[string]Effect
+	kept map[string]harness.Effect
 }
 
 // effects are the records and their Record.
-func (r *records) effects() Effects {
+func (r *records) effects() harness.Effects {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return Effects{Recorded: maps.Clone(r.kept), Record: func(_ context.Context, e Effect) error {
+	return harness.Effects{Recorded: maps.Clone(r.kept), Record: func(_ context.Context, e harness.Effect) error {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		r.kept = KeepEffect(r.kept, e)
+		r.kept = harness.KeepEffect(r.kept, e)
 		return nil
 	}}
+}
+
+// committed is st once h committed the round of the call in, which ended
+// with out.
+func committed(t *testing.T, h *harness.Harness, st harness.State, in harness.CallIn, out harness.CallOut) harness.State {
+	t.Helper()
+	r := &harness.Round{Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{in.Tool}}}, Calls: []harness.Call{{In: in, Out: out}}}
+	next, _, err := h.Commit(t.Context(), st, harness.CommitIn{Round: r}, func(session.Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next
 }
 
 // runIn runs the call in on r with st and the records of log, until the
 // test ends, and is its outcome, the events it emitted, and its
 // result's content.
-func runIn(t *testing.T, r *ToolRunner, st State, in CallIn, log *records) (CallOut, []session.Event, string, error) {
+func runIn(t *testing.T, r *harness.Harness, st harness.State, in harness.CallIn, log *records) (harness.CallOut, []session.Event, string, error) {
 	t.Helper()
 	var mu sync.Mutex
 	var evs []session.Event
@@ -173,17 +85,17 @@ func runIn(t *testing.T, r *ToolRunner, st State, in CallIn, log *records) (Call
 }
 
 // tc is the call id of tool with args.
-func tc(id, tool, args string) CallIn {
-	return CallIn{Tool: message.ToolCall{ID: id, Name: tool, Arguments: args}}
+func tc(id, tool, args string) harness.CallIn {
+	return harness.CallIn{Tool: message.ToolCall{ID: id, Name: tool, Arguments: args}}
 }
 
 // acme is the knowledge scope of the tests' sessions.
-var acme = brain.Namespace{{Name: "org", Value: "acme"}}
+var acme = knowledge.Namespace{{Name: "org", Value: "acme"}}
 
 // notesMind is a brain of notes in memory, with a graph when graph is set.
 func notesMind(t *testing.T, graph bool) *brain.Engine {
 	t.Helper()
-	opts := []brain.EngineOption{brain.WithKinds(brain.KindSpec{Kind: "note", Description: "A note."})}
+	opts := []brain.EngineOption{brain.WithKinds(knowledge.KindSpec{Kind: "note", Description: "A note."})}
 	if graph {
 		opts = append(opts, brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})))
 	}
@@ -202,7 +114,7 @@ func noting(tools ...*Tool) AgentHost {
 		agent.Tools = append(agent.Tools, tool.Name())
 	}
 	return AgentHost{Tools: tools, Agents: []HostedAgent{agent}, Knowledge: &Knowledge{
-		Store: KnowledgeBackend{Kind: "memory"}, Graph: &KnowledgeBackend{Kind: "memory"}, Namespace: acme, Kinds: brain.KindCatalog{"note": {Kind: "note", Description: "A note."}}, WriteKinds: []string{"note"},
+		Store: KnowledgeBackend{Kind: "memory"}, Graph: &KnowledgeBackend{Kind: "memory"}, Namespace: acme, Kinds: knowledge.KindCatalog{"note": {Kind: "note", Description: "A note."}}, WriteKinds: []string{"note"},
 	}}
 }
 
@@ -228,15 +140,16 @@ func idOf(t *testing.T, result string) string {
 func TestHostedTools_theKnowledgeToolsWorkTheSessionsScope(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	r := hostedIn(t, noting(), notesMind(t, true)).runner(t)
-	st := State{Scope: brain.Scope{Namespace: acme}}
+	r := hostedIn(t, noting(), notesMind(t, true))
+	st := harness.State{Scope: brain.Scope{Namespace: acme}}
 	results := map[string]string{}
 	run := func(id, tool, args string) {
-		out, _, content, err := runIn(t, r, st, tc(id, tool, args), &records{})
+		in := tc(id, tool, args)
+		out, _, content, err := runIn(t, r, st, in, &records{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		results[id], st = content, st.apply(out.Writes)
+		results[id], st = content, committed(t, r, st, in, out)
 	}
 
 	// Act
@@ -325,8 +238,8 @@ func TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall(t *testing
 	}
 	for name, c := range cases {
 		// Arrange
-		r := hostedIn(t, noting(probe), notesMind(t, c.graph)).runner(t)
-		st := State{Scope: brain.Scope{Namespace: acme}}
+		r := hostedIn(t, noting(probe), notesMind(t, c.graph))
+		st := harness.State{Scope: brain.Scope{Namespace: acme}}
 		_, _, saved, err := runIn(t, r, st, tc("s1", "save", `{"kind":"note","title":"Known"}`), &records{})
 		if err != nil {
 			t.Fatal(err)
@@ -364,14 +277,14 @@ func TestHostedTools_anAskParksTheCallWhichRunsAgainWithTheAnswer(t *testing.T) 
 		}
 		return fmt.Sprintf("picked %s after look %d", choices[*ans.Choice], n), nil
 	}})
-	r := hostedIn(t, noting(pick), nil).runner(t)
+	r := hostedIn(t, noting(pick), nil)
 	log := &records{}
-	asked, _, _, askErr := runIn(t, r, State{}, tc("p1", "pick", "{}"), log)
+	asked, _, _, askErr := runIn(t, r, harness.State{}, tc("p1", "pick", "{}"), log)
 	answer := tc("p1", "pick", "{}")
 	answer.Answer = &session.Answer{Choice: new(1)}
 
 	// Act
-	_, _, got, err := runIn(t, r, State{}, answer, log)
+	_, _, got, err := runIn(t, r, harness.State{}, answer, log)
 
 	// Assert
 	if askErr != nil || asked.Ask == nil || asked.Ask.Question == nil || asked.Ask.Question.Text != "Which account?" || !slices.Equal(asked.Ask.Question.Choices, []string{"Ops", "Sales"}) {
@@ -397,21 +310,22 @@ func TestHostedTools_aToolSetsAndReadsThePlan(t *testing.T) {
 		p.Todos[0].Status, p.Todos[1].Status = TodoStatusCompleted, TodoStatusInProgress
 		return fmt.Sprintf("advanced %q", p.Document), cc.SetPlan(p, PlanEffectHandoff)
 	}})
-	r := hostedIn(t, noting(plan, advance), nil).runner(t)
-	planned, _, _, err := runIn(t, r, State{}, tc("p1", "plan", "{}"), &records{})
+	r := hostedIn(t, noting(plan, advance), nil)
+	planned, _, _, err := runIn(t, r, harness.State{}, tc("p1", "plan", "{}"), &records{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	st := harness.State{Todos: planned.Writes.Plan.Todos, Document: planned.Writes.Plan.Document}
 
 	// Act
-	advanced, _, got, err := runIn(t, r, State{}.apply(planned.Writes), tc("a1", "advance", "{}"), &records{})
+	advanced, _, got, err := runIn(t, r, st, tc("a1", "advance", "{}"), &records{})
 
 	// Assert
-	want := &planWrite{Todos: []Todo{{Title: "a", Status: TodoStatusCompleted}, {Title: "b", Status: TodoStatusInProgress}}, Document: "the plan", Effect: PlanEffectHandoff}
-	if p := planned.Writes.Plan; p == nil || p.Effect != PlanEffectInstall || len(p.Todos) != 2 {
+	want := []agenthost.Todo{{Title: "a", Status: agenthost.TodoCompleted}, {Title: "b", Status: agenthost.TodoInProgress}}
+	if p := planned.Writes.Plan; p.Effect != harness.PlanEffectInstall || len(p.Todos) != 2 {
 		t.Fatalf("the plan call wrote %+v; want the plan installed", p)
 	}
-	if err != nil || got != `advanced "the plan"` || fmt.Sprint(advanced.Writes.Plan) != fmt.Sprint(want) {
+	if p := advanced.Writes.Plan; err != nil || got != `advanced "the plan"` || p == nil || !reflect.DeepEqual(p.Todos, want) || p.Document != "the plan" || p.Effect != harness.PlanEffectHandoff {
 		t.Fatalf("result %q %v, plan %+v; want the plan read and handed off as %+v", got, err, advanced.Writes.Plan, want)
 	}
 }
@@ -442,14 +356,14 @@ func TestHostedTools_aToolStartsListsAndCancelsChildren(t *testing.T) {
 	b := noting(delegate, kids)
 	b.Agents[0].Specialists = []string{"researcher"}
 	b.Specialists = []HostedSpecialist{{Name: "researcher", Model: "main"}}
-	r := hostedIn(t, b, nil).runner(t)
+	r := hostedIn(t, b, nil)
 	running := tc("k1", "kids", "{}")
-	running.Running = []Job{{ID: "s/j/researcher/1", Name: "researcher"}}
+	running.Running = []harness.Job{{ID: "s/j/researcher/1", Name: "researcher"}}
 
 	// Act
-	spawned, _, _, spawnErr := runIn(t, r, State{}, tc("d1", "delegate", `{"specialist":"researcher"}`), &records{})
-	_, _, unknown, unknownErr := runIn(t, r, State{}, tc("d2", "delegate", `{"specialist":"auditor"}`), &records{})
-	cancelled, _, listed, cancelErr := runIn(t, r, State{}, running, &records{})
+	spawned, _, _, spawnErr := runIn(t, r, harness.State{}, tc("d1", "delegate", `{"specialist":"researcher"}`), &records{})
+	_, _, unknown, unknownErr := runIn(t, r, harness.State{}, tc("d2", "delegate", `{"specialist":"auditor"}`), &records{})
+	cancelled, _, listed, cancelErr := runIn(t, r, harness.State{}, running, &records{})
 
 	// Assert
 	if err := errors.Join(spawnErr, unknownErr, cancelErr); err != nil {
@@ -501,9 +415,9 @@ func TestHostedTools_theEngineDecidesWhatFollowsAFailedAttempt(t *testing.T) {
 		}
 		return "charged " + args.Card, err
 	}})
-	r := hostedIn(t, noting(charge), nil).runner(t)
+	r := hostedIn(t, noting(charge), nil)
 	charged := func(card string) ([]session.Event, string, error) {
-		_, evs, got, err := runIn(t, r, State{}, tc("c-"+card, "charge", fmt.Sprintf(`{"card":%q}`, card)), &records{})
+		_, evs, got, err := runIn(t, r, harness.State{}, tc("c-"+card, "charge", fmt.Sprintf(`{"card":%q}`, card)), &records{})
 		return evs, got, err
 	}
 
@@ -546,14 +460,14 @@ func TestHostedTools_anInterruptDuringABackoffEndsTheCall(t *testing.T) {
 		cancelled <- err
 		return "", err
 	}})
-	r := hostedIn(t, noting(block), nil).runner(t)
+	r := hostedIn(t, noting(block), nil)
 	ctx, interrupt := context.WithCancelCause(t.Context())
 	defer interrupt(nil)
 
 	// Act
-	out, _, err := r.RunCall(ctx, State{}, nil, tc("b1", "block", "{}"), (&records{}).effects(), func(ev session.Event) {
+	out, _, err := r.RunCall(ctx, harness.State{}, nil, tc("b1", "block", "{}"), (&records{}).effects(), func(ev session.Event) {
 		if ev.Type == session.EventRetrying {
-			interrupt(ErrInterrupted)
+			interrupt(harness.ErrInterrupted)
 		}
 	})
 

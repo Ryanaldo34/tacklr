@@ -12,7 +12,7 @@
 package hostapi
 
 import (
-	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -48,7 +48,7 @@ type Command struct {
 	Renewed   Renewed           `json:"renewed,omitzero"`
 	After     session.Seq       `json:"after,omitempty"`
 	Limit     int               `json:"limit,omitempty"`
-	File      brain.File        `json:"file,omitzero"`
+	File      knowledge.File    `json:"file,omitzero"`
 }
 
 // Renewed is the input of renewed: the names of the credentials the

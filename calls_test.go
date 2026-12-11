@@ -12,12 +12,13 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
 // answered is in with the user's answer to its ask.
-func answered(in tacklr.CallIn, ans session.Answer) tacklr.CallIn {
+func answered(in harness.CallIn, ans session.Answer) harness.CallIn {
 	in.Answer = &ans
 	return in
 }
@@ -31,7 +32,7 @@ func TestCallContext_aStateValueJSONCannotHoldIsTheToolsError(t *testing.T) {
 	}})
 	r := runner(t, keep)
 
-	got := text(run(t, r, tacklr.State{}, tacklr.CallIn{Tool: call("c1", "keep", "{}")}))
+	got := text(run(t, r, harness.State{}, harness.CallIn{Tool: call("c1", "keep", "{}")}))
 
 	if !strings.Contains(got, `state "fn"`) {
 		t.Fatalf("keep = %q, want the value's key named", got)
@@ -62,17 +63,17 @@ func TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer(t *testing.T) {
 		return "", errors.New("broke")
 	}})
 	model, _ := scripted(t)
-	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{edit, doomed}}, tacklr.Turn{ID: "s"})
-	st := prompt(t, h, tacklr.State{Values: map[string]json.RawMessage{"old": json.RawMessage(`1`)}}, "go")
-	edits, doom := tacklr.CallIn{Tool: call("e", "edit", "{}")}, answered(tacklr.CallIn{Tool: call("d", "doomed", "{}")}, session.Answer{Option: session.AllowAlways})
+	h := linked(t, agent{profile: profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{edit, doomed}}, harness.Turn{ID: "s"})
+	st := prompt(t, h, harness.State{Values: map[string]json.RawMessage{"old": json.RawMessage(`1`)}}, "go")
+	edits, doom := harness.CallIn{Tool: call("e", "edit", "{}")}, answered(harness.CallIn{Tool: call("d", "doomed", "{}")}, session.Answer{Option: session.AllowAlways})
 
 	// Act
 	done, doneLogged, doneErr := h.RunCall(t.Context(), st, nil, edits, (&effectLog{}).effects(), newStream(t).out)
 	failed, failedLogged, err := h.RunCall(t.Context(), st, nil, doom, (&effectLog{}).effects(), newStream(t).out)
 	doneRuns, failedRuns := doneLogged(true), failedLogged(true)
-	next, _ := commit(t, h, st, tacklr.CommitIn{Round: &tacklr.Round{
+	next, _ := commit(t, h, st, harness.CommitIn{Round: &harness.Round{
 		Messages: []*message.Message{{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{edits.Tool, doom.Tool}}},
-		Calls:    []tacklr.Call{{In: edits, Out: done}, {In: doom, Out: failed}},
+		Calls:    []harness.Call{{In: edits, Out: done}, {In: doom, Out: failed}},
 	}})
 
 	// Assert
@@ -80,7 +81,7 @@ func TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer(t *testing.T) {
 		t.Fatalf("failed call %q %v (%v); want it failed", text(failed), err, doneErr)
 	}
 	queued, runs := slices.Concat(done.Queued, failed.Queued), slices.Concat(slices.Collect(maps.Keys(doneRuns)), slices.Collect(maps.Keys(failedRuns)))
-	if !slices.Equal(queued, []tacklr.Job{{ID: "s/e/index", Name: "index"}}) || !slices.Equal(runs, []string{"s/e/index"}) {
+	if !slices.Equal(queued, []harness.Job{{ID: "s/e/index", Name: "index"}}) || !slices.Equal(runs, []string{"s/e/index"}) {
 		t.Fatalf("queued %+v with runs %v; want only the done call's job", queued, runs)
 	}
 	if !maps.EqualFunc(next.Values, map[string]json.RawMessage{"new": json.RawMessage(`1`)}, slices.Equal) || !maps.Equal(next.Permissions, map[string]session.PermissionOption{"doomed": session.AllowAlways}) {
@@ -112,70 +113,12 @@ func TestRunCall_callsOfOneReplyRunAtOnceOnOneRunner(t *testing.T) {
 	got := make([]string, len(calls))
 	var runs sync.WaitGroup
 	for i, tc := range calls {
-		runs.Go(func() { got[i] = text(run(t, r, tacklr.State{}, tacklr.CallIn{Tool: tc})) })
+		runs.Go(func() { got[i] = text(run(t, r, harness.State{}, harness.CallIn{Tool: tc})) })
 	}
 	runs.Wait()
 
 	if !slices.Equal(got, []string{"a", "b"}) {
 		t.Fatalf("results %q, want each call to see only its own write", got)
-	}
-}
-
-// TestRound_anAnswerMustAnswerAnOpenAsk: an answer is the open ask's of its
-// call: one to no call that asks, of the other kind of ask, with neither a
-// choice nor text, a choice out of range, or no permission option is
-// ErrInvalid.
-func TestRound_anAnswerMustAnswerAnOpenAsk(t *testing.T) {
-	t.Parallel()
-	r := &tacklr.Round{Calls: []tacklr.Call{
-		{In: tacklr.CallIn{Tool: call("q", "ask_user", "{}")}, Out: tacklr.CallOut{Ask: &session.Ask{CallID: "q", Question: &session.QuestionAsk{Text: "?", Choices: []string{"a"}}}}},
-		{In: tacklr.CallIn{Tool: call("p", "gate", "{}")}, Out: tacklr.CallOut{Ask: &session.Ask{CallID: "p", Permission: &session.PermissionAsk{Tool: "gate"}}}},
-		{In: tacklr.CallIn{Tool: call("d", "gate", "{}")}, Out: tacklr.CallOut{Result: &message.Message{Content: "done"}}},
-	}}
-	var none *tacklr.Round
-	for name, c := range map[string]struct {
-		r   *tacklr.Round
-		id  string
-		ans session.Answer
-	}{
-		"no open round":            {none, "q", session.Answer{Text: "x"}},
-		"a call that does not ask": {r, "d", session.Answer{Text: "x"}},
-		"an option for a question": {r, "q", session.Answer{Option: session.AllowOnce}},
-		"no choice and no text":    {r, "q", session.Answer{Text: " "}},
-		"a choice out of range":    {r, "q", session.Answer{Choice: new(1)}},
-		"no permission option":     {r, "p", session.Answer{Option: "maybe"}},
-	} {
-		_, err := c.r.Asked(c.id, c.ans)
-
-		if !errors.Is(err, tacklr.ErrInvalid) {
-			t.Errorf("%s: %v, want ErrInvalid", name, err)
-		}
-	}
-	question, qErr := r.Asked("q", session.Answer{Choice: new(0)})
-	permission, pErr := r.Asked("p", session.Answer{Option: session.RejectOnce, Text: "no"})
-	if question != 0 || permission != 1 || errors.Join(qErr, pErr) != nil {
-		t.Fatalf("answers = %d, %d (%v, %v); want each call's index", question, permission, qErr, pErr)
-	}
-}
-
-// TestRound_anAskIsAnsweredOnceItsUserAnswered: the ask of a call is
-// answered once the user's answer is on it, and not before.
-func TestRound_anAskIsAnsweredOnceItsUserAnswered(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	r := &tacklr.Round{Calls: []tacklr.Call{
-		{In: tacklr.CallIn{Tool: call("q", "ask_user", "{}")}, Out: tacklr.CallOut{Ask: &session.Ask{CallID: "q", Question: &session.QuestionAsk{Text: "?", Choices: []string{"a"}}}}},
-		{In: tacklr.CallIn{Tool: call("p", "gate", "{}")}, Out: tacklr.CallOut{Ask: &session.Ask{CallID: "p", Permission: &session.PermissionAsk{Tool: "gate"}}}},
-	}}
-
-	// Act
-	err := r.Answer("q", session.Answer{Choice: new(0)})
-
-	// Assert
-	var none *tacklr.Round
-	got := []bool{r.Answered("q"), r.Answered("p"), r.Answered(""), none.Answered("q")}
-	if err != nil || !slices.Equal(got, []bool{true, false, false, false}) {
-		t.Fatalf("answered q, p, no call, no round = %v (%v); want only q", got, err)
 	}
 }
 
@@ -196,16 +139,16 @@ func TestRunCall_aCallTheUserInterruptedFailsInterruptedAndKeepsNoWrites(t *test
 				if err := cc.StateSet("k", "v"); err != nil {
 					return "", err
 				}
-				interrupt(tacklr.ErrInterrupted)
+				interrupt(harness.ErrInterrupted)
 				<-ctx.Done()
 				return "set", nil
 			}})
 			if before {
-				interrupt(tacklr.ErrInterrupted)
+				interrupt(harness.ErrInterrupted)
 			}
 
 			// Act
-			out, _, err := runner(t, set).RunCall(ctx, tacklr.State{}, nil, tacklr.CallIn{Tool: call("s1", "set", "{}")}, (&effectLog{}).effects(), func(session.Event) {})
+			out, _, err := runner(t, set).RunCall(ctx, harness.State{}, nil, harness.CallIn{Tool: call("s1", "set", "{}")}, (&effectLog{}).effects(), func(session.Event) {})
 
 			// Assert
 			if err != nil || text(out) != "set: interrupted by the user" || len(out.Writes.State) != 0 || runs.Load() != map[bool]int32{false: 1, true: 0}[before] {
@@ -225,7 +168,7 @@ func TestCallContext_aSecondAskInOneRunFailsTheCall(t *testing.T) {
 		return "", tacklr.ErrAsking
 	}})
 
-	out := run(t, runner(t, twice), tacklr.State{}, tacklr.CallIn{Tool: call("t1", "twice", "{}")})
+	out := run(t, runner(t, twice), harness.State{}, harness.CallIn{Tool: call("t1", "twice", "{}")})
 
 	if got := text(out); !strings.Contains(got, "asked its user twice in one run") {
 		t.Fatalf("result %q; want the call failed for its second ask", got)

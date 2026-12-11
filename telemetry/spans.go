@@ -36,7 +36,7 @@ type ToolSpan struct {
 
 // StartToolSpan starts the execute_tool span of one tool call.
 func StartToolSpan(ctx context.Context, t Tool) (context.Context, *ToolSpan) {
-	attrs := append(identity(t.Session, t.Agent),
+	attrs := append(Identity(t.Session, t.Agent),
 		attribute.String(AttrGenAIOperationName, OperationExecuteTool),
 		attribute.String(AttrGenAIToolName, t.Name),
 		attribute.String(AttrGenAIToolCallID, t.CallID),

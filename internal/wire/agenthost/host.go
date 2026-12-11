@@ -3,7 +3,7 @@ package agenthost
 import (
 	"time"
 
-	"github.com/ryanaldo34/tacklr/brain"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
 // The frame types of a host stream: the engine sends one host hook
@@ -55,8 +55,8 @@ type ScopeRequest struct {
 // ScopeOf is the result of scope: the namespace and principals that are
 // the ceiling of the session's knowledge.
 type ScopeOf struct {
-	Namespace  brain.Namespace `json:"namespace"`
-	Principals []string        `json:"principals,omitempty"`
+	Namespace  knowledge.Namespace `json:"namespace"`
+	Principals []string            `json:"principals,omitempty"`
 }
 
 // Authorize is the body of authorize: whether the caller of the engine's
@@ -64,11 +64,11 @@ type ScopeOf struct {
 // or, for an ingest, keep a file in the knowledge namespace narrowed by
 // Namespace.
 type Authorize struct {
-	Caller    Caller          `json:"caller"`
-	Action    string          `json:"action"`
-	Session   string          `json:"session,omitempty"`
-	Root      string          `json:"root,omitempty"`
-	Namespace brain.Namespace `json:"namespace,omitempty"`
+	Caller    Caller              `json:"caller"`
+	Action    string              `json:"action"`
+	Session   string              `json:"session,omitempty"`
+	Root      string              `json:"root,omitempty"`
+	Namespace knowledge.Namespace `json:"namespace,omitempty"`
 }
 
 // Caller is who calls the engine's host API: the subject of its verified

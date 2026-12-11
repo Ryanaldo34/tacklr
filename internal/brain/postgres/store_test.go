@@ -1,0 +1,350 @@
+package postgres_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/brain/postgres"
+	"github.com/ryanaldo34/tacklr/internal/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/pgtest"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
+)
+
+// TestConfigureAndOpen_rejectABadSchema: Configure and Open reject a schema
+// name that is not a plain identifier, and Configure puts the default schema
+// on the search path when the schema is empty.
+func TestConfigureAndOpen_rejectABadSchema(t *testing.T) {
+	t.Parallel()
+	cfg, err := pgxpool.ParseConfig("postgres://u:p@db.example.com:5432/postgres")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := postgres.Options{Schema: "public;drop"}
+	configureErr := postgres.Configure(cfg, bad)
+	_, openErr := postgres.Open(nil, bad)
+	defaultErr := postgres.Configure(cfg, postgres.Options{})
+
+	if configureErr == nil || openErr == nil {
+		t.Fatalf("configure = %v, open = %v, want both to reject the schema", configureErr, openErr)
+	}
+	if path := cfg.ConnConfig.RuntimeParams["search_path"]; defaultErr != nil || path != postgres.DefaultSchema+", public" {
+		t.Fatalf("configure with no schema = %v, search path %q, want the default schema first", defaultErr, path)
+	}
+}
+
+// TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer: the server
+// cancels a write or an engine soft delete that waits past StatementTimeout; with the timeout off, only the caller's
+// deadline ends it.
+func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		timeout time.Duration
+		want    func(error) bool
+	}{
+		"with a timeout": {100 * time.Millisecond, func(err error) bool {
+			pgErr, ok := errors.AsType[*pgconn.PgError](err)
+			return ok && pgErr.Code == "57014"
+		}},
+		"with the timeout off": {-1, func(err error) bool { return errors.Is(err, context.DeadlineExceeded) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store, pool := testDBWith(t, postgres.Options{StatementTimeout: tc.timeout})
+			scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a")}
+			doc := brain.Object{ID: uuid.New(), Kind: "Document", Namespace: scope.Namespace}
+			if err := storetest.Put(t.Context(), store, doc); err != nil {
+				t.Fatal(err)
+			}
+			holder, err := pool.Begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = holder.Rollback(context.Background()) })
+			if _, err := holder.Exec(t.Context(), `SELECT 1 FROM objects WHERE id = $1 FOR UPDATE`, doc.ID); err != nil {
+				t.Fatal(err)
+			}
+			eng, err := brain.NewEngine(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			blocked := func(call func(context.Context) error) error {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				return call(ctx)
+			}
+
+			putErr := blocked(func(ctx context.Context) error {
+				_, err := store.Put(ctx, scope, brain.Indexed{Object: doc})
+				return err
+			})
+			deleteErr := blocked(func(ctx context.Context) error { return eng.SoftDelete(ctx, scope, doc.ID) })
+
+			if !tc.want(putErr) || !tc.want(deleteErr) {
+				t.Fatalf("blocked write = %v, engine soft delete = %v", putErr, deleteErr)
+			}
+		})
+	}
+}
+
+// testDB is a set-up store over its own schema, so a test never sees or
+// resets another test's rows. pool reaches the same schema.
+func testDB(t *testing.T) (*postgres.Store, *pgxpool.Pool) {
+	t.Helper()
+	return testDBWith(t, postgres.Options{})
+}
+
+// testDBWith is testDB with opts; Schema and EmbeddingDim are the test's own.
+func testDBWith(t *testing.T, opts postgres.Options) (*postgres.Store, *pgxpool.Pool) {
+	t.Helper()
+	opts.Schema, opts.EmbeddingDim = pgtest.Schema(t), 3
+	store, pool := testOpen(t, opts)
+	if err := store.Setup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return store, pool
+}
+
+// testOpen is a Store over a pool of the container that Configure set up
+// with opts, as a host builds one. The pool reaches the Store's schema.
+func testOpen(t *testing.T, opts postgres.Options) (*postgres.Store, *pgxpool.Pool) {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(pgtest.Conn(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.Configure(cfg, opts); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store, err := postgres.Open(pool, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, pool
+}
+
+// TestPostgresStore_isolationContract: postgres.Store meets the store contract
+// every brain store must meet.
+func TestPostgresStore_isolationContract(t *testing.T) {
+	t.Parallel()
+	storetest.Run(t, func(t *testing.T, emb brain.Embedder) brain.Store {
+		store, _ := testDBWith(t, postgres.Options{Embedding: brain.Embedding{Embedder: emb}})
+		return store
+	})
+}
+
+// TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension: setups that run
+// at the same time wait for the one that holds the lock, even past the
+// statement timeout, then all succeed and register their kinds; a setup with
+// another embedding dimension fails.
+func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	schema := pgtest.Schema(t)
+	newStore := func(dim int) *postgres.Store {
+		store, _ := testOpen(t, postgres.Options{Schema: schema, EmbeddingDim: dim, StatementTimeout: 50 * time.Millisecond})
+		return store
+	}
+	deal := knowledge.KindSpec{Kind: "Deal", IsParent: true, Description: "sales"}
+	holder, err := pgtest.Admin(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('tacklr.setup:' || $1))`, schema); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Go(func() { errs[i] = newStore(3).Setup(ctx, deal) })
+	}
+	if _, err := holder.Exec(ctx, `DO $$ BEGIN
+		LOOP
+			PERFORM pg_stat_clear_snapshot();
+			EXIT WHEN (SELECT count(*) FROM pg_stat_activity
+				WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
+					AND clock_timestamp() - query_start > interval '200 milliseconds') = 4;
+			PERFORM pg_sleep(0.01);
+		END LOOP;
+	END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	resized := newStore(5).Setup(ctx)
+	store := newStore(3)
+	kinds, kindErr := store.ListKinds(ctx)
+
+	if err := errors.Join(errs...); err != nil {
+		t.Fatalf("setups that waited for the lock: %v", err)
+	}
+	if kindErr != nil || len(kinds) != 1 || kinds[0].Description != "sales" || !kinds[0].IsParent {
+		t.Errorf("kinds after setup = %+v %v, want Deal", kinds, kindErr)
+	}
+	if resized == nil || !strings.Contains(resized.Error(), "EmbeddingDim") {
+		t.Errorf("setup with a new dimension = %v, want the EmbeddingDim error", resized)
+	}
+}
+
+// TestStore_auditEventsArePersisted: Record writes each audit event as a row
+// with its op, principals, session and object ids.
+func TestStore_auditEventsArePersisted(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, pool := testDB(t)
+	eng, err := brain.NewEngine(store, brain.WithAudit(store.Record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a"), Principals: []string{"user:ann"}, SessionID: "s1"}
+
+	obj, err := eng.Save(ctx, scope, brain.Object{Kind: "Note", Title: "n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		op         string
+		principals []string
+		session    string
+		ids        []uuid.UUID
+	)
+	err = pool.QueryRow(ctx, `SELECT op, principals, session_id, object_ids FROM audit_events WHERE namespace @> '[{"name":"org","value":"a"}]'`).
+		Scan(&op, &principals, &session, &ids)
+
+	if err != nil || brain.AuditOp(op) != brain.AuditPut || principals[0] != "user:ann" || session != "s1" || len(ids) != 1 || ids[0] != obj.ID {
+		t.Fatalf("audit row = %s %v %s %v err=%v", op, principals, session, ids, err)
+	}
+}
+
+// TestStore_aClosedPoolFailsEveryCall: after the pool closes, every store
+// call, and every engine call that reads or writes the store, returns the
+// driver's error.
+func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, pool := testDB(t)
+	eng, err := brain.NewEngine(store, brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := brain.Scope{Namespace: storetest.Namespace(t, "org", uuid.NewString())}
+	var ids []uuid.UUID
+	for _, title := range []string{"from shared", "to shared"} {
+		obj, err := eng.Save(ctx, scope, brain.Object{Kind: "Document", Title: title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, obj.ID)
+	}
+	if err := eng.Link(ctx, scope, brain.LinkRequest{From: ids[0], To: ids[1], Relation: "references"}); err != nil {
+		t.Fatal(err)
+	}
+	first, firstRest, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Limit: 1})
+	if err != nil || !first.More {
+		t.Fatalf("first page = %+v %v, want more", first, err)
+	}
+	fresh, err := brain.NewEngine(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := brain.Scope{Namespace: scope.Namespace, SessionID: "s1"}
+	ns, id := scope.Namespace, ids[0]
+	doc := brain.Indexed{Object: brain.Object{ID: uuid.New(), Kind: "Document", Namespace: ns}}
+	pool.Close()
+
+	errs := map[string]error{
+		"soft delete":         store.SoftDelete(ctx, scope, id, time.Now()),
+		"persist kinds":       brain.PersistKinds(ctx, store, knowledge.KindSpec{Kind: "Document"}),
+		"record":              store.Record(ctx, brain.AuditEvent{Op: brain.AuditRead, Namespace: ns}),
+		"setup":               store.Setup(ctx),
+		"engine erase":        fresh.Erase(ctx, scope),
+		"engine save session": eng.SaveSessionMessages(ctx, ns, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
+	}
+	_, errs["put"] = store.Put(ctx, scope, doc)
+	_, errs["put tree"] = store.PutTree(ctx, scope, doc, storetest.Parts())
+	_, errs["get"] = store.Get(ctx, session, id)
+	_, errs["get many"] = store.GetMany(ctx, session, []uuid.UUID{id})
+	_, errs["get tree"] = store.GetTree(ctx, scope, id, brain.PartQuery{})
+	_, errs["purge deleted"] = store.PurgeDeleted(ctx, scope, time.Now())
+	_, errs["erase"] = store.Erase(ctx, scope)
+	_, errs["list kinds"] = store.ListKinds(ctx)
+	_, errs["get by path"] = store.GetByPath(ctx, scope, "/a")
+	_, errs["search"] = store.Search(ctx, scope, brain.RecordSearch{Query: "q", Limit: 5})
+	_, _, errs["next page"] = eng.Next(ctx, scope, firstRest, 1)
+	_, _, errs["engine search"] = eng.Search(ctx, session, brain.SearchRequest{Query: "shared"})
+	_, _, errs["related"] = eng.Related(ctx, scope, brain.RelatedRequest{ID: id})
+	_, errs["open"] = eng.Open(ctx, scope, id)
+	_, _, errs["list records"] = eng.Search(ctx, scope, brain.SearchRequest{Kind: "Document"})
+	_, _, errs["search within"] = eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Within: id})
+	_, errs["resolve a path"] = eng.Resolve(ctx, scope, "/workspace/work/doc.md")
+	_, errs["engine purge deleted"] = eng.PurgeDeleted(ctx, scope, time.Now())
+	_, errs["engine save"] = eng.Save(ctx, scope, brain.Object{Kind: "Document"})
+
+	for name, err := range errs {
+		if err == nil || !strings.Contains(err.Error(), "closed pool") {
+			t.Errorf("%s on a closed pool = %v, want the driver's error", name, err)
+		}
+	}
+}
+
+// TestStore_searchRanksByTheWordsTheWayAReaderExpects: full-text search ranks
+// a title hit over a body hit and a part with both terms over a part with one,
+// and an exact search finds a phrase deep in a long body.
+func TestStore_searchRanksByTheWordsTheWayAReaderExpects(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, _ := testDB(t)
+	ns := storetest.Namespace(t, "org", "fts")
+	doc := brain.Object{ID: uuid.New(), Kind: "Document", Title: "Guide", Namespace: ns}
+	chunk := func(title, content string, position int) brain.Indexed {
+		c := storetest.Chunk(doc, content, position)
+		c.Title = title
+		return c
+	}
+	titleHit := chunk("zymurgy", "shipping notes "+strings.Repeat("filler ", 100), 0)
+	bodyHit := chunk("weekly", "zymurgy", 1)
+	both := chunk("alphaonlyterm betaonlyterm", "paired", 2)
+	onlyA, onlyB := chunk("notes", "alphaonlyterm", 3), chunk("notes", "betaonlyterm", 4)
+	deep := chunk("long", strings.Repeat("padding word ", 80)+"grace window", 5)
+	if _, err := store.PutTree(ctx, brain.Scope{Namespace: ns}, brain.Indexed{Object: doc}, storetest.Parts(titleHit, bodyHit, both, onlyA, onlyB, deep)); err != nil {
+		t.Fatal(err)
+	}
+	search := func(query string, exact bool) []brain.ScoredID {
+		hits, err := store.Search(ctx, brain.Scope{Namespace: ns}, brain.RecordSearch{Query: query, Exact: exact, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hits
+	}
+
+	zymurgy := search("zymurgy", false)
+	terms := search("alphaonlyterm betaonlyterm", false)
+	phrase := search("grace window", true)
+
+	if len(zymurgy) != 2 || zymurgy[0].ID != titleHit.ID || zymurgy[1].ID != bodyHit.ID {
+		t.Errorf("a title hit and a body hit = %v, want the title hit first", storetest.IDs(zymurgy))
+	}
+	if len(terms) != 3 || terms[0].ID != both.ID {
+		t.Errorf("two terms = %v, want the part holding both first, then each part holding one", storetest.IDs(terms))
+	}
+	if len(phrase) == 0 || phrase[0].ID != deep.ID {
+		t.Errorf("exact search for a phrase deep in a long body = %v, want that part", storetest.IDs(phrase))
+	}
+}

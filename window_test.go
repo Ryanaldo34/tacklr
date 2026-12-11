@@ -9,21 +9,23 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/brain"
-	"github.com/ryanaldo34/tacklr/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/harness"
+	"github.com/ryanaldo34/tacklr/internal/model"
+	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/model"
-	"github.com/ryanaldo34/tacklr/openai/openaitest"
 )
 
 // overPressure is the harness of a session with a Brain and its State: a
 // planned goal and two large prompts that a 100-character follow-up
 // takes past the window's pressure. The model counts with count and
 // answers reply.
-func overPressure(t *testing.T, count func([]*message.Message) (int, error), reply ...[]openaitest.Chunk) (*tacklr.Harness, tacklr.State) {
+func overPressure(t *testing.T, count func([]*message.Message) (int, error), reply ...[]openaitest.Chunk) (*harness.Harness, harness.State) {
 	t.Helper()
 	model, _ := counted(t, count, reply...)
-	opts := agent{profile: tacklr.Profile{Model: model, Window: 1000, Retry: tacklr.Retry{Attempts: 1}}, scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
+	opts := agent{profile: profile{Model: model, Window: 1000, Retry: fault.Retry{Attempts: 1}}, scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
 	h, st := planned(t, "collapse", opts, tacklr.Todo{Title: "t"})
 	st = prompt(t, h, st, strings.Repeat("a", 350))
 	return h, prompt(t, h, st, strings.Repeat("b", 350)+" "+collapsedToken)
@@ -31,7 +33,7 @@ func overPressure(t *testing.T, count func([]*message.Message) (int, error), rep
 
 // archives reports whether keeps keep the session's messages, one of
 // which has each of subs.
-func archives(keeps []tacklr.Keep, session string, subs ...string) bool {
+func archives(keeps []harness.Keep, session string, subs ...string) bool {
 	return len(keeps) == 1 && keeps[0].Session == session && slices.ContainsFunc(keeps[0].Messages, func(m brain.SessionMessage) bool {
 		return containsAll(string(m.Body), subs...)
 	})
@@ -47,7 +49,7 @@ func TestCommit_collapsesAWindowOverPressureIntoASavedSummary(t *testing.T) {
 	t.Parallel()
 	h, st := overPressure(t, windowTokens, []openaitest.Chunk{openaitest.Text("summary")})
 
-	st, keeps, err := h.Commit(t.Context(), st, tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}, newStream(t).out)
+	st, keeps, err := h.Commit(t.Context(), st, harness.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}, newStream(t).out)
 
 	window := st.Window
 	if err != nil || len(window) != 4 || !isPlan(window[1]) || !strings.Contains(window[2].Content, "Use the search tool") || window[3].Content != strings.Repeat("f", 100) {
@@ -75,7 +77,7 @@ func TestCommit_aFailureDuringWindowUpkeepFailsTheCommit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h, st := overPressure(t, tc.count, []openaitest.Chunk{tc.reply})
-			in := tacklr.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}
+			in := harness.CommitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}
 
 			_, _, err := h.Commit(t.Context(), st, in, newStream(t).out)
 
@@ -97,21 +99,21 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 	const token = "unique-retain-handoff-token"
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Text("the handoff")})
 	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(context.Context) (string, error) { return token, nil }})
-	opts := agent{profile: tacklr.Profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup}, scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
+	opts := agent{profile: profile{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup}, scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
 	h, st := planned(t, "handoff", opts, tacklr.Todo{Title: "A", Description: "first"}, tacklr.Todo{Title: "B", Status: tacklr.TodoStatusCompleted}, tacklr.Todo{Title: "C", Description: "next"})
 	parts := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{
 		{Type: message.ContentTypeInputText, Text: "look it up"},
 		{Type: message.ContentTypeInputText},
 		{Type: message.ContentTypeInputImage, ImageURL: &message.ImageURL{URL: "data:image/png;base64,AAAA"}},
 	}}
-	st, _ = commit(t, h, st, tacklr.CommitIn{Users: []*message.Message{parts}})
-	st, _ = commit(t, h, st, tacklr.CommitIn{Round: round(t, h.ToolRunner, st, call("call-session-1", "lookup", `{"q":"x"}`))})
-	first := round(t, h.ToolRunner, st, call("c3", "complete_todo", `{"title":"A"}`))
+	st, _ = commit(t, h, st, harness.CommitIn{Users: []*message.Message{parts}})
+	st, _ = commit(t, h, st, harness.CommitIn{Round: round(t, h, st, call("call-session-1", "lookup", `{"q":"x"}`))})
+	first := round(t, h, st, call("c3", "complete_todo", `{"title":"A"}`))
 
 	// Act
-	handedOff, keeps, firstErr := h.Commit(t.Context(), st, tacklr.CommitIn{Round: first}, newStream(t).out)
-	last := round(t, h.ToolRunner, handedOff, call("c4", "complete_todo", `{"title":"C"}`))
-	kept, _, lastErr := h.Commit(t.Context(), handedOff, tacklr.CommitIn{Round: last}, newStream(t).out)
+	handedOff, keeps, firstErr := h.Commit(t.Context(), st, harness.CommitIn{Round: first}, newStream(t).out)
+	last := round(t, h, handedOff, call("c4", "complete_todo", `{"title":"C"}`))
+	kept, _, lastErr := h.Commit(t.Context(), handedOff, harness.CommitIn{Round: last}, newStream(t).out)
 
 	// Assert
 	window := handedOff.Window
@@ -132,10 +134,10 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 func TestHandoff_fallsBackToThePlanWhenTheModelGivesNoHandoff(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Fail(http.StatusBadGateway, "handoff stream failed")})
-	h, st := planned(t, "fallback", agent{profile: tacklr.Profile{Model: model, Window: 8192, Retry: tacklr.Retry{Attempts: 1}}}, tacklr.Todo{Title: "First"}, tacklr.Todo{Title: "Ship", Description: "finish"})
-	r := round(t, h.ToolRunner, st, call("c1", "complete_todo", `{"title":"First"}`))
+	h, st := planned(t, "fallback", agent{profile: profile{Model: model, Window: 8192, Retry: fault.Retry{Attempts: 1}}}, tacklr.Todo{Title: "First"}, tacklr.Todo{Title: "Ship", Description: "finish"})
+	r := round(t, h, st, call("c1", "complete_todo", `{"title":"First"}`))
 
-	st, _, err := h.Commit(t.Context(), st, tacklr.CommitIn{Round: r}, newStream(t).out)
+	st, _, err := h.Commit(t.Context(), st, harness.CommitIn{Round: r}, newStream(t).out)
 
 	if window := st.Window; err != nil || len(window) != 4 || !strings.Contains(window[2].Content, "2. [in_progress] Ship\n   Description: finish") {
 		t.Fatalf("handoff = %v, window %q, want the goal, the plan, the fallback handoff and the nudge", err, contents(window))
@@ -159,22 +161,22 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	thought := openaitest.Reasoning("read it all")
 	p := &provider{replies: [][]openaitest.Chunk{{openaitest.Text("reading")}, {thought, openaitest.Calls(call("b1", "big", "{}"))}, {openaitest.Text("summary")}}}
 	model := openaitest.CountedHTTPModel(t, p.respond, nil)
-	h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: window}, tools: []*tacklr.Tool{big}}, tacklr.Turn{ID: "uncounted"})
-	st := prompt(t, h, tacklr.State{}, "go")
+	h := linked(t, agent{profile: profile{Model: model, Window: window}, tools: []*tacklr.Tool{big}}, harness.Turn{ID: "uncounted"})
+	st := prompt(t, h, harness.State{}, "go")
 	out := newStream(t).out
 	reading, _, _, err := h.Infer(t.Context(), st, out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, _ = commit(t, h, st, tacklr.CommitIn{Round: reading})
+	st, _ = commit(t, h, st, harness.CommitIn{Round: reading})
 	r, _, _, err := h.Infer(t.Context(), st, out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Calls[0].Out = run(t, h.ToolRunner, st, r.Calls[0].In)
+	r.Calls[0].Out = run(t, h, st, r.Calls[0].In)
 
 	// Act
-	st, _, err = h.Commit(t.Context(), st, tacklr.CommitIn{Round: r}, out)
+	st, _, err = h.Commit(t.Context(), st, harness.CommitIn{Round: r}, out)
 
 	// Assert
 	got := st.Window
@@ -209,15 +211,15 @@ func TestInfer_aRequestOverTheWindowCollapsesItAndAsksOnceMore(t *testing.T) {
 			t.Parallel()
 			// Arrange
 			model, _ := scripted(t, tc.replies...)
-			h := harness(t, agent{profile: tacklr.Profile{Model: model, Window: 100_000, Retry: tacklr.Retry{Attempts: 1}}}, tacklr.Turn{ID: "refit"})
-			st := prompt(t, h, tacklr.State{}, "go")
+			h := linked(t, agent{profile: profile{Model: model, Window: 100_000, Retry: fault.Retry{Attempts: 1}}}, harness.Turn{ID: "refit"})
+			st := prompt(t, h, harness.State{}, "go")
 			out := newStream(t).out
 			if tc.answer {
 				done, _, _, err := h.Infer(t.Context(), st, out)
 				if err != nil {
 					t.Fatal(err)
 				}
-				st, _ = commit(t, h, st, tacklr.CommitIn{Round: done})
+				st, _ = commit(t, h, st, harness.CommitIn{Round: done})
 				st = prompt(t, h, st, "next")
 			}
 

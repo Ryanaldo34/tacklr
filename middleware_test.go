@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -45,15 +46,15 @@ func TestMiddleware_anAskParksTheCallBeforeItsToolAndAnAllowRunsItOnce(t *testin
 		return tacklr.Ask("it writes files")
 	})
 	h := runner(t, change("mutate", &runs, ask))
-	r := round(t, h, tacklr.State{}, call("m1", "mutate", `{"path":"/a"}`))
+	r := round(t, h, harness.State{}, call("m1", "mutate", `{"path":"/a"}`))
 	in, parked := r.Calls[0].In, r.Calls[0].Out
 	allowed := answered(in, session.Answer{Option: session.AllowOnce})
 
-	r.Record(allowed, run(t, h, tacklr.State{}, allowed))
-	again := run(t, h, tacklr.State{}, tacklr.CallIn{Tool: call("m2", "mutate", `{"path":"/b"}`)})
+	r.Record(allowed, run(t, h, harness.State{}, allowed))
+	again := run(t, h, harness.State{}, harness.CallIn{Tool: call("m2", "mutate", `{"path":"/b"}`)})
 
 	want := &session.Ask{CallID: "m1", Permission: &session.PermissionAsk{Tool: "mutate", Title: "Change /a", Reason: "it writes files"}}
-	if !reflect.DeepEqual(parked.Ask, want) || parked.Instruction != tacklr.Ask("it writes files") {
+	if !reflect.DeepEqual(parked.Ask, want) || parked.Instruction != (harness.Instruction{Kind: harness.InstructAsk, Reason: "it writes files"}) {
 		t.Fatalf("parked %+v (instruction %+v), want the ask", parked.Ask, parked.Instruction)
 	}
 	if got := r.Calls[0].Out; text(got) != "mutate ran on /a" || runs.Load() != 1 || befores.Load() != 2 || got.Instruction != parked.Instruction || again.Ask == nil {
@@ -84,10 +85,10 @@ func TestMiddleware_theStrongestInstructionWinsWhateverTheOrder(t *testing.T) {
 	for _, order := range [][]tacklr.Middleware{middleware, reversed} {
 		h := runner(t, change("rm", &runs, order...), change("ls", &runs, order...))
 
-		denied := run(t, h, tacklr.State{}, tacklr.CallIn{Tool: call("r1", "rm", `{"path":"/a"}`)})
-		asked := run(t, h, tacklr.State{}, tacklr.CallIn{Tool: call("l1", "ls", `{"path":"/a"}`)})
+		denied := run(t, h, harness.State{}, harness.CallIn{Tool: call("r1", "rm", `{"path":"/a"}`)})
+		asked := run(t, h, harness.State{}, harness.CallIn{Tool: call("l1", "ls", `{"path":"/a"}`)})
 
-		if !denied.Done() || !strings.HasPrefix(text(denied), "rm: denied: it deletes files") || denied.Instruction.Kind != tacklr.InstructDeny || asked.Ask == nil || !containsAll(asked.Ask.Permission.Reason, "review", "audit") {
+		if !denied.Done() || !strings.HasPrefix(text(denied), "rm: denied: it deletes files") || denied.Instruction.Kind != harness.InstructDeny || asked.Ask == nil || !containsAll(asked.Ask.Permission.Reason, "review", "audit") {
 			t.Fatalf("rm = %q, ls asked %+v; want rm denied and ls asking for both reasons", text(denied), asked.Ask)
 		}
 	}
@@ -107,12 +108,12 @@ func TestMiddleware_theUsersAlwaysAnswersComeFirst(t *testing.T) {
 		return tacklr.Instruction{}
 	})
 	h := runner(t, change("mutate", &runs, tacklr.AskPermission, noProd), change("gate", &runs, tacklr.AskPermission))
-	st := tacklr.State{Permissions: map[string]session.PermissionOption{"mutate": session.AllowAlways, "gate": session.RejectAlways}}
+	st := harness.State{Permissions: map[string]session.PermissionOption{"mutate": session.AllowAlways, "gate": session.RejectAlways}}
 
-	rejectedOnce := run(t, h, tacklr.State{}, answered(tacklr.CallIn{Tool: call("g1", "gate", `{"path":"/a"}`)}, session.Answer{Option: session.RejectAlways, Text: "use the staging copy"}))
-	allowed := run(t, h, st, tacklr.CallIn{Tool: call("m2", "mutate", `{"path":"/b"}`)})
-	denied := run(t, h, st, tacklr.CallIn{Tool: call("m3", "mutate", `{"path":"/prod"}`)})
-	rejected := run(t, h, st, tacklr.CallIn{Tool: call("g2", "gate", `{"path":"/b"}`)})
+	rejectedOnce := run(t, h, harness.State{}, answered(harness.CallIn{Tool: call("g1", "gate", `{"path":"/a"}`)}, session.Answer{Option: session.RejectAlways, Text: "use the staging copy"}))
+	allowed := run(t, h, st, harness.CallIn{Tool: call("m2", "mutate", `{"path":"/b"}`)})
+	denied := run(t, h, st, harness.CallIn{Tool: call("m3", "mutate", `{"path":"/prod"}`)})
+	rejected := run(t, h, st, harness.CallIn{Tool: call("g2", "gate", `{"path":"/b"}`)})
 
 	if text(allowed) != "mutate ran on /b" || !strings.Contains(text(denied), "production is off limits") {
 		t.Fatalf("allow-always ran %q, then %q; want the run, then the deny", text(allowed), text(denied))
@@ -135,7 +136,7 @@ func TestMiddleware_eachAfterRewritesTheResult(t *testing.T) {
 	}}
 	big := tacklr.NewTool(tacklr.ToolConfig{Name: "big", Middleware: []tacklr.Middleware{cut, from}, Handler: func(context.Context) (string, error) { return "very long output", nil }})
 
-	got := text(run(t, runner(t, big), tacklr.State{}, tacklr.CallIn{Tool: call("b1", "big", "{}")}))
+	got := text(run(t, runner(t, big), harness.State{}, harness.CallIn{Tool: call("b1", "big", "{}")}))
 
 	if got != "very from big" {
 		t.Fatalf("result %q, want the cut output with its tool named", got)
@@ -147,21 +148,19 @@ func TestMiddleware_eachAfterRewritesTheResult(t *testing.T) {
 func TestMiddleware_aBeforeOrAnAfterErrorFailsTheCall(t *testing.T) {
 	t.Parallel()
 	var runs atomic.Int32
-	failing := tacklr.Middleware{
-		Before: func(_ context.Context, call tacklr.ToolInvocation) (tacklr.Instruction, error) {
-			if call.Tool == "a" {
-				return tacklr.Instruction{}, errors.New("policy store down")
-			}
-			return tacklr.Instruction{}, nil
-		},
-		After: func(context.Context, tacklr.ToolInvocation, string) (string, error) {
-			return "", errors.New("redactor down")
-		},
-	}
-	h := runner(t, change("a", &runs, failing), change("b", &runs, failing))
+	policy := tacklr.Middleware{Before: func(_ context.Context, call tacklr.ToolInvocation) (tacklr.Instruction, error) {
+		if call.Tool == "a" {
+			return tacklr.Instruction{}, errors.New("policy store down")
+		}
+		return tacklr.Instruction{}, nil
+	}}
+	redactor := tacklr.Middleware{After: func(context.Context, tacklr.ToolInvocation, string) (string, error) {
+		return "", errors.New("redactor down")
+	}}
+	h := runner(t, change("a", &runs, policy, redactor), change("b", &runs, policy, redactor))
 
-	beforeFailed := text(run(t, h, tacklr.State{}, tacklr.CallIn{Tool: call("a1", "a", `{"path":"/a"}`)}))
-	afterFailed := text(run(t, h, tacklr.State{}, tacklr.CallIn{Tool: call("b1", "b", `{"path":"/b"}`)}))
+	beforeFailed := text(run(t, h, harness.State{}, harness.CallIn{Tool: call("a1", "a", `{"path":"/a"}`)}))
+	afterFailed := text(run(t, h, harness.State{}, harness.CallIn{Tool: call("b1", "b", `{"path":"/b"}`)}))
 
 	if beforeFailed != "a: policy store down" || afterFailed != "b: redactor down" || runs.Load() != 1 {
 		t.Fatalf("results %q and %q after %d runs; want each middleware's error, with b's tool run", beforeFailed, afterFailed, runs.Load())
@@ -200,8 +199,8 @@ func TestTool_withAttachesMiddlewareToACopy(t *testing.T) {
 	plain := change("mutate", &runs)
 	asking := plain.With(tacklr.AskPermission)
 
-	asked := run(t, runner(t, asking), tacklr.State{}, tacklr.CallIn{Tool: call("m1", "mutate", `{"path":"/a"}`)})
-	ran := text(run(t, runner(t, plain), tacklr.State{}, tacklr.CallIn{Tool: call("m2", "mutate", `{"path":"/b"}`)}))
+	asked := run(t, runner(t, asking), harness.State{}, harness.CallIn{Tool: call("m1", "mutate", `{"path":"/a"}`)})
+	ran := text(run(t, runner(t, plain), harness.State{}, harness.CallIn{Tool: call("m2", "mutate", `{"path":"/b"}`)}))
 
 	if asked.Ask == nil || ran != "mutate ran on /b" {
 		t.Fatalf("copy asked %+v, original ran %q; want the copy asking and the original running", asked.Ask, ran)

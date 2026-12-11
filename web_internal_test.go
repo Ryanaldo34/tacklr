@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/internal/builtins"
+	"github.com/ryanaldo34/tacklr/internal/harness"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -30,8 +30,8 @@ func exaAt(t *testing.T, handler http.HandlerFunc) *Exa {
 // its result's text.
 func runWeb(t *testing.T, client *Exa, name, args string) string {
 	t.Helper()
-	r := NewToolRunner(Turn{ID: "s", Specialist: "web"}, "", []*Tool{webSearchTool(builtins.Load(), client), webFetchTool(builtins.Load(), client)})
-	out, _, err := r.RunCall(t.Context(), State{}, nil, CallIn{Tool: message.ToolCall{ID: "c", Name: name, Arguments: args}}, Effects{Record: func(context.Context, Effect) error { return nil }}, func(session.Event) {})
+	r := Linked(t, AgentHost{Exa: client}, Linking{Turn: harness.Turn{ID: "s"}})
+	out, _, err := r.RunCall(t.Context(), harness.State{}, nil, harness.CallIn{Tool: message.ToolCall{ID: "c", Name: name, Arguments: args}}, harness.Effects{Record: func(context.Context, harness.Effect) error { return nil }}, func(session.Event) {})
 	if err != nil {
 		t.Fatal(err)
 	}
