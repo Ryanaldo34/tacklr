@@ -1,5 +1,5 @@
 # Requires Go 1.27 (go.mod).
-.PHONY: test vet lint fmt cover coverage check deadcode sandbox-image
+.PHONY: test vet lint fmt cover coverage check deadcode sandbox-image engine-image
 
 # The whole suite. It needs Linux, Docker and /dev/kvm: Testcontainers starts
 # Postgres (pgvector) and Helix, and the sandbox tests boot
@@ -21,6 +21,10 @@ fmt:
 # sandbox tests build it themselves.
 sandbox-image:
 	./scripts/sandbox-image.sh
+
+# The engine's container image, tacklr-engine, from cmd/tacklr-engine.
+engine-image:
+	docker build -f cmd/tacklr-engine/Dockerfile -t tacklr-engine .
 
 # Functions nothing reaches: not the tests, not a main. Any finding fails.
 DEADCODE = $(CURDIR)/.bin/deadcode

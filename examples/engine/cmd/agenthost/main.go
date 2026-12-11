@@ -1,0 +1,146 @@
+// Command agenthost is the agent host of the engine example: an agent,
+// support, on one model profile, with two tools of its own, served to the
+// engine over mTLS. The engine runs the sessions and calls back here for
+// every tool call.
+//
+// Run the example from the module's root: make its dev certificates with
+// go run ./examples/engine/cmd/certs -out examples/engine/certs, then
+// MODEL_API_KEY=... docker compose -f examples/engine/compose.yaml up --build
+// starts Postgres, the engine and this agent host. Applications reach the
+// host API at https://localhost:8443 with certs/app.pem and its key.
+//
+// Its environment:
+//
+//	ENGINE_URL                     the engine's agent host listener (https://engine:7443)
+//	ENGINE_CA                      required: the CA bundle that verifies the engine
+//	AGENT_HOST_CERT, _KEY          required: the agent host's client certificate and key
+//	MODEL_PROVIDER                 anthropic or openai (anthropic)
+//	MODEL_ID                       the provider's model (claude-opus-5-5)
+//	MODEL_ENDPOINT                 the provider's base URL (the provider's own)
+//	MODEL_API_KEY                  required: the provider's API key
+package main
+
+import (
+	"cmp"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/ryanaldo34/tacklr"
+)
+
+func main() {
+	if err := start(); err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("the agent host stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+// start serves the agent host to its engine until SIGTERM or SIGINT.
+func start() error {
+	link, err := linkOf(os.Getenv)
+	if err != nil {
+		return err
+	}
+	profile := tacklr.ModelProfile{
+		Name: "main", Kind: cmp.Or(os.Getenv("MODEL_PROVIDER"), "anthropic"), Model: cmp.Or(os.Getenv("MODEL_ID"), "claude-opus-5-5"),
+		Endpoint: os.Getenv("MODEL_ENDPOINT"), APIKey: os.Getenv("MODEL_API_KEY"),
+	}
+	if profile.APIKey == "" {
+		return errors.New("MODEL_API_KEY is required")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	return tacklr.Serve(ctx, link, support(profile))
+}
+
+// linkOf is the link to the engine the environment getenv reads names:
+// its URL, the CA bundle that verifies it and the agent host's client
+// certificate.
+func linkOf(getenv func(string) string) (tacklr.Link, error) {
+	roots := x509.NewCertPool()
+	ca, err := os.ReadFile(getenv("ENGINE_CA"))
+	if err == nil && !roots.AppendCertsFromPEM(ca) {
+		err = errors.New("the file holds no PEM certificate")
+	}
+	if err != nil {
+		return tacklr.Link{}, fmt.Errorf("ENGINE_CA: %w", err)
+	}
+	cert, err := tls.LoadX509KeyPair(getenv("AGENT_HOST_CERT"), getenv("AGENT_HOST_KEY"))
+	if err != nil {
+		return tacklr.Link{}, fmt.Errorf("AGENT_HOST_CERT and AGENT_HOST_KEY: %w", err)
+	}
+	return tacklr.Link{
+		URL: cmp.Or(getenv("ENGINE_URL"), "https://engine:7443"),
+		TLS: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13},
+	}, nil
+}
+
+// orders are the shop's orders by id: what the tools look up and refund.
+var orders = map[string]string{
+	"A100": "2 x espresso beans, shipped on 2026-12-01",
+	"A101": "1 x grinder, waiting for stock",
+}
+
+// orderArgs names an order.
+type orderArgs struct {
+	ID string `json:"id" desc:"The order's id, such as A100."`
+}
+
+// refundArgs names an order to refund and why.
+type refundArgs struct {
+	ID     string `json:"id" desc:"The order's id."`
+	Reason string `json:"reason" desc:"Why the customer wants a refund."`
+}
+
+// support is the agent host of the support agent on profile, with its
+// tools: lookup_order reads an order, and refund_order refunds one, once
+// however often its call runs again.
+func support(profile tacklr.ModelProfile) tacklr.AgentHost {
+	lookup := tacklr.NewTool(tacklr.ToolConfig{
+		Name:        "lookup_order",
+		Description: "Look up an order of the shop by its id.",
+		DisplayName: "Look up order {id}",
+		Handler: func(args orderArgs) (string, error) {
+			order, ok := orders[args.ID]
+			if !ok {
+				return "", tacklr.Correctionf(tacklr.ErrNotFound, "no order %s; ask the customer for the id on their receipt", args.ID)
+			}
+			return order, nil
+		},
+	})
+	refund := tacklr.NewTool(tacklr.ToolConfig{
+		Name:        "refund_order",
+		Description: "Refund an order of the shop.",
+		DisplayName: "Refund order {id}",
+		Handler: func(args refundArgs, cc *tacklr.CallContext) (string, error) {
+			if _, ok := orders[args.ID]; !ok {
+				return "", tacklr.Correctionf(tacklr.ErrNotFound, "no order %s; look it up first", args.ID)
+			}
+			receipt, err := tacklr.SideEffect(cc, "refund", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (string, error) {
+				return "refund-" + args.ID, nil
+			})
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Refunded order %s (%s): receipt %s", args.ID, args.Reason, receipt), nil
+		},
+	})
+	return tacklr.AgentHost{
+		Name:    "example-shop",
+		Version: "1",
+		Models:  []tacklr.ModelProfile{profile},
+		Tools:   []*tacklr.Tool{lookup, refund},
+		Agents: []tacklr.HostedAgent{{
+			Name: "support", Default: true, Model: profile.Name,
+			Instructions: "You are the shop's support agent. Look orders up before you answer about them, and refund one only when the customer asks.",
+			Tools:        []string{lookup.Name(), refund.Name()},
+		}},
+	}
+}

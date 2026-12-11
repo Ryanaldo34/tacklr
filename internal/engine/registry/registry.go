@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
@@ -276,6 +277,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		span.SetStatus(codes.Error, telemetry.OutcomeRefused)
 		span.End()
 		registrations.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, telemetry.OutcomeRefused)))
+		slog.WarnContext(ctx, "the engine refused an agent host's registration", "area", telemetry.AreaAgentHost, "agent_host", manifest.AgentHost.Name, "error", err)
 		w.WriteHeader(http.StatusOK)
 		_ = agenthost.Write(w, agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.Error{Kind: agenthost.KindInvalid, Text: err.Error()}))
 		return
@@ -294,6 +296,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	span.End()
 	registrations.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, telemetry.OutcomeRegistered)))
 	registered.Record(ctx, 1)
+	slog.InfoContext(ctx, "an agent host registered", "area", telemetry.AreaAgentHost, "agent_host", manifest.AgentHost.Name, "version", manifest.AgentHost.Version, "digest", reg.Digest)
 
 	gone := make(chan struct{})
 	go func() {
@@ -316,6 +319,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 				registered.Record(ctx, 0)
 			}
 			registrations.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, telemetry.OutcomeHangup)))
+			slog.InfoContext(ctx, "an agent host hung up", "area", telemetry.AreaAgentHost, "agent_host", manifest.AgentHost.Name, "digest", reg.Digest)
 			return
 		}
 	}
