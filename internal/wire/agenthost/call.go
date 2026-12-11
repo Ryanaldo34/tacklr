@@ -2,6 +2,8 @@ package agenthost
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -102,6 +104,20 @@ type Todo struct {
 	Title       string `json:"title"`
 	Status      string `json:"status"`
 	Description string `json:"description,omitempty"`
+}
+
+// FormatPlan is todos as the model reads them: numbered, each with its
+// status, title and description.
+func FormatPlan(todos []Todo) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Active plan (%d todos):\n", len(todos))
+	for i, todo := range todos {
+		fmt.Fprintf(&b, "%d. [%s] %s\n", i+1, todo.Status, todo.Title)
+		if todo.Description != "" {
+			fmt.Fprintf(&b, "   Description: %s\n", todo.Description)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // PlanSet is the body of plan.set: the plan the call leaves, and what it

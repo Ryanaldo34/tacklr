@@ -172,22 +172,8 @@ func listPlanTool(d builtins.Data) *Tool {
 		if len(plan) == 0 {
 			return "", errors.New("no plan exists yet; call create_plan first")
 		}
-		return formatPlan(plan), nil
+		return agenthost.FormatPlan(wirePlan(Plan{Todos: plan}).Todos), nil
 	})
-}
-
-// formatPlan is todos as list_plan returns them: numbered, each todo
-// with its status and description.
-func formatPlan(todos []Todo) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Active plan (%d todos):\n", len(todos))
-	for i, todo := range todos {
-		fmt.Fprintf(&b, "%d. [%s] %s\n", i+1, todo.Status, todo.Title)
-		if todo.Description != "" {
-			fmt.Fprintf(&b, "   Description: %s\n", todo.Description)
-		}
-	}
-	return strings.TrimRight(b.String(), "\n")
 }
 
 func completeTodoTool(d builtins.Data) *Tool {
