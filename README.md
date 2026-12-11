@@ -36,21 +36,9 @@ Tacklr is a Linux-based, cloud-native operating and security system for AI agent
 go get github.com/ryanaldo34/tacklr
 ```
 
-Tacklr runs on Linux. Start with the [getting started guide](docs/getting-started.md).
+Tacklr runs on Linux.
 
 ## Documentation
-
-| Guide | Covers |
-|---|---|
-| [Getting started](docs/getting-started.md) | A first agent, questions to the user, next steps |
-| [Concepts](docs/concepts.md) | Sessions, turns, rounds, plans, specialists, events |
-| [Models](docs/models.md) | Claude, OpenAI and compatible endpoints, your own model |
-| [Tools](docs/tools.md) | Writing tools, middleware, built-in tools, MCP, skills |
-| [Workspace](docs/workspace.md) | The agent's workspace, its sources, and the sandbox |
-| [Knowledge](docs/knowledge.md) | The knowledge store: kinds, search, the graph, file indexing |
-| [Sessions in production](docs/session.md) | The engine and its ledger, credentials, specialists and jobs |
-| [Context window](docs/context.md) | How each request is sized, collapsed, and cut |
-| [Telemetry](docs/telemetry.md) | Traces, logs, and metrics for every turn |
 
 API reference: [pkg.go.dev/github.com/ryanaldo34/tacklr](https://pkg.go.dev/github.com/ryanaldo34/tacklr).
 

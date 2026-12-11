@@ -36,5 +36,4 @@
 //
 // This package never imports brain. Host paths and bucket details stay
 // inside providers; MountSession only keeps the members and routes paths.
-// Longer guide: docs/workspace.md in the repo root.
 package vfs

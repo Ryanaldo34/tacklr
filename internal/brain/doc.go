@@ -1,7 +1,5 @@
 // Package brain is Tacklr's knowledge-base retrieval engine.
 //
-// Architecture (search, graph, tools): docs/knowledge.md.
-//
 // # Public surface
 //
 // The Tacklr engine builds one Engine (NewEngine) over a Store, adds a
