@@ -115,7 +115,7 @@ func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (kn
 	}
 	refs := rrf(defaultRRFk, sources, ref.key, func(r *ref) *float64 { return &r.Score },
 		func(a, b ref) int { return strings.Compare(a.key(), b.key()) })
-	rest := Rest{refs: refs[:min(len(refs), e.cfg.MaxResultSetSize)], filter: filters, truncated: near.Truncated}
+	rest := Rest{refs: refs[:min(len(refs), maxResultSetSize)], filter: filters, truncated: near.Truncated}
 	return e.page(ctx, scope, rest, limit)
 }
 
@@ -141,7 +141,7 @@ func (e *Engine) reach(ctx context.Context, scope Scope, near Near) (Reached, er
 
 // list pages the records filters match under host, newest first.
 func (e *Engine) list(ctx context.Context, scope, host Scope, filters FilterPlan, limit int) (knowledge.Page, Rest, error) {
-	hits, err := e.store.Search(ctx, host, RecordSearch{Filters: filters, Limit: e.cfg.MaxResultSetSize, Now: time.Now().UTC()})
+	hits, err := e.store.Search(ctx, host, RecordSearch{Filters: filters, Limit: maxResultSetSize, Now: time.Now().UTC()})
 	if err != nil {
 		return knowledge.Page{}, Rest{}, fmt.Errorf("brain: list records: %w", err)
 	}
@@ -158,7 +158,7 @@ func (e *Engine) searchWithin(ctx context.Context, scope, host Scope, within uui
 	obj, err := e.store.Get(ctx, host, within)
 	var hits []ScoredID
 	if err == nil {
-		hits, err = e.store.Search(ctx, host, RecordSearch{Query: text, Filters: filters, Exact: exact, Within: *cmp.Or(obj.ParentID, &obj.ID), Limit: e.cfg.MaxResultSetSize, Now: time.Now().UTC()})
+		hits, err = e.store.Search(ctx, host, RecordSearch{Query: text, Filters: filters, Exact: exact, Within: *cmp.Or(obj.ParentID, &obj.ID), Limit: maxResultSetSize, Now: time.Now().UTC()})
 	}
 	if err != nil {
 		return knowledge.Page{}, Rest{}, fmt.Errorf("brain: within %s: %w", within, err)
@@ -173,7 +173,7 @@ func (e *Engine) partRefs(hits []ScoredID, text string) []ref {
 	for _, h := range hits {
 		if h.ParentID != nil {
 			refs = append(refs, ref{ID: h.ID, Score: h.Score, Evidence: []knowledge.Evidence{{
-				PartID: h.ID, Title: h.Title, Snippet: snippetAround(h.Content, text, e.cfg.SnippetCap), Score: h.Score, Position: h.Position,
+				PartID: h.ID, Title: h.Title, Snippet: snippetAround(h.Content, text, snippetCap), Score: h.Score, Position: h.Position,
 			}}})
 		}
 	}
@@ -192,19 +192,19 @@ func (e *Engine) searchSources(ctx context.Context, scope, host Scope, text stri
 	errs := make([]error, 4)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		hits, err := e.store.Search(ctx, host, RecordSearch{Query: text, Filters: filters, Exact: exact, IDs: ids, Limit: e.cfg.CandidateK, Now: now})
+		hits, err := e.store.Search(ctx, host, RecordSearch{Query: text, Filters: filters, Exact: exact, IDs: ids, Limit: candidateK, Now: now})
 		if err != nil {
 			errs[0] = fmt.Errorf("brain: store search: %w", err)
 			return
 		}
-		for _, p := range promoteParents(hits, e.cfg.EvidenceN, text, e.cfg.SnippetCap) {
+		for _, p := range promoteParents(hits, evidenceN, text, snippetCap) {
 			sources[0] = append(sources[0], ref{ID: p.ParentID, Evidence: p.Evidence})
 		}
 	})
 	if sid := scope.SessionID; sid != "" && ids == nil && f.allowsSessionMessages() {
 		wg.Go(func() {
 			session := Scope{Namespace: scope.Namespace.ForSession(sid), Principals: scope.Principals, SessionID: sid}
-			hits, err := e.store.Search(ctx, session, RecordSearch{Query: text, Exact: exact, Limit: e.cfg.CandidateK, Now: now})
+			hits, err := e.store.Search(ctx, session, RecordSearch{Query: text, Exact: exact, Limit: candidateK, Now: now})
 			if err != nil {
 				errs[1] = fmt.Errorf("brain: session search: %w", err)
 				return
@@ -214,7 +214,7 @@ func (e *Engine) searchSources(ctx context.Context, scope, host Scope, text stri
 	}
 	if e.graph != nil && !exact {
 		wg.Go(func() {
-			hits, err := e.graph.FindObjects(ctx, scope, ObjectSearch{Query: text, Filters: filters, IDs: ids, Limit: e.cfg.CandidateK, Now: now})
+			hits, err := e.graph.FindObjects(ctx, scope, ObjectSearch{Query: text, Filters: filters, IDs: ids, Limit: candidateK, Now: now})
 			if err != nil {
 				errs[2] = fmt.Errorf("brain: graph object search: %w", err)
 				return
@@ -225,7 +225,7 @@ func (e *Engine) searchSources(ctx context.Context, scope, host Scope, text stri
 		})
 		if withLinks {
 			wg.Go(func() {
-				hits, err := e.graph.FindLinks(ctx, scope, LinkSearch{Query: text, Limit: e.cfg.CandidateK, Now: now})
+				hits, err := e.graph.FindLinks(ctx, scope, LinkSearch{Query: text, Limit: candidateK, Now: now})
 				if err != nil {
 					errs[3] = fmt.Errorf("brain: graph link search: %w", err)
 					return

@@ -16,6 +16,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -65,11 +66,11 @@ var acme = knowledge.Namespace{{Name: "org", Value: "acme"}}
 // notesMind is a brain of notes in memory, with a graph when graph is set.
 func notesMind(t *testing.T, graph bool) *brain.Engine {
 	t.Helper()
-	opts := []brain.EngineOption{brain.WithKinds(knowledge.KindSpec{Kind: "note", Description: "A note."})}
+	cfg := brain.Config{Kinds: []knowledge.KindSpec{{Kind: "note", Description: "A note."}}}
 	if graph {
-		opts = append(opts, brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})))
+		cfg.Graph = brain.NewMemoryGraph(brain.MemoryGraphOptions{})
 	}
-	b, err := brain.NewEngine(brain.NewMemoryStore(), opts...)
+	b, err := brain.NewEngine(brain.NewMemoryStore(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +351,7 @@ func TestHostedTools_aToolStartsListsAndCancelsChildren(t *testing.T) {
 		"delegate": func(c registrytest.Call) {
 			var args agenthost.Spawn
 			_ = json.Unmarshal([]byte(c.Call.Arguments), &args)
-			var child agenthost.Child
+			var child hostapi.Job
 			_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: args.Specialist, Task: "dig deep", Block: true}, &child)
 			_, _ = c.End(agenthost.End{Output: "started " + child.Name, Error: endErr(err)})
 		},
@@ -366,7 +367,7 @@ func TestHostedTools_aToolStartsListsAndCancelsChildren(t *testing.T) {
 		},
 	}}}, turn{ID: "s"})
 	running := tc("k1", "kids", "{}")
-	running.Running = []Job{{ID: "s/j/researcher/1", Name: "researcher"}}
+	running.Running = []hostapi.Job{{ID: "s/j/researcher/1", Name: "researcher"}}
 
 	// Act
 	spawned, _, _, spawnErr := runIn(t, r, state{}, tc("d1", "delegate", `{"specialist":"researcher"}`), recording(t))
@@ -417,13 +418,13 @@ func TestHostedTools_anInterruptDuringABackoffEndsTheCall(t *testing.T) {
 // TestHostedTools_aCallTheAgentHostRefusesOrBreaksTheProtocolOfFailsForTheModel:
 // a call of a tool the agent host refused is the unknown-tool correction;
 // a call whose agent host sends a frame a call cannot send, or whose
-// middleware answers with what is no instruction, fails, naming the
-// violation.
+// middleware answers with what is no instruction or with an instruction
+// of no kind, fails, naming the violation.
 func TestHostedTools_aCallTheAgentHostRefusesOrBreaksTheProtocolOfFailsForTheModel(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	m := registrytest.Manifest("ghost", "rogue", "guarded")
-	m.Tools[2].Middleware.Before = true
+	m := registrytest.Manifest("ghost", "rogue", "guarded", "stray")
+	m.Tools[2].Middleware.Before, m.Tools[3].Middleware.Before = true, true
 	r := linked(t, agent{manifest: m, host: registrytest.Tools{
 		Tools: map[string]func(registrytest.Call){
 			"rogue": func(c registrytest.Call) {
@@ -435,19 +436,26 @@ func TestHostedTools_aCallTheAgentHostRefusesOrBreaksTheProtocolOfFailsForTheMod
 				}
 			},
 			"guarded": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "ran"}) },
+			"stray":   func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "ran"}) },
 		},
-		Middleware: func(string, agenthost.Invocation) (any, *agenthost.Error) { return map[string]int{"teleport": 1}, nil },
+		Middleware: func(_ string, inv agenthost.Invocation) (any, *agenthost.Error) {
+			if inv.Tool == "stray" {
+				return agenthost.Instructions{Instructions: []agenthost.Instruction{{Kind: "teleport"}}}, nil
+			}
+			return map[string]int{"teleport": 1}, nil
+		},
 	}}, turn{ID: "s"})
 
 	// Act
 	refused := text(ran(t, r, state{}, tc("g1", "ghost", "{}")))
 	rogue := text(ran(t, r, state{}, tc("r1", "rogue", "{}")))
 	guarded := text(ran(t, r, state{}, tc("m1", "guarded", "{}")))
+	stray := text(ran(t, r, state{}, tc("s1", "stray", "{}")))
 
 	// Assert
 	if !strings.HasPrefix(refused, "ghost: not found. That is not a registered tool") ||
 		!strings.Contains(rogue, `protocol violation: a call cannot send "teleport"`) ||
-		!strings.Contains(guarded, "protocol violation") {
-		t.Fatalf("results %q, %q, %q; want the unknown-tool correction and two violations", refused, rogue, guarded)
+		!strings.Contains(guarded, "protocol violation") || !strings.Contains(stray, `protocol violation: the agent host's middleware gave instruction "teleport"`) {
+		t.Fatalf("results %q, %q, %q, %q; want the unknown-tool correction and three violations", refused, rogue, guarded, stray)
 	}
 }

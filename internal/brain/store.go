@@ -138,7 +138,7 @@ type Store interface {
 
 	// ListKinds and PutKind are the durable kind registry: PersistKinds
 	// writes it, and a host passes what ListKinds returns, sorted by kind,
-	// to WithKinds.
+	// to Config.Kinds.
 	ListKinds(ctx context.Context) ([]knowledge.KindSpec, error)
 	PutKind(ctx context.Context, k knowledge.KindSpec) error
 }

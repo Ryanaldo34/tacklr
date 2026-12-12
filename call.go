@@ -11,6 +11,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -109,18 +110,15 @@ type CallContext struct {
 
 // Plan is a session's plan: its todos, in order, and the plan document
 // they come from.
-type Plan struct {
-	Todos    []Todo
-	Document string
-}
+type Plan = agenthost.Plan
 
 // Plan is the session's plan as the call sees it: the committed plan, or
 // the one the call's last SetPlan left. A call that cannot reach its
 // engine reads none.
 func (cc *CallContext) Plan() Plan {
-	var got agenthost.Plan
+	var got Plan
 	_ = cc.hooks.request(cc.ctx, "", agenthost.TypePlanGet, struct{}{}, &got)
-	return planOf(got)
+	return got
 }
 
 // PlanEffect is what a call's plan write (CallContext.SetPlan) does to the
@@ -151,7 +149,7 @@ func (e PlanEffect) String() string {
 // whose status is none of pending, in_progress and completed fails with a
 // correction, as does any other error the engine answers.
 func (cc *CallContext) SetPlan(p Plan, effect PlanEffect) error {
-	return cc.hooks.request(cc.ctx, "", agenthost.TypePlanSet, agenthost.PlanSet{Plan: wirePlan(p), Effect: effect.String()}, new(struct{}))
+	return cc.hooks.request(cc.ctx, "", agenthost.TypePlanSet, agenthost.PlanSet{Plan: p, Effect: effect.String()}, new(struct{}))
 }
 
 // ErrAsking is the error a tool returns once its call asked its user
@@ -237,10 +235,7 @@ type Spawn struct {
 // Job is one running child of the session: a job a call queued
 // (CallContext.Queue), Name its key, or a specialist it started, Name the
 // specialist's.
-type Job struct {
-	ID   string
-	Name string
-}
+type Job = hostapi.Job
 
 // Spawn starts the specialist s names on its task, once the call is done.
 // The child's id, {session}/j/{name}/{unique}, is made once and logged
@@ -250,9 +245,9 @@ type Job struct {
 // the session. A specialist the session may not start, and an empty task,
 // fail with a correction for the model.
 func (cc *CallContext) Spawn(s Spawn) (Job, error) {
-	var got agenthost.Child
+	var got Job
 	err := cc.hooks.request(cc.ctx, "", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: s.Specialist, Task: s.Task, Block: s.Block, Fork: s.Fork}, &got)
-	return Job(got), err
+	return got, err
 }
 
 // Children are the session's running jobs and specialists as of the call's
@@ -260,11 +255,7 @@ func (cc *CallContext) Spawn(s Spawn) (Job, error) {
 func (cc *CallContext) Children() []Job {
 	var got agenthost.Children
 	_ = cc.hooks.request(cc.ctx, "", agenthost.TypeChildrenList, struct{}{}, &got)
-	jobs := make([]Job, len(got.Running))
-	for i, c := range got.Running {
-		jobs[i] = Job(c)
-	}
-	return jobs
+	return got.Running
 }
 
 // CancelChild stops the running job or specialist id of the session, and

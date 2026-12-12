@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
@@ -73,7 +74,7 @@ func hostedServers(reg *registry.Registration, agent agenthost.Agent) ([]session
 // stream to the agent host, which runs the tool's handler and reaches the
 // call's state, plan, side effects, asks, children, jobs, knowledge and
 // sandbox through its hooks (call); its middleware runs in the
-// agent host too (middleware).
+// agent host too (invoke).
 func (h *hosted) tool(def agenthost.Tool) *tool {
 	t := &tool{
 		name:        def.Name,
@@ -84,7 +85,8 @@ func (h *hosted) tool(def agenthost.Tool) *tool {
 		writes:      slices.Contains(def.Access, agenthost.AccessWrite),
 		timeout:     agenthost.Duration(def.TimeoutMS),
 		alone:       !def.Parallel,
-		middleware:  h.middleware(def),
+		middleware:  def.Middleware,
+		host:        h,
 		parameters:  def.Schema,
 		strict:      def.Strict,
 	}
@@ -97,58 +99,13 @@ func (h *hosted) tool(def agenthost.Tool) *tool {
 // operationMiddleware names the span of one middleware invocation.
 const operationMiddleware = "middleware"
 
-// middleware is the middleware of the agent host's tool def, whose
-// Befores, Afters or both run in the agent host: none when neither does. Each invocation runs on a middleware stream of its own: the
-// Befores give the agent host's instructions, the strongest of which is the
-// one Before's (strongest), and the Afters the output the agent host's left.
-func (h *hosted) middleware(def agenthost.Tool) []middleware {
-	var m middleware
-	if def.Middleware.Before {
-		m.Before = func(ctx context.Context, call toolInvocation) (instruction, error) {
-			var got agenthost.Instructions
-			if err := invoke(ctx, h.reg, agenthost.TypeBefore, invocation(call, h.info, def, ""), &got); err != nil {
-				return instruction{}, err
-			}
-			ins := make([]instruction, len(got.Instructions))
-			for i, in := range got.Instructions {
-				kind, ok := instructionKindOf[in.Kind]
-				if !ok {
-					return instruction{}, fmt.Errorf("%w: protocol violation: the agent host's middleware gave instruction %q", fault.ErrFailed, in.Kind)
-				}
-				ins[i] = instruction{Kind: kind, Reason: in.Reason}
-			}
-			return strongest(ins), nil
-		}
-	}
-	if def.Middleware.After {
-		m.After = func(ctx context.Context, call toolInvocation, output string) (string, error) {
-			var got agenthost.Output
-			err := invoke(ctx, h.reg, agenthost.TypeAfter, invocation(call, h.info, def, output), &got)
-			return got.Output, err
-		}
-	}
-	if m.Before == nil && m.After == nil {
-		return nil
-	}
-	return []middleware{m}
-}
-
-// invocation is call of the tool def, of a session info, with output for
-// an After, as the agent host's middleware gets it: with the session's user
-// state and todos, never its window.
-func invocation(call toolInvocation, info agenthost.Session, def agenthost.Tool, output string) agenthost.Invocation {
-	return agenthost.Invocation{
-		Tool: def.Name, Namespace: def.Namespace, CallID: call.ID, Arguments: call.Arguments, Session: info,
-		Values: call.State.Values, Todos: call.State.Todos, AutoApprove: call.AutoApprove, Output: output,
-	}
-}
-
-// invoke runs one invocation of the agent host's middleware, typ with body, on
-// a middleware stream of reg's, in its span, and decodes the result into
-// out. It fails as exchange does.
-func invoke(ctx context.Context, reg *registry.Registration, typ string, body agenthost.Invocation, out any) error {
-	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanName(operationMiddleware, typ), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String(telemetry.AttrGenAIToolName, body.Tool)))
-	err := exchange(ctx, reg, agenthost.EndpointMiddleware, typ, body, out)
+// invoke runs one invocation of the agent host's middleware, typ with inv
+// in the session, on a middleware stream of its own, in its span, and
+// decodes the result into out. It fails as exchange does.
+func (h *hosted) invoke(ctx context.Context, typ string, inv agenthost.Invocation, out any) error {
+	inv.Session = h.info
+	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanName(operationMiddleware, typ), trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String(telemetry.AttrGenAIToolName, inv.Tool)))
+	err := exchange(ctx, h.reg, agenthost.EndpointMiddleware, typ, inv, out)
 	endExchange(span, err)
 	return err
 }
@@ -377,7 +334,7 @@ func (l *callStream) call(ctx context.Context, cc *callContext, r *route) (strin
 // logged (ok): with the keys of the jobs it queued, which run on the
 // stream from now on, or it ends the stream when there are none. An
 // outcome that is not logged resets it.
-func (l *callStream) logged(ctx context.Context, ok bool, queued []Job) {
+func (l *callStream) logged(ctx context.Context, ok bool, queued []hostapi.Job) {
 	if !ok {
 		l.finish(true)
 		return
@@ -551,16 +508,11 @@ func (l *callStream) hook(ctx context.Context, rc *runContext, cc *callContext, 
 		})
 	case agenthost.TypeChildrenSpawn:
 		return hookOf(e, func(b agenthost.Spawn) (any, error) {
-			j, err := cc.spawn(b)
-			return agenthost.Child(j), err
+			return cc.spawn(b)
 		})
 	case agenthost.TypeChildrenList:
 		return hookOf(e, func(struct{}) (any, error) {
-			running := []agenthost.Child{}
-			for _, j := range cc.in.Running {
-				running = append(running, agenthost.Child(j))
-			}
-			return agenthost.Children{Running: running}, nil
+			return agenthost.Children{Running: append([]hostapi.Job{}, cc.in.Running...)}, nil
 		})
 	case agenthost.TypeChildrenCancel:
 		return hookOf(e, func(b agenthost.ChildID) (any, error) {
@@ -606,7 +558,7 @@ func (l *callStream) hook(ctx context.Context, rc *runContext, cc *callContext, 
 			r.mu.Unlock()
 			v, wait, ended, err := rc.failEffect(ctx, b.Key, run.retry, run.failed, fault.Kind(b.Kind), b.Text)
 			if err == nil && v == agenthost.VerdictRetry {
-				err = sleep(ctx, wait)
+				err = fault.Sleep(ctx, wait)
 			}
 			if err != nil {
 				return nil, err

@@ -126,11 +126,11 @@ func TestEngine_aGraphThatIsDownLeavesTheStoreTheSourceOfTruth(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := brain.NewMemoryStore()
-	eng, err := brain.NewEngine(store, brain.WithGraph(graph))
+	eng, err := brain.NewEngine(store, brain.Config{Graph: graph})
 	if err != nil {
 		t.Fatal(err)
 	}
-	bare, err := brain.NewEngine(store)
+	bare, err := brain.NewEngine(store, brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}

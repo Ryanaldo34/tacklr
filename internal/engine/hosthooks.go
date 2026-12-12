@@ -37,20 +37,14 @@ func (c hostCredentials) Refresh(ctx context.Context, root string, stale agentho
 }
 
 // ask asks the active registration's agent host the credentials hook typ
-// with body, and decodes its credential into out (credentialHook).
+// with body, and decodes its credential into out. An agent host with no
+// credentials hook has none: every read is fault.ErrAuthExpired.
 func (c hostCredentials) ask(ctx context.Context, typ string, body, out any) error {
 	reg, err := c.Registry.Current(ctx)
-	if err != nil {
+	switch {
+	case err != nil:
 		return err
-	}
-	return credentialHook(ctx, reg, typ, body, out)
-}
-
-// credentialHook asks reg's agent host the credentials hook typ with
-// body, and decodes its credential into out. An agent host with no
-// credentials hook has none: every read is fault.ErrAuthExpired.
-func credentialHook(ctx context.Context, reg *registry.Registration, typ string, body, out any) error {
-	if !reg.Manifest.HostHooks.Credentials {
+	case !reg.Manifest.HostHooks.Credentials:
 		return fault.ErrAuthExpired
 	}
 	return hostHook(ctx, reg, typ, body, out)

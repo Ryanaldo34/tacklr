@@ -179,7 +179,7 @@ func contentTokens(msgs []*message.Message) (int, error) {
 
 func newHTTPModel(tb testing.TB, id string, respond Respond, count func(msgs []*message.Message) (int, error)) model.Model {
 	tb.Helper()
-	return openai.New(nil).WithAPIKey("test-key").WithModel(id).WithURL(serve(tb, respond, count))
+	return openai.New(nil, openai.Config{URL: serve(tb, respond, count), APIKey: "test-key", Model: id})
 }
 
 // serve serves a provider that answers with respond and counts with count

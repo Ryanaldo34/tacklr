@@ -124,19 +124,12 @@ func (a *harness) commitRound(ctx context.Context, st state, round []*message.Me
 	return st.withWindow([]*message.Message{slices.Concat(st.Window, round)[0], planDocument(st.Document)}, tokenCount{}), nil, nil
 }
 
-// keepsHistory reports whether messages that leave the window are saved
-// for search in the turn's scope: it has a namespace, and the session an
-// id.
-func (a *harness) keepsHistory(scope brain.Scope) bool {
-	return len(scope.Namespace) > 0 && strings.TrimSpace(a.turn.ID) != ""
-}
-
 // archive is the brain write that keeps the messages that leave the window
 // (a collapse or a handoff) as this session's messages in the turn's
-// scope, so search finds them and open reads one exactly; none when the
-// session keeps none.
+// scope, so search finds them and open reads one exactly; none for a
+// scope with no namespace.
 func (a *harness) archive(scope brain.Scope, window []*message.Message) []keep {
-	if !a.keepsHistory(scope) || len(window) == 0 {
+	if len(scope.Namespace) == 0 || len(window) == 0 {
 		return nil
 	}
 	msgs := make([]brain.SessionMessage, 0, len(window))

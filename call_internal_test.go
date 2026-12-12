@@ -76,9 +76,9 @@ func TestCallContext_readsWhatTheEngineAnswersItsHooks(t *testing.T) {
 		case agenthost.TypeStateGet:
 			return agenthost.Value{Found: true, Value: json.RawMessage(`"pro"`)}, nil
 		case agenthost.TypeChildrenSpawn:
-			return agenthost.Child{ID: "s/j/researcher/1", Name: "researcher"}, nil
+			return Job{ID: "s/j/researcher/1", Name: "researcher"}, nil
 		case agenthost.TypeChildrenList:
-			return agenthost.Children{Running: []agenthost.Child{{ID: "s/j/researcher/1", Name: "researcher"}}}, nil
+			return agenthost.Children{Running: []Job{{ID: "s/j/researcher/1", Name: "researcher"}}}, nil
 		case agenthost.TypePlanSet, agenthost.TypeStateSet, agenthost.TypeStateDelete:
 			return struct{}{}, nil
 		}

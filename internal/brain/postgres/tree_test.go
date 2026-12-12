@@ -11,6 +11,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/pgtest"
 )
 
 // TestStore_aTreeCommitThatCannotFinishLeavesThePreviousTree: a tree write
@@ -19,8 +20,8 @@ import (
 func TestStore_aTreeCommitThatCannotFinishLeavesThePreviousTree(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	store, pool := testDB(t)
-	eng, err := brain.NewEngine(store)
+	store, schema := testDB(t)
+	eng, err := brain.NewEngine(store, brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,11 +30,11 @@ func TestStore_aTreeCommitThatCannotFinishLeavesThePreviousTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	holder, err := pool.Begin(ctx)
+	holder, err := pgtest.Admin(t).Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := holder.Exec(ctx, `SELECT 1 FROM objects WHERE id = $1 FOR UPDATE`, doc.ID); err != nil {
+	if _, err := holder.Exec(ctx, `SELECT 1 FROM `+schema+`.objects WHERE id = $1 FOR UPDATE`, doc.ID); err != nil {
 		t.Fatal(err)
 	}
 	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)

@@ -15,6 +15,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -369,14 +370,12 @@ func (s *sess) runOnce() error {
 }
 
 // retry runs attempt until it succeeds: after a failure it waits as
-// Backoff says for backoff, whatever the error. It
-// returns ctx's error once ctx ends after a failure.
+// fault.Backoff says for backoff, whatever the error. It returns ctx's
+// error once ctx ends after a failure.
 func retry(ctx context.Context, backoff time.Duration, attempt func() error) error {
 	for failed := 1; attempt() != nil; failed++ {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(Backoff(backoff, 0, failed)):
+		if err := fault.Sleep(ctx, fault.Backoff(backoff, 0, failed)); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -128,7 +129,8 @@ type PlanSet struct {
 
 // Spawn is the body of children.spawn: the specialist to start on task;
 // with block the call waits for it, and with fork it starts from a copy of
-// the session's window and user state.
+// the session's window and user state. Its result is the child, a
+// hostapi.Job.
 type Spawn struct {
 	Specialist string `json:"specialist"`
 	Task       string `json:"task"`
@@ -136,16 +138,9 @@ type Spawn struct {
 	Fork       bool   `json:"fork,omitempty"`
 }
 
-// Child is a running job or specialist of the session: the result of
-// children.spawn, and an item of Children.
-type Child struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
 // Children is the result of children.list.
 type Children struct {
-	Running []Child `json:"running"`
+	Running []hostapi.Job `json:"running"`
 }
 
 // ChildID is the body of children.cancel.

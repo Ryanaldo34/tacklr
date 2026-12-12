@@ -98,9 +98,10 @@ func TestServeHost_aHookTheAgentHostDoesNotImplementIsAViolation(t *testing.T) {
 
 	// Act
 	scope := asked(t, hooks, agenthost.New(agenthost.TypeScope, nil, agenthost.ScopeRequest{Session: "s1"}))
+	m, _, _, err := b.manifest(t.Context())
 
 	// Assert
-	if scope.Type != agenthost.TypeViolation || implemented(hooks) != (agenthost.HostHooks{Authorize: true}) {
-		t.Fatalf("scope answered %q, the manifest names %+v; want a violation, and authorize alone", scope.Type, implemented(hooks))
+	if scope.Type != agenthost.TypeViolation || m.HostHooks != (agenthost.HostHooks{Authorize: true}) {
+		t.Fatalf("scope answered %q, the manifest names %+v (%v); want a violation, and authorize alone", scope.Type, m.HostHooks, err)
 	}
 }

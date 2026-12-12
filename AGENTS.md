@@ -1,19 +1,19 @@
 # Agent Expectations
 
 - Untrusted, agent generated bash or code scripts run only in Tacklr's sandbox workers: Firecracker microVMs on a sandbox host, never on the session worker, with no network and no credentials inside the VM
-- Credentials and the session's data sources stay with the supervisor on the sandbox host; the guest reaches files only through the supervisor's 9P2000.L server over vsock, and only output goes back to the session runtime
-- Everything we write is Go (the core, the supervisor, and the guest's worker) and follows all modern Go idioms
 - You will never update this file or skills without explicit permission. You will never add documentation without explicit permission
-- You will never update the README.md or CONTRIBUTE.md without explicit permission
+- You will never update the README.md or CONTRIBUTING.md without explicit permission
 - Do not run test suites locally that aren't relevant to your changes, aim for 100% coverage in your tests and run other basic CI checks locally before committing changes
 - Do not commit and push without explicit permission per change
-- Define modular components that can be tested in isolation without mocking code we explcitly own
+- Define modular components that can be tested in isolation without mocking code we explcitly own. Mocking of network boundaries and lowest level client/drivers such as http or database drivers is ok.
+- You will not add ceremonial tests or bloat the test suite with a bunch of unnecessary "edge case" tests. Resolve the bad code that caused unnecessary edge cases instead.
+- All added tests should be observable behaviors and not assert or test internal behavior that makes tests brittle with internal changes
 - Add integration tests only for code we can't cover with unit tests with absolute minimal mocking. We want fast, outcome-oriented tests.
 - Use realism in integration tests with local test containers
 - When writing commit, PR, or changelog descriptions - keep it brief and TL;DR with bullet points so its quick and easy to scan and read. Nobody is reading paragraphs of information and "summaries". Mention breaking changes, new feature additions, and dependencies added
 - You will not add OS-related workarounds for non linux operating systems. We only support linux for both development and production use and issues with other systems is not our problem
-- Tacklr is a large SDK, so packages and modules will remain lightweight and decoupled from one another, allowing for small binary size and not bundling code and components which aren't used
-- Untangle components and refactor as needed. Make the real fix and not temporary workarounds and bandaids
+- We will build with a modular design, and design packages around encapsulating internal behavior and establishing strong public contracts with decoupled modules and components
+- Untangle components and refactor as needed within the scope of your work. Make the real fix and not temporary workarounds and bandaids
 - Keep comments out of code and only write docstrings. No comments documenting workarounds or making strangely verbose observations and callouts
 
 ## Test Guide
@@ -38,12 +38,17 @@
 
 # What is Tacklr
 
-Tacklr is a linux-based cloud-native agent operating & security system. It is a framework for defining & building tools, processing input & output, wiring telemetry & logging into arbitrary observability stacks, securely running untrusted llm-generated code in microVM sandboxes, and handling complex parallel agent swarms & workflows.
-- A core that handles tool calls, inference/model API quirks, async subagents and long-running commands, parallelism, and agent swarm coordination; written in go and can compile to lightweight WASM to run in JS runtimes
-- A supervisor on each sandbox host that boots, watches and kills Firecracker microVMs for the session runtime over mTLS, holds the user's delegated credentials, and serves each VM's /workspace from the session's tree
-- A Go worker that is the init of each microVM: it mounts /workspace and runs the supervisor's scripts with native bash and tools
-- Cloud-nativeness built to run on durable runtimes such as Azure Durable Functions, Lambda Durable Functions, Temporal, Durable Objects, and more. We do not care about local.
-- Worker runtime monitoring and configurable security policies; risky calls reviewable by security teams for approval/denial
+Tacklr is a platform for building production-ready persistent cloud AI agents. Tacklr has a core engine which functions as a durable runtime & ledger with inference handling, tool call ushering, virtual filesystem (VFS) mounting, sandbox orchestration, session replay, session recovery, and queue triggering. This core engine is meant to be containerized and scale as needed. Users will define tools & VFS backends and agent configuration in a SDK we provide (typescript, python, and go planned) which connects to the engine server.
+
+The core goals of tacklr are:
+1. Cloud native design, build agents in the cloud (we hate local)
+2. Adaptable and configurable through extensions, give programmers the tools to bring their own prefered platforms and stacks
+3. Minimalism, give programmers the primitives they need and nothing else
+4. Durability and replayability
+5. Production ready telemetry by default to give everything someone needs to debug and improve long-running agentic workflows
+6. Security and sandboxing, debloat the model's context windows and protect against prompt injection and runaway agent turns
+
+All design decisions and implementation must reflect these core goals
 
 # Agent Checklist Before Committing
 

@@ -49,8 +49,8 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	eng, err := brain.NewEngine(store, brain.WithKinds(knowledge.KindSpec{Kind: "Document", Description: "A parent doc", IsParent: true,
-		Fields: []knowledge.FieldSpec{{Name: "status", Type: knowledge.FieldTypeString}}}))
+	eng, err := brain.NewEngine(store, brain.Config{Kinds: []knowledge.KindSpec{{Kind: "Document", Description: "A parent doc", IsParent: true,
+		Fields: []knowledge.FieldSpec{{Name: "status", Type: knowledge.FieldTypeString}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func tenant(t testing.TB) knowledge.Namespace { return storetest.Namespace(t, "o
 func TestEngine_searchAndRelatedAreSafeToRunConcurrently(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestEngine_searchAndRelatedAreSafeToRunConcurrently(t *testing.T) {
 func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}

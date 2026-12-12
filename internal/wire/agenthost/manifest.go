@@ -166,14 +166,14 @@ type MCPServer struct {
 // the default scope (Namespace and Principals), its kind and relation
 // catalogs, and the kinds its agents may save.
 type Knowledge struct {
-	Store      Backend               `json:"store"`
-	Graph      *Backend              `json:"graph,omitempty"`
-	Embedder   *Embedder             `json:"embedder,omitempty"`
-	Namespace  knowledge.Namespace   `json:"namespace"`
-	Principals []string              `json:"principals,omitempty"`
-	Kinds      knowledge.KindCatalog `json:"kinds,omitempty"`
-	Relations  []Relation            `json:"relations,omitempty"`
-	WriteKinds []string              `json:"write_kinds,omitempty"`
+	Store      Backend                  `json:"store"`
+	Graph      *Backend                 `json:"graph,omitempty"`
+	Embedder   *Embedder                `json:"embedder,omitempty"`
+	Namespace  knowledge.Namespace      `json:"namespace"`
+	Principals []string                 `json:"principals,omitempty"`
+	Kinds      knowledge.KindCatalog    `json:"kinds,omitempty"`
+	Relations  []knowledge.RelationSpec `json:"relations,omitempty"`
+	WriteKinds []string                 `json:"write_kinds,omitempty"`
 }
 
 // Backend is a store or graph by its kind.
@@ -185,15 +185,6 @@ type Backend struct {
 type Embedder struct {
 	Model      string `json:"model"`
 	Dimensions int    `json:"dimensions"`
-}
-
-// Relation is a relation the link tool may create, between records of the
-// kinds From and To name (empty: any).
-type Relation struct {
-	Relation    string   `json:"relation"`
-	Description string   `json:"description,omitempty"`
-	From        []string `json:"from,omitempty"`
-	To          []string `json:"to,omitempty"`
 }
 
 // Agent is an agent a session runs. Tools are qualified tool names, MCP

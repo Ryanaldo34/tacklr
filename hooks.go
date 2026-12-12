@@ -106,7 +106,7 @@ func serveMiddleware(ctx context.Context, tools map[string]*Tool, s *hostStream)
 	if t := tools[name]; t != nil {
 		mws = t.middleware
 	}
-	call := ToolInvocation{Tool: name, ID: inv.CallID, Arguments: inv.Arguments, Values: inv.Values, Todos: todosOf(inv.Todos), AutoApprove: inv.AutoApprove}
+	call := ToolInvocation{Tool: name, ID: inv.CallID, Arguments: inv.Arguments, Values: inv.Values, Todos: inv.Todos, AutoApprove: inv.AutoApprove}
 	var body any
 	if e.Type == agenthost.TypeBefore {
 		var ins []Instruction

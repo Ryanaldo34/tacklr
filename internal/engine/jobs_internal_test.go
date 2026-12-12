@@ -10,6 +10,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 )
 
@@ -28,7 +29,7 @@ func jobs(t *testing.T) *harness {
 func hooked(typ, body string, running ...string) callIn {
 	in := callIn{Tool: call("h1", "hook", `{"type":"`+typ+`","body":`+body+`}`)}
 	for _, id := range running {
-		in.Running = append(in.Running, Job{ID: id})
+		in.Running = append(in.Running, hostapi.Job{ID: id})
 	}
 	return in
 }
@@ -66,7 +67,7 @@ func TestRunCall_aWaitingCallEndsWithItsSpecialist(t *testing.T) {
 	h := jobs(t)
 	ended := func(output string, failed bool) callIn {
 		c := hooked(agenthost.TypeChildrenSpawn, `{"specialist":"researcher","task":"look","block":true}`)
-		c.JobEnd = &jobEnd{Job: Job{ID: "jobs/j/researcher/1", Name: "researcher"}, Output: output, Failed: failed}
+		c.JobEnd = &jobEnd{Job: hostapi.Job{ID: "jobs/j/researcher/1", Name: "researcher"}, Output: output, Failed: failed}
 		return c
 	}
 
@@ -133,7 +134,7 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	_, fatalErr := runJob(t, doomedStream, doomedOut.Queued)
 
 	// Assert
-	if err != nil || text(out) != "started jobs/c1/compile" || !slices.Equal(out.Queued, []Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
+	if err != nil || text(out) != "started jobs/c1/compile" || !slices.Equal(out.Queued, []hostapi.Job{{ID: "jobs/c1/compile", Name: "compile"}}) {
 		t.Fatalf("call %+v %v; want the job's id at once", out, err)
 	}
 	if jobErr != nil || output != "built" {
@@ -143,7 +144,7 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	if got := []string{<-keys, <-keys}; !slices.Equal(got, []string{"jobs/c1/make", "jobs/c1/compile/make"}) || len(callRecords) != 1 || len(jobRecords) != 1 {
 		t.Fatalf("side effect keys %v, logged %v and %v; want the call's and the job's apart", got, callRecords, jobRecords)
 	}
-	if !slices.Equal(again, []Job{{ID: "jobs/c1/compile", Name: "compile"}}) || gone != nil || len(unrecorded) != 0 {
+	if !slices.Equal(again, []hostapi.Job{{ID: "jobs/c1/compile", Name: "compile"}}) || gone != nil || len(unrecorded) != 0 {
 		t.Fatalf("replayed %v, of a removed tool %v, without records %v; want the job queued again, then none", again, gone, unrecorded)
 	}
 	if !errors.Is(fatalErr, fault.ErrFailed) {
@@ -153,7 +154,7 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 
 // runJob logs the outcome of the call whose agent host stream is l, which
 // queued one job, and runs the job on l, and is how it ended.
-func runJob(t *testing.T, l *callStream, queued []Job) (output string, err error) {
+func runJob(t *testing.T, l *callStream, queued []hostapi.Job) (output string, err error) {
 	t.Helper()
 	l.logged(t.Context(), true, queued)
 	ctx, stop := context.WithCancelCause(t.Context())
@@ -167,7 +168,7 @@ func runJob(t *testing.T, l *callStream, queued []Job) (output string, err error
 
 // replayed are the jobs the tool of tc queues when h runs it again on
 // session s, with the records s keeps.
-func replayed(t *testing.T, h *harness, s *sess, tc message.ToolCall) []Job {
+func replayed(t *testing.T, h *harness, s *sess, tc message.ToolCall) []hostapi.Job {
 	t.Helper()
 	ctx, stop := context.WithCancelCause(t.Context())
 	defer stop(nil)

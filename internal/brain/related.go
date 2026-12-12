@@ -98,7 +98,7 @@ func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (
 // the depth (at least 1, at most MaxExpandHops). children reports that rels
 // are empty or name containment.
 func (e *Engine) walkFrom(id uuid.UUID, rels []string, dir string, depth int, edges EdgeFilter) (w *walkRest, children bool, err error) {
-	w = &walkRest{ID: id, Direction: cmp.Or(dir, DirectionBoth), Depth: min(max(depth, 1), e.cfg.MaxExpandHops), Edges: edges}
+	w = &walkRest{ID: id, Direction: cmp.Or(dir, DirectionBoth), Depth: min(max(depth, 1), maxExpandHops), Edges: edges}
 	if !slices.Contains([]string{DirectionOut, DirectionIn, DirectionBoth}, w.Direction) {
 		return nil, false, fmt.Errorf("%w: direction %q: want %s, %s or %s", ErrInvalid, dir, DirectionOut, DirectionIn, DirectionBoth)
 	}
@@ -119,8 +119,8 @@ func (e *Engine) walkFrom(id uuid.UUID, rels []string, dir string, depth int, ed
 // more, or a part's parent and the parts within SiblingRadius positions of
 // it; and counts all of it.
 func (e *Engine) containment(ctx context.Context, scope Scope, id uuid.UUID, plan FilterPlan, limit int) ([]ref, *partRest, *knowledge.Counts, error) {
-	n := max(limit, 2*e.cfg.SiblingRadius+1)
-	t, err := e.store.GetTree(ctx, scope, id, PartQuery{Filters: plan, Around: e.cfg.SiblingRadius, Limit: n + 1})
+	n := max(limit, 2*siblingRadius+1)
+	t, err := e.store.GetTree(ctx, scope, id, PartQuery{Filters: plan, Around: siblingRadius, Limit: n + 1})
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -202,7 +202,7 @@ func (w *walkRest) after(page NeighborPage) *walkRest {
 
 // walk is the graph walk w describes.
 func (e *Engine) walk(w *walkRest) Walk {
-	return Walk{ObjectID: w.ID, Relations: w.Relations, Direction: w.Direction, MaxHops: w.Depth, Edges: w.Edges, FrontierK: e.cfg.FrontierK}
+	return Walk{ObjectID: w.ID, Relations: w.Relations, Direction: w.Direction, MaxHops: w.Depth, Edges: w.Edges, FrontierK: frontierK}
 }
 
 // walkQuery is the page of w after w.After.

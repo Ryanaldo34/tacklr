@@ -19,6 +19,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -62,7 +63,7 @@ func queue(key string, run func(c registrytest.Call) agenthost.End) func(registr
 // it when it does not wait.
 func spawns(specialist, task string, fork, block bool) func(registrytest.Call) {
 	return func(c registrytest.Call) {
-		var child agenthost.Child
+		var child hostapi.Job
 		_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: specialist, Task: task, Fork: fork, Block: block}, &child)
 		end := agenthost.End{Error: errorOf(err)}
 		if err == nil && !block {
@@ -822,7 +823,7 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 			return agenthost.End{}
 		}),
 		"spawn_specialist": func(c registrytest.Call) {
-			var child agenthost.Child
+			var child hostapi.Job
 			_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: "quick", Task: "quick"}, &child)
 			_, _ = c.End(agenthost.End{Output: fmt.Sprintf("Specialist %s started", child.ID), Error: errorOf(err)})
 		},

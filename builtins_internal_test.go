@@ -1,19 +1,49 @@
 package tacklr
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 )
+
+// TestLoadBuiltins_givesEveryToolAndSectionItsDefinition: builtins.json
+// has no field the SDK does not know, every tool and section a group
+// names is defined, every section is in the prompt's order, and every
+// tool's schema is a strict object.
+func TestLoadBuiltins_givesEveryToolAndSectionItsDefinition(t *testing.T) {
+	d := loadBuiltins()
+
+	require.NoError(t, frame.Decode(builtinsJSON, new(builtinData)))
+
+	for name, g := range d.Groups {
+		for _, tool := range g.Tools {
+			require.Contains(t, d.Tools, tool, "group %s", name)
+		}
+		for _, s := range g.Sections {
+			require.Contains(t, d.Sections, s, "group %s", name)
+		}
+	}
+	require.ElementsMatch(t, d.Order, slices.Collect(maps.Keys(d.Sections)))
+	for name, tool := range d.Tools {
+		properties, _ := tool.Schema["properties"].(map[string]any)
+		require.Equal(t, "object", tool.Schema["type"], name)
+		require.Equal(t, false, tool.Schema["additionalProperties"], name)
+		require.ElementsMatch(t, slices.Collect(maps.Keys(properties)), tool.Schema["required"], name)
+	}
+}
 
 // TestPlanChanges_refuseWhatTheyCannotApply: a plan with no document or
 // no todos, an edit with no plan, an unchanged document, an order out of
@@ -22,26 +52,36 @@ import (
 // is wrong.
 func TestPlanChanges_refuseWhatTheyCannotApply(t *testing.T) {
 	t.Parallel()
-	plan := []Todo{{Title: "a"}, {Title: "b", Status: TodoStatusCompleted}}
+	plan := Plan{Todos: []Todo{{Title: "a"}, {Title: "b", Status: TodoStatusCompleted}}, Document: "doc"}
 	for want, tc := range map[string]struct {
-		plan   []Todo
-		change planChange
+		plan     Plan
+		create   *createTodosArgs
+		edit     *editTodosArgs
+		complete *completeTodoArgs
 	}{
-		"plan document text is required":    {nil, createPlanChange(createTodosArgs{Plan: "  ", Todos: []Todo{{Title: "a"}}})},
-		"an active plan already exists":     {plan, createPlanChange(createTodosArgs{Plan: "valid", Todos: []Todo{{Title: "c"}}})},
-		"at least one todo":                 {nil, createPlanChange(createTodosArgs{Plan: "valid"})},
-		"no plan exists":                    {nil, editPlanChange(editTodosArgs{ToDelete: []string{"a"}})},
-		"plan document is unchanged":        {plan, editPlanChange(editTodosArgs{Plan: " doc "})},
-		"order 3 is out of bounds":          {plan, editPlanChange(editTodosArgs{ToAdd: []todoEdit{{Todo: Todo{Title: "x"}, Order: 3}}})},
-		`todo "x" not found`:                {plan, editPlanChange(editTodosArgs{ToDelete: []string{"x"}})},
-		`cannot delete completed todo: "b"`: {plan, editPlanChange(editTodosArgs{ToDelete: []string{"a", "b"}})},
-		`todo "z" not found`:                {plan, completeTodoChange(completeTodoArgs{Title: "z"})},
-		`todo "b" is already completed`:     {plan, completeTodoChange(completeTodoArgs{Title: "b"})},
+		"plan document text is required":    {create: &createTodosArgs{Plan: "  ", Todos: []Todo{{Title: "a"}}}},
+		"an active plan already exists":     {plan: plan, create: &createTodosArgs{Plan: "valid", Todos: []Todo{{Title: "c"}}}},
+		"at least one todo":                 {create: &createTodosArgs{Plan: "valid"}},
+		"no plan exists":                    {edit: &editTodosArgs{ToDelete: []string{"a"}}},
+		"plan document is unchanged":        {plan: plan, edit: &editTodosArgs{Plan: " doc "}},
+		"order 3 is out of bounds":          {plan: plan, edit: &editTodosArgs{ToAdd: []todoEdit{{Todo: Todo{Title: "x"}, Order: 3}}}},
+		`todo "x" not found`:                {plan: plan, edit: &editTodosArgs{ToDelete: []string{"x"}}},
+		`cannot delete completed todo: "b"`: {plan: plan, edit: &editTodosArgs{ToDelete: []string{"a", "b"}}},
+		`todo "z" not found`:                {plan: plan, complete: &completeTodoArgs{Title: "z"}},
+		`todo "b" is already completed`:     {plan: plan, complete: &completeTodoArgs{Title: "b"}},
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			_, _, _, _, err := tc.change(slices.Clone(tc.plan), "doc")
+			var err error
+			switch {
+			case tc.create != nil:
+				_, _, _, err = createPlan(*tc.create, tc.plan)
+			case tc.edit != nil:
+				_, _, _, err = editPlan(*tc.edit, tc.plan)
+			default:
+				_, _, _, err = completeTodo(*tc.complete, tc.plan)
+			}
 
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("change = %v, want %q", err, want)
@@ -104,17 +144,17 @@ func TestReadSkill_readsTheSkillsInstructions(t *testing.T) {
 // off, or ends the plan.
 func TestPlanChanges_applyWhatTheyAreAsked(t *testing.T) {
 	t.Parallel()
-	created, _, createEffect, _, createErr := createPlanChange(createTodosArgs{Plan: "doc", Todos: []Todo{{Title: "done", Status: TodoStatusCompleted}, {Title: "next"}, {Title: "later"}}})(nil, "")
-	edited, editDoc, editEffect, _, editErr := editPlanChange(editTodosArgs{ToAdd: []todoEdit{{Todo: Todo{Title: "c"}, Order: 1}}, ToDelete: []string{"a"}})([]Todo{{Title: "a"}, {Title: "b", Status: TodoStatusCompleted}}, "doc")
-	completed, _, completeEffect, out, completeErr := completeTodoChange(completeTodoArgs{Title: "a"})([]Todo{{Title: "a", Status: TodoStatusInProgress}, {Title: "b"}}, "doc")
+	created, createEffect, _, createErr := createPlan(createTodosArgs{Plan: "doc", Todos: []Todo{{Title: "done", Status: TodoStatusCompleted}, {Title: "next"}, {Title: "later"}}}, Plan{})
+	edited, editEffect, _, editErr := editPlan(editTodosArgs{ToAdd: []todoEdit{{Todo: Todo{Title: "c"}, Order: 1}}, ToDelete: []string{"a"}}, Plan{Todos: []Todo{{Title: "a"}, {Title: "b", Status: TodoStatusCompleted}}, Document: "doc"})
+	completed, completeEffect, out, completeErr := completeTodo(completeTodoArgs{Title: "a"}, Plan{Todos: []Todo{{Title: "a", Status: TodoStatusInProgress}, {Title: "b"}}, Document: "doc"})
 
-	if createErr != nil || createEffect != PlanEffectInstall || !slices.Equal(created, []Todo{{Title: "done", Status: TodoStatusCompleted}, {Title: "next", Status: TodoStatusInProgress}, {Title: "later", Status: TodoStatusPending}}) {
+	if createErr != nil || createEffect != PlanEffectInstall || created.Document != "doc" || !slices.Equal(created.Todos, []Todo{{Title: "done", Status: TodoStatusCompleted}, {Title: "next", Status: TodoStatusInProgress}, {Title: "later", Status: TodoStatusPending}}) {
 		t.Fatalf("create = %+v %v %v; want the first open todo started and the plan installed", created, createEffect, createErr)
 	}
-	if editErr != nil || editDoc != "doc" || editEffect != PlanEffectNone || !slices.Equal(edited, []Todo{{Title: "c", Status: TodoStatusPending}, {Title: "b", Status: TodoStatusCompleted}}) {
+	if editErr != nil || edited.Document != "doc" || editEffect != PlanEffectNone || !slices.Equal(edited.Todos, []Todo{{Title: "c", Status: TodoStatusPending}, {Title: "b", Status: TodoStatusCompleted}}) {
 		t.Fatalf("edit = %+v %v; want c added pending and a deleted", edited, editErr)
 	}
-	if completeErr != nil || completeEffect != PlanEffectHandoff || completed[1].Status != TodoStatusInProgress || !strings.Contains(out, `now starting "b"`) {
+	if completeErr != nil || completeEffect != PlanEffectHandoff || completed.Todos[1].Status != TodoStatusInProgress || !strings.Contains(out, `now starting "b"`) {
 		t.Fatalf("complete = %+v %v %q %v; want b started and a handoff", completed, completeEffect, out, completeErr)
 	}
 }
@@ -129,11 +169,11 @@ func TestChildren_sayWhatTheEngineAnswered(t *testing.T) {
 		Agents:      []HostedAgent{{Name: "support", Default: true, Model: "main", Specialists: []string{"researcher"}}},
 		Specialists: []HostedSpecialist{{Name: "researcher", Model: "main"}},
 	})
-	engine := func(running []agenthost.Child) func(agenthost.Envelope) (any, *agenthost.Error) {
+	engine := func(running []Job) func(agenthost.Envelope) (any, *agenthost.Error) {
 		return func(e agenthost.Envelope) (any, *agenthost.Error) {
 			switch e.Type {
 			case agenthost.TypeChildrenSpawn:
-				return agenthost.Child{ID: "s/c1", Name: "researcher"}, nil
+				return Job{ID: "s/c1", Name: "researcher"}, nil
 			case agenthost.TypeChildrenList:
 				return agenthost.Children{Running: running}, nil
 			}
@@ -143,7 +183,7 @@ func TestChildren_sayWhatTheEngineAnswered(t *testing.T) {
 
 	spawned := endOf(t, tools["spawn_specialist"], `{"specialist":"researcher","task_description_and_context":"dig","block":false}`, nil, engine(nil))
 	none := endOf(t, tools["list_children"], `{}`, nil, engine(nil))
-	listed := endOf(t, tools["list_children"], `{}`, nil, engine([]agenthost.Child{{ID: "s/c1", Name: "researcher"}}))
+	listed := endOf(t, tools["list_children"], `{}`, nil, engine([]Job{{ID: "s/c1", Name: "researcher"}}))
 	cancelled := endOf(t, tools["cancel_child"], `{"child_id":"s/c1"}`, nil, engine(nil))
 	refuse := func(agenthost.Envelope) (any, *agenthost.Error) {
 		return nil, &agenthost.Error{Kind: agenthost.KindInvalid, Text: "no such child"}
@@ -209,9 +249,10 @@ func TestPlanTools_leaveThePlanTheirChangeMakes(t *testing.T) {
 			`{"todos":[{"title":"a","status":"completed","description":"first"}],"document":"doc","effect":"none"}`, "All todos completed successfully"},
 		"edit_plan with a revised document hands off": {"edit_plan", `{"plan":"new doc"}`, open, false,
 			`{"todos":[{"title":"a","status":"in_progress","description":"first"}],"document":"new doc","effect":"handoff"}`, "Plan edited successfully"},
-		"list_plan lists the plan":                {"list_plan", `{}`, open, false, "", agenthost.FormatPlan(open.Todos)},
-		"list_plan of no plan says to create one": {"list_plan", `{}`, agenthost.Plan{}, false, "", "no plan exists yet; call create_plan first"},
-		"a plan the engine refuses is the error":  {"create_plan", `{"plan":"doc","todos":[{"title":"a"}]}`, agenthost.Plan{}, true, "", "todo status is invalid"},
+		"list_plan lists the plan":                   {"list_plan", `{}`, open, false, "", agenthost.FormatPlan(open.Todos)},
+		"list_plan of no plan says to create one":    {"list_plan", `{}`, agenthost.Plan{}, false, "", "no plan exists yet; call create_plan first"},
+		"a change the plan cannot take is the error": {"complete_todo", `{"title":"z"}`, open, false, "", `todo "z" not found in plan; call list_plan and use an exact title`},
+		"a plan the engine refuses is the error":     {"create_plan", `{"plan":"doc","todos":[{"title":"a"}]}`, agenthost.Plan{}, true, "", "todo status is invalid"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

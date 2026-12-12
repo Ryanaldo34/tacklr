@@ -22,7 +22,7 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 	emb := &storetest.Embedder{}
 	const batch, slots, total = 4, 2, 1000
 	store := embeddingStore(brain.Embedding{Embedder: emb, BatchSize: batch, Concurrency: slots})
-	eng, err := brain.NewEngine(store)
+	eng, err := brain.NewEngine(store, brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 			yield(brain.Object{}, errors.New("disk read failed"))
 		}
 	}
-	catalog := brain.WithKinds(knowledge.KindSpec{Kind: "Document", IsParent: true}, knowledge.KindSpec{Kind: "Chunk", IsPart: true})
+	catalog := brain.Config{Kinds: []knowledge.KindSpec{{Kind: "Document", IsParent: true}, {Kind: "Chunk", IsPart: true}}}
 
 	emb := embedFunc(func(_ context.Context, texts []string) ([][]float32, error) {
 		n := len(texts)
@@ -77,17 +77,17 @@ func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing
 	})
 
 	for name, tc := range map[string]struct {
-		opts  []brain.EngineOption
+		cfg   brain.Config
 		title string
 		parts iter.Seq2[brain.Object, error]
 		want  string
 	}{
-		"a source read error":                 {nil, "v2", failing, "disk read failed"},
-		"a parent the embedder answers short": {nil, "short v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x"}), "returned 0 vectors for 1 texts"},
-		"a part of an unknown kind":           {[]brain.EngineOption{catalog}, "v2", brain.Parts(brain.Object{Kind: "Unknown", Content: "x"}), "Unknown"},
+		"a source read error":                 {brain.Config{}, "v2", failing, "disk read failed"},
+		"a parent the embedder answers short": {brain.Config{}, "short v2", brain.Parts(brain.Object{Kind: "Chunk", Content: "x"}), "returned 0 vectors for 1 texts"},
+		"a part of an unknown kind":           {catalog, "v2", brain.Parts(brain.Object{Kind: "Unknown", Content: "x"}), "Unknown"},
 	} {
 		store := embeddingStore(brain.Embedding{Embedder: emb})
-		eng, err := brain.NewEngine(store, tc.opts...)
+		eng, err := brain.NewEngine(store, tc.cfg)
 		if err != nil {
 			t.Fatal(err)
 		}

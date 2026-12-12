@@ -381,7 +381,7 @@ func (r *run) harness(ctx context.Context) (h *harness, bindings []mount.Binding
 	}
 	if s.h == nil || registered.Registration != s.reg || !slices.EqualFunc(servers, s.mcp, func(a, b session.MCPServer) bool { return reflect.DeepEqual(a, b) }) {
 		s.closeHarness()
-		h, err := registered.harness(ctx, turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist, MCP: servers, Credentials: r.e.creds})
+		h, err := registered.harness(ctx, turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist, MCP: servers})
 		_, host := errors.AsType[*fault.EffectError](err)
 		switch {
 		case host || errors.Is(err, registry.ErrLost):

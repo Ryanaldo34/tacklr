@@ -50,6 +50,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/sandbox"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
@@ -511,7 +512,7 @@ func (e *Engine) Status(ctx context.Context, id session.ID) (session.Status, err
 // the ones it may cancel. A specialist waiting on its
 // user still runs; read its status with Status. A child a host created
 // with a Parent is not one of them. It fails as Status does.
-func (e *Engine) Jobs(ctx context.Context, id session.ID) ([]Job, error) {
+func (e *Engine) Jobs(ctx context.Context, id session.ID) ([]hostapi.Job, error) {
 	st, err := e.state(ctx, id)
 	if err != nil {
 		return nil, err

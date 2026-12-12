@@ -10,6 +10,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -19,7 +20,8 @@ import (
 // call's title for clients, with {param} filled from the call's
 // arguments; writes is whether it writes, which the planning lock holds
 // back; alone is whether its calls run alone in their reply's round; its
-// middleware runs in its agent host.
+// middleware, before its calls, after them or both, runs in its agent
+// host, host (nil for an MCP server's, which has none).
 type tool struct {
 	name        string
 	namespace   string
@@ -29,7 +31,8 @@ type tool struct {
 	writes      bool
 	timeout     time.Duration
 	alone       bool
-	middleware  []middleware
+	middleware  agenthost.Middleware
+	host        *hosted
 	handler     func(ctx context.Context, args json.RawMessage, cc *callContext) (string, error)
 	parameters  map[string]any
 	strict      bool
@@ -65,26 +68,6 @@ func (t *tool) title(args string) string {
 	})
 }
 
-// middleware is what the engine asks an agent host tool's middleware: its
-// Befores' strongest instruction, and the output its Afters leave. Either
-// may be nil.
-type middleware struct {
-	Before func(ctx context.Context, call toolInvocation) (instruction, error)
-	After  func(ctx context.Context, call toolInvocation, output string) (string, error)
-}
-
-// toolInvocation is a tool call as middleware sees it: the tool by its
-// qualified name, the call's id and JSON arguments, the session's State as
-// the call sees it (with its own writes, for After), and whether the
-// session's auto-approve is on.
-type toolInvocation struct {
-	Tool        string
-	ID          string
-	Arguments   string
-	State       state
-	AutoApprove bool
-}
-
 // instructionKind is what a Before tells the harness to do with a call.
 // A higher kind is stronger.
 type instructionKind uint8
@@ -117,39 +100,6 @@ func (k instructionKind) String() string {
 type instruction struct {
 	Kind   instructionKind `json:"kind,omitempty"`
 	Reason string          `json:"reason,omitempty"`
-}
-
-// befores runs every Before of mws on call, and is the instructions they
-// gave, in order. It fails with the first Before's error.
-func befores(ctx context.Context, mws []middleware, call toolInvocation) ([]instruction, error) {
-	var ins []instruction
-	for _, m := range mws {
-		if m.Before == nil {
-			continue
-		}
-		in, err := m.Before(ctx, call)
-		if err != nil {
-			return nil, err
-		}
-		ins = append(ins, in)
-	}
-	return ins, nil
-}
-
-// afters runs each After of mws on call, in order, each on the output the
-// previous one left, from the tool's output, and is the output the last
-// one left. It fails with the first After's error.
-func afters(ctx context.Context, mws []middleware, call toolInvocation, output string) (string, error) {
-	for _, m := range mws {
-		if m.After == nil {
-			continue
-		}
-		var err error
-		if output, err = m.After(ctx, call, output); err != nil {
-			return "", err
-		}
-	}
-	return output, nil
 }
 
 // strongest is the strongest of ins, whatever their order, with the
@@ -195,15 +145,6 @@ func decide(ins []instruction, answer session.PermissionOption, note string) (in
 	return won, nil
 }
 
-// Job is one running child of the current session: a job a call queued,
-// Name its key, or a specialist it started, Name the specialist's. A
-// finished one leaves the list when its result arrives, and a specialist
-// waiting for input still runs.
-type Job struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
 // jobStart is a specialist a tool call asks the runtime to start: the
 // specialist Name on Task, with Fork from a copy of the session's context
 // window and user state. The runtime starts and cancels children from the
@@ -218,7 +159,7 @@ type jobStart struct {
 // jobEnd is how a job or a specialist ended: its output, or with Failed,
 // why it failed.
 type jobEnd struct {
-	Job
+	hostapi.Job
 	Output string `json:"output"`
 	Failed bool   `json:"failed,omitempty"`
 }

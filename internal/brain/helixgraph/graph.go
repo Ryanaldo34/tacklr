@@ -4,8 +4,9 @@
 // searches over the readable candidates that pass them), a neighborhood walk
 // of any depth is one request, and endpoints come back as object ids, not
 // internal node ids. The graph embeds node text, edge notes and queries with
-// its own Embedding and fuses its text and vector lists with its own
-// Ranking. Open creates the indexes and waits until they are active.
+// its own Embedding and fuses its text and vector lists by reciprocal
+// rank (brain.Ranking). Open creates the indexes and waits until they are
+// active.
 //
 // Each node and edge stores its tenant key, which partitions the text and
 // vector indexes, and its namespace attrs as one token set. A node also
@@ -97,8 +98,6 @@ type Options struct {
 	// Dimension is the embedding length of nodes and edges. Zero means no
 	// vector indexes: searches rank text only.
 	Dimension uint
-	// Metric is the vector distance (default cosine).
-	Metric helix.VectorDistanceMetric
 	// EdgeRelations are the relations whose edges FindLinks can rank; a
 	// FindLinks without a relation ranks them all.
 	EdgeRelations []string
@@ -109,8 +108,6 @@ type Options struct {
 	// Embedding embeds node text, edge notes and queries. Its vectors must
 	// have Dimension values. Without an Embedder, searches rank text only.
 	Embedding brain.Embedding
-	// Ranking fuses the text and vector lists and ages them by updated_at.
-	Ranking brain.Ranking
 }
 
 // Graph is a HelixDB knowledge graph.
@@ -120,7 +117,6 @@ type Graph struct {
 	vectors      bool
 	maxOverfetch int
 	embedding    brain.Embedding
-	ranking      brain.Ranking
 }
 
 // Open returns a graph over client after it creates every index opts needs
@@ -133,10 +129,8 @@ func Open(ctx context.Context, client *helix.Client, opts Options) (*Graph, erro
 		vectors:      opts.Dimension > 0 && opts.Embedding.Enabled(),
 		maxOverfetch: int(cmp.Or(opts.MaxOverfetch, 256)),
 		embedding:    opts.Embedding,
-		ranking:      opts.Ranking,
 		relations:    slices.Clone(opts.EdgeRelations),
 	}
-	metric := cmp.Or(opts.Metric, helix.VectorDistanceCosine)
 	indexes := map[string]helix.IndexSpec{
 		"object_id":  helix.NodeUniqueEqualityIndex(nodeLabel, propObjectID),
 		"tenant":     helix.NodeEqualityIndex(nodeLabel, propTenant),
@@ -144,12 +138,12 @@ func Open(ctx context.Context, client *helix.Client, opts Options) (*Graph, erro
 		"text":       helix.NodeTextIndex(nodeLabel, propSearchText, propTenant),
 	}
 	if opts.Dimension > 0 {
-		indexes["vector"] = helix.NodeVectorIndex(nodeLabel, propEmbedding, opts.Dimension, metric, propTenant)
+		indexes["vector"] = helix.NodeVectorIndex(nodeLabel, propEmbedding, opts.Dimension, helix.VectorDistanceCosine, propTenant)
 	}
 	for i, rel := range opts.EdgeRelations {
 		indexes[fmt.Sprintf("edge_text_%d", i)] = helix.EdgeTextIndex(rel, propEdgeNote, propTenant)
 		if opts.Dimension > 0 {
-			indexes[fmt.Sprintf("edge_vector_%d", i)] = helix.EdgeVectorIndex(rel, propEdgeEmbedding, opts.Dimension, metric, propTenant)
+			indexes[fmt.Sprintf("edge_vector_%d", i)] = helix.EdgeVectorIndex(rel, propEdgeEmbedding, opts.Dimension, helix.VectorDistanceCosine, propTenant)
 		}
 	}
 	err := poll(ctx, func() (bool, error) {
@@ -652,7 +646,7 @@ func (r edgeRow) meta() knowledge.EdgeMeta {
 
 // FindObjects implements brain.Graph in one request: a text and, with an
 // Embedder, a vector ranking over the readable nodes that pass q.Filters
-// (and are among q.IDs when set), fused with the graph's Ranking. A
+// (and are among q.IDs when set), fused by reciprocal rank. A
 // tenant-wide scope with no filters or ids ranks from the index (see
 // visiblePlan); otherwise Helix ranks within the readable candidates.
 func (g *Graph) FindObjects(ctx context.Context, sc brain.Scope, sq brain.ObjectSearch) ([]brain.ScoredID, error) {
@@ -700,7 +694,7 @@ func (g *Graph) FindObjects(ctx context.Context, sc brain.Scope, sq brain.Object
 	if err != nil {
 		return nil, err
 	}
-	fused := g.ranking.Fuse(sq.Now, scoredIDs(out[p.text]), scoredIDs(out[p.vector]))
+	fused := brain.Ranking{}.Fuse(sq.Now, scoredIDs(out[p.text]), scoredIDs(out[p.vector]))
 	return fused[:min(len(fused), sq.Limit)], nil
 }
 
@@ -796,7 +790,7 @@ func (g *Graph) FindLinks(ctx context.Context, sc brain.Scope, lq brain.LinkSear
 	for i, rel := range rels {
 		lists = append(lists, edgeHits(rel, out[plans[i].text]), edgeHits(rel, out[plans[i].vector]))
 	}
-	fused := g.ranking.FuseEdges(lq.Now, lists...)
+	fused := brain.Ranking{}.FuseEdges(lq.Now, lists...)
 	return fused[:min(len(fused), lq.Limit)], nil
 }
 

@@ -23,7 +23,7 @@ type schema struct {
 }
 
 // TestNewTool_describesItsArgumentsAsASchema: a tool is offered by its
-// qualified name, and its arguments' schema names each field with its
+// qualified name with the names of its accesses, and its arguments' schema names each field with its
 // type, description and enum, lists every field as required, makes an
 // optional field nullable, its enum too, flattens an embedded struct,
 // treats a time as a string and bytes as base64, and stops a recursive
@@ -53,9 +53,9 @@ func TestNewTool_describesItsArgumentsAsASchema(t *testing.T) {
 		Tree     node           `json:"tree"`
 		Anything any            `json:"anything"`
 	}
-	get := wireTool(NewTool(ToolConfig{Name: "get", Description: "Get it", Handler: func(context.Context, args) (string, error) { return "", nil }}))
-	greet := wireTool(NewTool(ToolConfig{Name: "greet", Namespace: "ado", Handler: func(context.Context) (string, error) { return "", nil }}))
-	tree := wireTool(NewTool(ToolConfig{Name: "tree", Handler: func(context.Context, node) (string, error) { return "", nil }}))
+	get := NewTool(ToolConfig{Name: "get", Description: "Get it", Access: ToolReadAccess | ToolExecuteAccess, Handler: func(context.Context, args) (string, error) { return "", nil }}).def
+	greet := NewTool(ToolConfig{Name: "greet", Namespace: "ado", Handler: func(context.Context) (string, error) { return "", nil }}).def
+	tree := NewTool(ToolConfig{Name: "tree", Handler: func(context.Context, node) (string, error) { return "", nil }}).def
 	asSchema := func(params map[string]any) schema {
 		raw, _ := json.Marshal(params)
 		var s schema
@@ -67,8 +67,8 @@ func TestNewTool_describesItsArgumentsAsASchema(t *testing.T) {
 
 	p, empty := asSchema(get.Schema), asSchema(greet.Schema)
 
-	if get.Name != "get" || get.Description != "Get it" || get.Strict || greet.Name != "greet" || greet.Namespace != "ado" || !greet.Strict || !tree.Strict {
-		t.Fatalf("tools %+v, %+v and %+v, want get not strict, greet of ado and tree strict", get, greet, tree)
+	if get.Name != "get" || get.Description != "Get it" || !slices.Equal(get.Access, []string{"read", "execute"}) || get.Strict || greet.Name != "greet" || greet.Namespace != "ado" || !greet.Strict || !tree.Strict {
+		t.Fatalf("tools %+v, %+v and %+v, want get reading and executing, not strict, greet of ado and tree strict", get, greet, tree)
 	}
 	want := []string{"Plain", "anything", "data", "field_name", "items", "lookup", "optional", "tree", "value", "when"}
 	if got := slices.Sorted(maps.Keys(p.Properties)); !slices.Equal(got, want) || !slices.Equal(slices.Sorted(slices.Values(p.Required)), want) || p.AdditionalProperties != false {

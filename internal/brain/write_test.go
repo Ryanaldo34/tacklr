@@ -21,8 +21,8 @@ import (
 func TestPut_catalogEnforced(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithKinds(
-		knowledge.KindSpec{
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{Kinds: []knowledge.KindSpec{
+		{
 			Kind: "Document", IsParent: true,
 			Fields: []knowledge.FieldSpec{
 				{Name: "stage", Type: knowledge.FieldTypeString, Required: true},
@@ -32,8 +32,8 @@ func TestPut_catalogEnforced(t *testing.T) {
 				{Name: "note", Type: knowledge.FieldTypeString, Examples: []string{"hello"}},
 			},
 		},
-		knowledge.KindSpec{Kind: "Chunk", IsPart: true},
-	))
+		{Kind: "Chunk", IsPart: true},
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,15 +123,15 @@ func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := brain.NewMemoryStore()
-	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
+	eng, err := brain.NewEngine(store, brain.Config{Graph: memoryGraph()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	storeOnly, err := brain.NewEngine(store)
+	storeOnly, err := brain.NewEngine(store, brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	typed, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()), brain.WithRelations(knowledge.RelationSpec{Relation: "about", To: []string{"Document"}}))
+	typed, err := brain.NewEngine(store, brain.Config{Graph: memoryGraph(), Relations: []knowledge.RelationSpec{{Relation: "about", To: []string{"Document"}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +200,7 @@ func link(t testing.TB, eng *brain.Engine, scope brain.Scope, from, to uuid.UUID
 func TestEngine_putKeepsObjectsInsideTheCallersScope(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}

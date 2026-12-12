@@ -47,7 +47,7 @@ func registration(m model.Model, window int, prompt string, servers ...session.M
 // runs.
 func TestRegistered_aSessionItsAgentHostCannotRunIsRefused(t *testing.T) {
 	t.Parallel()
-	known, unknown := openai.New(nil).WithModel("o3"), openai.New(nil).WithModel("custom")
+	known, unknown := openai.New(nil, openai.Config{Model: "o3"}), openai.New(nil, openai.Config{Model: "custom"})
 	build := func(r *registered, turn turn) error {
 		h, err := r.harness(t.Context(), turn)
 		if err == nil {
@@ -126,8 +126,8 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 // TestHarness_anMCPServerConnectsWithItsCredential: an MCP server with a
 // Credential connects with the token the host's Credentials gives for
 // the root session; the harness of a session whose credential the host
-// does not have, or that has no Credentials, fails with that credential
-// expired, so a later build has the same tools, and one the server
+// does not have fails with that credential expired, so a later build has
+// the same tools, and one the server
 // refuses fails with its refusal.
 func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	t.Parallel()
@@ -148,7 +148,8 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	model, _ := scripted(t)
 	r := registration(model, 8192, "", session.MCPServer{Name: "kb", Type: session.MCPHTTP, URL: hs.URL, Credential: "Authorization"})
 	build := func(creds sandbox.Credentials) (*harness, error) {
-		return r.harness(t.Context(), turn{ID: "s", Credentials: creds})
+		r.Credentials = creds
+		return r.harness(t.Context(), turn{ID: "s", Root: "s"})
 	}
 
 	h, err := build(credstest.New(agenthost.Credential{Name: session.MCPCredential("kb"), Token: "kb-secret"}))
@@ -158,12 +159,11 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	t.Cleanup(h.close)
 	found := text(ran(t, h, state{}, callIn{Tool: message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: "{}"}}))
 	_, missing := build(credstest.New())
-	_, none := build(nil)
 	_, refused := build(credstest.New(agenthost.Credential{Name: session.MCPCredential("kb"), Token: "wrong"}))
 
 	expired := &fault.Expired{Credentials: []string{"mcp:kb"}}
-	if found != "found" || !reflect.DeepEqual(missing, expired) || !reflect.DeepEqual(none, expired) || refused == nil {
-		t.Fatalf("found %q, without the credential %v, without credentials %v, refused %v; want found, then mcp:kb expired twice, then the server's refusal", found, missing, none, refused)
+	if found != "found" || !reflect.DeepEqual(missing, expired) || refused == nil {
+		t.Fatalf("found %q, without the credential %v, refused %v; want found, then mcp:kb expired, then the server's refusal", found, missing, refused)
 	}
 }
 

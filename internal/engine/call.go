@@ -14,6 +14,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -202,15 +203,15 @@ func (cc *callContext) setRest(tool string, rest brain.Rest) {
 // tool running again; otherwise the output arrives later as a message to
 // the session. A specialist the session may not start, and an empty task,
 // fail with a correction for the model.
-func (cc *callContext) spawn(s agenthost.Spawn) (Job, error) {
+func (cc *callContext) spawn(s agenthost.Spawn) (hostapi.Job, error) {
 	name, task := strings.TrimSpace(s.Specialist), strings.TrimSpace(s.Task)
 	switch {
 	case !slices.Contains(cc.specialists, name):
-		return Job{}, fault.Correctionf(fault.ErrNotFound, "%q is not one of the agent's specialists", name)
+		return hostapi.Job{}, fault.Correctionf(fault.ErrNotFound, "%q is not one of the agent's specialists", name)
 	case task == "":
-		return Job{}, fault.Correctionf(fault.ErrInvalid, "a task is required: the specialist's goal and constraints")
+		return hostapi.Job{}, fault.Correctionf(fault.ErrInvalid, "a task is required: the specialist's goal and constraints")
 	}
-	j := Job{ID: fmt.Sprintf("%s/j/%s/%s", cc.sessionID, name, uuid.NewString()), Name: name}
+	j := hostapi.Job{ID: fmt.Sprintf("%s/j/%s/%s", cc.sessionID, name, uuid.NewString()), Name: name}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	cc.out.Starts = append(cc.out.Starts, jobStart{ID: j.ID, Name: name, Task: task, Fork: s.Fork})
@@ -225,7 +226,7 @@ func (cc *callContext) spawn(s agenthost.Spawn) (Job, error) {
 // of the session's running children fails with a correction for the
 // model.
 func (cc *callContext) cancelChild(id string) error {
-	if !slices.ContainsFunc(cc.in.Running, func(j Job) bool { return j.ID == id }) {
+	if !slices.ContainsFunc(cc.in.Running, func(j hostapi.Job) bool { return j.ID == id }) {
 		return fault.Correctionf(fault.ErrNotFound, "%q is none of the session's running jobs or specialists", id)
 	}
 	cc.mu.Lock()
@@ -238,8 +239,8 @@ func (cc *callContext) cancelChild(id string) error {
 // host stream once the call's outcome is logged, sharing the key space of
 // the call's side effects (beginEffect): the job, and whether it ended
 // already, which a rerun of the call gives it without queueing it again.
-func (cc *callContext) queue(key string) (Job, bool, error) {
-	j := Job{ID: cc.scope + "/" + key, Name: key}
+func (cc *callContext) queue(key string) (hostapi.Job, bool, error) {
+	j := hostapi.Job{ID: cc.scope + "/" + key, Name: key}
 	rec, err := cc.beginEffect(key)
 	if err != nil || rec.Value != nil || rec.Err != nil {
 		return j, err == nil, err

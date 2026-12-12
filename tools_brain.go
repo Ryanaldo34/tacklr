@@ -6,13 +6,12 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
 // searchTool is search over the knowledge hooks, its kind one of k's
 // record kinds.
-func searchTool(d builtins.Data, k *Knowledge) *Tool {
+func searchTool(d builtinData, k *Knowledge) *Tool {
 	t := builtin(d, "search", func(ctx context.Context, args KnowledgeSearch, cc *CallContext) (string, error) {
 		cc.EmitUpdate("Searching knowledge…")
 		page, err := cc.SearchKnowledge(ctx, args)
@@ -23,7 +22,7 @@ func searchTool(d builtins.Data, k *Knowledge) *Tool {
 }
 
 // openTool is open over the knowledge hooks.
-func openTool(d builtins.Data) *Tool {
+func openTool(d builtinData) *Tool {
 	return builtin(d, "open", func(ctx context.Context, args KnowledgeOpen, cc *CallContext) (string, error) {
 		cc.EmitUpdate("Opening knowledge…")
 		opened, err := cc.OpenKnowledge(ctx, args)
@@ -33,7 +32,7 @@ func openTool(d builtins.Data) *Tool {
 
 // relatedTool is related over the knowledge hooks, its kind one of k's
 // record kinds.
-func relatedTool(d builtins.Data, k *Knowledge) *Tool {
+func relatedTool(d builtinData, k *Knowledge) *Tool {
 	t := builtin(d, "related", func(ctx context.Context, args KnowledgeRelated, cc *CallContext) (string, error) {
 		cc.EmitUpdate("Listing related knowledge…")
 		page, err := cc.RelatedKnowledge(ctx, args)
@@ -56,7 +55,7 @@ type saveArgs struct {
 // saveTool is save over the knowledge hooks, one side effect, so a call
 // that runs again after a crash does not save twice; its kind one of k's
 // write kinds, which its description guides.
-func saveTool(d builtins.Data, k *Knowledge) *Tool {
+func saveTool(d builtinData, k *Knowledge) *Tool {
 	t := builtin(d, "save", func(ctx context.Context, args saveArgs, cc *CallContext) (string, error) {
 		cc.EmitUpdate("Saving knowledge…")
 		title := strings.TrimSpace(args.Title)
@@ -72,7 +71,7 @@ func saveTool(d builtins.Data, k *Knowledge) *Tool {
 		})
 		return indented(saved), err
 	})
-	t.description += kindGuide(k.Kinds, k.WriteKinds)
+	t.def.Description += kindGuide(k.Kinds, k.WriteKinds)
 	setEnum(t, "kind", k.WriteKinds)
 	return t
 }
@@ -90,7 +89,7 @@ type linkResult struct {
 // linkTool is link over the knowledge hooks, one side effect, so a call
 // that runs again after a crash does not link twice; its relation one of
 // k's, which its description guides.
-func linkTool(d builtins.Data, k *Knowledge) *Tool {
+func linkTool(d builtinData, k *Knowledge) *Tool {
 	t := builtin(d, "link", func(ctx context.Context, args KnowledgeLink, cc *CallContext) (string, error) {
 		cc.EmitUpdate("Linking knowledge…")
 		args.Relation, args.Note, args.Role = strings.TrimSpace(args.Relation), strings.TrimSpace(args.Note), strings.TrimSpace(args.Role)
@@ -104,7 +103,7 @@ func linkTool(d builtins.Data, k *Knowledge) *Tool {
 	for _, r := range k.Relations {
 		names = append(names, r.Relation)
 	}
-	t.description += relationGuide(k.Relations)
+	t.def.Description += relationGuide(k.Relations)
 	setEnum(t, "relation", names)
 	return t
 }
@@ -172,7 +171,7 @@ func setEnum(t *Tool, prop string, values []string) {
 	if len(values) == 0 {
 		return
 	}
-	props, _ := t.parameters["properties"].(map[string]any)
+	props, _ := t.def.Schema["properties"].(map[string]any)
 	schema, _ := props[prop].(map[string]any)
 	enum(schema, values)
 }

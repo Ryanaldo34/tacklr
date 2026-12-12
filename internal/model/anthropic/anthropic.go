@@ -5,6 +5,7 @@
 package anthropic
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"slices"
@@ -23,82 +24,51 @@ const (
 	defaultMaxTokens = 64000
 )
 
+// Config is a Model's endpoint and settings.
+type Config struct {
+	// URL is the API's base URL: a gateway in front of the Claude API, or
+	// another Messages API, such as Microsoft Foundry's
+	// https://<resource>.services.ai.azure.com/anthropic/v1. Empty is
+	// https://api.anthropic.com/v1.
+	URL string
+	// APIKey is sent as x-api-key.
+	APIKey string
+	// Model is the model id, such as claude-opus-5-5.
+	Model string
+	// Effort is output_config.effort: low, medium, high, xhigh or max.
+	// Empty sends none, so the model's default applies.
+	Effort string
+	// MaxTokens is max_tokens, the limit on each response. Zero is
+	// 64,000.
+	MaxTokens int
+}
+
 // Model holds only model and endpoint settings. Each request carries its
 // own prompt, so one Model is safe to share across sessions.
 type Model struct {
-	httpClient    *http.Client
-	baseURL       string
-	apiKey        string
-	model         string
-	effort        string
-	maxTokens     int
-	contextWindow int
+	httpClient *http.Client
+	cfg        Config
 }
 
-// New is a client over client, whose requests carry their trace context
-// (W3C traceparent). A nil client is http.DefaultClient's settings.
-func New(client *http.Client) *Model {
-	return &Model{httpClient: model.HTTPClient(client), baseURL: defaultBaseURL}
-}
-
-// WithAPIKey sets the API key, sent as x-api-key.
-func (m *Model) WithAPIKey(key string) *Model {
-	m.apiKey = key
-	return m
-}
-
-// WithModel sets the model id, such as claude-opus-5-5.
-func (m *Model) WithModel(model string) *Model {
-	m.model = model
-	return m
-}
-
-// WithURL sets the API's base URL: a gateway in front of the Claude API,
-// or another Messages API, such as Microsoft Foundry's
-// https://<resource>.services.ai.azure.com/anthropic/v1. The default is
-// https://api.anthropic.com/v1.
-func (m *Model) WithURL(url string) *Model {
-	m.baseURL = url
-	return m
-}
-
-// WithEffort sets output_config.effort: low, medium, high, xhigh or max.
-// Empty sends none, so the model's default applies. Defaults differ by
-// model: claude-opus-5-5 defaults to medium.
-func (m *Model) WithEffort(effort string) *Model {
-	m.effort = effort
-	return m
-}
-
-// WithMaxTokens sets max_tokens, the limit on each response. The default
-// is 64,000.
-func (m *Model) WithMaxTokens(n int) *Model {
-	m.maxTokens = n
-	return m
-}
-
-// WithContextWindow sets the model's context window in tokens, for a model
-// id the client does not know, such as a Foundry deployment name.
-func (m *Model) WithContextWindow(n int) *Model {
-	m.contextWindow = n
-	return m
+// New is a client of cfg's endpoint over client, whose requests carry
+// their trace context (W3C traceparent). A nil client is
+// http.DefaultClient's settings.
+func New(client *http.Client, cfg Config) *Model {
+	cfg.URL = cmp.Or(cfg.URL, defaultBaseURL)
+	return &Model{httpClient: model.HTTPClient(client), cfg: cfg}
 }
 
 // Identity names the provider and the model id.
 func (m *Model) Identity() model.Identity {
-	return model.Identity{Provider: telemetry.GenAIProviderAnthropic, Model: m.model}
+	return model.Identity{Provider: telemetry.GenAIProviderAnthropic, Model: m.cfg.Model}
 }
 
-// MaxContextWindow is the window WithContextWindow set, else the known
-// window of the model id.
+// MaxContextWindow is the known window of the model id.
 func (m *Model) MaxContextWindow() (int, error) {
-	if m.contextWindow > 0 {
-		return m.contextWindow, nil
+	if !isClaude(m.cfg.Model) {
+		return 0, model.UnknownModel(m.cfg.Model)
 	}
-	if !isClaude(m.model) {
-		return 0, model.UnknownModel(m.model)
-	}
-	if hasPrefix(m.model, smallWindowModels) {
+	if hasPrefix(m.cfg.Model, smallWindowModels) {
 		return 200_000, nil
 	}
 	return 1_000_000, nil
@@ -132,8 +102,8 @@ func (m *Model) Invoke(ctx context.Context, req model.Request, emit func(model.D
 func (m *Model) post(path string, body any) model.Post {
 	return model.Post{
 		Client:   m.httpClient,
-		URL:      strings.TrimRight(m.baseURL, "/") + path,
-		Header:   http.Header{"X-Api-Key": {m.apiKey}, "Anthropic-Version": {apiVersion}},
+		URL:      strings.TrimRight(m.cfg.URL, "/") + path,
+		Header:   http.Header{"X-Api-Key": {m.cfg.APIKey}, "Anthropic-Version": {apiVersion}},
 		Body:     encode(body),
 		Classify: classifyStatus,
 	}
@@ -144,8 +114,8 @@ func (m *Model) post(path string, body any) model.Post {
 // has it.
 func (m *Model) request(req model.Request) request {
 	r := request{
-		Model:        m.model,
-		MaxTokens:    m.maxTokens,
+		Model:        m.cfg.Model,
+		MaxTokens:    m.cfg.MaxTokens,
 		Stream:       true,
 		System:       systemBlocks(req.SystemPrompt),
 		Tools:        toolDefinitions(req.Tools),
@@ -158,11 +128,11 @@ func (m *Model) request(req model.Request) request {
 	if req.ToolChoiceNone && len(r.Tools) > 0 {
 		r.ToolChoice = &toolChoice{Type: "none"}
 	}
-	if !hasPrefix(m.model, noAdaptiveThinkingModels) {
+	if !hasPrefix(m.cfg.Model, noAdaptiveThinkingModels) {
 		r.Thinking = &thinking{Type: "adaptive", Display: "summarized"}
 	}
-	if m.effort != "" {
-		r.OutputConfig = &outputConfig{Effort: m.effort}
+	if m.cfg.Effort != "" {
+		r.OutputConfig = &outputConfig{Effort: m.cfg.Effort}
 	}
 	return r
 }

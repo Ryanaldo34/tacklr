@@ -1,6 +1,6 @@
 // Package hostapi is the engine's host API: how applications create,
 // drive and read sessions, and put knowledge files in the agent host's
-// brain. Every surface turns its input into a Command, which Do checks
+// brain. Every surface turns its input into a Command, which the server checks
 // with the agent host's authorize hook and runs on the engine, so the
 // rules have one owner: HTTP with JSON for every command and read, and a
 // WebSocket per session that streams its logged events and the model's
@@ -112,22 +112,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	return cmp.Or(ctx.Err(), err)
 }
 
-// Do runs c for caller: it asks the agent host's authorize hook whether
+// do runs c for caller: it asks the agent host's authorize hook whether
 // caller may take c's action on c's session, then runs it on the engine,
-// and returns its result. Its error is a *session.Rejection: not_found,
-// unavailable (with the owner of a session another engine process owns),
-// unauthorized or invalid. A create of a session that exists is done
-// when it is the request that created it, as a redelivery is, and invalid
-// when it is another.
-func (s *Server) Do(ctx context.Context, caller agenthost.Caller, c wire.Command) (any, error) {
-	out, err := s.do(ctx, caller, c)
-	if err != nil {
-		return nil, rejection(err)
-	}
-	return out, nil
-}
-
-// do is Do, with the engine's errors as they are.
+// and returns its result. It fails with the engine's errors as they are,
+// which rejection turns into the command's: not_found, unavailable (with
+// the owner of a session another engine process owns), unauthorized or
+// invalid. A create of a session that exists is done when it is the
+// request that created it, as a redelivery is, and invalid when it is
+// another.
 func (s *Server) do(ctx context.Context, caller agenthost.Caller, c wire.Command) (any, error) {
 	if err := s.authorize(ctx, caller, c); err != nil {
 		return nil, err
@@ -269,7 +261,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, action string) {
 	} else if action == wire.ActionSubscribe {
 		err = s.subscribe(w, r, caller, c)
 	} else {
-		out, err = s.Do(r.Context(), caller, c)
+		out, err = s.do(r.Context(), caller, c)
 	}
 	switch {
 	case action == wire.ActionSubscribe && err == nil:
@@ -326,9 +318,9 @@ var socketActions = []string{wire.ActionPrompt, wire.ActionResume, wire.ActionIn
 // c.After, logged and live, until the caller or the engine closes it or
 // the session is gone, which it sends as a rejection with no command
 // before it closes; and each command of socketActions the caller sends
-// for the session (Do), which it answers with done or its rejection: any
+// for the session (do), which it answers with done or its rejection: any
 // other is invalid. It fails, before the
-// socket opens, as Do does.
+// socket opens, as do does.
 func (s *Server) subscribe(w http.ResponseWriter, r *http.Request, caller agenthost.Caller, c wire.Command) error {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -357,7 +349,7 @@ func (s *Server) subscribe(w http.ResponseWriter, r *http.Request, caller agenth
 			reply := wire.Message{Type: wire.MessageDone, ID: in.ID}
 			var err error = &session.Rejection{Kind: session.RejectInvalid, Text: fmt.Sprintf("a socket takes no %s; it takes %v", in.Action, socketActions)}
 			if slices.Contains(socketActions, in.Action) {
-				_, err = s.Do(ctx, caller, in)
+				_, err = s.do(ctx, caller, in)
 			}
 			if err != nil {
 				reply.Type, reply.Rejection = wire.MessageRejected, rejection(err)

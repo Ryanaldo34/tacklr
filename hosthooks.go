@@ -100,15 +100,6 @@ func (b AgentHost) hostHooks(creds credential.Credentials) map[string]hookFunc {
 	return hooks
 }
 
-// implemented is the manifest's host_hooks of hooks.
-func implemented(hooks map[string]hookFunc) agenthost.HostHooks {
-	return agenthost.HostHooks{
-		Credentials: hooks[agenthost.TypeCredentialsGet] != nil,
-		Scope:       hooks[agenthost.TypeScope] != nil,
-		Authorize:   hooks[agenthost.TypeAuthorize] != nil,
-	}
-}
-
 // serveHost answers the host hook request the engine sends on stream s
 // with the hook of hooks of its type, and the engine then ends the
 // stream. A request of a hook the agent host does not implement is a

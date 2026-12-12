@@ -1,80 +1,46 @@
 package brain
 
 import (
-	"cmp"
 	"context"
 	"maps"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
-// EngineConfig holds engine-owned knobs (not tool arguments). Ranking,
-// fusion within a backend, recency decay and embedding are each backend's
-// own options. SnippetCap is the evidence quote length in runes (0 selects
-// 240). CandidateK is how many hits Engine asks each source for before it
-// fuses and pages them.
-type EngineConfig struct {
-	CandidateK       int
-	EvidenceN        int
-	SnippetCap       int
-	DefaultLimit     int
-	MaxLimit         int
-	SiblingRadius    int
-	FrontierK        int // max records one hop of a graph walk continues from (default 1000)
-	MaxExpandHops    int // max Depth on Related (default 4)
-	MaxResultSetSize int
-}
+// The engine's limits. Ranking, fusion within a backend, recency decay
+// and embedding are each backend's own options.
+const (
+	// candidateK is how many hits Engine asks each source for before it
+	// fuses and pages them.
+	candidateK = 40
+	// evidenceN is how many of a record's best parts it quotes as
+	// evidence.
+	evidenceN = 3
+	// defaultLimit and maxLimit bound a page.
+	defaultLimit = 10
+	maxLimit     = 50
+	// siblingRadius is how many positions around a part Related lists its
+	// siblings.
+	siblingRadius = 5
+	// frontierK is how many records one hop of a graph walk continues
+	// from.
+	frontierK = 1000
+	// maxExpandHops is the most Depth of Related.
+	maxExpandHops = 4
+	// maxResultSetSize is the most records one search keeps.
+	maxResultSetSize = 1000
+)
 
-// DefaultEngineConfig returns the engine defaults. A zero count on
-// EngineConfig takes the matching field from here.
-func DefaultEngineConfig() EngineConfig {
-	return EngineConfig{
-		CandidateK:       40,
-		EvidenceN:        3,
-		SnippetCap:       defaultSnippetCap,
-		DefaultLimit:     10,
-		MaxLimit:         50,
-		SiblingRadius:    5,
-		FrontierK:        1000,
-		MaxExpandHops:    4,
-		MaxResultSetSize: 1000,
-	}
-}
-
-func (c EngineConfig) withDefaults() EngineConfig {
-	d := DefaultEngineConfig()
-	c.CandidateK = cmp.Or(c.CandidateK, d.CandidateK)
-	c.EvidenceN = cmp.Or(c.EvidenceN, d.EvidenceN)
-	c.SnippetCap = cmp.Or(c.SnippetCap, d.SnippetCap)
-	c.DefaultLimit = cmp.Or(c.DefaultLimit, d.DefaultLimit)
-	c.MaxLimit = cmp.Or(c.MaxLimit, d.MaxLimit)
-	c.SiblingRadius = cmp.Or(c.SiblingRadius, d.SiblingRadius)
-	c.FrontierK = cmp.Or(c.FrontierK, d.FrontierK)
-	c.MaxExpandHops = cmp.Or(c.MaxExpandHops, d.MaxExpandHops)
-	c.MaxResultSetSize = cmp.Or(c.MaxResultSetSize, d.MaxResultSetSize)
-	return c
-}
-
-// EngineOption configures NewEngine.
-type EngineOption func(*Engine)
-
-// WithConfig sets the engine configuration (normalized by NewEngine).
-func WithConfig(cfg EngineConfig) EngineOption {
-	return func(eng *Engine) { eng.cfg = cfg }
-}
-
-// WithGraph adds the knowledge graph: it receives every committed write of
-// a record, ranks objects and links for Search, and walks relations for
-// Related. It also enables Link.
-func WithGraph(g Graph) EngineOption {
-	return func(eng *Engine) { eng.graph = g }
-}
-
-// WithKinds registers host-defined object kinds; NewEngine fails when one
-// is invalid or repeated. A host that keeps its kinds in the store passes
-// what Store.ListKinds returns.
-func WithKinds(specs ...knowledge.KindSpec) EngineOption {
-	return func(eng *Engine) { eng.specs = append(eng.specs, specs...) }
+// Config is what an Engine runs with: its knowledge graph (nil: none),
+// which receives every committed write of a record, ranks objects and
+// links for Search, walks relations for Related and enables Link; its
+// kinds, which make the kind catalog (none: open mode, any kind goes);
+// and the relations Link may create, each between records of the kinds
+// it names (none: any relation goes).
+type Config struct {
+	Graph     Graph
+	Kinds     []knowledge.KindSpec
+	Relations []knowledge.RelationSpec
 }
 
 // Engine is the boundary over a Store and an optional Graph. It validates
@@ -83,27 +49,19 @@ func WithKinds(specs ...knowledge.KindSpec) EngineOption {
 // the store, and pages. The backends own retrieval.
 type Engine struct {
 	store     Store
-	graph     Graph // optional
+	graph     Graph
 	relations []knowledge.RelationSpec
-	cfg       EngineConfig
-	specs     []knowledge.KindSpec
 	kinds     knowledge.KindCatalog
 }
 
-// NewEngine builds an Engine over store. It fails when a kind is invalid
-// or repeated.
-func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
-	e := &Engine{store: store, cfg: DefaultEngineConfig()}
-	for _, opt := range opts {
-		opt(e)
-	}
-	kinds, err := newKindCatalog(e.specs)
+// NewEngine builds an Engine over store with cfg. It fails when a kind is
+// invalid or repeated.
+func NewEngine(store Store, cfg Config) (*Engine, error) {
+	kinds, err := newKindCatalog(cfg.Kinds)
 	if err != nil {
 		return nil, err
 	}
-	e.kinds, e.specs = kinds, nil
-	e.cfg = e.cfg.withDefaults()
-	return e, nil
+	return &Engine{store: store, graph: cfg.Graph, relations: cfg.Relations, kinds: kinds}, nil
 }
 
 // Kinds returns a copy of the engine's kind catalog; empty is open mode.
@@ -113,9 +71,9 @@ func (e *Engine) Kinds() knowledge.KindCatalog {
 
 func (e *Engine) normalizeLimit(limit int) int {
 	if limit <= 0 {
-		return e.cfg.DefaultLimit
+		return defaultLimit
 	}
-	return min(limit, e.cfg.MaxLimit)
+	return min(limit, maxLimit)
 }
 
 // checkScope fails when ctx is done or ns is invalid.

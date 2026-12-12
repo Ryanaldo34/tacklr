@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
@@ -39,21 +38,21 @@ func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T)
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			store, pool := testDBWith(t, postgres.Options{StatementTimeout: tc.timeout})
+			store, schema := testDBWith(t, postgres.Options{StatementTimeout: tc.timeout})
 			scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a")}
 			doc := brain.Object{ID: uuid.New(), Kind: "Document", Namespace: scope.Namespace}
 			if err := storetest.Put(t.Context(), store, doc); err != nil {
 				t.Fatal(err)
 			}
-			holder, err := pool.Begin(t.Context())
+			holder, err := pgtest.Admin(t).Begin(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = holder.Rollback(context.Background()) })
-			if _, err := holder.Exec(t.Context(), `SELECT 1 FROM objects WHERE id = $1 FOR UPDATE`, doc.ID); err != nil {
+			if _, err := holder.Exec(t.Context(), `SELECT 1 FROM `+schema+`.objects WHERE id = $1 FOR UPDATE`, doc.ID); err != nil {
 				t.Fatal(err)
 			}
-			eng, err := brain.NewEngine(store)
+			eng, err := brain.NewEngine(store, brain.Config{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -77,38 +76,32 @@ func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T)
 }
 
 // testDB is a set-up store over its own schema, so a test never sees or
-// resets another test's rows. pool reaches the same schema.
-func testDB(t *testing.T) (*postgres.Store, *pgxpool.Pool) {
+// resets another test's rows, and the schema.
+func testDB(t *testing.T) (*postgres.Store, string) {
 	t.Helper()
 	return testDBWith(t, postgres.Options{})
 }
 
 // testDBWith is testDB with opts; Schema and EmbeddingDim are the test's own.
-func testDBWith(t *testing.T, opts postgres.Options) (*postgres.Store, *pgxpool.Pool) {
+func testDBWith(t *testing.T, opts postgres.Options) (*postgres.Store, string) {
 	t.Helper()
 	opts.Schema, opts.EmbeddingDim = pgtest.Schema(t), 3
-	store, pool := testOpen(t, opts)
+	store := testOpen(t, opts)
 	if err := store.Setup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return store, pool
+	return store, opts.Schema
 }
 
-// testOpen is a Store over a pool of the container that Configure set up
-// with opts, as a host builds one. The pool reaches the Store's schema.
-func testOpen(t *testing.T, opts postgres.Options) (*postgres.Store, *pgxpool.Pool) {
+// testOpen is a Store with opts on the container, closed when t ends.
+func testOpen(t *testing.T, opts postgres.Options) *postgres.Store {
 	t.Helper()
-	cfg, err := pgxpool.ParseConfig(pgtest.Conn(t))
+	store, err := postgres.Open(t.Context(), pgtest.Conn(t), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	postgres.Configure(cfg, opts)
-	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return postgres.Open(pool, opts), pool
+	t.Cleanup(store.Close)
+	return store
 }
 
 // TestPostgresStore_isolationContract: postgres.Store meets the store contract
@@ -130,8 +123,7 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 	ctx := t.Context()
 	schema := pgtest.Schema(t)
 	newStore := func(dim int) *postgres.Store {
-		store, _ := testOpen(t, postgres.Options{Schema: schema, EmbeddingDim: dim, StatementTimeout: 50 * time.Millisecond})
-		return store
+		return testOpen(t, postgres.Options{Schema: schema, EmbeddingDim: dim, StatementTimeout: 50 * time.Millisecond})
 	}
 	deal := knowledge.KindSpec{Kind: "Deal", IsParent: true, Description: "sales"}
 	holder, err := pgtest.Admin(t).Begin(ctx)
@@ -177,14 +169,14 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 	}
 }
 
-// TestStore_aClosedPoolFailsEveryCall: after the pool closes, every store
+// TestStore_aClosedPoolFailsEveryCall: after the store closes, every store
 // call, and every engine call that reads or writes the store, returns the
 // driver's error.
 func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	store, pool := testDB(t)
-	eng, err := brain.NewEngine(store, brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})))
+	store, _ := testDB(t)
+	eng, err := brain.NewEngine(store, brain.Config{Graph: brain.NewMemoryGraph(brain.MemoryGraphOptions{})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,14 +196,14 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	if err != nil || !first.More {
 		t.Fatalf("first page = %+v %v, want more", first, err)
 	}
-	fresh, err := brain.NewEngine(store)
+	fresh, err := brain.NewEngine(store, brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	session := brain.Scope{Namespace: scope.Namespace, SessionID: "s1"}
 	ns, id := scope.Namespace, ids[0]
 	doc := brain.Indexed{Object: brain.Object{ID: uuid.New(), Kind: "Document", Namespace: ns}}
-	pool.Close()
+	store.Close()
 
 	errs := map[string]error{
 		"soft delete":         store.SoftDelete(ctx, scope, id, time.Now()),

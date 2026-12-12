@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -44,19 +43,7 @@ func verdict(r agenthost.Retry, failed int, kind fault.Kind) (string, time.Durat
 	case !retries(r, kind) || failed >= r.Attempts:
 		return agenthost.VerdictTerminal, 0
 	}
-	return agenthost.VerdictRetry, Backoff(agenthost.Duration(r.BackoffMS), agenthost.Duration(r.MaxBackoffMS), failed)
-}
-
-// Backoff is the wait after the failed-th failed attempt, from 1: base
-// (zero: a second), doubled after each further one up to ceiling (zero:
-// 30 seconds).
-func Backoff(base, ceiling time.Duration, failed int) time.Duration {
-	d := cmp.Or(max(base, 0), time.Second)
-	ceiling = cmp.Or(max(ceiling, 0), 30*time.Second)
-	for range failed - 1 {
-		d = min(d*2, ceiling)
-	}
-	return min(d, ceiling)
+	return agenthost.VerdictRetry, fault.Backoff(agenthost.Duration(r.BackoffMS), agenthost.Duration(r.MaxBackoffMS), failed)
 }
 
 // attempts runs attempt until it succeeds or fail ends it. failed is how
@@ -90,18 +77,10 @@ func attempts(ctx context.Context, timeout time.Duration, failed int, attempt fu
 			return end
 		}
 		slog.WarnContext(ctx, "attempt failed, running again", "area", telemetry.AreaHarness, "failed", failed, "backoff", wait, "error", err)
-		if err := sleep(ctx, wait); err != nil {
+		if err := fault.Sleep(ctx, wait); err != nil {
 			return err
 		}
 	}
-}
-
-// sleep waits d, or until ctx ends: then it returns ctx's error.
-func sleep(ctx context.Context, d time.Duration) error {
-	waited, cancel := context.WithTimeout(ctx, d)
-	defer cancel()
-	<-waited.Done()
-	return ctx.Err()
 }
 
 // retried runs attempt under r until it succeeds, or until an error that

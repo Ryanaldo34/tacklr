@@ -37,8 +37,8 @@ func (p profile) retry() agenthost.Retry {
 // turn is the session a harness runs the agent for.
 type turn struct {
 	// ID is the session's id, and Root the id of the root of its tree:
-	// the session whose credentials it uses (empty: ID); Parent is the
-	// session that started it, if any.
+	// the session whose credentials it uses; Parent is the session that
+	// started it, if any.
 	ID, Root, Parent string
 	// Agent is the agent host's agent the session's tree runs, by name;
 	// empty is the agent host's default agent.
@@ -48,23 +48,22 @@ type turn struct {
 	Specialist string
 	// MCP are the session's own MCP servers, besides the agent's.
 	MCP []session.MCPServer
-	// Credentials is the engine's source of its users' credentials, the
-	// agent host's credentials hook (hostCredentials): an MCP server with
-	// a Credential connects with its own. Nil has none.
-	Credentials sandbox.Credentials
 }
 
 // registered is an agent host's registration with what the engine built
 // from its manifest and secrets for its sessions: the client of each of
 // its models, by name; its brain (nil: none), which its knowledge hooks
 // reach and which keeps the messages leaving a session's window for
-// search; and its sandbox client (nil: none), which its scripts run on,
-// each session's on a worker of its own.
+// search; its sandbox client (nil: none), which its scripts run on,
+// each session's on a worker of its own; and the engine's source of its
+// users' credentials, the agent host's credentials hook
+// (hostCredentials), which an MCP server with a Credential connects with.
 type registered struct {
 	*registry.Registration
-	Models  map[string]model.Model
-	Brain   *brain.Engine
-	Sandbox *sandbox.Client
+	Models      map[string]model.Model
+	Brain       *brain.Engine
+	Sandbox     *sandbox.Client
+	Credentials sandbox.Credentials
 }
 
 // harness builds the harness of turn's session: it runs turn's agent, or
@@ -79,7 +78,6 @@ type registered struct {
 // model reports none, and with the error of a server it cannot connect or
 // whose credential it cannot read.
 func (r *registered) harness(ctx context.Context, turn turn) (*harness, error) {
-	turn.Root = cmp.Or(turn.Root, turn.ID)
 	m := r.Manifest
 	agent, spec, err := m.Session(turn.Agent, turn.Specialist)
 	if err != nil {
@@ -99,7 +97,7 @@ func (r *registered) harness(ctx context.Context, turn turn) (*harness, error) {
 	if m.Sandbox {
 		host.sandbox = sandbox.NewWarm(r.Sandbox, turn.ID, turn.Root)
 	}
-	mcpTools, mcpClose, err := connectMCP(ctx, servers, retries, turn)
+	mcpTools, mcpClose, err := connectMCP(ctx, servers, retries, turn.Root, r.Credentials)
 	if err != nil {
 		return nil, err
 	}
@@ -148,13 +146,13 @@ func checkMCP(servers []session.MCPServer) error {
 	return nil
 }
 
-// connectMCP connects servers with client for turn and is their tools,
-// each call one side effect run again as retries says for its server, and
-// the func that closes them. A server with a Credential connects with the
-// token of its credential, which turn's Credentials give for the root
-// session (none: it expired). It fails with the error of a credential it
-// cannot read, an expiry naming it, or of the servers it cannot connect.
-func connectMCP(ctx context.Context, servers []session.MCPServer, retries map[string]agenthost.Retry, turn turn) ([]*tool, func(), error) {
+// connectMCP connects servers for a session of the tree root and is their
+// tools, each call one side effect run again as retries says for its
+// server, and the func that closes them. A server with a Credential
+// connects with the token of its credential, which creds give for root.
+// It fails with the error of a credential it cannot read, an expiry
+// naming it, or of the servers it cannot connect.
+func connectMCP(ctx context.Context, servers []session.MCPServer, retries map[string]agenthost.Retry, root string, creds sandbox.Credentials) ([]*tool, func(), error) {
 	if len(servers) == 0 {
 		return nil, nil, nil
 	}
@@ -164,10 +162,7 @@ func connectMCP(ctx context.Context, servers []session.MCPServer, retries map[st
 			continue
 		}
 		name := session.MCPCredential(srv.Name)
-		if turn.Credentials == nil {
-			return nil, nil, fault.Named(name, fault.ErrAuthExpired)
-		}
-		c, err := turn.Credentials.Get(ctx, turn.Root, name)
+		c, err := creds.Get(ctx, root, name)
 		if err != nil {
 			return nil, nil, fault.Named(name, err)
 		}

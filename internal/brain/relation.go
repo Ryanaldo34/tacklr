@@ -8,12 +8,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
-// WithRelations limits the relations Link creates to specs, each between
-// records of the kinds it names. Without it any relation goes.
-func WithRelations(specs ...knowledge.RelationSpec) EngineOption {
-	return func(eng *Engine) { eng.relations = specs }
-}
-
 // checkRelation checks that rel may join a record of kind from to one of
 // kind to.
 func (e *Engine) checkRelation(rel, from, to string) error {

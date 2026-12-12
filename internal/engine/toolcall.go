@@ -5,6 +5,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -23,16 +24,15 @@ func (c roundCall) asking() bool { return !c.Out.done() && c.Out.Ask != nil && c
 // callIn is the input of a run of a call, beside the session's State and
 // the turn's mounts: the call, the user's answer to its ask, the end of
 // the specialist it waits on, the session's running jobs and specialists,
-// and whether the session's auto-approve is on
-// (toolInvocation.AutoApprove).
+// and whether the session's auto-approve is on, which middleware sees.
 type callIn struct {
 	Tool   message.ToolCall `json:"tool"`
 	Answer *session.Answer  `json:"answer,omitempty"`
 	// JobEnd is the end of the specialist the call waits on: the call is
 	// done with it.
-	JobEnd      *jobEnd `json:"jobEnd,omitempty"`
-	Running     []Job   `json:"running,omitempty"`
-	AutoApprove bool    `json:"autoApprove,omitempty"`
+	JobEnd      *jobEnd       `json:"jobEnd,omitempty"`
+	Running     []hostapi.Job `json:"running,omitempty"`
+	AutoApprove bool          `json:"autoApprove,omitempty"`
 }
 
 // callOut is how a run of a call ended: with its result (Done), asking its
@@ -47,7 +47,7 @@ type callOut struct {
 	Ask         *session.Ask     `json:"ask,omitempty"`
 	Await       string           `json:"await,omitempty"`
 	Starts      []jobStart       `json:"starts,omitempty"`
-	Queued      []Job            `json:"queued,omitempty"`
+	Queued      []hostapi.Job    `json:"queued,omitempty"`
 	Cancels     []string         `json:"cancels,omitempty"`
 	Writes      callWrites       `json:"writes,omitzero"`
 }

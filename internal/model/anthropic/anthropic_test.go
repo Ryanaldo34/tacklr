@@ -28,6 +28,13 @@ type api struct {
 	streams  []string
 	requests []map[string]any
 	header   http.Header
+	srv      *httptest.Server
+}
+
+// with is a Model of the API with cfg, its URL the API's.
+func (a *api) with(cfg anthropic.Config) *anthropic.Model {
+	cfg.URL = a.srv.URL
+	return anthropic.New(a.srv.Client(), cfg)
 }
 
 func newAPI(t *testing.T, streams ...string) (*anthropic.Model, *api) {
@@ -51,7 +58,8 @@ func newAPI(t *testing.T, streams ...string) (*anthropic.Model, *api) {
 		_, _ = io.WriteString(w, stream)
 	}))
 	t.Cleanup(srv.Close)
-	return anthropic.New(srv.Client()).WithAPIKey("key").WithModel("claude-opus-5-5").WithURL(srv.URL), a
+	a.srv = srv
+	return a.with(anthropic.Config{APIKey: "key", Model: "claude-opus-5-5"}), a
 }
 
 // sse is a stream of events, each an event line and a data line.
@@ -102,22 +110,20 @@ func hello() model.Request {
 // TestModel_capabilitiesFollowTheModelID: every model takes the four
 // image types and PDF. A Claude model id, also behind a gateway's prefix,
 // has a 1M-token window, or 200K on an older model. Another id, such as a
-// deployment name, has no known window unless the host sets one.
+// deployment name, has no known window.
 func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	t.Parallel()
 	mimes := []string{"image/png", "image/webp", "application/pdf", "application/zip"}
 	for _, tc := range []struct {
 		model, window string
-		set           int
 		supports      []bool
 	}{
 		{model: "claude-opus-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, false}},
 		{model: "claude-haiku-4-5", window: "200000 <nil>", supports: []bool{true, true, true, false}},
 		{model: "gateway/claude-sonnet-5-5", window: "1000000 <nil>", supports: []bool{true, true, true, false}},
 		{model: "my-deployment", window: `0 max context window: unknown model "my-deployment": unknown model`, supports: []bool{true, true, true, false}},
-		{model: "my-deployment", set: 8000, window: "8000 <nil>", supports: []bool{true, true, true, false}},
 	} {
-		m := anthropic.New(nil).WithModel(tc.model).WithContextWindow(tc.set)
+		m := anthropic.New(nil, anthropic.Config{Model: tc.model})
 		n, err := m.MaxContextWindow()
 		supports := make([]bool, len(mimes))
 		for i, mime := range mimes {
@@ -125,7 +131,7 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 		}
 
 		if got := fmt.Sprint(n, " ", err); got != tc.window || !slices.Equal(supports, tc.supports) || m.Identity() != (model.Identity{Provider: "anthropic", Model: tc.model}) {
-			t.Errorf("%s (window %d): window %s, supports %v of %v; want %s and %v", tc.model, tc.set, got, supports, mimes, tc.window, tc.supports)
+			t.Errorf("%s: window %s, supports %v of %v; want %s and %v", tc.model, got, supports, mimes, tc.window, tc.supports)
 		}
 	}
 }
@@ -287,9 +293,9 @@ func TestInvoke_aRequestThatMustNotCallToolsSendsToolChoiceNone(t *testing.T) {
 
 func TestInvoke_asksAnAdaptiveModelToThinkAtItsEffort(t *testing.T) {
 	t.Parallel()
-	m, a := newAPI(t, textReply("a"))
+	_, a := newAPI(t, textReply("a"))
 
-	body := sent(t.Context(), t, m.WithEffort("high"), a, hello())
+	body := sent(t.Context(), t, a.with(anthropic.Config{APIKey: "key", Model: "claude-opus-5-5", Effort: "high"}), a, hello())
 
 	if !same(body["thinking"], `{"display":"summarized","type":"adaptive"}`) || !same(body["output_config"], `{"effort":"high"}`) || body["max_tokens"] != 64000.0 {
 		t.Errorf("thinking %v, output_config %v, max_tokens %v; want summarized adaptive thinking at high effort and the default limit", body["thinking"], body["output_config"], body["max_tokens"])
@@ -298,9 +304,9 @@ func TestInvoke_asksAnAdaptiveModelToThinkAtItsEffort(t *testing.T) {
 
 func TestInvoke_sendsTheModelItsMaxTokensTheKeyAndTheAPIVersion(t *testing.T) {
 	t.Parallel()
-	m, a := newAPI(t, textReply("a"))
+	_, a := newAPI(t, textReply("a"))
 
-	body := sent(t.Context(), t, m.WithModel("claude-haiku-4-5").WithMaxTokens(1000), a, hello())
+	body := sent(t.Context(), t, a.with(anthropic.Config{APIKey: "key", Model: "claude-haiku-4-5", MaxTokens: 1000}), a, hello())
 
 	if body["max_tokens"] != 1000.0 || body["model"] != "claude-haiku-4-5" {
 		t.Errorf("request = %v, want claude-haiku-4-5 with 1000 max tokens", body)
@@ -441,7 +447,7 @@ func TestInvoke_failuresAreTyped(t *testing.T) {
 			t.Parallel()
 			srv := httptest.NewServer(tc.handler)
 			t.Cleanup(srv.Close)
-			m := anthropic.New(srv.Client()).WithAPIKey("k").WithModel("claude-opus-5-5").WithURL(srv.URL)
+			m := anthropic.New(srv.Client(), anthropic.Config{URL: srv.URL, APIKey: "k", Model: "claude-opus-5-5"})
 
 			_, _, err := invoke(t.Context(), m, hello())
 
@@ -463,7 +469,7 @@ func TestCountTokens_sendsTheRequestWithoutItsResponseSettings(t *testing.T) {
 		_, _ = io.WriteString(w, `{"input_tokens":42}`)
 	}))
 	t.Cleanup(srv.Close)
-	m := anthropic.New(srv.Client()).WithAPIKey("k").WithModel("claude-opus-5-5").WithEffort("high").WithURL(srv.URL)
+	m := anthropic.New(srv.Client(), anthropic.Config{URL: srv.URL, APIKey: "k", Model: "claude-opus-5-5", Effort: "high"})
 
 	n, err := m.CountTokens(t.Context(), hello())
 

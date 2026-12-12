@@ -13,7 +13,6 @@ import (
 	"sync"
 
 	helix "github.com/helixdb/helix-db/sdks/go"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/brain/helixgraph"
@@ -24,7 +23,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model/openai"
 	"github.com/ryanaldo34/tacklr/internal/sandbox"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
 // live is what the engine built from registrations' secrets for their
@@ -61,7 +59,7 @@ func newLive(r *registry.Server, creds sandbox.Credentials) *live {
 // manifest and secrets. It fails naming the secret of what it cannot
 // build, never its value; the step that asked runs again.
 func (l *live) registered(ctx context.Context, reg *registry.Registration) (*registered, error) {
-	out := &registered{Registration: reg, Models: map[string]model.Model{}}
+	out := &registered{Registration: reg, Models: map[string]model.Model{}, Credentials: l.creds}
 	for _, n := range l.needs(reg, out) {
 		v, err := l.get(ctx, reg, n.key, n.build)
 		if err != nil {
@@ -194,17 +192,12 @@ func key(kind string, config ...any) string {
 func modelOf(m agenthost.Model, p agenthost.Provider) model.Model {
 	st := m.Settings
 	if p.Kind == "anthropic" {
-		c := anthropic.New(nil).WithAPIKey(p.APIKey).WithModel(m.Model).WithEffort(st.Effort).WithMaxTokens(st.MaxTokens)
-		if p.Endpoint != "" {
-			c = c.WithURL(p.Endpoint)
-		}
-		return c
+		return anthropic.New(nil, anthropic.Config{URL: p.Endpoint, APIKey: p.APIKey, Model: m.Model, Effort: st.Effort, MaxTokens: st.MaxTokens})
 	}
-	c := openai.New(nil).WithAPIKey(p.APIKey).WithModel(m.Model).WithReasoningSummary(st.ReasoningSummary).WithReasoningLevel(st.ReasoningLevel).WithProviderOnly(st.ProviderOnly...)
-	if p.Endpoint != "" {
-		c = c.WithURL(p.Endpoint)
-	}
-	return c
+	return openai.New(nil, openai.Config{
+		URL: p.Endpoint, APIKey: p.APIKey, Model: m.Model,
+		ReasoningLevel: st.ReasoningLevel, ReasoningSummary: st.ReasoningSummary, ProviderOnly: st.ProviderOnly,
+	})
 }
 
 // brainOf opens the brain of k on the store and graph of s, embedding
@@ -217,16 +210,15 @@ func brainOf(ctx context.Context, k agenthost.Knowledge, s agenthost.BrainSecret
 		embedding.Embedder = brain.NewAPIEmbedder(nil, s.Embedder.Endpoint, s.Embedder.APIKey, e.Model, e.Dimensions)
 		dims = e.Dimensions
 	}
-	var specs []knowledge.KindSpec
+	cfg := brain.Config{Relations: k.Relations}
 	for name, kind := range k.Kinds {
 		kind.Kind = name
-		specs = append(specs, kind)
+		cfg.Kinds = append(cfg.Kinds, kind)
 	}
-	rels := make([]knowledge.RelationSpec, len(k.Relations))
+	relations := make([]string, len(k.Relations))
 	for i, r := range k.Relations {
-		rels[i] = knowledge.RelationSpec(r)
+		relations[i] = r.Relation
 	}
-	opts := []brain.EngineOption{brain.WithKinds(specs...), brain.WithRelations(rels...)}
 	var store brain.Store
 	closer := func() {}
 	switch k.Store.Kind {
@@ -235,59 +227,36 @@ func brainOf(ctx context.Context, k agenthost.Knowledge, s agenthost.BrainSecret
 		mem.Embedding = embedding
 		store = mem
 	default:
-		pool, err := pgPool(s.Store.DSN, postgres.Options{EmbeddingDim: dims, Embedding: embedding})
+		pg, err := postgres.Open(ctx, s.Store.DSN, postgres.Options{EmbeddingDim: dims, Embedding: embedding})
 		if err != nil {
 			return nil, nil, fmt.Errorf("secrets.brain.store.dsn: %w", err)
 		}
-		pg := postgres.Open(pool, postgres.Options{EmbeddingDim: dims, Embedding: embedding})
-		if err := pg.Setup(ctx, specs...); err != nil {
-			pool.Close()
+		if err := pg.Setup(ctx, cfg.Kinds...); err != nil {
+			pg.Close()
 			return nil, nil, fmt.Errorf("secrets.brain.store.dsn: %w", err)
 		}
-		store, closer = pg, pool.Close
+		store, closer = pg, pg.Close
 	}
 	switch g := k.Graph; {
 	case g == nil:
 	case g.Kind == "memory":
-		opts = append(opts, brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{Embedding: embedding, EdgeRelations: relationNames(rels)})))
+		cfg.Graph = brain.NewMemoryGraph(brain.MemoryGraphOptions{Embedding: embedding, EdgeRelations: relations})
 	default:
 		client, err := helix.NewClient(s.Graph.DSN)
 		if err == nil {
-			var graph *helixgraph.Graph
-			if graph, err = helixgraph.Open(ctx, client, helixgraph.Options{Dimension: uint(dims), Embedding: embedding, EdgeRelations: relationNames(rels)}); err == nil {
-				opts = append(opts, brain.WithGraph(graph))
-			}
+			cfg.Graph, err = helixgraph.Open(ctx, client, helixgraph.Options{Dimension: uint(dims), Embedding: embedding, EdgeRelations: relations})
 		}
 		if err != nil {
 			closer()
 			return nil, nil, fmt.Errorf("secrets.brain.graph.dsn: %w", err)
 		}
 	}
-	engine, err := brain.NewEngine(store, opts...)
+	engine, err := brain.NewEngine(store, cfg)
 	if err != nil {
 		closer()
 		return nil, nil, fmt.Errorf("knowledge.kinds: %w", err)
 	}
 	return engine, closer, nil
-}
-
-// pgPool is a pool on dsn configured for the brain store of opts.
-func pgPool(dsn string, opts postgres.Options) (*pgxpool.Pool, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		return nil, err
-	}
-	postgres.Configure(cfg, opts)
-	return pgxpool.NewWithConfig(context.Background(), cfg)
-}
-
-// relationNames are the names of rels.
-func relationNames(rels []knowledge.RelationSpec) []string {
-	out := make([]string, len(rels))
-	for i, r := range rels {
-		out[i] = r.Relation
-	}
-	return out
 }
 
 // sandboxOf is the client of supervisor s, which it dials with s's

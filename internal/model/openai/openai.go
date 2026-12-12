@@ -16,30 +16,39 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 )
 
+// Config is a Model's endpoint and settings.
+type Config struct {
+	// URL is the Responses API's base URL. Empty is
+	// https://api.openai.com/v1.
+	URL string
+	// APIKey is sent as a bearer token.
+	APIKey string
+	// Model is the model id.
+	Model string
+	// ReasoningLevel is the reasoning effort: low, medium or high (empty:
+	// none sent).
+	ReasoningLevel string
+	// ReasoningSummary is reasoning.summary: auto, concise or detailed.
+	// Empty is auto when ReasoningLevel is set, so the reasoning streams
+	// as reasoning deltas, and none otherwise.
+	ReasoningSummary string
+	// ProviderOnly pins OpenRouter routing to these provider slugs with
+	// fallbacks off. Endpoints that ignore provider routing are
+	// unaffected.
+	ProviderOnly []string
+}
+
 // Model holds only model and endpoint settings; each
 // request carries its own prompt and cache key, so one is safe to share.
 type Model struct {
-	apiKey string
-	model  string
-	// reasoning effort: "low" | "medium" | "high" (provider-specific).
-	reasoning string
-	// reasoningSummary: "auto" | "concise" | "detailed". Empty omits the field.
-	// Required for Azure OpenAI/Foundry to stream response.reasoning_summary_text.delta.
-	reasoningSummary string
-	httpClient       *http.Client
-	baseURL          string
-	// keyOnlyCache sends prompt_cache_key alone: OpenRouter rejects the
-	// GPT-5.6 cache options.
-	keyOnlyCache bool
-	// providerOnly pins routing to these provider slugs with fallbacks off.
-	// Empty leaves provider choice to the endpoint.
-	providerOnly []string
+	httpClient *http.Client
+	cfg        Config
 }
 
 // promptCache is a request's cache profile for the model and endpoint.
 // Every profile sends key as prompt_cache_key. xAI also reads it as
-// x-grok-conv-id and rejects the GPT-5.6 fields; GPT-5.6+ gets its cache
-// options and content-block breakpoints.
+// x-grok-conv-id and rejects the GPT-5.6 fields; OpenRouter rejects them
+// too; GPT-5.6+ gets its cache options and content-block breakpoints.
 type promptCache struct {
 	key         string
 	grokHeader  bool
@@ -47,76 +56,45 @@ type promptCache struct {
 }
 
 func (s *Model) promptCache(key string) promptCache {
-	grok := strings.Contains(strings.ToLower(s.baseURL), "x.ai") || strings.HasPrefix(strings.ToLower(s.model), "grok")
-	return promptCache{key: key, grokHeader: grok && !s.keyOnlyCache, breakpoints: !grok && !s.keyOnlyCache}
+	url := strings.ToLower(s.cfg.URL)
+	if strings.Contains(url, "openrouter.ai") {
+		return promptCache{key: key}
+	}
+	grok := strings.Contains(url, "x.ai") || strings.HasPrefix(strings.ToLower(s.cfg.Model), "grok")
+	return promptCache{key: key, grokHeader: grok, breakpoints: !grok}
 }
 
-// New is a model client over client, whose requests carry their trace
-// context (W3C traceparent), so a gateway before the provider continues
-// the turn's trace. A nil client is http.DefaultClient's settings.
-func New(client *http.Client) *Model {
-	return &Model{httpClient: model.HTTPClient(client), baseURL: "https://api.openai.com/v1"}
-}
-
-func (s *Model) WithAPIKey(key string) *Model {
-	s.apiKey = key
-	return s
-}
-
-func (s *Model) WithModel(model string) *Model {
-	s.model = model
-	return s
+// New is a model client of cfg's endpoint over client, whose requests
+// carry their trace context (W3C traceparent), so a gateway before the
+// provider continues the turn's trace. A nil client is
+// http.DefaultClient's settings.
+func New(client *http.Client, cfg Config) *Model {
+	cfg.URL = cmp.Or(cfg.URL, "https://api.openai.com/v1")
+	if cfg.ReasoningLevel != "" {
+		cfg.ReasoningSummary = cmp.Or(cfg.ReasoningSummary, "auto")
+	}
+	return &Model{httpClient: model.HTTPClient(client), cfg: cfg}
 }
 
 // Identity names the provider and the model id.
 func (s *Model) Identity() model.Identity {
-	return model.Identity{Provider: telemetry.GenAIProviderOpenAI, Model: s.model}
-}
-
-func (s *Model) WithURL(url string) *Model {
-	s.baseURL = url
-	return s
-}
-
-// WithProviderOnly pins OpenRouter routing to the given provider slugs and
-// disables fallbacks. Endpoints that ignore provider routing are unaffected.
-func (s *Model) WithProviderOnly(slugs ...string) *Model {
-	s.providerOnly = slugs
-	return s
-}
-
-// WithReasoningLevel sets the reasoning effort ("low", "medium", "high").
-// A level with no summary set asks for the "auto" summary, so the
-// reasoning streams as reasoning deltas.
-func (s *Model) WithReasoningLevel(level string) *Model {
-	s.reasoning = level
-	if level != "" && s.reasoningSummary == "" {
-		s.reasoningSummary = "auto"
-	}
-	return s
-}
-
-// WithReasoningSummary sets reasoning.summary on Responses API requests
-// ("auto", "concise", "detailed"). Empty clears it.
-func (s *Model) WithReasoningSummary(summary string) *Model {
-	s.reasoningSummary = summary
-	return s
+	return model.Identity{Provider: telemetry.GenAIProviderOpenAI, Model: s.cfg.Model}
 }
 
 // SupportsMIME implements model.Model for the selected model id.
 func (s *Model) SupportsMIME(mimeType string) bool {
-	return modelSupportsMIME(s.model, mimeType)
+	return modelSupportsMIME(s.cfg.Model, mimeType)
 }
 
 // MaxContextWindow is the window of the first of contextWindows whose
 // prefix the model id has.
 func (s *Model) MaxContextWindow() (int, error) {
 	for _, w := range contextWindows {
-		if strings.HasPrefix(s.model, w.prefix) {
+		if strings.HasPrefix(s.cfg.Model, w.prefix) {
 			return w.tokens, nil
 		}
 	}
-	return 0, model.UnknownModel(s.model)
+	return 0, model.UnknownModel(s.cfg.Model)
 }
 
 // CountTokens counts req's input tokens with /responses/input_tokens. A
@@ -124,14 +102,14 @@ func (s *Model) MaxContextWindow() (int, error) {
 // model.ErrCannotCount.
 func (s *Model) CountTokens(ctx context.Context, req model.Request) (int, error) {
 	cache := s.promptCache(req.CacheKey)
-	return model.Count(ctx, s.post("/responses/input_tokens", wire.CountRequest{Model: s.model, Input: inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints), Tools: functionTools(req.Tools)}))
+	return model.Count(ctx, s.post("/responses/input_tokens", wire.CountRequest{Model: s.cfg.Model, Input: inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints), Tools: functionTools(req.Tools)}))
 }
 
 // Invoke streams one response to req.
 func (s *Model) Invoke(ctx context.Context, req model.Request, emit func(model.Delta)) (model.Reply, error) {
 	cache := s.promptCache(req.CacheKey)
 	body := wire.Request{
-		Model:          s.model,
+		Model:          s.cfg.Model,
 		Input:          inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints),
 		Tools:          functionTools(req.Tools),
 		Stream:         true,
@@ -141,14 +119,14 @@ func (s *Model) Invoke(ctx context.Context, req model.Request, emit func(model.D
 	if cache.breakpoints {
 		body.PromptCache = &wire.PromptCache{Mode: "implicit", TTL: "30m"}
 	}
-	if len(s.providerOnly) > 0 {
-		body.Provider = &wire.ProviderOnly{Only: s.providerOnly}
+	if len(s.cfg.ProviderOnly) > 0 {
+		body.Provider = &wire.ProviderOnly{Only: s.cfg.ProviderOnly}
 	}
 	if req.ToolChoiceNone {
 		body.ToolChoice = "none"
 	}
-	if s.reasoning != "" || s.reasoningSummary != "" {
-		body.Reasoning = &wire.Reasoning{Effort: s.reasoning, Summary: s.reasoningSummary}
+	if s.cfg.ReasoningLevel != "" || s.cfg.ReasoningSummary != "" {
+		body.Reasoning = &wire.Reasoning{Effort: s.cfg.ReasoningLevel, Summary: s.cfg.ReasoningSummary}
 	}
 	r := &reader{emit: emit}
 	post := s.post("/responses", body)
@@ -164,8 +142,8 @@ func (s *Model) post(path string, body any) model.Post {
 	raw, _ := json.Marshal(body)
 	return model.Post{
 		Client:   s.httpClient,
-		URL:      strings.TrimRight(s.baseURL, "/") + path,
-		Header:   http.Header{"Authorization": {"Bearer " + s.apiKey}},
+		URL:      strings.TrimRight(s.cfg.URL, "/") + path,
+		Header:   http.Header{"Authorization": {"Bearer " + s.cfg.APIKey}},
 		Body:     raw,
 		Classify: classifyProviderFailure,
 	}
@@ -375,22 +353,6 @@ func roleContent(msg *message.Message) any {
 		return wire.TextMessage{Role: role, Content: msg.Content}
 	}
 	return wire.PartsMessage{Role: role, Content: parts}
-}
-
-// openRouterBaseURL is OpenRouter's OpenAI-compatible base URL. The strategy
-// appends the Responses API paths (/responses, /responses/input_tokens) to it.
-const openRouterBaseURL = "https://openrouter.ai/api/v1"
-
-// NewOpenRouter returns an OpenAI Responses strategy
-// preconfigured for OpenRouter.
-//
-// OpenRouter validates prompt_cache_options.mode and rejects "implicit", so the
-// strategy pins a key-only cache profile: prompt_cache_key is sent, while the
-// GPT-5.6 cache options and content-block breakpoints stay off the wire.
-func NewOpenRouter(client *http.Client) *Model {
-	s := New(client).WithURL(openRouterBaseURL)
-	s.keyOnlyCache = true
-	return s
 }
 
 // Model media capability is prefix match against the selected model id.

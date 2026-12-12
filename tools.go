@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 )
 
@@ -30,31 +31,15 @@ const (
 // which the model sees, its handler and its middleware, which run in the
 // agent host. Construct one with NewTool.
 type Tool struct {
-	displayName string
-	name        string
-	description string
-	namespace   string
-	category    message.ToolCategory
-	access      ToolAccess
-	timeout     time.Duration
-	// alone is true for a tool whose calls run alone in their reply's
-	// round (ToolConfig.AllowParallel false).
-	alone      bool
+	def        agenthost.Tool
 	middleware []Middleware
 	handler    func(ctx context.Context, args json.RawMessage, cc *CallContext) (string, error)
-	parameters map[string]any
-	// strict is whether parameters is a strict schema (schemaOf), which a
-	// provider may enforce.
-	strict bool
-	// sandbox is whether its calls may run scripts on the session's
-	// sandbox (ToolConfig.Sandbox).
-	sandbox bool
 }
 
 // Name is the name the model calls the tool by, and HostedAgent.Tools
 // and HostedSpecialist.Tools list it by: namespace__name for a tool with
 // a namespace, else its name.
-func (t *Tool) Name() string { return message.QualifiedName(t.namespace, t.name) }
+func (t *Tool) Name() string { return t.def.QualifiedName() }
 
 // With is a copy of t whose calls also run m, after its own middleware:
 // an agent host attaches middleware to a tool another package built. t
@@ -153,21 +138,15 @@ func NewTool(cfg ToolConfig) *Tool {
 	}
 
 	t := &Tool{
-		name:        cfg.Name,
-		displayName: cfg.DisplayName,
-		description: cfg.Description,
-		namespace:   cfg.Namespace,
-		category:    cfg.Category,
-		access:      cfg.Access,
-		timeout:     cfg.Timeout,
-		alone:       cfg.AllowParallel != nil && !*cfg.AllowParallel,
-		middleware:  slices.Clone(cfg.Middleware),
-		parameters:  map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false, "required": []string{}},
-		strict:      true,
-		sandbox:     cfg.Sandbox,
+		def: agenthost.Tool{
+			Name: cfg.Name, Namespace: cfg.Namespace, Title: cfg.DisplayName, Description: cfg.Description, Category: string(cfg.Category),
+			Access: accessNames(cfg.Access), TimeoutMS: int(cfg.Timeout / time.Millisecond), Parallel: cfg.AllowParallel == nil || *cfg.AllowParallel,
+			Strict: true, Schema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false, "required": []string{}}, Sandbox: cfg.Sandbox,
+		},
+		middleware: slices.Clone(cfg.Middleware),
 	}
 	if argsType != nil {
-		t.parameters, t.strict = schemaOf(argsType, 0)
+		t.def.Schema, t.def.Strict = schemaOf(argsType, 0)
 	}
 	handler := reflect.ValueOf(cfg.Handler)
 	t.handler = func(ctx context.Context, args json.RawMessage, cc *CallContext) (string, error) {

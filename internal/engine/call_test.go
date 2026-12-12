@@ -8,6 +8,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -22,7 +23,7 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMounts(t *testing.T) {
 	seen := make(chan agenthost.Session, 1)
 	tools := map[string]func(registrytest.Call){
 		"spawn_specialist": func(c registrytest.Call) {
-			_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: "researcher", Task: "look", Block: true}, new(agenthost.Child))
+			_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: "researcher", Task: "look", Block: true}, new(hostapi.Job))
 			_, _ = c.End(agenthost.End{Error: errorOf(err)})
 		},
 		"whoami": func(c registrytest.Call) {

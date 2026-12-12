@@ -6,11 +6,13 @@
 package fault
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"time"
 )
 
 // Kind is the kind of an error, as a retry names it: plain data, so a
@@ -184,4 +186,24 @@ func (e *EffectError) Is(target error) bool {
 // gateway failure. A client gives such a failure the kind ErrNetwork.
 func RetryableStatus(status int) bool {
 	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
+}
+
+// Backoff is the wait after the failed-th failed attempt, from 1: base
+// (zero: a second), doubled after each further one up to ceiling (zero:
+// 30 seconds).
+func Backoff(base, ceiling time.Duration, failed int) time.Duration {
+	d := cmp.Or(max(base, 0), time.Second)
+	ceiling = cmp.Or(max(ceiling, 0), 30*time.Second)
+	for range failed - 1 {
+		d = min(d*2, ceiling)
+	}
+	return min(d, ceiling)
+}
+
+// Sleep waits d, or until ctx ends: then it returns ctx's error.
+func Sleep(ctx context.Context, d time.Duration) error {
+	waited, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	<-waited.Done()
+	return ctx.Err()
 }

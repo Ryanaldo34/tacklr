@@ -41,39 +41,38 @@ type Options struct {
 	// vectors must have EmbeddingDim values. No Embedder means search ranks
 	// by the words alone.
 	Embedding brain.Embedding
-	// Ranking fuses the search channels.
-	Ranking brain.Ranking
 }
 
-// Configure sets what every connection of the Store's pool needs: the
-// search_path (opts.Schema, then public), the server-side statement
-// timeout, statements prepared once per connection and cached, and a
-// tracer that emits a span per statement under the caller's
-// context. Call it on the host's pool config before pgxpool.NewWithConfig,
-// with the Options passed to Open. One pool configured this way also serves
-// ledger/postgres, which qualifies its own tables.
+// Open is a Store over a pool of its own on the database at dsn, which
+// Close closes: each connection's search_path is opts.Schema, then
+// public, with the server-side statement timeout, statements prepared once
+// per connection and cached, and a span per statement under the caller's
+// trace. It connects lazily, and fails only for a dsn that does not
+// parse, or a pool config pgxpool refuses; the Store is then of no use.
 //
 // A direct connection or a session-mode pooler works as is. A
 // transaction-mode pooler (such as port 6543 on hosted Postgres) must
 // support prepared statements (PgBouncer 1.21+ with max_prepared_statements,
 // Supavisor) and must forward the search_path and statement_timeout startup
-// parameters (or set them on the database role).
-func Configure(cfg *pgxpool.Config, opts Options) {
+// parameters.
+func Open(ctx context.Context, dsn string, opts Options) (*Store, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	schema := pgx.Identifier{cmp.Or(opts.Schema, DefaultSchema)}.Sanitize()
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-	cfg.ConnConfig.RuntimeParams["search_path"] = pgx.Identifier{cmp.Or(opts.Schema, DefaultSchema)}.Sanitize() + ", public"
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema + ", public"
 	timeout := cmp.Or(opts.StatementTimeout, DefaultStatementTimeout)
 	cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(max(timeout.Milliseconds(), 0), 10)
 	cfg.ConnConfig.Tracer = pgtrace.Tracer()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	return &Store{db: pool, schema: schema, dim: cmp.Or(opts.EmbeddingDim, DefaultEmbeddingDim), embedding: opts.Embedding}, err
 }
 
-// Open returns a Store over pool, a pool the host built from a config that
-// Configure set up with the same opts. It does no I/O. The host owns the
-// pool and closes it.
-func Open(pool *pgxpool.Pool, opts Options) *Store {
-	return &Store{
-		db: pool, schema: pgx.Identifier{cmp.Or(opts.Schema, DefaultSchema)}.Sanitize(), dim: cmp.Or(opts.EmbeddingDim, DefaultEmbeddingDim),
-		embedding: opts.Embedding, ranking: opts.Ranking,
-	}
+// Close closes the Store's pool.
+func (s *Store) Close() {
+	s.db.Close()
 }
 
 // Setup creates the schema, tables, indexes and functions the Store uses,

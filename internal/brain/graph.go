@@ -200,7 +200,7 @@ type EdgeSearchHit struct {
 	Score        float64
 }
 
-// Graph is the knowledge graph Engine links and walks objects in (WithGraph):
+// Graph is the knowledge graph Engine links and walks objects in (Config.Graph):
 // a node per first-class object and labeled edges between them. A backend owns its
 // retrieval: its Embedder (node text and edge notes), channels, ranking and
 // fusion, filters, and the scope and readers rules. helixgraph implements

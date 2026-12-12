@@ -62,6 +62,16 @@ type Created struct {
 	ID session.ID `json:"id"`
 }
 
+// Job is one running child of a session, of the result of jobs and of
+// the agent host's children hooks: a job a call queued, Name its key, or
+// a specialist it started, Name the specialist's. A finished one leaves
+// the list when its result arrives, and a specialist waiting for input
+// still runs.
+type Job struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // Head is the result of head: the seq of the session's last entry.
 type Head struct {
 	Head session.Seq `json:"head"`

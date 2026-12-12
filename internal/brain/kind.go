@@ -58,7 +58,7 @@ func validateKind(spec knowledge.KindSpec) error {
 }
 
 // PersistKinds validates specs and upserts them into the store's kind
-// registry, which a host reads back with Store.ListKinds for WithKinds.
+// registry, which a host reads back with Store.ListKinds for Config.Kinds.
 func PersistKinds(ctx context.Context, store Store, specs ...knowledge.KindSpec) error {
 	catalog, err := newKindCatalog(specs)
 	if err != nil {

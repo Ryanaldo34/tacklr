@@ -64,7 +64,8 @@ func (c KindCatalog) RecordKinds() []string {
 // what it means, and the kinds each end may be. An empty From or To takes
 // any kind.
 type RelationSpec struct {
-	Relation    string
-	Description string
-	From, To    []string
+	Relation    string   `json:"relation"`
+	Description string   `json:"description,omitempty"`
+	From        []string `json:"from,omitempty"`
+	To          []string `json:"to,omitempty"`
 }

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -116,6 +118,7 @@ type agent struct {
 // ends.
 func linked(t *testing.T, a agent, tn turn) *harness {
 	t.Helper()
+	tn.Root = cmp.Or(tn.Root, tn.ID)
 	m := a.manifest
 	if len(m.Agents) == 0 {
 		m = registrytest.Manifest(slices.Sorted(maps.Keys(a.host.Tools))...)
@@ -383,7 +386,7 @@ func TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer(t *testing.T) {
 	if err != nil || doneErr != nil || text(failed) != "doomed: broke" {
 		t.Fatalf("failed call %q %v (%v); want it failed", text(failed), err, doneErr)
 	}
-	if queued := slices.Concat(done.Queued, failed.Queued); !slices.Equal(queued, []Job{{ID: "s/e/index", Name: "index"}}) {
+	if queued := slices.Concat(done.Queued, failed.Queued); !slices.Equal(queued, []hostapi.Job{{ID: "s/e/index", Name: "index"}}) {
 		t.Fatalf("queued %+v; want only the done call's job", queued)
 	}
 	if !maps.EqualFunc(next.Values, map[string]json.RawMessage{"new": json.RawMessage(`1`)}, slices.Equal) || !maps.Equal(next.Permissions, map[string]session.PermissionOption{"doomed": session.AllowAlways}) {

@@ -10,10 +10,10 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -23,7 +23,7 @@ import (
 var queueActions = []string{wire.ActionCreate, wire.ActionPrompt, wire.ActionResume, wire.ActionInterrupt, wire.ActionClose, wire.ActionDelete, wire.ActionRenewed}
 
 // Consume takes the commands of the configured queue until ctx ends, and
-// returns ctx's error then. Each message is a Command, which Do runs for
+// returns ctx's error then. Each message is a Command, which do runs for
 // the caller its attributes name, in the queue's order: a message is
 // acked once its command is done or its rejection is on the engine's bus
 // (Engine.Reject), so a message whose outcome is lost, as ctx ends, is
@@ -41,9 +41,7 @@ func (s *Server) Consume(ctx context.Context) error {
 		case err != nil:
 			failed++
 			queueFailed(ctx, "receive", err)
-			wait, stop := context.WithTimeout(ctx, engine.Backoff(s.cfg.Backoff, 0, failed))
-			<-wait.Done()
-			stop()
+			_ = fault.Sleep(ctx, fault.Backoff(s.cfg.Backoff, 0, failed))
 			continue
 		}
 		failed = 0
@@ -73,7 +71,7 @@ func (s *Server) consume(ctx context.Context, d bus.Delivery) error {
 	default:
 		caller := agenthost.Caller{Subject: d.Attributes[s.cfg.SubjectAttribute]}
 		_ = json.Unmarshal([]byte(d.Attributes[s.cfg.ClaimsAttribute]), &caller.Claims)
-		_, err = s.Do(ctx, caller, c)
+		_, err = s.do(ctx, caller, c)
 	}
 	if err == nil {
 		return nil

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -11,7 +12,9 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -147,7 +150,7 @@ func (r *harness) callContext(ctx context.Context, s *sess, stop context.CancelC
 // jobs the tool queued again (callStream.logged), and those jobs; none
 // for a tool the agent no longer has. It fails with registry.ErrLost when
 // an agent host tool's agent host was lost.
-func (r *harness) replay(ctx context.Context, s *sess, stop context.CancelCauseFunc, st state, bindings []mount.Binding, tc message.ToolCall) (*callStream, []Job, error) {
+func (r *harness) replay(ctx context.Context, s *sess, stop context.CancelCauseFunc, st state, bindings []mount.Binding, tc message.ToolCall) (*callStream, []hostapi.Job, error) {
 	tool := r.findTool(tc)
 	if tool == nil {
 		return nil, nil, nil
@@ -161,16 +164,18 @@ func (r *harness) replay(ctx context.Context, s *sess, stop context.CancelCauseF
 }
 
 // runTool runs cc's call of tool once the harness's rules and the tool's
-// middleware let it, and is its output and whether an After rewrote it.
+// middleware let it, and is its output and whether its After rewrote it.
 // A call to no tool, and a write before the session has a plan (the
 // planning lock of an agent host's agent), fail for the model to
-// correct. A call its user answered skips the Befores, and an
-// always-answer is remembered with the call's writes; any other call runs
-// each Before, and decide gives what the harness does with it. A call
-// that asks has its ask on cc's outcome; the instruction is kept there.
-// A side effect that failed the call (SideEffect) makes its error the
-// call's, whatever the tool returned. Once the tool returned its output,
-// each After runs on it, in order.
+// correct. A call its user answered skips the Before, and an
+// always-answer is remembered with the call's writes; any other call of a
+// tool with a Before asks the agent host for its instructions, and decide
+// gives what the harness does with them. A call that asks has its ask on
+// cc's outcome; the instruction is kept there. A side effect that failed
+// the call (SideEffect) makes its error the call's, whatever the tool
+// returned. Once the tool returned its output, its After runs on it, with
+// the call's view of the session. An instruction the engine does not know
+// is a protocol violation, which fails with fault.ErrFailed.
 func (r *harness) runTool(ctx context.Context, tool *tool, cc *callContext) (string, bool, error) {
 	tc := cc.in.Tool
 	switch {
@@ -180,7 +185,7 @@ func (r *harness) runTool(ctx context.Context, tool *tool, cc *callContext) (str
 		return "", false, fault.Correctionf(fault.ErrInvalid, "the plan has no todos yet; write tools wait until one is set")
 	}
 	name := tool.qualifiedName()
-	call := toolInvocation{Tool: name, ID: tc.ID, Arguments: tc.Arguments, State: cc.st, AutoApprove: cc.in.AutoApprove}
+	inv := agenthost.Invocation{Tool: tool.name, Namespace: tool.namespace, CallID: tc.ID, Arguments: tc.Arguments, Values: cc.st.Values, Todos: cc.st.Todos, AutoApprove: cc.in.AutoApprove}
 	answer, note := cc.st.Permissions[name], ""
 	var ins []instruction
 	if ans := cc.in.Answer; ans != nil {
@@ -191,10 +196,17 @@ func (r *harness) runTool(ctx context.Context, tool *tool, cc *callContext) (str
 		if answer != "" {
 			cc.out.Instruction = instruction{Kind: instructAsk}
 		}
-	} else if answer != session.RejectAlways {
-		var err error
-		if ins, err = befores(ctx, tool.middleware, call); err != nil {
+	} else if answer != session.RejectAlways && tool.middleware.Before {
+		var got agenthost.Instructions
+		if err := tool.host.invoke(ctx, agenthost.TypeBefore, inv, &got); err != nil {
 			return "", false, err
+		}
+		for _, in := range got.Instructions {
+			kind, ok := instructionKindOf[in.Kind]
+			if !ok {
+				return "", false, fmt.Errorf("%w: protocol violation: the agent host's middleware gave instruction %q", fault.ErrFailed, in.Kind)
+			}
+			ins = append(ins, instruction{Kind: kind, Reason: in.Reason})
 		}
 	}
 	won, err := decide(ins, answer, note)
@@ -209,13 +221,17 @@ func (r *harness) runTool(ctx context.Context, tool *tool, cc *callContext) (str
 		return "", false, nil
 	}
 	output, err := cc.ended(tool.handler(ctx, []byte(tc.Arguments), cc))
-	if err != nil || cc.out.Await != "" || cc.out.Ask != nil {
+	switch {
+	case err != nil || cc.out.Await != "" || cc.out.Ask != nil:
+		return "", false, err
+	case !tool.middleware.After:
+		return output, false, nil
+	}
+	view := cc.view()
+	inv.Values, inv.Todos, inv.Output = view.Values, view.Todos, output
+	var got agenthost.Output
+	if err := tool.host.invoke(ctx, agenthost.TypeAfter, inv, &got); err != nil {
 		return "", false, err
 	}
-	call.State = cc.view()
-	rewritten, err := afters(ctx, tool.middleware, call, output)
-	if err != nil {
-		return "", false, err
-	}
-	return rewritten, rewritten != output, nil
+	return got.Output, got.Output != output, nil
 }

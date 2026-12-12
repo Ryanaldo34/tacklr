@@ -52,7 +52,7 @@ func (s *Store) Search(ctx context.Context, scope brain.Scope, q brain.RecordSea
 			return nil, fmt.Errorf("postgres: search: %w", err)
 		}
 	}
-	fused := s.ranking.Fuse(q.Now, lists...)
+	fused := brain.Ranking{}.Fuse(q.Now, lists...)
 	if q.Exact {
 		fused = brain.TitleFirst(fused, query)
 	}

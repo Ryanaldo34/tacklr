@@ -5,16 +5,22 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
-	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 )
 
-// TestCredentialHook_anAgentHostWithoutItHasEveryCredentialExpired: a
-// credential of an agent host with no credentials hook is expired.
-func TestCredentialHook_anAgentHostWithoutItHasEveryCredentialExpired(t *testing.T) {
+// TestHostCredentials_anAgentHostWithoutTheHookHasEveryCredentialExpired:
+// a credential of an agent host with no credentials hook is expired.
+func TestHostCredentials_anAgentHostWithoutTheHookHasEveryCredentialExpired(t *testing.T) {
 	t.Parallel()
+	// Arrange
+	reg := registry.New(registry.Config{})
+	if _, err := registrytest.Register(t, reg, registrytest.Manifest(), registrytest.Secrets(""), registrytest.Tools{}.Serve); err != nil {
+		t.Fatal(err)
+	}
+
 	// Act
-	err := credentialHook(t.Context(), &registry.Registration{}, agenthost.TypeCredentialsGet, agenthost.CredentialsGet{Root: "s1", Name: "mcp:kb"}, new(agenthost.Credential))
+	_, err := hostCredentials{Registry: reg}.Get(t.Context(), "s1", "mcp:kb")
 
 	// Assert
 	if !errors.Is(err, fault.ErrAuthExpired) {

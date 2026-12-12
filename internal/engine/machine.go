@@ -12,6 +12,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -318,10 +319,10 @@ func (t *sessionState) outcome() string {
 }
 
 // jobs are the running jobs and specialists, in start order.
-func (t *sessionState) jobs() []Job {
-	out := make([]Job, len(t.Jobs))
+func (t *sessionState) jobs() []hostapi.Job {
+	out := make([]hostapi.Job, len(t.Jobs))
 	for i, j := range t.Jobs {
-		out[i] = Job{ID: string(j.ID), Name: j.Name}
+		out[i] = hostapi.Job{ID: string(j.ID), Name: j.Name}
 	}
 	return out
 }
@@ -407,7 +408,7 @@ func (t *stepper) between() request {
 		t.Ended = true
 		t.emit(session.Event{Type: session.EventEnded})
 		if t.Task {
-			end := jobEnd{Job: Job{ID: string(t.SessionID), Name: t.Specialist}, Output: t.Result, Failed: t.Terminal == session.Failed}
+			end := jobEnd{Job: hostapi.Job{ID: string(t.SessionID), Name: t.Specialist}, Output: t.Result, Failed: t.Terminal == session.Failed}
 			t.outs = append(t.outs, output{Deliver: &end})
 		}
 	}

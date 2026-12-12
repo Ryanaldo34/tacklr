@@ -2,7 +2,6 @@ package tacklr
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -21,9 +20,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 )
@@ -32,9 +31,6 @@ import (
 // registration replaced its own and its open streams ended. The agent host does
 // not register again: the container platform starts the agent host that ends.
 var ErrReplaced = errors.New("tacklr: a newer registration replaced the agent host")
-
-// maxBackoff is the longest wait before an agent host registers again.
-const maxBackoff = 30 * time.Second
 
 // pingTimeout is how long an agent host's connection to its engine may go
 // without a frame before the agent host sends an HTTP/2 PING, and how long it
@@ -267,7 +263,9 @@ func Serve(ctx context.Context, link Link, b AgentHost) error {
 // ErrInvalid listing every failure the engine would refuse b for
 // (agenthost.Validate), and every disabled built-in that is none.
 func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.Secrets, map[string]*Tool, error) {
-	m := agenthost.Manifest{AgentHost: agenthost.Info{Name: b.Name, Version: b.Version}, HostHooks: implemented(b.hostHooks(b.Credentials))}
+	m := agenthost.Manifest{AgentHost: agenthost.Info{Name: b.Name, Version: b.Version}, HostHooks: agenthost.HostHooks{
+		Credentials: b.Credentials != nil, Scope: b.Scope != nil, Authorize: b.Authorize != nil,
+	}}
 	s := agenthost.Secrets{Providers: map[string]agenthost.Provider{}, MCP: map[string]agenthost.MCPSecrets{}}
 	var catalog []skills.Summary
 	if b.Skills != nil {
@@ -295,12 +293,14 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		}
 		added[t] = true
 		tools[t.Name()] = t
-		m.Tools = append(m.Tools, wireTool(t))
+		def := t.def
+		def.Middleware = wireMiddleware(t.middleware)
+		m.Tools = append(m.Tools, def)
 	}
 	for _, t := range b.Tools {
 		add(t)
 	}
-	data := builtins.Load()
+	data := loadBuiltins()
 	builtin := b.builtinTools(data, catalog)
 	var errs []error
 	sessionOf := func(path, instructions string, own, specialists, disabled []string) ([]agenthost.Section, []string, bool) {
@@ -313,9 +313,13 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		for _, name := range names {
 			add(builtin[name])
 		}
+		lock := false
+		for group := range on {
+			lock = lock || data.Groups[group].PlanLock
+		}
 		spawns := slices.DeleteFunc(slices.Clone(b.Specialists), func(sp HostedSpecialist) bool { return !slices.Contains(specialists, sp.Name) })
 		values := map[string]string{"instructions": instructions, "specialists": specialistList(spawns), "skills": skills.Catalog(catalog)}
-		return data.Prompt(on, values), slices.Concat(own, names), slices.Contains(names, "create_plan")
+		return data.prompt(on, values), slices.Concat(own, names), lock
 	}
 	for i, a := range b.Agents {
 		prompt, names, lock := sessionOf(fmt.Sprintf("agent %q (agents[%d])", a.Name, i), a.Instructions, a.Tools, a.Specialists, a.BuiltinsDisabled)
@@ -358,16 +362,13 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 
 // wire is k as the manifest and the secrets carry it.
 func (k *Knowledge) wire() (*agenthost.Knowledge, *agenthost.BrainSecrets) {
-	m := &agenthost.Knowledge{Store: agenthost.Backend{Kind: k.Store.Kind}, Namespace: k.Namespace, Principals: k.Principals, Kinds: k.Kinds, WriteKinds: k.WriteKinds}
+	m := &agenthost.Knowledge{Store: agenthost.Backend{Kind: k.Store.Kind}, Namespace: k.Namespace, Principals: k.Principals, Kinds: k.Kinds, Relations: k.Relations, WriteKinds: k.WriteKinds}
 	s := &agenthost.BrainSecrets{Store: agenthost.DSN{DSN: k.Store.DSN}}
 	if g := k.Graph; g != nil {
 		m.Graph, s.Graph = &agenthost.Backend{Kind: g.Kind}, &agenthost.DSN{DSN: g.DSN}
 	}
 	if e := k.Embedder; e != nil {
 		m.Embedder, s.Embedder = &agenthost.Embedder{Model: e.Model, Dimensions: e.Dimensions}, &agenthost.EmbedderSecrets{Endpoint: e.Endpoint, APIKey: e.APIKey}
-	}
-	for _, r := range k.Relations {
-		m.Relations = append(m.Relations, agenthost.Relation(r))
 	}
 	return m, s
 }
@@ -418,24 +419,19 @@ func serve(ctx context.Context, link Link, manifest agenthost.Manifest, secrets 
 		Protocols:       protocols,
 		HTTP2:           &http.HTTP2Config{SendPingTimeout: pingTimeout, PingTimeout: pingTimeout},
 	}}
-	initial := cmp.Or(link.Backoff, time.Second)
-	wait := initial
-	for {
+	for failed := 1; ; failed++ {
 		registered, err := register(ctx, client, link.URL, manifest.AgentHost.Name, raw, secrets, handle)
 		switch {
 		case errors.Is(err, ErrReplaced), errors.Is(err, ErrInvalid):
 			return err
 		case registered:
-			wait = initial
+			failed = 1
 		}
-		pause, stop := context.WithTimeout(ctx, wait)
-		<-pause.Done()
-		stop()
-		if ctx.Err() != nil {
-			return ctx.Err()
+		wait := fault.Backoff(link.Backoff, 0, failed)
+		if err := fault.Sleep(ctx, wait); err != nil {
+			return err
 		}
 		slog.WarnContext(ctx, "the agent host's registration ended; registering again", "area", telemetry.AreaAgentHost, "backoff", wait, "error", err)
-		wait = min(2*wait, maxBackoff)
 	}
 }
 

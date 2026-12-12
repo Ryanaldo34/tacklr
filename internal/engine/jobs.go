@@ -16,6 +16,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -146,7 +147,7 @@ func (s *sess) runJob(ctx context.Context, ref jobRef, l *callStream, why error)
 		switch {
 		case lapsed:
 			trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))
-			return s.wakeFromJob(ctx, ref, wake{Kind: wakeLapsed, Job: jobEnd{Job: Job{ID: string(ref.ID), Name: ref.Name}}, Expired: exp, Trace: telemetry.Inject(ctx)})
+			return s.wakeFromJob(ctx, ref, wake{Kind: wakeLapsed, Job: jobEnd{Job: hostapi.Job{ID: string(ref.ID), Name: ref.Name}}, Expired: exp, Trace: telemetry.Inject(ctx)})
 		case err != nil:
 			outcome = telemetry.OutcomeError
 			trace.SpanFromContext(ctx).SetStatus(codes.Error, err.Error())
@@ -175,7 +176,7 @@ func (s *sess) runJob(ctx context.Context, ref jobRef, l *callStream, why error)
 // append; the session then takes the wake. It fails with the ledger's
 // error. Call it with s.mu held.
 func (s *sess) endJob(ctx context.Context, ref jobRef, out string, err error) error {
-	rec, end := effect{Key: ref.Name, Value: encode(out)}, jobEnd{Job: Job{ID: string(ref.ID), Name: ref.Name}, Output: out}
+	rec, end := effect{Key: ref.Name, Value: encode(out)}, jobEnd{Job: hostapi.Job{ID: string(ref.ID), Name: ref.Name}, Output: out}
 	if err != nil {
 		rec.Value, rec.Err = nil, &fault.EffectError{Text: err.Error(), Kind: fault.KindOf(err)}
 		end.Output, end.Failed = err.Error(), true

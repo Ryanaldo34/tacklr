@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	defaultSnippetCap = 240
+	snippetCap        = 240
 	snippetLookbehind = 40
 )
 

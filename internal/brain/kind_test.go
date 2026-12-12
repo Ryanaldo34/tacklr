@@ -50,8 +50,8 @@ func TestPersistKinds_rejectsInvalidFields(t *testing.T) {
 func TestFilterPlan_catalogRules(t *testing.T) {
 	t.Parallel()
 	store := brain.NewMemoryStore()
-	eng, err := brain.NewEngine(store, brain.WithKinds(
-		knowledge.KindSpec{
+	eng, err := brain.NewEngine(store, brain.Config{Kinds: []knowledge.KindSpec{
+		{
 			Kind: "Document", IsParent: true,
 			Fields: []knowledge.FieldSpec{
 				{Name: "stage", Type: knowledge.FieldTypeString},
@@ -60,11 +60,11 @@ func TestFilterPlan_catalogRules(t *testing.T) {
 				{Name: "due", Type: knowledge.FieldTypeDateTime},
 			},
 		},
-		knowledge.KindSpec{
+		{
 			Kind: "Deal", IsParent: true,
 			Fields: []knowledge.FieldSpec{{Name: "amount", Type: knowledge.FieldTypeNumber}},
 		},
-	))
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,10 +122,7 @@ func TestSearch_catalogRestrictsKinds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	eng, err := brain.NewEngine(store, brain.WithKinds(
-		knowledge.KindSpec{Kind: "Document", IsParent: true},
-		knowledge.KindSpec{Kind: "Chunk", IsPart: true},
-	))
+	eng, err := brain.NewEngine(store, brain.Config{Kinds: []knowledge.KindSpec{{Kind: "Document", IsParent: true}, {Kind: "Chunk", IsPart: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +151,7 @@ func TestPersistKinds_storesValidKindsForTheNextEngine(t *testing.T) {
 	invalidErr := brain.PersistKinds(ctx, store, knowledge.KindSpec{Kind: "Note"}, knowledge.KindSpec{})
 	repeatedErr := brain.PersistKinds(ctx, store, knowledge.KindSpec{Kind: "Note"}, knowledge.KindSpec{Kind: "Note"})
 	stored, listErr := store.ListKinds(ctx)
-	eng, engErr := brain.NewEngine(store, brain.WithKinds(stored...))
+	eng, engErr := brain.NewEngine(store, brain.Config{Kinds: stored})
 
 	if err := errors.Join(firstErr, secondErr, listErr, engErr); err != nil {
 		t.Fatal(err)

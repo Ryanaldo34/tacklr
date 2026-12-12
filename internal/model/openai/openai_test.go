@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -47,6 +48,23 @@ func provider(t *testing.T, events ...string) (*httptest.Server, *request) {
 	return srv, got
 }
 
+// routed is a client that sends every request to srv, whatever its URL's
+// host, so a model reaches srv at its provider's own URL.
+func routed(srv *httptest.Server) *http.Client {
+	target, _ := url.Parse(srv.URL)
+	return &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		r = r.Clone(r.Context())
+		r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+		return srv.Client().Transport.RoundTrip(r)
+	})}
+}
+
+// roundTrip is an http.RoundTripper of a func.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+// RoundTrip implements http.RoundTripper.
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // invoke runs one request and returns the deltas it streamed, its reply
 // and its error.
 func invoke(ctx context.Context, m *openai.Model, req model.Request) ([]model.Delta, model.Reply, error) {
@@ -71,7 +89,7 @@ const completed = `{"type":"response.completed","response":{"status":"completed"
 // no known window.
 func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	t.Parallel()
-	gpt4o, unset := openai.New(nil).WithModel("gpt-4o"), openai.New(nil)
+	gpt4o, unset := openai.New(nil, openai.Config{Model: "gpt-4o"}), openai.New(nil, openai.Config{})
 	mimes := []string{"image/png", "application/pdf", "application/zip"}
 
 	supported := func(m *openai.Model) []bool {
@@ -82,7 +100,7 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 		return out
 	}
 	window := func(id string) string {
-		n, err := openai.New(nil).WithModel(id).MaxContextWindow()
+		n, err := openai.New(nil, openai.Config{Model: id}).MaxContextWindow()
 		return fmt.Sprint(n, " ", errors.Is(err, model.ErrUnknownModel))
 	}
 
@@ -113,7 +131,7 @@ func TestCountTokens_sendsTheInputToTheCountEndpoint(t *testing.T) {
 		_, _ = io.WriteString(w, `{"input_tokens":42}`)
 	}))
 	t.Cleanup(srv.Close)
-	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("gpt-4o").WithURL(srv.URL)
+	m := openai.New(srv.Client(), openai.Config{URL: srv.URL, APIKey: "k", Model: "gpt-4o"})
 
 	n, err := m.CountTokens(t.Context(), hello())
 
@@ -138,23 +156,21 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 		cached      [2]int
 	}
 	for name, tc := range map[string]struct {
-		model func(*http.Client) *openai.Model
+		cfg   openai.Config
 		ctx   context.Context
 		req   model.Request
 		usage string
 		want  want
 	}{
 		"xAI": {
-			model: func(c *http.Client) *openai.Model { return openai.New(c).WithModel("grok-4.6") },
+			cfg:   openai.Config{URL: "https://api.x.ai/v1", Model: "grok-4.6"},
 			ctx:   t.Context(),
 			req:   model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, CachePrefix: 2, SystemPrompt: "stable system", CacheKey: "sess-1"},
 			usage: `{"input_tokens":10,"output_tokens":1,"input_tokens_details":{"cached_tokens":8}}`,
 			want:  want{header: "sess-1", cached: [2]int{8, 0}},
 		},
 		"GPT-5.6": {
-			model: func(c *http.Client) *openai.Model {
-				return openai.New(c).WithModel("gpt-5.6").WithReasoningLevel("high")
-			},
+			cfg: openai.Config{Model: "gpt-5.6", ReasoningLevel: "high"},
 			ctx: t.Context(),
 			req: model.Request{ToolChoiceNone: true, Messages: []*message.Message{
 				{Role: message.RoleUser, Content: "ask"}, plan,
@@ -167,10 +183,8 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 				reasoning: map[string]any{"effort": "high", "summary": "auto"}, cached: [2]int{12, 8},
 			},
 		},
-		"OpenRouter, whose strategy decides the profile whatever the model id": {
-			model: func(c *http.Client) *openai.Model {
-				return openai.NewOpenRouter(c).WithModel("openai/gpt-5.6").WithReasoningSummary("concise")
-			},
+		"OpenRouter, whose endpoint decides the profile whatever the model id": {
+			cfg:   openai.Config{URL: "https://openrouter.ai/api/v1", Model: "openai/gpt-5.6", ReasoningSummary: "concise"},
 			ctx:   t.Context(),
 			req:   model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}, plan}, CachePrefix: 2, SystemPrompt: "stable system", CacheKey: "sess-1"},
 			usage: `{"input_tokens":5,"output_tokens":1}`,
@@ -180,7 +194,8 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			srv, sent := provider(t, `{"type":"response.completed","response":{"status":"completed","usage":`+tc.usage+`}}`, "[DONE]")
-			m := tc.model(srv.Client()).WithAPIKey("k").WithURL(srv.URL)
+			tc.cfg.APIKey = "k"
+			m := openai.New(routed(srv), tc.cfg)
 
 			_, reply, err := invoke(tc.ctx, m, tc.req)
 
@@ -200,16 +215,12 @@ func TestInvoke_sendsEachProvidersPromptCacheProfile(t *testing.T) {
 	}
 }
 
-// TestInvoke_pinsProviderOnly: WithProviderOnly sends OpenRouter's provider
+// TestInvoke_pinsProviderOnly: ProviderOnly sends OpenRouter's provider
 // routing block restricted to the given slug with fallbacks disabled.
 func TestInvoke_pinsProviderOnly(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, `{"type":"response.completed","response":{"status":"completed"}}`, "[DONE]")
-	m := openai.NewOpenRouter(srv.Client()).
-		WithModel("deepseek/deepseek-v4.1-flash").
-		WithProviderOnly("particle-ai/us/flex").
-		WithAPIKey("k").
-		WithURL(srv.URL)
+	m := openai.New(srv.Client(), openai.Config{URL: srv.URL, APIKey: "k", Model: "deepseek/deepseek-v4.1-flash", ProviderOnly: []string{"particle-ai/us/flex"}})
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{{Role: message.RoleUser, Content: "ask"}}})
 
@@ -239,7 +250,7 @@ func same(got any, want string) bool {
 func TestInvoke_sendsEachCallFollowedByItsOutput(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client(), openai.Config{URL: srv.URL, APIKey: "k", Model: "m"})
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleAssistant, Content: "checking", ToolCalls: []message.ToolCall{
@@ -272,7 +283,7 @@ func TestInvoke_sendsEachCallFollowedByItsOutput(t *testing.T) {
 func TestInvoke_marksTheLastToolOutputAsACacheBreakpoint(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client(), openai.Config{URL: srv.URL, APIKey: "k", Model: "m"})
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleAssistant, ToolCalls: []message.ToolCall{{ID: "call_1", Name: "a"}, {ID: "call_2", Name: "b"}}},
@@ -289,7 +300,7 @@ func TestInvoke_marksTheLastToolOutputAsACacheBreakpoint(t *testing.T) {
 func TestInvoke_sendsUserMediaAfterTheText(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client(), openai.Config{URL: srv.URL, APIKey: "k", Model: "m"})
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleUser, Content: "read this", ContentParts: []message.ContentPart{
@@ -309,7 +320,7 @@ func TestInvoke_sendsUserMediaAfterTheText(t *testing.T) {
 func TestInvoke_sendsAReasoningIDOnlyWithItsCiphertext(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client(), openai.Config{URL: srv.URL, APIKey: "k", Model: "m"})
 
 	send(t.Context(), m, model.Request{Messages: []*message.Message{
 		{Role: message.RoleReasoning, MessageID: "rs_store", EncryptedContent: "gAAAAABcipher", Content: "plan"},
@@ -326,7 +337,7 @@ func TestInvoke_sendsAReasoningIDOnlyWithItsCiphertext(t *testing.T) {
 func TestInvoke_sendsToolsAsStrictFunctions(t *testing.T) {
 	t.Parallel()
 	srv, sent := provider(t, completed, "[DONE]")
-	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("m").WithURL(srv.URL)
+	m := openai.New(srv.Client(), openai.Config{URL: srv.URL, APIKey: "k", Model: "m"})
 	greet := model.ToolDef{Name: "ado__greet", Parameters: map[string]any{"type": "object"}, Strict: true}
 
 	send(t.Context(), m, model.Request{Messages: hello().Messages, Tools: []model.ToolDef{greet}})
@@ -362,7 +373,7 @@ func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 		`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2}}}}`,
 		"[DONE]",
 	)
-	m := openai.New(srv.Client()).WithAPIKey("k").WithModel("gpt-4o").WithURL(srv.URL)
+	m := openai.New(srv.Client(), openai.Config{URL: srv.URL, APIKey: "k", Model: "gpt-4o"})
 
 	deltas, reply, err := invoke(t.Context(), m, hello())
 
@@ -430,7 +441,7 @@ func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 				}))
 				t.Cleanup(srv.Close)
 			}
-			m := openai.New(srv.Client()).WithAPIKey("k").WithModel("gpt-4o").WithURL(srv.URL)
+			m := openai.New(srv.Client(), openai.Config{URL: srv.URL, APIKey: "k", Model: "gpt-4o"})
 
 			_, _, err := invoke(t.Context(), m, hello())
 

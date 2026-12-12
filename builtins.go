@@ -2,6 +2,7 @@ package tacklr
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,38 +10,105 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 )
 
-// TodoStatus is where a todo of the plan stands.
-type TodoStatus string
+// builtinsJSON is the built-in tools' definitions, the language-neutral
+// data of every SDK: the groups an SDK turns on, each tool's definition,
+// and the system prompt sections.
+//
+//go:embed builtins.json
+var builtinsJSON []byte
 
-// The statuses of a todo.
+// builtinData is builtins.json. Order is the order of a system prompt's
+// sections.
+type builtinData struct {
+	Groups   map[string]builtinGroup   `json:"groups"`
+	Tools    map[string]agenthost.Tool `json:"tools"`
+	Sections map[string]builtinSection `json:"sections"`
+	Order    []string                  `json:"order"`
+}
+
+// builtinGroup is a set of built-in tools turned on together, and the
+// prompt sections that come with them. Requires names the agent host config
+// the group needs: manifest fields (knowledge, graph, sandbox, specialists,
+// write_kinds) or SDK-only config (exa, skills); ToolRequires names what
+// one tool of it needs besides. PlanLock is whether the group's tools lock
+// write tools until a plan exists.
+type builtinGroup struct {
+	Requires     []string            `json:"requires,omitempty"`
+	Tools        []string            `json:"tools"`
+	Sections     []string            `json:"sections,omitempty"`
+	PlanLock     bool                `json:"plan_lock,omitempty"`
+	ToolRequires map[string][]string `json:"tool_requires,omitempty"`
+}
+
+// builtinSection is a system prompt section. Its text holds slots:
+// {group}, filled with With[group] when the group is on and else empty,
+// and {Value}, filled with the value the SDK gives for it. A section with
+// a Value is left out when that value is empty.
+type builtinSection struct {
+	Text  string            `json:"text"`
+	With  map[string]string `json:"with,omitempty"`
+	Value string            `json:"value,omitempty"`
+}
+
+// loadBuiltins decodes builtins.json. The file is embedded, and this
+// package's tests decode it strictly.
+func loadBuiltins() builtinData {
+	var d builtinData
+	_ = json.Unmarshal(builtinsJSON, &d)
+	return d
+}
+
+// prompt is the system prompt sections of an agent whose groups on are on,
+// with values for the sections' value slots, in Order. A section of a
+// group that is off is left out.
+func (d builtinData) prompt(on map[string]bool, values map[string]string) []agenthost.Section {
+	owner := map[string]string{}
+	for name, g := range d.Groups {
+		for _, s := range g.Sections {
+			owner[s] = name
+		}
+	}
+	var sections []agenthost.Section
+	for _, name := range d.Order {
+		s := d.Sections[name]
+		if g, ok := owner[name]; ok && !on[g] || s.Value != "" && values[s.Value] == "" {
+			continue
+		}
+		text := s.Text
+		for g, with := range s.With {
+			if !on[g] {
+				with = ""
+			}
+			text = strings.ReplaceAll(text, "{"+g+"}", with)
+		}
+		if s.Value != "" {
+			text = strings.ReplaceAll(text, "{"+s.Value+"}", values[s.Value])
+		}
+		sections = append(sections, agenthost.Section{Name: name, Text: text})
+	}
+	return sections
+}
+
+// The statuses of a todo of the plan.
 const (
-	TodoStatusPending    TodoStatus = agenthost.TodoPending
-	TodoStatusCompleted  TodoStatus = agenthost.TodoCompleted
-	TodoStatusInProgress TodoStatus = agenthost.TodoInProgress
+	TodoStatusPending    = agenthost.TodoPending
+	TodoStatusCompleted  = agenthost.TodoCompleted
+	TodoStatusInProgress = agenthost.TodoInProgress
 )
 
 // Todo is one item of the session's plan.
-type Todo struct {
-	Title       string     `json:"title"`
-	Status      TodoStatus `json:"status"`
-	Description string     `json:"description"`
-}
+type Todo = agenthost.Todo
 
 // builtin is the built-in tool name of d, as d defines it, whose calls run
 // run on their arguments decoded as an A.
-func builtin[A any](d builtins.Data, name string, run func(ctx context.Context, args A, cc *CallContext) (string, error)) *Tool {
-	def := d.Tools[name]
-	t := &Tool{
-		name: name, displayName: def.Title, description: def.Description, category: message.ToolCategory(def.Category),
-		access: accessOf(def.Access), timeout: agenthost.Duration(def.TimeoutMS), alone: !def.Parallel, parameters: def.Schema, strict: def.Strict,
-	}
+func builtin[A any](d builtinData, name string, run func(ctx context.Context, args A, cc *CallContext) (string, error)) *Tool {
+	t := &Tool{def: d.Tools[name]}
+	t.def.Name = name
 	t.handler = func(ctx context.Context, raw json.RawMessage, cc *CallContext) (string, error) {
 		var args A
 		if len(raw) > 0 {
@@ -58,7 +126,7 @@ func builtin[A any](d builtins.Data, name string, run func(ctx context.Context, 
 // tool_requires b lacks. specialists is on when b has specialists; a
 // session's own specialists decide its spawn_specialist
 // (sessionBuiltins). catalog is b's skills.
-func (b AgentHost) builtinTools(d builtins.Data, catalog []skills.Summary) map[string]*Tool {
+func (b AgentHost) builtinTools(d builtinData, catalog []skills.Summary) map[string]*Tool {
 	k := b.Knowledge
 	has := map[string]bool{
 		"knowledge":   k != nil,
@@ -104,7 +172,7 @@ func (b AgentHost) builtinTools(d builtins.Data, catalog []skills.Summary) map[s
 // turns off by tool or group name, in d's group and tool order, and the
 // groups they turn on. A session with no specialists has no
 // spawn_specialist.
-func sessionBuiltins(d builtins.Data, tools map[string]*Tool, specialists, disabled []string) ([]string, map[string]bool) {
+func sessionBuiltins(d builtinData, tools map[string]*Tool, specialists, disabled []string) ([]string, map[string]bool) {
 	var names []string
 	on := map[string]bool{}
 	for _, group := range slices.Sorted(maps.Keys(d.Groups)) {
@@ -128,7 +196,7 @@ type askUserArgs struct {
 
 // askUserTool is ask_user: a call asks its user the question, and runs
 // again with the answer, which is its result.
-func askUserTool(d builtins.Data) *Tool {
+func askUserTool(d builtinData) *Tool {
 	return builtin(d, "ask_user", func(_ context.Context, args askUserArgs, cc *CallContext) (string, error) {
 		ans, err := cc.Ask(session.QuestionAsk{Text: args.Question, Choices: args.Choices})
 		switch {
@@ -161,130 +229,129 @@ type completeTodoArgs struct {
 	Title string `json:"title"`
 }
 
-func createPlanTool(d builtins.Data) *Tool {
+func createPlanTool(d builtinData) *Tool {
 	return builtin(d, "create_plan", func(_ context.Context, args createTodosArgs, cc *CallContext) (string, error) {
-		return changePlan(cc, createPlanChange(args))
+		return changePlan(cc, args, createPlan)
 	})
 }
 
-func listPlanTool(d builtins.Data) *Tool {
+func listPlanTool(d builtinData) *Tool {
 	return builtin(d, "list_plan", func(_ context.Context, _ struct{}, cc *CallContext) (string, error) {
 		plan := cc.Plan().Todos
 		if len(plan) == 0 {
 			return "", errors.New("no plan exists yet; call create_plan first")
 		}
-		return agenthost.FormatPlan(wirePlan(Plan{Todos: plan}).Todos), nil
+		return agenthost.FormatPlan(plan), nil
 	})
 }
 
-func completeTodoTool(d builtins.Data) *Tool {
+func completeTodoTool(d builtinData) *Tool {
 	return builtin(d, "complete_todo", func(_ context.Context, args completeTodoArgs, cc *CallContext) (string, error) {
-		return changePlan(cc, completeTodoChange(args))
+		return changePlan(cc, args, completeTodo)
 	})
 }
 
-func editPlanTool(d builtins.Data) *Tool {
+func editPlanTool(d builtinData) *Tool {
 	return builtin(d, "edit_plan", func(_ context.Context, args editTodosArgs, cc *CallContext) (string, error) {
-		return changePlan(cc, editPlanChange(args))
+		return changePlan(cc, args, editPlan)
 	})
 }
 
-// planChange maps the plan to the new plan, the window effect it asks
-// for, and the tool's output.
-type planChange func(todos []Todo, doc string) ([]Todo, string, PlanEffect, string, error)
-
-// changePlan applies a plan tool's change to the plan cc's call sees, and
-// leaves the plan it makes, with the window effect it asks for (SetPlan).
-func changePlan(cc *CallContext, change planChange) (string, error) {
-	p := cc.Plan()
-	todos, doc, effect, out, err := change(slices.Clone(p.Todos), p.Document)
-	if err == nil {
-		err = cc.SetPlan(Plan{Todos: todos, Document: doc}, effect)
+// changePlan applies change, a plan tool's, with args to the plan cc's
+// call sees, and leaves the plan it makes, with the window effect it asks
+// for (SetPlan). Its output is the tool's.
+func changePlan[A any](cc *CallContext, args A, change func(A, Plan) (Plan, PlanEffect, string, error)) (string, error) {
+	p, effect, out, err := change(args, cc.Plan())
+	if err != nil {
+		return "", err
 	}
-	return out, err
+	return out, cc.SetPlan(p, effect)
 }
 
-func createPlanChange(args createTodosArgs) planChange {
-	return func(existing []Todo, _ string) ([]Todo, string, PlanEffect, string, error) {
-		if strings.TrimSpace(args.Plan) == "" {
-			return nil, "", PlanEffectNone, "", errors.New("plan document text is required")
-		}
-		if len(args.Todos) == 0 {
-			return nil, "", PlanEffectNone, "", errors.New("plan must include at least one todo")
-		}
-		if len(existing) > 0 {
-			return nil, "", PlanEffectNone, "", fmt.Errorf("an active plan already exists (%d todos); use edit_plan to modify it or complete_todo to progress — do not call create_plan again", len(existing))
-		}
-		todos := slices.Clone(args.Todos)
-		started := false
-		for i := range todos {
-			if todos[i].Status == TodoStatusCompleted {
-				continue
-			}
-			if !started {
-				todos[i].Status = TodoStatusInProgress
-				started = true
-			} else if todos[i].Status == "" {
-				todos[i].Status = TodoStatusPending
-			}
-		}
-		return todos, args.Plan, PlanEffectInstall, "Plan created successfully", nil
+// createPlan is the plan create_plan makes in place of p, which must have
+// no todos, the window effect it asks for (SetPlan), and its output: the
+// first todo not completed is in progress, and the others with no status
+// pending.
+func createPlan(args createTodosArgs, p Plan) (Plan, PlanEffect, string, error) {
+	switch {
+	case strings.TrimSpace(args.Plan) == "":
+		return Plan{}, PlanEffectNone, "", errors.New("plan document text is required")
+	case len(args.Todos) == 0:
+		return Plan{}, PlanEffectNone, "", errors.New("plan must include at least one todo")
+	case len(p.Todos) > 0:
+		return Plan{}, PlanEffectNone, "", fmt.Errorf("an active plan already exists (%d todos); use edit_plan to modify it or complete_todo to progress — do not call create_plan again", len(p.Todos))
 	}
+	todos := slices.Clone(args.Todos)
+	started := false
+	for i := range todos {
+		if todos[i].Status == TodoStatusCompleted {
+			continue
+		}
+		if !started {
+			todos[i].Status = TodoStatusInProgress
+			started = true
+		} else if todos[i].Status == "" {
+			todos[i].Status = TodoStatusPending
+		}
+	}
+	return Plan{Todos: todos, Document: args.Plan}, PlanEffectInstall, "Plan created successfully", nil
 }
 
-func completeTodoChange(args completeTodoArgs) planChange {
-	return func(plan []Todo, doc string) ([]Todo, string, PlanEffect, string, error) {
-		i := slices.IndexFunc(plan, func(t Todo) bool { return t.Title == args.Title })
-		if i < 0 {
-			return nil, "", PlanEffectNone, "", fmt.Errorf("todo %q not found in plan; call list_plan and use an exact title", args.Title)
-		}
-		if plan[i].Status == TodoStatusCompleted {
-			return nil, "", PlanEffectNone, "", fmt.Errorf("todo %q is already completed; call list_plan and pick a pending title", args.Title)
-		}
-		plan[i].Status = TodoStatusCompleted
-		for j := i + 1; j < len(plan); j++ {
-			if plan[j].Status != TodoStatusCompleted {
-				plan[j].Status = TodoStatusInProgress
-				return plan, doc, PlanEffectHandoff, fmt.Sprintf("Todo completed successfully, now starting %q with description: %q", plan[j].Title, plan[j].Description), nil
-			}
-		}
-		return plan, doc, PlanEffectNone, "All todos completed successfully", nil
+// completeTodo is p once complete_todo completed its todo and started the
+// next open one, the window effect it asks for (SetPlan), and its output.
+func completeTodo(args completeTodoArgs, p Plan) (Plan, PlanEffect, string, error) {
+	plan := slices.Clone(p.Todos)
+	i := slices.IndexFunc(plan, func(t Todo) bool { return t.Title == args.Title })
+	switch {
+	case i < 0:
+		return Plan{}, PlanEffectNone, "", fmt.Errorf("todo %q not found in plan; call list_plan and use an exact title", args.Title)
+	case plan[i].Status == TodoStatusCompleted:
+		return Plan{}, PlanEffectNone, "", fmt.Errorf("todo %q is already completed; call list_plan and pick a pending title", args.Title)
 	}
+	plan[i].Status = TodoStatusCompleted
+	for j := i + 1; j < len(plan); j++ {
+		if plan[j].Status != TodoStatusCompleted {
+			plan[j].Status = TodoStatusInProgress
+			return Plan{Todos: plan, Document: p.Document}, PlanEffectHandoff, fmt.Sprintf("Todo completed successfully, now starting %q with description: %q", plan[j].Title, plan[j].Description), nil
+		}
+	}
+	return Plan{Todos: plan, Document: p.Document}, PlanEffectNone, "All todos completed successfully", nil
 }
 
-func editPlanChange(args editTodosArgs) planChange {
+// editPlan is p once edit_plan added and deleted its todos and revised its
+// document, the window effect it asks for (SetPlan), and its output.
+func editPlan(args editTodosArgs, p Plan) (Plan, PlanEffect, string, error) {
 	revised := strings.TrimSpace(args.Plan)
-	return func(plan []Todo, doc string) ([]Todo, string, PlanEffect, string, error) {
-		if plan == nil {
-			return nil, "", PlanEffectNone, "", errors.New("no plan exists yet; call create_plan first")
-		}
-		if revised != "" && revised == strings.TrimSpace(doc) {
-			return nil, "", PlanEffectNone, "", errors.New("plan document is unchanged; omit plan or provide a revised full plan")
-		}
-		for _, todo := range args.ToAdd {
-			if todo.Order < 0 || todo.Order > len(plan) {
-				return nil, "", PlanEffectNone, "", fmt.Errorf("order %d is out of bounds (plan has %d items)", todo.Order, len(plan))
-			}
-			if todo.Todo.Status == "" {
-				todo.Todo.Status = TodoStatusPending
-			}
-			plan = slices.Insert(plan, todo.Order, todo.Todo)
-		}
-		for _, title := range args.ToDelete {
-			i := slices.IndexFunc(plan, func(t Todo) bool { return t.Title == title })
-			if i < 0 {
-				return nil, "", PlanEffectNone, "", fmt.Errorf("todo %q not found in plan", title)
-			}
-			if plan[i].Status == TodoStatusCompleted {
-				return nil, "", PlanEffectNone, "", fmt.Errorf("cannot delete completed todo: %q", title)
-			}
-			plan = slices.Delete(plan, i, i+1)
-		}
-		if revised == "" {
-			return plan, doc, PlanEffectNone, "Plan edited successfully", nil
-		}
-		return plan, args.Plan, PlanEffectHandoff, "Plan edited successfully", nil
+	switch {
+	case p.Todos == nil:
+		return Plan{}, PlanEffectNone, "", errors.New("no plan exists yet; call create_plan first")
+	case revised != "" && revised == strings.TrimSpace(p.Document):
+		return Plan{}, PlanEffectNone, "", errors.New("plan document is unchanged; omit plan or provide a revised full plan")
 	}
+	plan := slices.Clone(p.Todos)
+	for _, todo := range args.ToAdd {
+		if todo.Order < 0 || todo.Order > len(plan) {
+			return Plan{}, PlanEffectNone, "", fmt.Errorf("order %d is out of bounds (plan has %d items)", todo.Order, len(plan))
+		}
+		if todo.Todo.Status == "" {
+			todo.Todo.Status = TodoStatusPending
+		}
+		plan = slices.Insert(plan, todo.Order, todo.Todo)
+	}
+	for _, title := range args.ToDelete {
+		i := slices.IndexFunc(plan, func(t Todo) bool { return t.Title == title })
+		switch {
+		case i < 0:
+			return Plan{}, PlanEffectNone, "", fmt.Errorf("todo %q not found in plan", title)
+		case plan[i].Status == TodoStatusCompleted:
+			return Plan{}, PlanEffectNone, "", fmt.Errorf("cannot delete completed todo: %q", title)
+		}
+		plan = slices.Delete(plan, i, i+1)
+	}
+	if revised == "" {
+		return Plan{Todos: plan, Document: p.Document}, PlanEffectNone, "Plan edited successfully", nil
+	}
+	return Plan{Todos: plan, Document: args.Plan}, PlanEffectHandoff, "Plan edited successfully", nil
 }
 
 // specialistList is the specialists, in name order, as the system prompt
@@ -308,7 +375,7 @@ type spawnSpecialistArgs struct {
 	Fork                      bool   `json:"fork"`
 }
 
-func spawnTool(d builtins.Data) *Tool {
+func spawnTool(d builtinData) *Tool {
 	return builtin(d, "spawn_specialist", func(_ context.Context, args spawnSpecialistArgs, cc *CallContext) (string, error) {
 		wait := args.Block == nil || *args.Block
 		job, err := cc.Spawn(Spawn{Specialist: args.Specialist, Task: args.TaskDescriptionAndContext, Block: wait, Fork: args.Fork})
@@ -319,7 +386,7 @@ func spawnTool(d builtins.Data) *Tool {
 	})
 }
 
-func listChildrenTool(d builtins.Data) *Tool {
+func listChildrenTool(d builtinData) *Tool {
 	return builtin(d, "list_children", func(_ context.Context, _ struct{}, cc *CallContext) (string, error) {
 		running := cc.Children()
 		if len(running) == 0 {
@@ -335,7 +402,7 @@ func listChildrenTool(d builtins.Data) *Tool {
 	})
 }
 
-func cancelChildTool(d builtins.Data) *Tool {
+func cancelChildTool(d builtinData) *Tool {
 	return builtin(d, "cancel_child", func(_ context.Context, args struct {
 		ChildID string `json:"child_id"`
 	}, cc *CallContext) (string, error) {
@@ -354,7 +421,7 @@ func cancelChildTool(d builtins.Data) *Tool {
 // with a *credential.Expired naming them, and its session waits until the
 // app renews them. It asks no permission itself: a host that wants one
 // disables it and defines its own.
-func runCommandTool(d builtins.Data) *Tool {
+func runCommandTool(d builtinData) *Tool {
 	t := builtin(d, "run_command", func(_ context.Context, args struct {
 		Command string `json:"command"`
 	}, cc *CallContext) (string, error) {
@@ -375,12 +442,12 @@ func runCommandTool(d builtins.Data) *Tool {
 		}
 		return fmt.Sprintf("exit=%d truncated=%v\n--- stdout ---\n%s--- stderr ---\n%s", out.Exit, out.Truncated, stdout, out.Stderr), nil
 	})
-	t.sandbox = true
+	t.def.Sandbox = true
 	return t
 }
 
 // readSkillTool is read_skill, which reads a skill of the catalog from p.
-func readSkillTool(d builtins.Data, p skills.Provider) *Tool {
+func readSkillTool(d builtinData, p skills.Provider) *Tool {
 	return builtin(d, "read_skill", func(ctx context.Context, args struct {
 		Name string `json:"name"`
 	}, _ *CallContext) (string, error) {

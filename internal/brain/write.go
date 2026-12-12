@@ -112,7 +112,7 @@ type LinkRequest struct {
 
 // Link creates or updates a non-containment edge between two visible
 // records, or removes it when req.Remove is set (removing a missing edge
-// succeeds). With WithRelations, a new edge's relation must be one of them,
+// succeeds). With Config.Relations, a new edge's relation must be one of them,
 // between records of the kinds it names. The edge takes the source
 // record's namespace. Link needs a graph (ErrUnsupported without one).
 func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {

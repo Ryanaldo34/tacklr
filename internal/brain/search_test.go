@@ -36,7 +36,7 @@ func docWithParts(t *testing.T, eng *brain.Engine, scope brain.Scope, title stri
 func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,22 +84,22 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 }
 
 // TestSearch_quotesARecordsBestPartsAroundTheQuery: a record keeps only its
-// EvidenceN best parts as evidence, and each part is quoted in at most
-// SnippetCap runes around the first query word, with an ellipsis on each cut
+// 3 best parts as evidence, and each part is quoted in at most 240 runes
+// around the first query word, with an ellipsis on each cut
 // side; a part that holds no query word is quoted from its start, and a part
 // with no text has an empty quote.
 func TestSearch_quotesARecordsBestPartsAroundTheQuery(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithConfig(brain.EngineConfig{EvidenceN: 2, SnippetCap: 60}))
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	scope := brain.Scope{Namespace: tenant(t)}
-	middle := strings.Repeat("é", 50) + " oauth " + strings.Repeat("y", 50)
+	middle := strings.Repeat("é", 50) + " oauth " + strings.Repeat("y", 250)
 	manual, err := eng.PutTree(ctx, scope, brain.Object{Kind: "Document", Title: "Manual"}, brain.Parts(
 		brain.Object{Kind: "Chunk", Title: "setup", Content: middle},
-		brain.Object{Kind: "Chunk", Title: "oauth notes", Content: strings.Repeat("z", 100)},
+		brain.Object{Kind: "Chunk", Title: "oauth notes", Content: strings.Repeat("z", 300)},
 		brain.Object{Kind: "Chunk", Title: "oauth blank"},
 		brain.Object{Kind: "Chunk", Title: "short", Content: "oauth"},
 	))
@@ -111,15 +111,15 @@ func TestSearch_quotesARecordsBestPartsAroundTheQuery(t *testing.T) {
 	within, _, withinErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "oauth", Within: manual.ID})
 
 	got := slices.Collect(page.Results.Objects())
-	if searchErr != nil || len(got) != 1 || got[0].ID != manual.ID || len(got[0].Evidence) != 2 {
-		t.Errorf("search = %+v %v, want the manual with its 2 best parts", got, searchErr)
+	if searchErr != nil || len(got) != 1 || got[0].ID != manual.ID || len(got[0].Evidence) != 3 {
+		t.Errorf("search = %+v %v, want the manual with its 3 best parts", got, searchErr)
 	}
 	var quotes []string
 	for o := range within.Results.Objects() {
 		quotes = append(quotes, o.Evidence[0].Snippet)
 	}
 	slices.Sort(quotes)
-	want := []string{"", "oauth", strings.Repeat("z", 60) + "…", "…" + strings.Repeat("é", 39) + " oauth " + strings.Repeat("y", 14) + "…"}
+	want := []string{"", "oauth", strings.Repeat("z", 240) + "…", "…" + strings.Repeat("é", 39) + " oauth " + strings.Repeat("y", 194) + "…"}
 	slices.Sort(want)
 	if withinErr != nil || !slices.Equal(quotes, want) {
 		t.Errorf("quotes within the manual = %q %v, want %q", quotes, withinErr, want)
@@ -132,13 +132,12 @@ func TestSearch_quotesARecordsBestPartsAroundTheQuery(t *testing.T) {
 func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	open, err := brain.NewEngine(brain.NewMemoryStore())
+	open, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	catalogStore := brain.NewMemoryStore()
-	catalog, err := brain.NewEngine(catalogStore, brain.WithKinds(
-		knowledge.KindSpec{Kind: "Deal", IsParent: true, Fields: []knowledge.FieldSpec{{Name: "stage", Type: knowledge.FieldTypeString}}}))
+	catalog, err := brain.NewEngine(catalogStore, brain.Config{Kinds: []knowledge.KindSpec{{Kind: "Deal", IsParent: true, Fields: []knowledge.FieldSpec{{Name: "stage", Type: knowledge.FieldTypeString}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +173,7 @@ func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +224,7 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 	t.Parallel()
 	ctx := t.Context()
 	store := brain.NewMemoryStore()
-	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
+	eng, err := brain.NewEngine(store, brain.Config{Graph: memoryGraph()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +234,7 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 	first := save(t, eng, scope, brain.Object{Kind: "Note", Title: "first"})
 	second := save(t, eng, scope, brain.Object{Kind: "Note", Title: "second penalty"})
 	link(t, eng, scope, contract.ID, second.ID, "references", "")
-	noGraph, err := brain.NewEngine(store)
+	noGraph, err := brain.NewEngine(store, brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,11 +319,11 @@ func TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs(t *te
 	t.Parallel()
 	ctx := t.Context()
 	store := brain.NewMemoryStore()
-	eng, err := brain.NewEngine(store, brain.WithGraph(memoryGraph()))
+	eng, err := brain.NewEngine(store, brain.Config{Graph: memoryGraph()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	bare, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithGraph(brain.NewMemoryGraph(brain.MemoryGraphOptions{})))
+	bare, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{Graph: brain.NewMemoryGraph(brain.MemoryGraphOptions{})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,12 +385,12 @@ func idsOf(objs []knowledge.RichObject) []uuid.UUID {
 func TestEval_fusedSearchLandsEachKindOfResultOnItsQuery(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.WithGraph(memoryGraph()), brain.WithKinds(
-		knowledge.KindSpec{Kind: "Deal", IsParent: true, Fields: []knowledge.FieldSpec{{Name: "stage", Type: knowledge.FieldTypeString}}},
-		knowledge.KindSpec{Kind: "Fact", IsParent: true},
-		knowledge.KindSpec{Kind: "Buyer", IsParent: true},
-		knowledge.KindSpec{Kind: "Chunk", IsPart: true},
-	))
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{Graph: memoryGraph(), Kinds: []knowledge.KindSpec{
+		{Kind: "Deal", IsParent: true, Fields: []knowledge.FieldSpec{{Name: "stage", Type: knowledge.FieldTypeString}}},
+		{Kind: "Fact", IsParent: true},
+		{Kind: "Buyer", IsParent: true},
+		{Kind: "Chunk", IsPart: true},
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,17 +14,16 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
-// Store is the Postgres brain.Store. Hosts open it with Open and inject it
-// into brain.NewEngine. Run Setup before serving; it creates whatever schema
-// is missing and is safe to run from many processes at once. It embeds with
-// its own Options.Embedding and fuses its search channels with
-// Options.Ranking.
+// Store is the Postgres brain.Store. The engine opens it with Open and
+// injects it into brain.NewEngine. Run Setup before serving; it creates
+// whatever schema is missing and is safe to run from many processes at
+// once. It embeds with its own Options.Embedding and fuses its search
+// channels by reciprocal rank (brain.Ranking).
 type Store struct {
 	db        *pgxpool.Pool
 	schema    string
 	dim       int
 	embedding brain.Embedding
-	ranking   brain.Ranking
 }
 
 // objectSelectCols are the columns scanObject reads, in order.

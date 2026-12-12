@@ -10,8 +10,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-
-	"github.com/ryanaldo34/tacklr/internal/builtins"
 )
 
 const (
@@ -33,7 +31,7 @@ type webSearchArgs struct {
 // webSearchTool is web_search on client, in the agent host. A
 // domain-filtered search Exa rejects or that finds nothing runs again on
 // the open web.
-func webSearchTool(d builtins.Data, client *Exa) *Tool {
+func webSearchTool(d builtinData, client *Exa) *Tool {
 	return builtin(d, "web_search", func(_ context.Context, args webSearchArgs, cc *CallContext) (string, error) {
 		cc.EmitUpdate("Searching the web…")
 		req, notes, err := webSearchRequest(args)
@@ -166,7 +164,7 @@ type webFetchArgs struct {
 // webFetchTool is web_fetch on client, in the agent host. It reads each
 // distinct http(s) URL's text, and its highlights on the highlight query
 // when there is one.
-func webFetchTool(d builtins.Data, client *Exa) *Tool {
+func webFetchTool(d builtinData, client *Exa) *Tool {
 	return builtin(d, "web_fetch", func(_ context.Context, args webFetchArgs, cc *CallContext) (string, error) {
 		cc.EmitUpdate("Fetching page content…")
 		req := exaContentsRequest{URLs: webFetchURLs(args.URLs), Text: exaTextOptions{MaxCharacters: webTextCap, Verbosity: "compact"}}

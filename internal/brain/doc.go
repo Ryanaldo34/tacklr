@@ -2,12 +2,12 @@
 //
 // # Public surface
 //
-// The Tacklr engine builds one Engine (NewEngine) over a Store, adds a
-// Graph with WithGraph, and registers kinds with WithKinds. The
-// agent-facing operations are the five tools' methods: Search (and Next
-// for more), Open, Related, Save and Link. The engine also uses PutTree,
-// SoftDelete, PurgeDeleted, Erase, Get, Resolve and SaveSessionMessages. WithRelations
-// names the relations Link may write and the kinds at their ends.
+// The Tacklr engine builds one Engine (NewEngine) over a Store, with a
+// Config of its Graph, its kinds, and the relations Link may write and the
+// kinds at their ends. The agent-facing operations are the five tools'
+// methods: Search (and Next for more), Open, Related, Save and Link. The
+// engine also uses PutTree, SoftDelete, PurgeDeleted, Erase, Get, Resolve
+// and SaveSessionMessages.
 // MemoryStore is an in-process store for tests and development. Durable
 // backends are injected: brain/postgres.Store and brain/helixgraph.Graph (or
 // any backend that passes brain/storetest). An engine builds one for an
@@ -59,7 +59,7 @@
 // # Kind schemas (host migrations)
 //
 // Object kinds are host/user-defined for determinism. Register them with
-// WithKinds; the catalog is fixed for the engine's life. PersistKinds (and
+// Config.Kinds; the catalog is fixed for the engine's life. PersistKinds (and
 // postgres.Store.Setup) keeps them in the store, and Store.ListKinds reads
 // them back for the next engine. Agent-defined kinds are out of scope. The tools take the
 // registered record kinds as a JSON-schema enum; errors on an unknown kind or
@@ -104,16 +104,12 @@
 // # Boot sketch
 //
 //	emb := brain.Embedding{Embedder: myEmbedder}
-//	opts := postgres.Options{EmbeddingDim: 1536, Embedding: emb}
-//	cfg, err := pgxpool.ParseConfig(dsn)
-//	postgres.Configure(cfg, opts)
-//	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-//	store := postgres.Open(pool, opts)
+//	store, err := postgres.Open(ctx, dsn, postgres.Options{EmbeddingDim: 1536, Embedding: emb})
 //	if err := store.Setup(ctx, specs...); err != nil { return err }
 //	client, err := helix.NewClient(helixURL)
 //	g, err := helixgraph.Open(ctx, client, helixgraph.Options{Dimension: 1536, EdgeRelations: []string{"about"}, Embedding: emb})
 //	kinds, err := store.ListKinds(ctx)
-//	eng, err := brain.NewEngine(store, brain.WithGraph(g), brain.WithKinds(kinds...))
+//	eng, err := brain.NewEngine(store, brain.Config{Graph: g, Kinds: kinds})
 //
 // Integration tests need Docker (Testcontainers):
 //   - postgres.Store: pgvector/pgvector (internal/pgtest.Image)

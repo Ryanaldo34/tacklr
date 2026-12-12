@@ -15,7 +15,7 @@ import (
 // filter keeps only the records it names.
 func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 	t.Parallel()
-	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 // session or a key is invalid.
 func TestEngine_sessionWritesNeedASessionAndAKey(t *testing.T) {
 	t.Parallel()
-	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}

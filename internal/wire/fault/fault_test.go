@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -35,4 +36,16 @@ func TestNamedNamesAnyExpiryAndKeepsOtherErrors(t *testing.T) {
 	require.ErrorIs(t, expired, fault.ErrAuthExpired)
 	require.EqualError(t, expired, "credential expired: [drive]")
 	require.Equal(t, down, fault.Named("drive", down))
+}
+
+// TestBackoff_waitsFromASecondDoublingUpToThirtySeconds: with no base
+// and no ceiling, the wait is a second after the first failed attempt,
+// doubles after each one after that, and is at most 30 seconds.
+func TestBackoff_waitsFromASecondDoublingUpToThirtySeconds(t *testing.T) {
+	t.Parallel()
+	for failed, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 6: 30 * time.Second} {
+		if got := fault.Backoff(0, 0, failed); got != want {
+			t.Errorf("after %d failed attempts: wait %v; want %v", failed, got, want)
+		}
+	}
 }
