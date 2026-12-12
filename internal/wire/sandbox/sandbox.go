@@ -1,4 +1,4 @@
-// Package wire is the messages of the sandbox's two
+// Package sandbox is the messages of the sandbox's two
 // links: the client link, from the session runtime to the supervisor (one
 // HTTP/2 stream per worker, ClientMessage), and the guest link, from the
 // supervisor to the worker in its VM (a vsock connection, GuestMessage).
@@ -7,7 +7,7 @@
 //
 // Frames are internal/wire/frame's: control (a JSON body with a "type"
 // field), or the stdout or stderr bytes of a run.
-package wire
+package sandbox
 
 import (
 	"io"

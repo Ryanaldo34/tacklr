@@ -1,5 +1,5 @@
 // Package supervisor runs sandboxed workers on one host for the session
-// runtime (package sandbox is the client). Each worker is a Firecracker
+// runtime (package internal/sandbox is the client). Each worker is a Firecracker
 // microVM.
 //
 // A client opens one HTTP/2 stream over mTLS for each worker, and names the
@@ -60,7 +60,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
+	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"

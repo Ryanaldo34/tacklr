@@ -23,7 +23,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/anthropic"
 	"github.com/ryanaldo34/tacklr/internal/model/openai"
-	"github.com/ryanaldo34/tacklr/sandbox"
+	"github.com/ryanaldo34/tacklr/internal/sandbox"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )

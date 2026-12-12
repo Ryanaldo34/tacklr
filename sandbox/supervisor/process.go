@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
+	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 )
 
 // guestCID is the guest's vsock address. Each VM has its own vsock

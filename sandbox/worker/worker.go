@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
+	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 )
 
 // outputDelay is how long a run waits for its output after bash exits. A
