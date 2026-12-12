@@ -32,6 +32,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -136,7 +137,7 @@ func NewClient(address string, config *tls.Config, creds Credentials) *Client {
 func (c *Client) Start(ctx context.Context, session, root string) (*Worker, error) {
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	var open bytes.Buffer
-	_ = wire.Write(&open, wire.ClientMessage{Type: wire.TypeOpen, Session: session, Trace: telemetry.Inject(ctx)})
+	_ = wire.Write(wire.NewWriter(&open), wire.ClientMessage{Type: wire.TypeOpen, Session: session, Trace: telemetry.Inject(ctx)})
 	requests, send := io.Pipe()
 	request := (&http.Request{
 		Method: http.MethodPost,
@@ -160,7 +161,7 @@ func (c *Client) Start(ctx context.Context, session, root string) (*Worker, erro
 		cancel()
 		return nil, &RefusedError{StatusCode: response.StatusCode, Message: strings.TrimSpace(string(message))}
 	}
-	w := &Worker{root: root, creds: c.creds, cancel: cancel, send: send, body: response.Body}
+	w := &Worker{root: root, creds: c.creds, cancel: cancel, pipe: send, send: wire.NewWriter(send), body: response.Body, recv: wire.NewReader(response.Body)}
 	if _, err := w.read(ctx, io.Discard, io.Discard); err != nil {
 		return nil, err
 	}
@@ -174,8 +175,10 @@ type Worker struct {
 	root   string
 	creds  Credentials
 	cancel context.CancelFunc
-	send   *io.PipeWriter
+	pipe   *io.PipeWriter
+	send   *frame.Writer
 	body   io.ReadCloser
+	recv   *frame.Reader
 
 	running sync.Mutex
 }
@@ -187,8 +190,8 @@ type Worker struct {
 // script's stdout and stderr go to stdout and stderr as they come, one
 // write at a time. Runs on one worker go one at a time.
 //
-// Run returns an error if script and bindings are larger than a frame
-// (1 MiB); a *fault.Expired naming the credentials that lapsed during the
+// Run returns an error that is frame.ErrTooLarge if script and bindings
+// are larger than a message (1 MiB); a *fault.Expired naming the credentials that lapsed during the
 // run, the names of their folders, which the supervisor stopped at the
 // first; and a *RunError if the worker's runtime could not run the script
 // or the tree could not open with bindings. After these, the worker stays
@@ -199,11 +202,14 @@ type Worker struct {
 func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Binding, stdout, stderr io.Writer) (int, error) {
 	w.running.Lock()
 	defer w.running.Unlock()
-	var run bytes.Buffer
-	if err := wire.Write(&run, wire.ClientMessage{Type: wire.TypeRun, Script: script, Bindings: bindings, Trace: telemetry.Inject(ctx)}); err != nil {
+	err := wire.Write(w.send, wire.ClientMessage{Type: wire.TypeRun, Script: script, Bindings: bindings, Trace: telemetry.Inject(ctx)})
+	switch {
+	case errors.Is(err, frame.ErrTooLarge):
 		return -1, err
+	case err != nil:
+		w.Close()
+		return -1, fmt.Errorf("%w: the run could not be sent: %w", ErrExited, err)
 	}
-	_, _ = w.send.Write(run.Bytes())
 	done, err := w.read(ctx, stdout, stderr)
 	if err != nil {
 		return -1, err
@@ -220,7 +226,7 @@ func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Bindin
 // Close ends the stream, so the supervisor kills the worker. Call it when
 // done with the worker.
 func (w *Worker) Close() {
-	_ = w.send.CloseWithError(ErrExited)
+	_ = w.pipe.CloseWithError(ErrExited)
 	w.cancel()
 	_ = w.body.Close()
 }
@@ -233,22 +239,24 @@ func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.Clien
 	stop := context.AfterFunc(ctx, w.Close)
 	defer stop()
 	for {
-		frame, err := wire.Read[wire.ClientMessage](w.body)
-		m := frame.Message
+		f, err := wire.Read[wire.ClientMessage](w.recv)
+		m := f.Message
 		switch {
 		case err != nil && ctx.Err() != nil:
 			err = ctx.Err()
 		case err != nil:
 			err = fmt.Errorf("%w: the stream ended before the worker's exit: %w", ErrExited, err)
-		case frame.Kind == wire.KindStdout:
-			_, _ = stdout.Write(frame.Data)
+		case f.Kind == wire.KindStdout:
+			_, _ = stdout.Write(f.Data)
 			continue
-		case frame.Kind == wire.KindStderr:
-			_, _ = stderr.Write(frame.Data)
+		case f.Kind == wire.KindStderr:
+			_, _ = stderr.Write(f.Data)
 			continue
 		case m.Type == wire.TypeCredentialsGet || m.Type == wire.TypeCredentialsRefresh:
-			_ = wire.Write(w.send, w.answer(ctx, m))
-			continue
+			if err = wire.Write(w.send, w.answer(ctx, m)); err == nil {
+				continue
+			}
+			err = fmt.Errorf("%w: a credentials answer could not be sent: %w", ErrExited, err)
 		case m.Type == wire.TypeExit:
 			err = &ExitError{Exit: *m.Exit}
 		default:

@@ -3,6 +3,8 @@ package tacklr
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -45,19 +48,47 @@ func answer(w http.ResponseWriter, e agenthost.Envelope) {
 
 // send sends e on the engine's answer to a stream.
 func send(w http.ResponseWriter, e agenthost.Envelope) {
-	_ = agenthost.Write(w, e)
+	_ = agenthost.Write(agenthost.NewWriter(w), e)
 	_ = http.NewResponseController(w).Flush()
 }
 
 // echo serves each stream the agent host attached by sending back each
 // frame it gets.
-func echo(_ context.Context, _ agenthost.Work, s *hostStream) {
+func echo(ctx context.Context, _ agenthost.Work, s *hostStream) {
 	for {
-		e, err := s.Recv()
+		e, err := s.Recv(ctx)
 		if err != nil || s.Send(e) != nil {
 			return
 		}
 	}
+}
+
+func TestAStreamAnswersFramesThatBreakTheLinkWithAViolationAndEnds(t *testing.T) {
+	// Arrange
+	toHost, fromEngine := io.Pipe()
+	toEngine, fromHost := io.Pipe()
+	s := newHostStream(fromHost, toHost)
+	oversized := append(binary.BigEndian.AppendUint32(nil, frame.Size+1), frame.Control, 0, 0, 0, 1, 0, 0, 0, 0)
+	go func() { _, _ = fromEngine.Write(oversized) }()
+	received := make(chan error, 1)
+
+	// Act
+	go func() {
+		_, err := s.Recv(t.Context())
+		received <- err
+	}()
+	answers := agenthost.NewReader(toEngine)
+	violation, err := agenthost.Read(answers)
+	_, endErr := agenthost.Read(answers)
+	recvErr := <-received
+	sendErr := s.Send(agenthost.New("hello", nil, struct{}{}))
+
+	// Assert
+	require.NoError(t, err)
+	require.Equal(t, agenthost.TypeViolation, violation.Type)
+	require.ErrorIs(t, endErr, io.EOF)
+	require.ErrorIs(t, recvErr, frame.ErrViolation)
+	require.ErrorIs(t, sendErr, io.ErrClosedPipe)
 }
 
 func testManifest(version string) (agenthost.Manifest, agenthost.Secrets) {
@@ -75,7 +106,7 @@ func testManifest(version string) (agenthost.Manifest, agenthost.Secrets) {
 func TestServeEndsWithTheEnginesRefusalOfItsRegistration(t *testing.T) {
 	// Arrange
 	link := engineAt(t, func(w http.ResponseWriter, r *http.Request) {
-		req, _ := agenthost.Read(r.Body)
+		req, _ := agenthost.Read(agenthost.NewReader(r.Body))
 		refused := agenthost.New(agenthost.TypeError, nil, agenthost.Error{Kind: agenthost.KindInvalid, Text: "no name\nno model"})
 		refused.Re = req.ID
 		answer(w, refused)
@@ -96,7 +127,7 @@ func TestServeRunsEachStreamItIsAskedForAndEndsOnceReplacedAndDrained(t *testing
 	echoes := make(chan agenthost.Envelope, 2)
 	hello := agenthost.New("hello", map[string]string{}, struct{}{})
 	link := engineAt(t, func(w http.ResponseWriter, r *http.Request) {
-		first, _ := agenthost.Read(r.Body)
+		first, _ := agenthost.Read(agenthost.NewReader(r.Body))
 		if r.URL.Path == agenthost.PathRegister {
 			registered := agenthost.New(agenthost.TypeResult, nil, agenthost.Registered{Digest: "d"})
 			registered.Re = first.ID
@@ -111,11 +142,11 @@ func TestServeRunsEachStreamItIsAskedForAndEndsOnceReplacedAndDrained(t *testing
 		_ = first.Decode(&a)
 		attached <- a
 		answer(w, hello)
-		e, _ := agenthost.Read(r.Body)
+		e, _ := agenthost.Read(agenthost.NewReader(r.Body))
 		echoes <- e
 		close(replaced)
 		send(w, hello)
-		e, _ = agenthost.Read(r.Body)
+		e, _ = agenthost.Read(agenthost.NewReader(r.Body))
 		echoes <- e
 	})
 	manifest, secrets := testManifest("1")
@@ -145,7 +176,7 @@ func TestServeRegistersAgainOnceItsRegistrationEnds(t *testing.T) {
 			// Arrange
 			registers := make(chan agenthost.Register, 2)
 			link := engineAt(t, func(w http.ResponseWriter, r *http.Request) {
-				first, _ := agenthost.Read(r.Body)
+				first, _ := agenthost.Read(agenthost.NewReader(r.Body))
 				var req agenthost.Register
 				_ = first.Decode(&req)
 				select {
@@ -184,7 +215,7 @@ func TestServeAnswersEachStreamWithTheAgentHostsToolsMiddlewareAndHooks(t *testi
 	}
 	answered := make(chan string, 3)
 	link := engineAt(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = agenthost.Read(r.Body)
+		_, _ = agenthost.Read(agenthost.NewReader(r.Body))
 		var request agenthost.Envelope
 		switch r.URL.Path {
 		case agenthost.PathRegister:
@@ -203,7 +234,7 @@ func TestServeAnswersEachStreamWithTheAgentHostsToolsMiddlewareAndHooks(t *testi
 		}
 		request.ID = 1
 		answer(w, request)
-		reply, _ := agenthost.Read(r.Body)
+		reply, _ := agenthost.Read(agenthost.NewReader(r.Body))
 		if reply.Type == agenthost.TypeEnd {
 			logged := agenthost.New(agenthost.TypeResult, nil, agenthost.Logged{})
 			logged.Re = reply.ID

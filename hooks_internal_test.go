@@ -12,11 +12,12 @@ import (
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 )
 
 // engineSide is the engine's end of a stream an agent host serves with
 // serve until the test ends.
-func engineSide(t *testing.T, serve func(s *hostStream)) (io.WriteCloser, io.Reader) {
+func engineSide(t *testing.T, serve func(s *hostStream)) (*frame.Writer, *frame.Reader) {
 	t.Helper()
 	toHost, fromEngine := io.Pipe()
 	toEngine, fromHost := io.Pipe()
@@ -24,13 +25,13 @@ func engineSide(t *testing.T, serve func(s *hostStream)) (io.WriteCloser, io.Rea
 	go func() {
 		defer close(served)
 		defer fromHost.Close()
-		serve(&hostStream{send: fromHost, body: toHost})
+		serve(newHostStream(fromHost, toHost))
 	}()
 	t.Cleanup(func() {
 		_ = fromEngine.Close()
 		<-served
 	})
-	return fromEngine, toEngine
+	return agenthost.NewWriter(fromEngine), agenthost.NewReader(toEngine)
 }
 
 // endOf runs a call of tool with args, with creds, on an engine side
@@ -170,24 +171,32 @@ type shapeArgs struct {
 // TestACallRunsAHandlerOfEachShape: a tool's output is a string as it is,
 // any other value as JSON; its arguments decode into its struct or a
 // pointer to one, with or without a context before them. Arguments that
-// do not decode, a result that does not encode and a handler error each
-// end the call with an error.
+// do not decode, a result that does not encode, a handler error, and a
+// result, hook request or update larger than the link takes each end the
+// call with an error.
 func TestACallRunsAHandlerOfEachShape(t *testing.T) {
 	t.Parallel()
+	huge := strings.Repeat("x", agenthost.MaxMessage)
 	cases := map[string]struct {
 		handler     any
 		args        string
 		output, err string
 	}{
-		"a string with a context":   {func(context.Context) (string, error) { return "hello", nil }, "{}", "hello", ""},
-		"no parameter":              {func() (string, error) { return "plain", nil }, "{}", "plain", ""},
-		"arguments alone":           {func(a shapeArgs) (string, error) { return a.Name, nil }, `{"name":"solo"}`, "solo", ""},
-		"a number":                  {func(context.Context) (int, error) { return 42, nil }, "{}", "42", ""},
-		"a context and arguments":   {func(_ context.Context, a shapeArgs) (string, error) { return fmt.Sprintf("%s %d", a.Name, a.Age), nil }, `{"name":"test","age":10}`, "test 10", ""},
-		"a pointer to arguments":    {func(_ context.Context, a *shapeArgs) (string, error) { return a.Name, nil }, `{"name":"x"}`, "x", ""},
-		"arguments that do not fit": {func(_ context.Context, a shapeArgs) (string, error) { return a.Name, nil }, `{bad`, "", "the arguments do not fit the tool's schema"},
-		"a result that is not JSON": {func(context.Context) (chan int, error) { return make(chan int), nil }, "{}", "", "the result cannot be encoded as JSON"},
-		"a handler that fails":      {func(context.Context, shapeArgs) (string, error) { return "", errors.New("boom") }, `{"name":"x","age":1}`, "", "boom"},
+		"a string with a context":                   {func(context.Context) (string, error) { return "hello", nil }, "{}", "hello", ""},
+		"no parameter":                              {func() (string, error) { return "plain", nil }, "{}", "plain", ""},
+		"arguments alone":                           {func(a shapeArgs) (string, error) { return a.Name, nil }, `{"name":"solo"}`, "solo", ""},
+		"a number":                                  {func(context.Context) (int, error) { return 42, nil }, "{}", "42", ""},
+		"a context and arguments":                   {func(_ context.Context, a shapeArgs) (string, error) { return fmt.Sprintf("%s %d", a.Name, a.Age), nil }, `{"name":"test","age":10}`, "test 10", ""},
+		"a pointer to arguments":                    {func(_ context.Context, a *shapeArgs) (string, error) { return a.Name, nil }, `{"name":"x"}`, "x", ""},
+		"arguments that do not fit":                 {func(_ context.Context, a shapeArgs) (string, error) { return a.Name, nil }, `{bad`, "", "the arguments do not fit the tool's schema"},
+		"a result that is not JSON":                 {func(context.Context) (chan int, error) { return make(chan int), nil }, "{}", "", "the result cannot be encoded as JSON"},
+		"a handler that fails":                      {func(context.Context, shapeArgs) (string, error) { return "", errors.New("boom") }, `{"name":"x","age":1}`, "", "boom"},
+		"a result larger than the link takes":       {func(context.Context) (string, error) { return huge, nil }, "{}", "", frame.ErrTooLarge.Error()},
+		"a hook request larger than the link takes": {func(_ context.Context, cc *CallContext) (string, error) { return "", cc.StateSet("k", huge) }, "{}", "", frame.ErrTooLarge.Error()},
+		"an update larger than the link takes": {func(_ context.Context, cc *CallContext) (string, error) {
+			cc.EmitUpdate(huge)
+			return "sent", nil
+		}, "{}", "", frame.ErrTooLarge.Error()},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

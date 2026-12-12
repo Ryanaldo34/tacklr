@@ -19,10 +19,10 @@ func asked(t *testing.T, hooks map[string]hookFunc, e agenthost.Envelope) agenth
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		serveHost(t.Context(), hooks, &hostStream{send: fromHost, body: toHost})
+		serveHost(t.Context(), hooks, newHostStream(fromHost, toHost))
 	}()
-	_ = agenthost.Write(fromEngine, e)
-	got, err := agenthost.Read(toEngine)
+	_ = agenthost.Write(agenthost.NewWriter(fromEngine), e)
+	got, err := agenthost.Read(agenthost.NewReader(toEngine))
 	_ = fromEngine.Close()
 	<-served
 	if err != nil {
@@ -35,7 +35,7 @@ func asked(t *testing.T, hooks map[string]hookFunc, e agenthost.Envelope) agenth
 // get and refresh are the user's credential of the session tree's root,
 // or the source's error, an expiry as auth_expired; scope is the
 // session's knowledge scope; authorize is the decision; a request that
-// does not decode is an error.
+// does not decode, and a hook that panics, is an error.
 func TestServeHost_answersEachHostHookWithWhatTheAgentHostGives(t *testing.T) {
 	t.Parallel()
 	crm := func() *credstest.Store {
@@ -47,6 +47,9 @@ func TestServeHost_answersEachHostHookWithWhatTheAgentHostGives(t *testing.T) {
 	down.Fail(errors.New("vault down"))
 	b := AgentHost{
 		Scope: func(_ context.Context, s ScopeRequest) (KnowledgeScope, error) {
+			if s.Root == "" {
+				panic("no root")
+			}
 			return KnowledgeScope{Namespace: Namespace{{Name: "org", Value: s.Root}}, Principals: []string{s.Agent}}, nil
 		},
 		Authorize: func(_ context.Context, a Authorization) (Decision, error) {
@@ -69,6 +72,8 @@ func TestServeHost_answersEachHostHookWithWhatTheAgentHostGives(t *testing.T) {
 			agenthost.TypeError, `{"kind":"other","text":"vault down"}`},
 		"scope": {nil, agenthost.New(agenthost.TypeScope, nil, agenthost.ScopeRequest{Session: "s1", Root: "acme", Agent: "support"}),
 			agenthost.TypeResult, `{"namespace":[{"name":"org","value":"acme"}],"principals":["support"]}`},
+		"scope that panics": {nil, agenthost.New(agenthost.TypeScope, nil, agenthost.ScopeRequest{Session: "s1"}),
+			agenthost.TypeError, `{"kind":"failed","text":"failed: panicked: no root"}`},
 		"authorize": {nil, agenthost.New(agenthost.TypeAuthorize, nil, agenthost.Authorize{Caller: agenthost.Caller{Subject: "spiffe://acme/ops"}, Action: "prompt", Session: "s1", Root: "s1"}),
 			agenthost.TypeResult, `{"allow":true,"reason":"ops prompts s1"}`},
 		"an authorize that does not decode": {nil, agenthost.New(agenthost.TypeAuthorize, nil, "not an authorize"),

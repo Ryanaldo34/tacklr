@@ -3,6 +3,7 @@ package tacklr
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -22,9 +24,10 @@ import (
 // again with it; the call's end goes back to the engine, and once
 // the engine logged it, the jobs the call queued run on the stream. A
 // reset of the stream cancels every run's context, and nothing more is
-// sent; so does the call's deadline, which the engine enforces too.
+// sent; so does the call's deadline, which the engine enforces too. An
+// end larger than the link takes ends the call with that error.
 func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Credentials, s *hostStream) {
-	first, err := s.Recv()
+	first, err := s.Recv(ctx)
 	if err != nil {
 		return
 	}
@@ -33,7 +36,7 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 	var open agenthost.Open
 	if first.Type != agenthost.TypeOpen || first.Decode(&open) != nil {
 		s.violate(ctx, fmt.Sprintf("a call stream must start with an open, not %q", first.Type))
-		_, _ = s.Recv()
+		_, _ = s.Recv(ctx)
 		return
 	}
 	h := &hookClient{ctx: ctx, stream: s, waiting: map[uint64]chan agenthost.Envelope{}, jobs: map[string]queuedJob{}}
@@ -46,7 +49,7 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 	call, info := open.Call, open.Session
 	tool := tools[message.QualifiedName(call.Namespace, call.Tool)]
 	if tool == nil {
-		h.notify(ctx, "", agenthost.TypeRefused, agenthost.Refused{Reason: agenthost.RefusedTool})
+		_ = h.notify(ctx, "", agenthost.TypeRefused, agenthost.Refused{Reason: agenthost.RefusedTool})
 		return
 	}
 
@@ -73,7 +76,7 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 		span.End(telemetry.OutcomeOK, nil)
 	}
 	var logged agenthost.Logged
-	if h.request(ctx, "", agenthost.TypeEnd, end, &logged) != nil {
+	if h.end(ctx, "", agenthost.TypeEnd, end, &logged) != nil {
 		return
 	}
 	var jobs sync.WaitGroup
@@ -90,7 +93,7 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 // that failed. The engine then ends the stream. A first frame that is
 // no invocation is a protocol violation.
 func serveMiddleware(ctx context.Context, tools map[string]*Tool, s *hostStream) {
-	e, err := s.Recv()
+	e, err := s.Recv(ctx)
 	if err != nil {
 		return
 	}
@@ -98,7 +101,7 @@ func serveMiddleware(ctx context.Context, tools map[string]*Tool, s *hostStream)
 	var inv agenthost.Invocation
 	if e.Type != agenthost.TypeBefore && e.Type != agenthost.TypeAfter || e.Decode(&inv) != nil {
 		s.violate(ctx, fmt.Sprintf("a middleware stream must start with before or after, not %q", e.Type))
-		_, _ = s.Recv()
+		_, _ = s.Recv(ctx)
 		return
 	}
 	name := message.QualifiedName(inv.Namespace, inv.Tool)
@@ -107,34 +110,28 @@ func serveMiddleware(ctx context.Context, tools map[string]*Tool, s *hostStream)
 		mws = t.middleware
 	}
 	call := ToolInvocation{Tool: name, ID: inv.CallID, Arguments: inv.Arguments, Values: inv.Values, Todos: inv.Todos, AutoApprove: inv.AutoApprove}
-	var body any
-	if e.Type == agenthost.TypeBefore {
-		var ins []Instruction
-		ins, err = befores(ctx, mws, call)
+	body, err := protect(func() (any, error) {
+		if e.Type == agenthost.TypeAfter {
+			out, err := afters(ctx, mws, call, inv.Output)
+			return agenthost.Output{Output: out}, err
+		}
+		ins, err := befores(ctx, mws, call)
 		got := agenthost.Instructions{Instructions: make([]agenthost.Instruction, len(ins))}
 		for i, in := range ins {
 			got.Instructions[i] = agenthost.Instruction{Kind: in.Kind.String(), Reason: in.Reason}
 		}
-		body = got
-	} else {
-		var out string
-		out, err = afters(ctx, mws, call, inv.Output)
-		body = agenthost.Output{Output: out}
-	}
-	reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
-	if err != nil {
-		reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.ErrorOf(err))
-	}
-	reply.Re = e.ID
-	_ = s.Send(reply)
-	_, _ = s.Recv()
+		return got, err
+	})
+	_ = agenthost.Reply(s.Send, telemetry.Inject(ctx), e, body, err)
+	_, _ = s.Recv(ctx)
 }
 
 // protect is run's result, or a failure for a run that panicked.
-func protect(run func() (string, error)) (out string, err error) {
+func protect[T any](run func() (T, error)) (out T, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			out, err = "", fmt.Errorf("%w: the tool panicked: %v", ErrFailed, p)
+			var zero T
+			out, err = zero, fmt.Errorf("%w: panicked: %v", ErrFailed, p)
 		}
 	}()
 	return run()
@@ -170,7 +167,7 @@ type queuedJob struct {
 func (h *hookClient) read(ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
 	for {
-		e, err := h.stream.Recv()
+		e, err := h.stream.Recv(ctx)
 		if err != nil {
 			return
 		}
@@ -197,17 +194,18 @@ func (h *hookClient) read(ctx context.Context, cancel context.CancelFunc) {
 	}
 }
 
-// notify sends a notification of typ for the job (empty: the call).
-func (h *hookClient) notify(ctx context.Context, job, typ string, body any) {
+// notify sends a notification of typ for the job (empty: the call). It
+// fails as the stream's Send does.
+func (h *hookClient) notify(ctx context.Context, job, typ string, body any) error {
 	e := agenthost.New(typ, telemetry.Inject(ctx), body)
 	e.Job = job
-	_ = h.stream.Send(e)
+	return h.stream.Send(e)
 }
 
 // request sends a request of typ for the job (empty: the call) and decodes
-// the engine's result into out. It fails with the error the engine
-// answers, and with ctx's once ctx ends first; the engine's answer that
-// comes after that is dropped.
+// the engine's result into out. It fails with the error of its send, the
+// error the engine answers, and with ctx's once ctx ends first; the
+// engine's answer that comes after that is dropped.
 func (h *hookClient) request(ctx context.Context, job, typ string, body, out any) error {
 	answer := make(chan agenthost.Envelope, 1)
 	h.mu.Lock()
@@ -217,7 +215,12 @@ func (h *hookClient) request(ctx context.Context, job, typ string, body, out any
 	h.mu.Unlock()
 	e := agenthost.New(typ, telemetry.Inject(ctx), body)
 	e.ID, e.Job = id, job
-	_ = h.stream.Send(e)
+	if err := h.stream.Send(e); err != nil {
+		h.mu.Lock()
+		delete(h.waiting, id)
+		h.mu.Unlock()
+		return err
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -228,6 +231,17 @@ func (h *hookClient) request(ctx context.Context, job, typ string, body, out any
 		}
 		return got.Decode(out)
 	}
+}
+
+// end sends end, the end of typ of the job (empty: the call), as request
+// does; an end larger than the link takes ends the run with that error
+// instead.
+func (h *hookClient) end(ctx context.Context, job, typ string, end agenthost.End, out any) error {
+	err := h.request(ctx, job, typ, end, out)
+	if errors.Is(err, frame.ErrTooLarge) {
+		err = h.request(ctx, job, typ, agenthost.End{Error: agenthost.ErrorOf(err)}, out)
+	}
+	return err
 }
 
 // queue is job.queue of the job key of cc's call, which runs fn once the
@@ -266,5 +280,5 @@ func (h *hookClient) runJob(cc *CallContext, key string) {
 	if err != nil {
 		end = agenthost.End{Error: agenthost.ErrorOf(err)}
 	}
-	_ = h.request(ctx, key, agenthost.TypeJobEnd, end, new(struct{}))
+	_ = h.end(ctx, key, agenthost.TypeJobEnd, end, new(struct{}))
 }

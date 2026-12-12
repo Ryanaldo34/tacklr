@@ -3,6 +3,7 @@ package tacklr
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 )
@@ -65,9 +66,13 @@ const (
 // host link.
 var instructionKinds = [...]string{InstructRun: agenthost.InstructRun, InstructAsk: agenthost.InstructAsk, InstructDeny: agenthost.InstructDeny}
 
-// String is the kind's name in telemetry: run, ask or deny.
+// String is the kind's name in telemetry: run, ask or deny, and
+// InstructionKind(n) for a kind that is none of them.
 func (k InstructionKind) String() string {
-	return instructionKinds[k]
+	if int(k) < len(instructionKinds) {
+		return instructionKinds[k]
+	}
+	return fmt.Sprintf("InstructionKind(%d)", k)
 }
 
 // Instruction is what a Before tells the engine to do with a call, and

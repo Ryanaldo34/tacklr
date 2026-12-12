@@ -7,9 +7,12 @@
 package agenthost
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
@@ -18,10 +21,12 @@ import (
 // Protocol is the version of the link this package speaks.
 const Protocol = 1
 
-// MaxBody is the largest frame body on the link.
-const MaxBody = 8 << 20
+// MaxMessage is the largest message on the link, and the most bytes of
+// unfinished messages one stream carries at once: 32 MiB, the largest
+// file a VFS reads whole and the largest body of the engine's host API.
+const MaxMessage = 32 << 20
 
-var format = frame.Format{MaxBody: MaxBody, MaxKind: frame.Control}
+var format = frame.Format{MaxMessage: MaxMessage, MaxKind: frame.Control}
 
 // PathRegister is where the agent host opens its control stream.
 const PathRegister = "/v1/register"
@@ -66,7 +71,7 @@ type Envelope struct {
 	Re    uint64            `json:"re,omitempty"`
 	Job   string            `json:"job,omitempty"`
 	Trace map[string]string `json:"trace"`
-	Body  json.RawMessage   `json:"body,omitempty"`
+	Body  json.RawMessage   `json:"-"`
 }
 
 // New is an envelope of typ with trace and body as its JSON. body must
@@ -81,22 +86,57 @@ func (e Envelope) Decode(v any) error {
 	return frame.Decode(e.Body, v)
 }
 
-// Write writes e as one frame. It refuses an envelope larger than MaxBody
-// without writing.
-func Write(w io.Writer, e Envelope) error {
-	return format.WriteJSON(w, e)
+// NewWriter is a writer of envelopes to one stream, w.
+func NewWriter(w io.Writer) *frame.Writer {
+	return format.NewWriter(w)
 }
 
-// Read reads one envelope. It returns io.EOF when r ends before a frame
-// starts, and refuses a frame that is not one envelope.
-func Read(r io.Reader) (Envelope, error) {
-	_, body, err := format.Read(r)
+// NewReader is a reader of envelopes from one stream, r.
+func NewReader(r io.Reader) *frame.Reader {
+	return format.NewReader(r)
+}
+
+// Write writes e as one message. It fails with frame.ErrTooLarge, without
+// writing, for an envelope larger than MaxMessage, and with the stream's
+// error.
+func Write(w *frame.Writer, e Envelope) error {
+	head, _ := json.Marshal(e)
+	return w.Write(frame.Control, head, newline, e.Body)
+}
+
+var newline = []byte{'\n'}
+
+// Read reads one envelope, whose Body is the message's own bytes. It
+// returns io.EOF when the stream ends before a message starts, and
+// frame.ErrViolation for frames or a message that is not one envelope.
+func Read(r *frame.Reader) (Envelope, error) {
+	_, message, err := r.Read()
 	if err != nil {
 		return Envelope{}, err
 	}
+	head, body, _ := bytes.Cut(message, newline)
 	var e Envelope
-	err = frame.Decode(body, &e)
-	return e, err
+	if err := frame.Decode(head, &e); err != nil {
+		return Envelope{}, fmt.Errorf("%w: the message has no envelope: %w", frame.ErrViolation, err)
+	}
+	e.Body = body
+	return e, nil
+}
+
+// Reply sends with send the answer to request req, in trace: a result
+// of body, or err's error when err is not nil. A result larger than
+// MaxMessage is answered with that error. It fails with send's error.
+func Reply(send func(Envelope) error, trace map[string]string, req Envelope, body any, err error) error {
+	reply := New(TypeResult, trace, body)
+	if err != nil {
+		reply = New(TypeError, trace, ErrorOf(err))
+	}
+	reply.Re, reply.Job = req.ID, req.Job
+	err = send(reply)
+	if errors.Is(err, frame.ErrTooLarge) {
+		return Reply(send, trace, req, nil, err)
+	}
+	return err
 }
 
 // Register is the body of register: the protocol version, the manifest as

@@ -18,6 +18,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
@@ -459,6 +460,31 @@ func TestHostedTools_aCallTheAgentHostRefusesOrBreaksTheProtocolOfFailsForTheMod
 		!strings.Contains(rogue, `protocol violation: a call cannot send "teleport"`) ||
 		!strings.Contains(guarded, "protocol violation") || !strings.Contains(stray, `protocol violation: the agent host's middleware gave instruction "teleport"`) {
 		t.Fatalf("results %q, %q, %q, %q; want the unknown-tool correction and three violations", refused, rogue, guarded, stray)
+	}
+}
+
+// TestHostedTools_aCallLargerThanTheLinkTakesFailsForTheModel: a call
+// whose open, or its Before middleware's invocation, is larger than the
+// link takes fails with that error at once.
+func TestHostedTools_aCallLargerThanTheLinkTakesFailsForTheModel(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	m := registrytest.Manifest("plain", "guarded")
+	m.Tools[1].Middleware.Before = true
+	ends := func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "ran"}) }
+	r := linked(t, agent{manifest: m, host: registrytest.Tools{
+		Tools:      map[string]func(registrytest.Call){"plain": ends, "guarded": ends},
+		Middleware: func(string, agenthost.Invocation) (any, *agenthost.Error) { return agenthost.Instructions{}, nil },
+	}}, turn{ID: "s"})
+	args := `{"x":"` + strings.Repeat("x", agenthost.MaxMessage) + `"}`
+
+	// Act
+	plain := text(ran(t, r, state{}, tc("p1", "plain", args)))
+	guarded := text(ran(t, r, state{}, tc("g1", "guarded", args)))
+
+	// Assert
+	if !strings.Contains(plain, frame.ErrTooLarge.Error()) || !strings.Contains(guarded, frame.ErrTooLarge.Error()) {
+		t.Fatalf("results %.200q and %.200q; want each larger than the link takes", plain, guarded)
 	}
 }
 

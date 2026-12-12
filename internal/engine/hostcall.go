@@ -136,7 +136,8 @@ func endExchange(span trace.Span, err error) {
 
 // exchange sends one request, typ with body, on a new stream of reg's at
 // endpoint, and decodes the agent host's result into out. It fails with
-// the error the agent host answered, ctx's error once ctx ends, and
+// the error of the request's send, frame.ErrTooLarge among them, the
+// error the agent host answered, ctx's error once ctx ends, and
 // registry.ErrLost for a stream that cannot open or ends before its
 // answer; an answer that is neither is a protocol violation, which fails
 // with ErrFailed.
@@ -149,7 +150,9 @@ func exchange(ctx context.Context, reg *registry.Registration, endpoint agenthos
 	defer stream.Close()
 	req := agenthost.New(typ, telemetry.Inject(ctx), body)
 	req.ID = 1
-	_ = stream.Send(req)
+	if err := stream.Send(req); err != nil {
+		return cmp.Or(ctx.Err(), err)
+	}
 	got, err := stream.Recv()
 	var failed agenthost.Error
 	switch {
@@ -169,8 +172,8 @@ func exchange(ctx context.Context, reg *registry.Registration, endpoint agenthos
 // refused is the unknown-tool correction), and returns how it ended; the
 // stream then waits for the call's outcome to be logged
 // (callContext.logged). A ctx that ends resets the stream and returns
-// ctx's error; a stream that ends before the call does fails with
-// registry.ErrLost.
+// ctx's error; an open that cannot be sent fails with the send's error,
+// and a stream that ends before the call does fails as its Recv.
 func (h *hosted) call(ctx context.Context, cc *callContext, sandbox bool) (string, error) {
 	stream, err := h.reg.Open(ctx, agenthost.EndpointCall)
 	if err != nil {
@@ -179,7 +182,11 @@ func (h *hosted) call(ctx context.Context, cc *callContext, sandbox bool) (strin
 	r := newRoute()
 	l := &callStream{hosted: h, callRun: &cc.runContext, tool: message.QualifiedName(cc.in.Tool.Namespace, cc.in.Tool.Name), sandboxed: sandbox, scope: cc.st.Scope, stream: stream, gone: make(chan struct{}), routes: map[string]*route{"": r}}
 	go l.read()
-	_ = stream.Send(agenthost.New(agenthost.TypeOpen, telemetry.Inject(ctx), opening(ctx, h.info, cc)))
+	if err := stream.Send(agenthost.New(agenthost.TypeOpen, telemetry.Inject(ctx), opening(ctx, h.info, cc))); err != nil {
+		r.stop()
+		l.finish(true)
+		return "", err
+	}
 	return l.call(ctx, cc, r)
 }
 
@@ -333,7 +340,8 @@ func (l *callStream) call(ctx context.Context, cc *callContext, r *route) (strin
 // logged answers the call's end, in ctx's trace, once its outcome is
 // logged (ok): with the keys of the jobs it queued, which run on the
 // stream from now on, or it ends the stream when there are none. An
-// outcome that is not logged resets it.
+// outcome that is not logged, or an answer that cannot be sent, resets
+// it, and the jobs then fail as their stream is gone.
 func (l *callStream) logged(ctx context.Context, ok bool, queued []hostapi.Job) {
 	if !ok {
 		l.finish(true)
@@ -348,9 +356,8 @@ func (l *callStream) logged(ctx context.Context, ok bool, queued []hostapi.Job) 
 	l.mu.Unlock()
 	reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), agenthost.Logged{Start: start})
 	reply.Re = l.end
-	_ = l.stream.Send(reply)
-	if len(start) == 0 {
-		l.finish(false)
+	if err := l.stream.Send(reply); err != nil || len(start) == 0 {
+		l.finish(err != nil)
 	}
 }
 
@@ -358,7 +365,8 @@ func (l *callStream) logged(ctx context.Context, ok bool, queued []hostapi.Job) 
 // outcome is logged, in ctx, which stop stops once the ledger refuses a
 // record of the job's side effects: it serves the job's frames until the
 // job ends, which it logs with end before it answers, and returns end's
-// error. A cancel of ctx cancels the job on the stream. A run of a job
+// error; an answer to the end that cannot be sent resets the stream. A
+// cancel of ctx cancels the job on the stream. A run of a job
 // whose stream is gone, or that ran before, fails with registry.ErrLost,
 // without ending the job: the job runs again from its call
 // (harness.replay).
@@ -391,8 +399,7 @@ func (l *callStream) job(ctx context.Context, key string, stop context.CancelCau
 				}
 				reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), struct{}{})
 				reply.Re, reply.Job = e.ID, key
-				_ = l.stream.Send(reply)
-				l.leave(ctx, key, r, false)
+				l.leave(ctx, key, r, l.stream.Send(reply) != nil)
 				return nil
 			case !l.take(ctx, jc, nil, r, e):
 				err := end("", violate(ctx, l.stream, fmt.Sprintf("job %s cannot send %q", key, e.Type)))
@@ -444,8 +451,9 @@ func (l *callStream) allows(typ string) bool {
 // job of it: an update goes to the subscribers, and a hook runs in the
 // background, answered once it is done unless ctx, the run's, ended
 // meanwhile: the run's stream is then reset, or its job cancelled, which
-// ends the hook's wait in the agent host. It reports false for a frame the
-// run may not send.
+// ends the hook's wait in the agent host. A result larger than the link
+// takes is answered with that error. It reports false for a frame the run
+// may not send.
 func (l *callStream) take(ctx context.Context, rc *runContext, cc *callContext, r *route, e agenthost.Envelope) bool {
 	var update agenthost.Update
 	switch {
@@ -457,12 +465,7 @@ func (l *callStream) take(ctx context.Context, rc *runContext, cc *callContext, 
 			if ctx.Err() != nil {
 				return
 			}
-			reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
-			if err != nil {
-				reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.ErrorOf(err))
-			}
-			reply.Re, reply.Job = e.ID, e.Job
-			_ = l.stream.Send(reply)
+			_ = agenthost.Reply(l.stream.Send, telemetry.Inject(ctx), e, body, err)
 		})
 	default:
 		return false

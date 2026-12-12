@@ -105,7 +105,7 @@ func (b AgentHost) hostHooks(creds credential.Credentials) map[string]hookFunc {
 // stream. A request of a hook the agent host does not implement is a
 // protocol violation.
 func serveHost(ctx context.Context, hooks map[string]hookFunc, s *hostStream) {
-	e, err := s.Recv()
+	e, err := s.Recv(ctx)
 	if err != nil {
 		return
 	}
@@ -113,17 +113,12 @@ func serveHost(ctx context.Context, hooks map[string]hookFunc, s *hostStream) {
 	hook := hooks[e.Type]
 	if hook == nil {
 		s.violate(ctx, fmt.Sprintf("the agent host has no host hook %q", e.Type))
-		_, _ = s.Recv()
+		_, _ = s.Recv(ctx)
 		return
 	}
-	body, err := hook(ctx, e)
-	reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
-	if err != nil {
-		reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.ErrorOf(err))
-	}
-	reply.Re = e.ID
-	_ = s.Send(reply)
-	_, _ = s.Recv()
+	body, err := protect(func() (any, error) { return hook(ctx, e) })
+	_ = agenthost.Reply(s.Send, telemetry.Inject(ctx), e, body, err)
+	_, _ = s.Recv(ctx)
 }
 
 // hookOf is fn's result on the body of e, which must decode as a T.

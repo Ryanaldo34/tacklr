@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/sandbox/worker"
 )
@@ -19,27 +20,36 @@ func runner(t *testing.T) worker.Runner {
 	return worker.Runner{Bash: "/bin/bash", Dir: t.TempDir(), Env: []string{"PATH=/usr/bin:/bin"}}
 }
 
-// serve serves r on one end of a connection and returns the other end, as
-// the supervisor has it, after ready, and the result of Serve.
-func serve(t *testing.T, r worker.Runner) (net.Conn, <-chan error) {
-	t.Helper()
-	conn, supervisor := net.Pipe()
-	served := make(chan error, 1)
-	go func() { served <- worker.Serve(t.Context(), conn, r) }()
-	t.Cleanup(func() { _ = supervisor.Close() })
-	ready, err := wire.Read[wire.GuestMessage](supervisor)
-	require.NoError(t, err)
-	require.Equal(t, wire.TypeReady, ready.Message.Type)
-	return supervisor, served
+// supervisor is the supervisor's end of a guest's connection, and its
+// messages.
+type supervisor struct {
+	net.Conn
+	send *frame.Writer
+	recv *frame.Reader
 }
 
-// readRun reads frames until a control frame, and returns the stdout and
-// stderr it got and that message.
-func readRun(t *testing.T, conn net.Conn) (string, string, wire.GuestMessage) {
+// serve serves r on one end of a connection and returns the other end, as
+// the supervisor has it, after ready, and the result of Serve.
+func serve(t *testing.T, r worker.Runner) (supervisor, <-chan error) {
+	t.Helper()
+	conn, end := net.Pipe()
+	served := make(chan error, 1)
+	go func() { served <- worker.Serve(t.Context(), conn, r) }()
+	t.Cleanup(func() { _ = end.Close() })
+	s := supervisor{Conn: end, send: wire.NewWriter(end), recv: wire.NewReader(end)}
+	ready, err := wire.Read[wire.GuestMessage](s.recv)
+	require.NoError(t, err)
+	require.Equal(t, wire.TypeReady, ready.Message.Type)
+	return s, served
+}
+
+// readRun reads messages until a control message, and returns the stdout
+// and stderr it got and that message.
+func readRun(t *testing.T, conn supervisor) (string, string, wire.GuestMessage) {
 	t.Helper()
 	var stdout, stderr strings.Builder
 	for {
-		f, err := wire.Read[wire.GuestMessage](conn)
+		f, err := wire.Read[wire.GuestMessage](conn.recv)
 		require.NoError(t, err)
 		switch f.Kind {
 		case wire.KindStdout:
@@ -52,9 +62,9 @@ func readRun(t *testing.T, conn net.Conn) (string, string, wire.GuestMessage) {
 	}
 }
 
-func run(t *testing.T, conn net.Conn, script string) {
+func run(t *testing.T, conn supervisor, script string) {
 	t.Helper()
-	require.NoError(t, wire.Write(conn, wire.GuestMessage{Type: wire.TypeRun, Script: script}))
+	require.NoError(t, wire.Write(conn.send, wire.GuestMessage{Type: wire.TypeRun, Script: script}))
 }
 
 func TestRunStreamsTheOutputAndReturnsTheExitCode(t *testing.T) {
@@ -91,9 +101,9 @@ func TestStopKillsTheRun(t *testing.T) {
 	conn, served := serve(t, runner(t))
 
 	run(t, conn, "echo on; sleep 30")
-	f, err := wire.Read[wire.GuestMessage](conn)
+	f, err := wire.Read[wire.GuestMessage](conn.recv)
 	require.NoError(t, err)
-	require.NoError(t, wire.Write(conn, wire.GuestMessage{Type: wire.TypeStop}))
+	require.NoError(t, wire.Write(conn.send, wire.GuestMessage{Type: wire.TypeStop}))
 	_, _, done := readRun(t, conn)
 	require.NoError(t, conn.Close())
 
@@ -134,7 +144,7 @@ func TestServeStopsTheRunWhenTheSupervisorGoesAway(t *testing.T) {
 	conn, served := serve(t, runner(t))
 
 	run(t, conn, "yes")
-	_, err := wire.Read[wire.GuestMessage](conn)
+	_, err := wire.Read[wire.GuestMessage](conn.recv)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 

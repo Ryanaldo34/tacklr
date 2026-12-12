@@ -67,9 +67,12 @@ func (r *runContext) Bindings() []mount.Binding {
 }
 
 // EmitUpdate sends a progress update of the call to the subscribers that
-// listen now.
+// listen now. An update that cannot be sent, one larger than the link
+// takes among them, fails the run with its error.
 func (r *runContext) EmitUpdate(message string) {
-	r.hooks.notify(r.ctx, r.job, agenthost.TypeUpdate, agenthost.Update{Message: message})
+	if err := r.hooks.notify(r.ctx, r.job, agenthost.TypeUpdate, agenthost.Update{Message: message}); err != nil {
+		_ = r.fail(err)
+	}
 }
 
 // fail fails the run with err, unless it failed already, and returns err.

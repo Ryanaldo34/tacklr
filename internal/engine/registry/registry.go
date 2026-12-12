@@ -19,7 +19,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -33,14 +32,15 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 )
 
 // ErrLost is a unit of work the agent host did not take or did not finish: it
 // did not attach in time, it reset the stream, the connection was lost, or
 // its registration hung up or takes no new work. Every error of Open that
-// does not come from its context, and every error of Recv, is ErrLost; the
-// work runs again on a new stream.
+// does not come from its context, and every error of Recv but a broken
+// link's, is ErrLost; the work runs again on a new stream.
 var ErrLost = errors.New("registry: the agent host is lost")
 
 // ErrRetired is the error of Open on a registration that takes no new
@@ -210,42 +210,66 @@ func (r *Registration) Open(ctx context.Context, endpoint agenthost.Endpoint) (*
 }
 
 // Stream is a stream the agent host attached to. It ends when Close closes
-// it, and is reset when Reset resets it, the agent host resets it or its
-// registration hangs up.
+// it, and is reset when Reset resets it, a send fails, the agent host
+// resets it or its registration hangs up.
 type Stream struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
-	out    chan sending
-	body   io.Reader
+	send   *frame.Writer
+	recv   *frame.Reader
 }
 
-// sending is one envelope for the stream's handler to write, and where it
-// answers with the write's error.
-type sending struct {
-	envelope agenthost.Envelope
-	err      chan error
+// handoff is the writer of a stream's frames, which hands each to the
+// stream's handler: the handler writes and flushes it, and answers with
+// its error on written. Once the stream, ctx, ended, a write fails with
+// its cause.
+type handoff struct {
+	ctx     context.Context
+	frames  chan []byte
+	written chan error
 }
 
-// Send sends e on the stream. It fails with the write's error, or once the
-// stream has ended.
-func (s *Stream) Send(e agenthost.Envelope) error {
-	errc := make(chan error, 1)
+func (h handoff) Write(p []byte) (int, error) {
 	select {
-	case s.out <- sending{envelope: e, err: errc}:
-		return <-errc
-	case <-s.ctx.Done():
-		return context.Cause(s.ctx)
+	case h.frames <- p:
+		return len(p), <-h.written
+	case <-h.ctx.Done():
+		return 0, context.Cause(h.ctx)
 	}
 }
 
-// Recv reads the stream's next envelope from the agent host. Its errors are
-// ErrLost, io.EOF among them when the agent host closed its side.
-func (s *Stream) Recv() (agenthost.Envelope, error) {
-	e, err := agenthost.Read(s.body)
-	if err != nil {
-		return e, fmt.Errorf("%w: %w", ErrLost, err)
+// Send sends e on the stream; the frames of concurrent sends interleave.
+// It fails with frame.ErrTooLarge, without sending, for an envelope
+// larger than agenthost.MaxMessage; else a send that fails resets the
+// stream, and fails with the write's error, or the stream's once it has
+// ended.
+func (s *Stream) Send(e agenthost.Envelope) error {
+	err := agenthost.Write(s.send, e)
+	if err != nil && !errors.Is(err, frame.ErrTooLarge) {
+		s.cancel(fmt.Errorf("%w: a send failed: %w", ErrLost, err))
 	}
-	return e, nil
+	return err
+}
+
+// Recv reads the stream's next envelope from the agent host. Frames that
+// break the link (frame.ErrViolation) are answered with a violation and
+// close the stream, and fail with fault.ErrFailed; its other errors are
+// ErrLost, io.EOF among them when the agent host closed its side, and the
+// reason the stream was lost when it was.
+func (s *Stream) Recv() (agenthost.Envelope, error) {
+	e, err := agenthost.Read(s.recv)
+	switch {
+	case err == nil:
+		return e, nil
+	case errors.Is(err, frame.ErrViolation):
+		slog.WarnContext(s.ctx, "the agent host broke the protocol", "area", telemetry.AreaAgentHost, "violation", err.Error())
+		_ = s.Send(agenthost.New(agenthost.TypeViolation, telemetry.Inject(s.ctx), agenthost.Violation{Text: err.Error()}))
+		s.Close()
+		return e, fmt.Errorf("%w: %w", fault.ErrFailed, err)
+	case errors.Is(context.Cause(s.ctx), ErrLost):
+		return e, context.Cause(s.ctx)
+	}
+	return e, fmt.Errorf("%w: %w", ErrLost, err)
 }
 
 // Close ends the stream.
@@ -259,7 +283,8 @@ func (s *Stream) Reset() { s.cancel(errAborted) }
 // it, installs the registration and sends its notifications until the
 // stream ends.
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
-	first, err := agenthost.Read(r.Body)
+	in := agenthost.NewReader(r.Body)
+	first, err := agenthost.Read(in)
 	var req agenthost.Register
 	if err == nil && first.Type == agenthost.TypeRegister {
 		err = first.Decode(&req)
@@ -284,7 +309,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		refused := agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.Error{Kind: agenthost.KindInvalid, Text: err.Error()})
 		refused.Re = first.ID
-		_ = agenthost.Write(w, refused)
+		_ = agenthost.Write(agenthost.NewWriter(w), refused)
 		return
 	}
 	regCtx, cancel := context.WithCancelCause(context.WithoutCancel(r.Context()))
@@ -295,9 +320,10 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	s.install(reg)
 	w.WriteHeader(http.StatusOK)
 	stream := http.NewResponseController(w)
+	out := agenthost.NewWriter(w)
 	answer := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), agenthost.Registered{Digest: reg.Digest})
 	answer.Re = first.ID
-	_ = agenthost.Write(w, answer)
+	_ = agenthost.Write(out, answer)
 	_ = stream.Flush()
 	span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRegistered))
 	span.End()
@@ -308,17 +334,17 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	gone := make(chan struct{})
 	go func() {
 		defer close(gone)
-		_, _ = agenthost.Read(r.Body)
+		_, _ = agenthost.Read(in)
 	}()
 	done := reg.done
 	for {
 		select {
 		case e := <-reg.outbox:
-			_ = agenthost.Write(w, e)
+			_ = agenthost.Write(out, e)
 			_ = stream.Flush()
 		case <-done:
 			done = nil
-			_ = agenthost.Write(w, agenthost.New(agenthost.TypeReplaced, telemetry.Inject(ctx), struct{}{}))
+			_ = agenthost.Write(out, agenthost.New(agenthost.TypeReplaced, telemetry.Inject(ctx), struct{}{}))
 			_ = stream.Flush()
 			registrations.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, telemetry.OutcomeReplaced)))
 		case <-gone:
@@ -389,7 +415,8 @@ func (s *Server) remove(reg *Registration) bool {
 // the stream to Open, and it then writes what Send gives it until the
 // stream ends.
 func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint agenthost.Endpoint) {
-	first, err := agenthost.Read(r.Body)
+	in := agenthost.NewReader(r.Body)
+	first, err := agenthost.Read(in)
 	var attach agenthost.Attach
 	if err == nil && first.Type == agenthost.TypeAttach {
 		err = first.Decode(&attach)
@@ -415,13 +442,14 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint a
 	_ = stream.Flush()
 	ctx, cancel := context.WithCancelCause(p.reg.ctx)
 	defer context.AfterFunc(r.Context(), func() { cancel(errReset) })()
-	p.stream = &Stream{ctx: ctx, cancel: cancel, out: make(chan sending), body: r.Body}
+	out := handoff{ctx: ctx, frames: make(chan []byte), written: make(chan error)}
+	p.stream = &Stream{ctx: ctx, cancel: cancel, send: agenthost.NewWriter(out), recv: in}
 	close(p.attached)
 	for {
 		select {
-		case o := <-p.stream.out:
-			err := agenthost.Write(w, o.envelope)
-			o.err <- cmp.Or(err, stream.Flush())
+		case p := <-out.frames:
+			_, err := w.Write(p)
+			out.written <- cmp.Or(err, stream.Flush())
 		case <-ctx.Done():
 			if errors.Is(context.Cause(ctx), errClosed) {
 				return
@@ -435,5 +463,5 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint a
 // naming why, in ctx's trace, and ends it.
 func violation(ctx context.Context, w http.ResponseWriter, text string) {
 	w.WriteHeader(http.StatusOK)
-	_ = agenthost.Write(w, agenthost.New(agenthost.TypeViolation, telemetry.Inject(ctx), agenthost.Violation{Text: text}))
+	_ = agenthost.Write(agenthost.NewWriter(w), agenthost.New(agenthost.TypeViolation, telemetry.Inject(ctx), agenthost.Violation{Text: text}))
 }

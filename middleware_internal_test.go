@@ -57,33 +57,54 @@ func TestServeMiddleware_runsEveryBeforeAndEachAfterInOrder(t *testing.T) {
 	}
 }
 
-// TestServeMiddleware_theFirstErrorIsTheAnswer: a Before or an After that
-// fails answers with its error, and the ones after it do not run.
+// TestServeMiddleware_theFirstErrorIsTheAnswer: past a middleware with
+// neither func, a Before or an After that fails or panics answers with
+// its error, and the ones after it do not run.
 func TestServeMiddleware_theFirstErrorIsTheAnswer(t *testing.T) {
 	t.Parallel()
-	// Arrange
-	runs := 0
-	broken := Middleware{
-		Before: func(context.Context, ToolInvocation) (Instruction, error) {
-			return Instruction{}, errors.New("policy store down")
+	tests := []struct {
+		name   string
+		before func(context.Context, ToolInvocation) (Instruction, error)
+		after  func(context.Context, ToolInvocation, string) (string, error)
+		want   [2]string
+	}{
+		{
+			name: "fails",
+			before: func(context.Context, ToolInvocation) (Instruction, error) {
+				return Instruction{}, errors.New("policy store down")
+			},
+			after: func(context.Context, ToolInvocation, string) (string, error) { return "", errors.New("redactor down") },
+			want:  [2]string{"policy store down", "redactor down"},
 		},
-		After: func(context.Context, ToolInvocation, string) (string, error) { return "", errors.New("redactor down") },
+		{
+			name:   "panics",
+			before: func(context.Context, ToolInvocation) (Instruction, error) { panic("policy store down") },
+			after:  func(context.Context, ToolInvocation, string) (string, error) { panic("redactor down") },
+			want:   [2]string{"failed: panicked: policy store down", "failed: panicked: redactor down"},
+		},
 	}
-	counted := Middleware{
-		Before: func(context.Context, ToolInvocation) (Instruction, error) { runs++; return Instruction{}, nil },
-		After:  func(_ context.Context, _ ToolInvocation, output string) (string, error) { runs++; return output, nil },
-	}
-	tool := NewTool(ToolConfig{Name: "t", Handler: func() (string, error) { return "", nil }, Middleware: []Middleware{broken, counted}})
-	var before, after agenthost.Error
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// Arrange
+			runs := 0
+			counted := Middleware{
+				Before: func(context.Context, ToolInvocation) (Instruction, error) { runs++; return Instruction{}, nil },
+				After:  func(_ context.Context, _ ToolInvocation, output string) (string, error) { runs++; return output, nil },
+			}
+			tool := NewTool(ToolConfig{Name: "t", Handler: func() (string, error) { return "", nil }, Middleware: []Middleware{{}, {Before: tt.before, After: tt.after}, counted}})
+			var before, after agenthost.Error
 
-	// Act
-	beforeAnswer := invoked(t, tool, agenthost.TypeBefore, "")
-	afterAnswer := invoked(t, tool, agenthost.TypeAfter, "out")
+			// Act
+			beforeAnswer := invoked(t, tool, agenthost.TypeBefore, "")
+			afterAnswer := invoked(t, tool, agenthost.TypeAfter, "out")
 
-	// Assert
-	if beforeAnswer.Type != agenthost.TypeError || beforeAnswer.Decode(&before) != nil || before.Text != "policy store down" ||
-		afterAnswer.Type != agenthost.TypeError || afterAnswer.Decode(&after) != nil || after.Text != "redactor down" || runs != 0 {
-		t.Fatalf("answers %+v and %+v after %d later runs; want each first error", beforeAnswer, afterAnswer, runs)
+			// Assert
+			if beforeAnswer.Type != agenthost.TypeError || beforeAnswer.Decode(&before) != nil || before.Text != tt.want[0] ||
+				afterAnswer.Type != agenthost.TypeError || afterAnswer.Decode(&after) != nil || after.Text != tt.want[1] || runs != 0 {
+				t.Fatalf("answers %+v and %+v after %d later runs; want %q", beforeAnswer, afterAnswer, runs, tt.want)
+			}
+		})
 	}
 }
 
@@ -99,5 +120,17 @@ func TestUnlessAutoApprove_runsEachCallWhileAutoApproveIsOn(t *testing.T) {
 
 	if approved != (Instruction{}) || denied != Deny("no") {
 		t.Fatalf("instructions %+v and %+v; want run, then deny", approved, denied)
+	}
+}
+
+// TestInstructionKind_namesAKindOfNoName: a kind that is not run, ask or
+// deny is named by its number.
+func TestInstructionKind_namesAKindOfNoName(t *testing.T) {
+	t.Parallel()
+
+	got := InstructionKind(7).String()
+
+	if got != "InstructionKind(7)" {
+		t.Fatalf("kind 7 is %q; want InstructionKind(7)", got)
 	}
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/sandbox"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/message"
 )
 
@@ -99,7 +100,8 @@ func (h *Host) HangUp() {
 type Stream struct {
 	Endpoint agenthost.Endpoint
 
-	in     *io.PipeReader
+	recv   *frame.Reader
+	send   *frame.Writer
 	out    *io.PipeWriter
 	cancel context.CancelFunc
 	served chan struct{}
@@ -114,7 +116,7 @@ func open(h http.Handler, path string) *Stream {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := httptest.NewRequestWithContext(ctx, http.MethodPost, path, body)
 	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{Certificate}}
-	s := &Stream{in: in, out: out, cancel: cancel, served: make(chan struct{})}
+	s := &Stream{recv: agenthost.NewReader(in), send: agenthost.NewWriter(out), out: out, cancel: cancel, served: make(chan struct{})}
 	go func() {
 		defer close(s.served)
 		defer func() {
@@ -134,12 +136,16 @@ func open(h http.Handler, path string) *Stream {
 // Recv reads the engine's next frame. It fails with io.EOF once the
 // engine ended the stream, and with ErrReset once it reset it.
 func (s *Stream) Recv() (agenthost.Envelope, error) {
-	return agenthost.Read(s.in)
+	return agenthost.Read(s.recv)
 }
+
+// Write writes p on the stream as it is, for frames the engine must
+// refuse.
+func (s *Stream) Write(p []byte) (int, error) { return s.out.Write(p) }
 
 // Send sends e to the engine.
 func (s *Stream) Send(e agenthost.Envelope) error {
-	return agenthost.Write(s.out, e)
+	return agenthost.Write(s.send, e)
 }
 
 // Notify sends a notification of typ with body, of the job (empty: the

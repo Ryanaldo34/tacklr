@@ -16,6 +16,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
@@ -51,13 +52,13 @@ func TestRunIsTheVMsExitWhenItEndsAndErrExitedAfter(t *testing.T) {
 	require.ErrorIs(t, endedErr, ErrExited)
 }
 
-func TestRunRefusesBindingsLargerThanAFrame(t *testing.T) {
+func TestRunRefusesBindingsLargerThanAMessage(t *testing.T) {
 	worker := start(t, supervisor.Config{})
-	huge := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: strings.Repeat("x", wire.MaxBody)}}}
+	huge := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: strings.Repeat("x", wire.MaxMessage)}}}
 
 	_, err := worker.Run(t.Context(), "true", huge, io.Discard, io.Discard)
 
-	require.ErrorContains(t, err, "is larger than 1048576")
+	require.ErrorIs(t, err, frame.ErrTooLarge)
 }
 
 func TestRunEndsWithItsContext(t *testing.T) {

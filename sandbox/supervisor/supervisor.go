@@ -26,10 +26,10 @@
 // which fails with EKEYEXPIRED and stops the run, end the run with a done
 // that names the folders.
 //
-// The guest is not trusted. The supervisor reads at most wire.MaxBody per
-// frame from it, and accepts only guest-link messages (wire.GuestMessage):
-// ready (once, first), and the output and done of a run the client
-// started. If the guest sends anything else, the supervisor kills the VM.
+// The guest is not trusted. The supervisor holds at most wire.MaxMessage
+// of the guest's unfinished messages at once, and accepts only guest-link
+// messages (wire.GuestMessage): ready (once, first), and the output and
+// done of a run the client started. If the guest sends anything else, the supervisor kills the VM.
 // A 9P request reaches only the session's tree, through vfs.Files.
 //
 // A worker lives as long as its stream. When the stream ends, the
@@ -61,6 +61,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -190,7 +191,8 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	open, err := wire.Read[wire.ClientMessage](r.Body)
+	client := wire.NewReader(r.Body)
+	open, err := wire.Read[wire.ClientMessage](client)
 	if err != nil || open.Message.Type != wire.TypeOpen {
 		http.Error(w, "the stream must start with open", http.StatusBadRequest)
 		return
@@ -208,8 +210,9 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	stream := http.NewResponseController(w)
 	_ = stream.Flush()
+	out := wire.NewWriter(w)
 	send := func(m wire.Frame[wire.ClientMessage]) {
-		if wire.WriteFrame(w, m) == nil {
+		if wire.WriteFrame(out, m) == nil {
 			_ = stream.Flush()
 		}
 	}
@@ -239,6 +242,7 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	relay{
 		client: r.Body,
+		recv:   client,
 		send:   send,
 		guest:  guest,
 		vm:     p,
@@ -261,6 +265,7 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 // off.
 type relay struct {
 	client      io.ReadCloser
+	recv        *frame.Reader
 	send        func(wire.Frame[wire.ClientMessage])
 	guest       net.Conn
 	vm          *process
@@ -300,8 +305,9 @@ func (l relay) run(ctx context.Context) {
 	defer l.client.Close()
 	defer l.guest.Close()
 	defer cancel()
-	client := receive[wire.ClientMessage](ctx, &reads, l.client)
-	guest := receive[wire.GuestMessage](ctx, &reads, l.guest)
+	client := receive[wire.ClientMessage](ctx, &reads, l.recv)
+	guest := receive[wire.GuestMessage](ctx, &reads, wire.NewReader(l.guest))
+	toGuest := wire.NewWriter(l.guest)
 	var stopping <-chan struct{}
 	endGrace := context.CancelFunc(func() {})
 	defer func() { endGrace() }()
@@ -341,7 +347,7 @@ func (l relay) run(ctx context.Context) {
 			runCtx, runSpan = telemetry.Tracer().Start(telemetry.Carrier(run.Trace).Context(ctx), spanRun, trace.WithAttributes(attribute.String(telemetry.AttrGenAIConversationID, l.session)))
 			l.ws.inRun(runCtx)
 			if open && reflect.DeepEqual(run.Bindings, bindings) {
-				_ = wire.Write(l.guest, wire.GuestMessage{Type: wire.TypeRun, Script: run.Script})
+				_ = wire.Write(toGuest, wire.GuestMessage{Type: wire.TypeRun, Script: run.Script})
 				continue
 			}
 			script, opening = run.Script, make(chan opened, 1)
@@ -364,7 +370,7 @@ func (l relay) run(ctx context.Context) {
 			default:
 				l.ws.serve(vfs.NewFiles(o.tree))
 				open, bindings = true, o.bindings
-				_ = wire.Write(l.guest, wire.GuestMessage{Type: wire.TypeRun, Script: script})
+				_ = wire.Write(toGuest, wire.GuestMessage{Type: wire.TypeRun, Script: script})
 			}
 		case a := <-l.creds.asks:
 			asked++
@@ -394,7 +400,7 @@ func (l relay) run(ctx context.Context) {
 			}
 		case <-l.ws.expired:
 			if stream.running && opening == nil {
-				_ = wire.Write(l.guest, wire.GuestMessage{Type: wire.TypeStop})
+				_ = wire.Write(toGuest, wire.GuestMessage{Type: wire.TypeStop})
 			}
 		case <-stopping:
 			l.kill()
@@ -542,7 +548,7 @@ type received[M wire.Message] struct {
 
 // receive reads frames from r in a goroutine of reads and sends each
 // result on the channel. It stops after the first error, or when ctx ends.
-func receive[M wire.Message](ctx context.Context, reads *sync.WaitGroup, r io.Reader) <-chan received[M] {
+func receive[M wire.Message](ctx context.Context, reads *sync.WaitGroup, r *frame.Reader) <-chan received[M] {
 	results := make(chan received[M])
 	reads.Go(func() {
 		for {

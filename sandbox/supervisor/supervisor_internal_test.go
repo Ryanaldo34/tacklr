@@ -19,6 +19,7 @@ func TestARelayWhoseClientHangsUpClosesTheGuestsConnection(t *testing.T) {
 	defer kill()
 	l := relay{
 		client: client,
+		recv:   wire.NewReader(client),
 		send:   func(wire.Frame[wire.ClientMessage]) {},
 		guest:  guest,
 		vm:     &process{ended: ended},

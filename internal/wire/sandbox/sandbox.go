@@ -5,11 +5,12 @@
 // The worker's files do not travel in frames: the guest mounts /workspace
 // over 9P2000.L on a vsock connection of its own.
 //
-// Frames are internal/wire/frame's: control (a JSON body with a "type"
-// field), or the stdout or stderr bytes of a run.
+// Messages are internal/wire/frame's: control (a JSON body with a "type"
+// field), or a chunk of the stdout or stderr bytes of a run.
 package sandbox
 
 import (
+	"encoding/json"
 	"io"
 	"time"
 
@@ -34,18 +35,20 @@ const (
 	GuestGID = 1000
 )
 
-// MaxBody is the largest frame body.
-const MaxBody = 1 << 20
+// MaxMessage is the largest message, and the most bytes of unfinished
+// messages one stream or connection carries at once: 1 MiB, the most the
+// supervisor holds of what an untrusted guest sends.
+const MaxMessage = 1 << 20
 
-// The frame kinds.
+// The message kinds.
 const (
 	KindControl      = frame.Control
 	KindStdout  byte = 2
 	KindStderr  byte = 3
 )
 
-// format is the frames of both links: control, stdout and stderr.
-var format = frame.Format{MaxBody: MaxBody, MaxKind: KindStderr}
+// format is the messages of both links: control, stdout and stderr.
+var format = frame.Format{MaxMessage: MaxMessage, MaxKind: KindStderr}
 
 // The message types. On the client link, open and run come from the
 // client, and ready, done and exit from the supervisor; the supervisor
@@ -114,7 +117,8 @@ type Message interface {
 	ClientMessage | GuestMessage
 }
 
-// Frame is one frame: a control message, or output bytes of a run.
+// Frame is one message: a control message, or a chunk of the output of a
+// run.
 type Frame[M Message] struct {
 	// Kind is KindControl, KindStdout or KindStderr.
 	Kind byte
@@ -133,24 +137,38 @@ type Exit struct {
 	Signal string `json:"signal,omitempty"`
 }
 
-// Write writes m as one control frame, in one write.
-func Write[M Message](w io.Writer, m M) error {
-	return format.WriteJSON(w, m)
+// NewWriter is a writer of messages to one stream or connection, w.
+func NewWriter(w io.Writer) *frame.Writer {
+	return format.NewWriter(w)
 }
 
-// WriteFrame writes f as its kind, in one write.
-func WriteFrame[M Message](w io.Writer, f Frame[M]) error {
+// NewReader is a reader of messages from one stream or connection, r.
+func NewReader(r io.Reader) *frame.Reader {
+	return format.NewReader(r)
+}
+
+// Write writes m as one control message. It fails with
+// frame.ErrTooLarge, without writing, for a message larger than
+// MaxMessage, and with the stream's error.
+func Write[M Message](w *frame.Writer, m M) error {
+	body, _ := json.Marshal(m)
+	return w.Write(KindControl, body)
+}
+
+// WriteFrame writes f as a message of its kind. It fails as Write does.
+func WriteFrame[M Message](w *frame.Writer, f Frame[M]) error {
 	if f.Kind == KindControl {
 		return Write(w, f.Message)
 	}
-	return format.Write(w, f.Kind, f.Data)
+	return w.Write(f.Kind, f.Data)
 }
 
-// Read reads one frame, and decodes it if it is a control frame: a field
-// that M does not have is an error. It returns io.EOF when the stream ends
-// before a frame starts.
-func Read[M Message](r io.Reader) (Frame[M], error) {
-	kind, body, err := format.Read(r)
+// Read reads one message, and decodes it if it is a control message: a
+// field that M does not have is an error. It returns io.EOF when the
+// stream ends before a message starts, and frame.ErrViolation for frames
+// it cannot trust.
+func Read[M Message](r *frame.Reader) (Frame[M], error) {
+	kind, body, err := r.Read()
 	if err != nil || kind != KindControl {
 		return Frame[M]{Kind: kind, Data: body}, err
 	}

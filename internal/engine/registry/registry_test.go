@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
@@ -76,12 +79,12 @@ func TestAStreamThatDoesNotStartWithItsFrameIsAViolation(t *testing.T) {
 	for path, text := range cases {
 		t.Run(path, func(t *testing.T) {
 			var body bytes.Buffer
-			require.NoError(t, agenthost.Write(&body, agenthost.New("hello", nil, struct{}{})))
+			require.NoError(t, agenthost.Write(agenthost.NewWriter(&body), agenthost.New("hello", nil, struct{}{})))
 
 			res, err := http.Post(srv.URL+path, "application/octet-stream", &body)
 			require.NoError(t, err)
 			defer res.Body.Close()
-			answer, err := agenthost.Read(res.Body)
+			answer, err := agenthost.Read(agenthost.NewReader(res.Body))
 			require.NoError(t, err)
 			var v agenthost.Violation
 			require.NoError(t, answer.Decode(&v))
@@ -112,13 +115,13 @@ func TestTheEngineAnswersRegisterByItsRequestID(t *testing.T) {
 			var body bytes.Buffer
 			req := agenthost.New(agenthost.TypeRegister, nil, agenthost.Register{Protocol: c.protocol, Manifest: manifest, Secrets: secrets})
 			req.ID = 3
-			require.NoError(t, agenthost.Write(&body, req))
+			require.NoError(t, agenthost.Write(agenthost.NewWriter(&body), req))
 			rec := httptest.NewRecorder()
 			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, agenthost.PathRegister, &body)
 			r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{registrytest.Certificate}}
 
 			New(Config{AgentHosts: []string{registrytest.ID}}).ServeHTTP(rec, r)
-			answer, err := agenthost.Read(rec.Body)
+			answer, err := agenthost.Read(agenthost.NewReader(rec.Body))
 
 			require.NoError(t, err)
 			require.Equal(t, c.answer, answer.Type)
@@ -199,7 +202,7 @@ func attach(t *testing.T, s *Server, ticket, peer string) <-chan agenthost.Envel
 	body, w := io.Pipe()
 	t.Cleanup(func() { _ = w.Close() })
 	go func() {
-		_ = agenthost.Write(w, agenthost.New(agenthost.TypeAttach, nil, agenthost.Attach{Ticket: ticket}))
+		_ = agenthost.Write(agenthost.NewWriter(w), agenthost.New(agenthost.TypeAttach, nil, agenthost.Attach{Ticket: ticket}))
 	}()
 	r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, agenthost.EndpointCall.Path(), body)
 	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Raw: []byte(peer)}}}
@@ -207,7 +210,7 @@ func attach(t *testing.T, s *Server, ticket, peer string) <-chan agenthost.Envel
 	go func() {
 		rec := httptest.NewRecorder()
 		s.ServeHTTP(rec, r)
-		if e, err := agenthost.Read(rec.Body); err == nil {
+		if e, err := agenthost.Read(agenthost.NewReader(rec.Body)); err == nil {
 			answers <- e
 		}
 		close(answers)
@@ -277,6 +280,42 @@ func TestATicketDoesNotAttachAfterTheAttachTimeout(t *testing.T) {
 	require.ErrorIs(t, openErr, ErrLost)
 	require.ErrorContains(t, openErr, "did not attach in time")
 	require.Equal(t, agenthost.TypeViolation, expired.Type)
+}
+
+func TestAStreamWhoseFramesBreakTheLinkIsAnsweredWithAViolationAndClosed(t *testing.T) {
+	header := func(size int) []byte {
+		h := binary.BigEndian.AppendUint32(nil, uint32(size)) //nolint:gosec // test sizes
+		h = append(h, frame.Control)
+		return append(h, 0, 0, 0, 1, 0, 0, 0, 0)
+	}
+	cases := map[string][]byte{
+		"a frame larger than the link takes": header(frame.Size + 1),
+		"a message that is no envelope":      append(header(8), "teleport"...),
+	}
+	for name, broken := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := New(Config{AgentHosts: []string{registrytest.ID}})
+			answers := make(chan agenthost.Envelope, 1)
+			ended := make(chan error, 1)
+			_, err := registrytest.Register(t, s, registrytest.Manifest(), registrytest.Secrets(""), func(st *registrytest.Stream) {
+				_, _ = st.Write(broken)
+				answer, _ := st.Recv()
+				answers <- answer
+				_, err := st.Recv()
+				ended <- err
+			})
+			require.NoError(t, err)
+			stream, err := s.Active().Open(t.Context(), agenthost.EndpointCall)
+			require.NoError(t, err)
+
+			_, recvErr := stream.Recv()
+
+			require.ErrorIs(t, recvErr, fault.ErrFailed)
+			require.ErrorIs(t, recvErr, frame.ErrViolation)
+			require.Equal(t, agenthost.TypeViolation, (<-answers).Type)
+			require.ErrorIs(t, <-ended, io.EOF)
+		})
+	}
 }
 
 // echo serves an agent host's stream by sending back each frame it gets.

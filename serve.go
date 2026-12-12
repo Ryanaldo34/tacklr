@@ -23,6 +23,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 )
@@ -378,20 +379,43 @@ func (k *Knowledge) wire() (*agenthost.Knowledge, *agenthost.BrainSecrets) {
 // ends when the engine resets it.
 type workHandler func(ctx context.Context, work agenthost.Work, stream *hostStream)
 
-// hostStream is the agent host's side of a stream it attached to.
+// hostStream is the agent host's side of a stream it attached to: the
+// pipe of its request body, which carries what it sends, and the
+// engine's answer.
 type hostStream struct {
-	send *io.PipeWriter
-	body io.Reader
+	pipe *io.PipeWriter
+	send *frame.Writer
+	recv *frame.Reader
 }
 
-// Send sends e to the engine.
+// newHostStream is the stream whose request body pipe writes, and whose
+// engine's answer is body.
+func newHostStream(pipe *io.PipeWriter, body io.Reader) *hostStream {
+	return &hostStream{pipe: pipe, send: agenthost.NewWriter(pipe), recv: agenthost.NewReader(body)}
+}
+
+// Send sends e to the engine; the frames of concurrent sends interleave.
+// It fails with frame.ErrTooLarge, without sending, for an envelope larger
+// than agenthost.MaxMessage; else a send that fails ends the stream, and
+// fails with the write's error.
 func (s *hostStream) Send(e agenthost.Envelope) error {
-	return agenthost.Write(s.send, e)
+	err := agenthost.Write(s.send, e)
+	if err != nil && !errors.Is(err, frame.ErrTooLarge) {
+		_ = s.pipe.CloseWithError(err)
+	}
+	return err
 }
 
-// Recv reads the engine's next envelope.
-func (s *hostStream) Recv() (agenthost.Envelope, error) {
-	return agenthost.Read(s.body)
+// Recv reads the engine's next envelope. Frames that break the link,
+// frame.ErrViolation, are answered with a violation, in ctx's trace, and
+// end the stream.
+func (s *hostStream) Recv(ctx context.Context) (agenthost.Envelope, error) {
+	e, err := agenthost.Read(s.recv)
+	if errors.Is(err, frame.ErrViolation) {
+		s.violate(ctx, err.Error())
+		_ = s.pipe.Close()
+	}
+	return e, err
 }
 
 // violate tells the engine, in ctx's trace, that it broke the protocol
@@ -458,8 +482,9 @@ func register(ctx context.Context, client *http.Client, url, name string, manife
 	defer res.Body.Close()
 	defer send.Close()
 	registered := false
+	in := agenthost.NewReader(res.Body)
 	for {
-		e, err := agenthost.Read(res.Body)
+		e, err := agenthost.Read(in)
 		var answer agenthost.Registered
 		var refused agenthost.Error
 		var work agenthost.Work
@@ -506,7 +531,7 @@ func attach(ctx context.Context, client *http.Client, url string, work agenthost
 	}
 	defer res.Body.Close()
 	defer send.Close()
-	handle(ctx, work, &hostStream{send: send, body: res.Body})
+	handle(ctx, work, newHostStream(send, res.Body))
 }
 
 // open opens a stream at url whose first frame is first, and returns the
@@ -516,7 +541,7 @@ func attach(ctx context.Context, client *http.Client, url string, work agenthost
 // 200.
 func open(ctx context.Context, client *http.Client, url string, first agenthost.Envelope) (*http.Response, *io.PipeWriter, error) {
 	var head bytes.Buffer
-	if err := agenthost.Write(&head, first); err != nil {
+	if err := agenthost.Write(agenthost.NewWriter(&head), first); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	requests, send := io.Pipe()
