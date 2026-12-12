@@ -4,16 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -41,28 +44,38 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	buildStarted, buildStopped := make(chan struct{}), make(chan struct{})
-	startBuild := queue("start", "build", func(ctx context.Context, _ *tacklr.JobContext) (string, error) {
-		close(buildStarted)
-		<-ctx.Done()
-		close(buildStopped)
-		return "", ctx.Err()
-	})
+	tools := map[string]func(registrytest.Call){
+		"start": queue("build", func(c registrytest.Call) agenthost.End {
+			close(buildStarted)
+			for {
+				if e, err := c.Recv(); err != nil || e.Type == agenthost.TypeJobCancel {
+					break
+				}
+			}
+			close(buildStopped)
+			return agenthost.End{}
+		}),
+		"spawn_specialist": func(c registrytest.Call) {
+			var child agenthost.Child
+			_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: "quick", Task: "quick"}, &child)
+			_, _ = c.End(agenthost.End{Output: fmt.Sprintf("Specialist %s started", child.ID), Error: errorOf(err)})
+		},
+	}
 	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch openaitest.LastMessage(msgs).Content {
 		case "quick":
 			return openaitest.Text("quick-done")
 		case "go":
 			return openaitest.Calls(
-				openaitest.Call("sp1", "spawn_specialist", `{"specialist":"quick","task_description_and_context":"quick","block":false}`),
+				openaitest.Call("sp1", "spawn_specialist", `{}`),
 				openaitest.Call("c1", "start", `{}`))
 		}
 		return openaitest.Fail(http.StatusBadRequest, "model down")
 	})
-	e, _ := hosted(t, model, tacklr.AgentHost{
-		Tools:       []*tacklr.Tool{startBuild},
-		Agents:      []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", Tools: []string{"start"}, Specialists: []string{"quick"}}},
-		Specialists: []tacklr.HostedSpecialist{{Name: "quick", Model: "main"}},
-	})
+	m := registrytest.Manifest("spawn_specialist", "start")
+	m.Agents[0].Specialists = []string{"quick"}
+	m.Specialists = []agenthost.Specialist{{Name: "quick", Model: "main"}}
+	e, _ := hosted(t, model, m, registrytest.Tools{Tools: tools})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, session.Create{})
 	if err != nil {
@@ -93,24 +106,25 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 	_, gone := e.Status(ctx, id)
 
 	// Assert
-	if !strings.Contains(failed.Content, "model down") || !errors.Is(promptEnded, session.ErrNotFound) {
+	if !strings.Contains(failed.Content, "model down") || !errors.Is(promptEnded, ledger.ErrNotFound) {
 		t.Fatalf("turn %+v, a prompt to the ended specialist %v; want the turn failed with its jobs running, and not found", failed, promptEnded)
 	}
-	if closeErr != nil || !errors.Is(gone, session.ErrNotFound) {
+	if closeErr != nil || !errors.Is(gone, ledger.ErrNotFound) {
 		t.Fatalf("close %v, the session %v; want it closed", closeErr, gone)
 	}
 }
 
-// TestEngine_deleteErasesAClosedTree: a closed session is not found, by its
-// engine and by another one that reads its log, takes no prompt, and
-// closes again without an error. Deleting its tree erases it and the
-// sessions created under it, and ends its subscriber. An unknown session,
-// or parent, is not found.
+// TestEngine_deleteErasesAClosedTree: closing a session closes the sessions
+// created under it. A closed session is not found, by its engine and by
+// another one that reads its log, takes no prompt, and closes again
+// without an error. Deleting its tree erases it and the sessions created
+// under it, and ends their subscribers. An unknown session, or parent, is
+// not found.
 func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	cfg := engine.Config{Ledger: memory.New(), Addr: "proc-a"}
-	e, l := hostedWith(t, cfg, openaitest.ScriptedURL(t, func([]*message.Message) openaitest.Chunk { return openaitest.Text("hi") }), tacklr.AgentHost{})
+	e, reg := hostedWith(t, cfg, openaitest.ScriptedURL(t, func([]*message.Message) openaitest.Chunk { return openaitest.Text("hi") }), registrytest.Manifest(), registrytest.Tools{})
 	ctx := t.Context()
 	root, err := e.CreateSession(ctx, session.Create{})
 	if err != nil {
@@ -120,24 +134,24 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sub := subscribe(t, e, root)
-	if err := e.Close(ctx, child); err != nil {
-		t.Fatal(err)
-	}
+	sub, childSub := subscribe(t, e, root), subscribe(t, e, child)
 	if err := e.Close(ctx, root); err != nil {
 		t.Fatal(err)
 	}
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
+	until(t, childSub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
 	_, closed := e.Status(ctx, root)
 	promptErr := e.Prompt(ctx, root, session.Prompt{Text: "more"})
 	again := e.Close(ctx, root)
-	cfg.Addr, cfg.Registry = "proc-b", l.registry
+	cfg.Addr, cfg.Registry = "proc-b", reg
 	other := start(t, cfg)
 	_, read := other.Status(ctx, root)
 
 	// Act
 	deleteErr := e.Delete(ctx, root)
 	for range sub.Events() {
+	}
+	for range childSub.Events() {
 	}
 	_, childErr := other.Status(ctx, child)
 	_, orphan := e.CreateSession(ctx, session.Create{Parent: "nope"})
@@ -150,14 +164,14 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	}
 
 	// Assert
-	if !errors.Is(closed, session.ErrNotFound) || !errors.Is(read, session.ErrNotFound) || !errors.Is(promptErr, session.ErrNotFound) || again != nil {
+	if !errors.Is(closed, ledger.ErrNotFound) || !errors.Is(read, ledger.ErrNotFound) || !errors.Is(promptErr, ledger.ErrNotFound) || again != nil {
 		t.Fatalf("the closed session %v, read by another engine %v, a prompt %v, a second close %v; want not found thrice, and the close safe to repeat", closed, read, promptErr, again)
 	}
-	if deleteErr != nil || !errors.Is(sub.Err(), session.ErrNotFound) || !errors.Is(childErr, session.ErrNotFound) {
-		t.Fatalf("delete %v, its subscriber %v, then its child %v; want the tree gone, and its subscriber ended", deleteErr, sub.Err(), childErr)
+	if deleteErr != nil || !errors.Is(sub.Err(), ledger.ErrNotFound) || !errors.Is(childSub.Err(), ledger.ErrNotFound) || !errors.Is(childErr, ledger.ErrNotFound) {
+		t.Fatalf("delete %v, its subscribers %v and %v, then its child %v; want the tree gone, and its subscribers ended", deleteErr, sub.Err(), childSub.Err(), childErr)
 	}
 	for name, err := range unknown {
-		if !errors.Is(err, session.ErrNotFound) {
+		if !errors.Is(err, ledger.ErrNotFound) {
 			t.Errorf("%s of an unknown session %v; want not found", name, err)
 		}
 	}
@@ -174,13 +188,13 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 	L := memory.New()
 	ctx := t.Context()
 	state := func(value string) ledger.Entry {
-		return ledger.Entry{Kind: "step", Changes: []session.RowChange{{Row: session.Row{Kind: "engine", Value: json.RawMessage(value)}}}}
+		return ledger.Entry{Kind: "step", Changes: []ledger.RowChange{{Row: ledger.Row{Kind: "engine", Value: json.RawMessage(value)}}}}
 	}
 	idle := state(`{"sessionId":"s","next":{"kind":"take","block":true}}`)
 	row := idle
-	row.Changes = append(row.Changes, session.RowChange{Row: session.Row{Kind: "message", Key: "0", Value: json.RawMessage(`1`)}})
+	row.Changes = append(row.Changes, ledger.RowChange{Row: ledger.Row{Kind: "message", Key: "0", Value: json.RawMessage(`1`)}})
 	kind := idle
-	kind.Changes = append(kind.Changes, session.RowChange{Row: session.Row{Kind: "bogus", Value: json.RawMessage(`1`)}})
+	kind.Changes = append(kind.Changes, ledger.RowChange{Row: ledger.Row{Kind: "bogus", Value: json.RawMessage(`1`)}})
 	logs := map[session.ID][]ledger.Entry{
 		"state": {state(`1`)},
 		"wake":  {idle, {Kind: "wake", Value: json.RawMessage(`1`)}},
@@ -194,7 +208,7 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, nil), tacklr.AgentHost{})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, nil), registrytest.Manifest(), registrytest.Tools{})
 
 	// Act
 	_, stateStatus := e.Status(ctx, "state")
@@ -217,12 +231,12 @@ func TestEngine_aLogItCannotReadIsNotRun(t *testing.T) {
 
 	// Assert
 	for name, err := range unreadable {
-		if err == nil || errors.Is(err, session.ErrNotFound) || !strings.Contains(err.Error(), "session ") {
+		if err == nil || errors.Is(err, ledger.ErrNotFound) || !strings.Contains(err.Error(), "session ") {
 			t.Errorf("%s: %v; want the decode error naming the session", name, err)
 		}
 	}
 	_, noEvents := e.Events(ctx, "nobody", 0, 0)
-	if !errors.Is(emptyStatus, session.ErrNotFound) || !errors.Is(e.Prompt(ctx, "empty", session.Prompt{Text: "go"}), session.ErrNotFound) || !errors.Is(noEvents, session.ErrNotFound) {
+	if !errors.Is(emptyStatus, ledger.ErrNotFound) || !errors.Is(e.Prompt(ctx, "empty", session.Prompt{Text: "go"}), ledger.ErrNotFound) || !errors.Is(noEvents, ledger.ErrNotFound) {
 		t.Fatalf("a log with no state: status %v; want not found", emptyStatus)
 	}
 }
@@ -234,12 +248,17 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsContextEnds(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	started, hold := make(chan struct{}), make(chan struct{})
-	stuck := tacklr.NewTool(tacklr.ToolConfig{Name: "stuck", Handler: func(context.Context) (string, error) {
-		close(started)
-		<-hold
-		return "", nil
+	appending := sync.OnceFunc(func() { close(started) })
+	L := refusing(func(_ session.ID, e ledger.Entry) bool {
+		if e.Kind == "call" {
+			appending()
+			<-hold
+		}
+		return false
+	})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("stuck", `{}`)), registrytest.Manifest("stuck"), registrytest.Tools{Tools: map[string]func(registrytest.Call){
+		"stuck": func(c registrytest.Call) { _, _ = c.End(agenthost.End{}) },
 	}})
-	e, _ := hosted(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("stuck", `{}`)), tacklr.AgentHost{Tools: []*tacklr.Tool{stuck}})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, session.Create{})
 	if err != nil {

@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/model"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -232,11 +232,12 @@ func TestAdvance_stopJobsStopsTheSessionsJobsAndSpecialists(t *testing.T) {
 // TestAdvance_aCloseEndsTheRunningTurnAndTheSessionAtOnce: a close the
 // running turn takes ends it, closes the session and its children, and,
 // once the session's messages are forgotten, tells it closed and ends the
-// session.
+// session; a close that comes after, as one its parent's close sends, does
+// nothing more.
 func TestAdvance_aCloseEndsTheRunningTurnAndTheSessionAtOnce(t *testing.T) {
 	t.Parallel()
 	// Act
-	p := asking().post(wake{Kind: wakeClose}).feed(input{Err: errInterrupted}, input{}, input{})
+	p := asking().post(wake{Kind: wakeClose}).feed(input{Err: errInterrupted}, input{}, input{}).post(wake{Kind: wakeClose}).settle()
 
 	// Assert
 	types := make([]session.EventType, len(p.events))
@@ -353,8 +354,8 @@ func TestFailure_isTheKindOfItsError(t *testing.T) {
 	t.Parallel()
 	cases := map[error]session.FailKind{
 		context.Canceled: session.FailCancelled,
-		fmt.Errorf("agent support: %w", tacklr.ErrNotFound): session.FailNotFound,
-		model.ErrContextLength:                              session.FailContextLength,
+		fmt.Errorf("agent support: %w", fault.ErrNotFound): session.FailNotFound,
+		model.ErrContextLength:                             session.FailContextLength,
 	}
 	for err, want := range cases {
 		// Act

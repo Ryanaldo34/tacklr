@@ -5,13 +5,13 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
-	"github.com/ryanaldo34/tacklr/internal/pgschema"
 	"github.com/ryanaldo34/tacklr/internal/pgtrace"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
@@ -20,7 +20,7 @@ import (
 const DefaultEmbeddingDim = 1536
 
 // DefaultSchema is the Postgres schema for tacklr tables when Options.Schema is empty.
-const DefaultSchema = pgschema.Default
+const DefaultSchema = "tacklr"
 
 // DefaultStatementTimeout caps one statement when Options.StatementTimeout is 0.
 const DefaultStatementTimeout = 30 * time.Second
@@ -58,31 +58,22 @@ type Options struct {
 // support prepared statements (PgBouncer 1.21+ with max_prepared_statements,
 // Supavisor) and must forward the search_path and statement_timeout startup
 // parameters (or set them on the database role).
-func Configure(cfg *pgxpool.Config, opts Options) error {
-	schema, err := pgschema.Name(opts.Schema)
-	if err != nil {
-		return err
-	}
+func Configure(cfg *pgxpool.Config, opts Options) {
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-	cfg.ConnConfig.RuntimeParams["search_path"] = schema + ", public"
+	cfg.ConnConfig.RuntimeParams["search_path"] = pgx.Identifier{cmp.Or(opts.Schema, DefaultSchema)}.Sanitize() + ", public"
 	timeout := cmp.Or(opts.StatementTimeout, DefaultStatementTimeout)
 	cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(max(timeout.Milliseconds(), 0), 10)
 	cfg.ConnConfig.Tracer = pgtrace.Tracer()
-	return nil
 }
 
 // Open returns a Store over pool, a pool the host built from a config that
 // Configure set up with the same opts. It does no I/O. The host owns the
 // pool and closes it.
-func Open(pool *pgxpool.Pool, opts Options) (*Store, error) {
-	schema, err := pgschema.Name(opts.Schema)
-	if err != nil {
-		return nil, err
-	}
+func Open(pool *pgxpool.Pool, opts Options) *Store {
 	return &Store{
-		db: pool, schema: schema, dim: cmp.Or(opts.EmbeddingDim, DefaultEmbeddingDim),
+		db: pool, schema: pgx.Identifier{cmp.Or(opts.Schema, DefaultSchema)}.Sanitize(), dim: cmp.Or(opts.EmbeddingDim, DefaultEmbeddingDim),
 		embedding: opts.Embedding, ranking: opts.Ranking,
-	}, nil
+	}
 }
 
 // Setup creates the schema, tables, indexes and functions the Store uses,
@@ -91,7 +82,7 @@ func Open(pool *pgxpool.Pool, opts Options) (*Store, error) {
 // Setup fails when the vector column has another size than
 // Options.EmbeddingDim (changing it needs a re-embed, which Setup does not do).
 func (s *Store) Setup(ctx context.Context, kinds ...knowledge.KindSpec) error {
-	script := fmt.Sprintf(schemaScript, s.schema, pgx.Identifier{s.schema}.Sanitize(), s.dim)
+	script := fmt.Sprintf(schemaScript, s.schema, strings.ReplaceAll(s.schema, "'", "''"), s.dim)
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, script, pgx.QueryExecModeSimpleProtocol)
 		return err
@@ -102,12 +93,12 @@ func (s *Store) Setup(ctx context.Context, kinds ...knowledge.KindSpec) error {
 	return brain.PersistKinds(ctx, s, kinds...)
 }
 
-// schemaScript is the whole schema. Arguments: the schema name, the same
-// name as a quoted identifier, and the vector size.
+// schemaScript is the whole schema. Arguments: the schema as a quoted
+// identifier, the same inside a string literal, and the vector size.
 const schemaScript = `
 SET LOCAL statement_timeout = 0;
-SELECT pg_advisory_xact_lock(hashtext('tacklr.setup:%[1]s'));
-CREATE SCHEMA IF NOT EXISTS %[2]s;
+SELECT pg_advisory_xact_lock(hashtext('tacklr.setup:%[2]s'));
+CREATE SCHEMA IF NOT EXISTS %[1]s;
 -- Keep the connection's path: extension types (vector) may live elsewhere.
 SELECT set_config('search_path', '%[2]s, ' || current_setting('search_path'), true);
 CREATE EXTENSION IF NOT EXISTS vector;

@@ -32,6 +32,7 @@ type Rejection struct {
 	Prompts int           `json:"prompts,omitempty"`
 }
 
+// Error is the rejection's kind and why.
 func (r *Rejection) Error() string { return string(r.Kind) + ": " + r.Text }
 
 // EventPage is a page of a session's logged events: those of its log's

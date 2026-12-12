@@ -12,14 +12,13 @@ import (
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
-	"github.com/ryanaldo34/tacklr/internal/mcp"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -37,7 +36,7 @@ func registration(m model.Model, window int, prompt string, servers ...session.M
 		man.MCP = append(man.MCP, agenthost.MCP{Server: agenthost.MCPServer{Name: srv.Name, Type: srv.Type, URL: srv.URL, Credential: srv.Credential}})
 		man.Agents[0].MCP = append(man.Agents[0].MCP, srv.Name)
 	}
-	return &registered{Registration: &registry.Registration{Manifest: man}, Models: map[string]model.Model{"main": m}, MCP: mcp.Client{}}
+	return &registered{Registration: &registry.Registration{Manifest: man}, Models: map[string]model.Model{"main": m}}
 }
 
 // TestRegistered_aSessionItsAgentHostCannotRunIsRefused: a session of an
@@ -64,13 +63,13 @@ func TestRegistered_aSessionItsAgentHostCannotRunIsRefused(t *testing.T) {
 	server := session.MCPServer{Name: "svc", Type: session.MCPHTTP, URL: "http://127.0.0.1:1/mcp"}
 	twice := build(registration(known, 0, "", server), turn{ID: "s", MCP: []session.MCPServer{server}})
 
-	if runs != nil || !errors.Is(window, tacklr.ErrInvalid) || !strings.Contains(window.Error(), "models[0].window") {
+	if runs != nil || !errors.Is(window, fault.ErrInvalid) || !strings.Contains(window.Error(), `model profile "main" has no window`) {
 		t.Fatalf("a model that reports its window %v, one that does not %v; want it built, then invalid", runs, window)
 	}
-	if !errors.Is(twice, tacklr.ErrInvalid) {
+	if !errors.Is(twice, fault.ErrInvalid) {
 		t.Fatalf("a session server named as its agent host's %v, want invalid", twice)
 	}
-	if !errors.Is(agent, tacklr.ErrNotFound) || !strings.Contains(agent.Error(), "agent billing is not in agent host acme 1") || !errors.Is(specialist, tacklr.ErrNotFound) {
+	if !errors.Is(agent, fault.ErrNotFound) || !strings.Contains(agent.Error(), "agent billing is not in agent host acme 1") || !errors.Is(specialist, fault.ErrNotFound) {
 		t.Fatalf("an unknown agent %v, an unknown specialist %v; want both not found", agent, specialist)
 	}
 }
@@ -187,11 +186,14 @@ func TestRegistered_aHostedMCPServerConnectsWithItsSecretHeaders(t *testing.T) {
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(hs.Close)
-	kb := session.MCPServer{Name: "kb", Type: session.MCPHTTP, URL: hs.URL, Headers: []session.MCPHeader{{Name: "X-Tenant", Value: "acme"}}}
-	h := linkedHarness(t, tacklr.AgentHost{
-		MCP:    []tacklr.HostedMCP{{Server: kb, Retry: &tacklr.Retry{Attempts: 2}}},
-		Agents: []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", MCP: []string{"kb"}, BuiltinsDisabled: []string{"plan", "ask", "children"}}},
-	}, linking{turn: turn{ID: "s"}})
+	model, _ := scripted(t)
+	r := registration(model, 8192, "", session.MCPServer{Name: "kb", Type: session.MCPHTTP, URL: hs.URL})
+	r.Secrets = agenthost.Secrets{MCP: map[string]agenthost.MCPSecrets{"kb": {Headers: map[string]string{"X-Tenant": "acme"}}}}
+	h, err := r.harness(t.Context(), turn{ID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.close)
 
 	// Act
 	out, _, err := ranOn(t.Context(), h, recording(t), state{}, callIn{Tool: message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: "{}"}}, func(session.Event) {})

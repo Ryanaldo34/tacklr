@@ -4,13 +4,12 @@ import (
 	"context"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
-// The requests of the knowledge hooks of an agent host's run, and the
-// output of its sandbox hook. A request's Namespace narrows the session's
-// scope, the ceiling the engine binds; it cannot change the ceiling's
-// values.
+// The requests of a run's knowledge calls (CallContext.SearchKnowledge
+// and the others), and the output of its scripts (CallContext.RunScript).
+// A request's Namespace narrows the session's knowledge scope
+// (KnowledgeScope); it cannot change the scope's values.
 type (
 	// KnowledgeSearch searches the session's knowledge (SearchKnowledge).
 	// With More it is the next page of the call's previous search.
@@ -37,7 +36,7 @@ type (
 
 // SearchKnowledge searches the session's knowledge. Only an agent host
 // that configures knowledge has it.
-func (r *runContext) SearchKnowledge(ctx context.Context, q KnowledgeSearch) (knowledge.Page, error) {
+func (r *runContext) SearchKnowledge(ctx context.Context, q KnowledgeSearch) (KnowledgePage, error) {
 	var got agenthost.Page
 	err := r.hooks.request(ctx, r.job, agenthost.TypeKnowledgeSearch, q, &got)
 	return got.Page, err
@@ -45,7 +44,7 @@ func (r *runContext) SearchKnowledge(ctx context.Context, q KnowledgeSearch) (kn
 
 // OpenKnowledge opens one record, part, file or message of the session's
 // knowledge in full.
-func (r *runContext) OpenKnowledge(ctx context.Context, q KnowledgeOpen) (knowledge.Opened, error) {
+func (r *runContext) OpenKnowledge(ctx context.Context, q KnowledgeOpen) (KnowledgeOpened, error) {
 	var got agenthost.Opened
 	err := r.hooks.request(ctx, r.job, agenthost.TypeKnowledgeOpen, q, &got)
 	return got.Opened, err
@@ -53,7 +52,7 @@ func (r *runContext) OpenKnowledge(ctx context.Context, q KnowledgeOpen) (knowle
 
 // RelatedKnowledge lists what is related to one record of the session's
 // knowledge.
-func (r *runContext) RelatedKnowledge(ctx context.Context, q KnowledgeRelated) (knowledge.Page, error) {
+func (r *runContext) RelatedKnowledge(ctx context.Context, q KnowledgeRelated) (KnowledgePage, error) {
 	var got agenthost.Page
 	err := r.hooks.request(ctx, r.job, agenthost.TypeKnowledgeRelated, q, &got)
 	return got.Page, err
@@ -63,7 +62,7 @@ func (r *runContext) RelatedKnowledge(ctx context.Context, q KnowledgeRelated) (
 // agent host's write kinds, and is the record as it was saved. It is not a
 // side effect itself: a run that must not save twice saves in one
 // (SideEffect).
-func (r *runContext) SaveKnowledge(ctx context.Context, q KnowledgeSave) (knowledge.RichObject, error) {
+func (r *runContext) SaveKnowledge(ctx context.Context, q KnowledgeSave) (KnowledgeRecord, error) {
 	var got agenthost.Saved
 	err := r.hooks.request(ctx, r.job, agenthost.TypeKnowledgeSave, q, &got)
 	return got.Object, err

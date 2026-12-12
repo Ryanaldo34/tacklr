@@ -10,13 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
 	"github.com/ryanaldo34/tacklr/internal/engine/hostapi"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -165,12 +166,13 @@ func TestConsume_aQueuedCommandRunsForTheCallerItsAttributesNameAndIsAckedOnceDo
 	var mu sync.Mutex
 	var asked []string
 	events, q := newBus(), newQueue()
-	serveQueue(t, echoes(t), tacklr.AgentHost{Authorize: func(_ context.Context, az tacklr.Authorization) (tacklr.Decision, error) {
+	m, host := authorizing(func(az agenthost.Authorize) agenthost.Decision {
 		mu.Lock()
 		defer mu.Unlock()
 		asked = append(asked, az.Action+" by "+az.Caller.Subject+" of "+az.Caller.Claims["tenant"].(string))
-		return tacklr.Decision{Allow: true}, nil
-	}}, events, q)
+		return agenthost.Decision{Allow: true}
+	})
+	serveQueue(t, m, registrytest.Secrets(echoes(t)), host, events, q)
 
 	// Act
 	q.batches <- []bus.Delivery{

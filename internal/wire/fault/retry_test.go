@@ -14,17 +14,19 @@ import (
 // one attempt.
 func TestRetry_aCancelDuringABackoffEndsTheRun(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
-	defer cancel()
+	ctx, cancel := context.WithCancel(t.Context())
 	attempts := 0
 
-	err := fault.Retry{Attempts: 3, Backoff: time.Hour}.Run(ctx, func(context.Context) error {
+	err := fault.Retry{}.Loop(ctx, 0, func(context.Context) error {
 		attempts++
 		return fault.ErrNetwork
+	}, func(int, error) (time.Duration, error) {
+		cancel()
+		return time.Hour, nil
 	})
 
-	if !errors.Is(err, context.DeadlineExceeded) || attempts != 1 {
-		t.Fatalf("run %v after %d attempts; want the deadline after one", err, attempts)
+	if !errors.Is(err, context.Canceled) || attempts != 1 {
+		t.Fatalf("run %v after %d attempts; want the cancel after one", err, attempts)
 	}
 }
 
@@ -37,5 +39,24 @@ func TestRetry_waitsFromASecondDoublingUpToThirtySeconds(t *testing.T) {
 		if got := (fault.Retry{}).Wait(failed); got != want {
 			t.Errorf("after %d failed attempts: wait %v; want %v", failed, got, want)
 		}
+	}
+}
+
+// TestRetry_anAttemptThatRanOutOfADeadlineFailedOnTheNetwork: an attempt
+// that ends with a deadline exceeded runs again as a network failure.
+func TestRetry_anAttemptThatRanOutOfADeadlineFailedOnTheNetwork(t *testing.T) {
+	t.Parallel()
+	attempts := 0
+
+	err := fault.Retry{Attempts: 2, Backoff: time.Nanosecond}.Run(t.Context(), func(context.Context) error {
+		attempts++
+		if attempts == 1 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+
+	if err != nil || attempts != 2 {
+		t.Fatalf("run %v after %d attempts; want it to succeed on the second", err, attempts)
 	}
 }

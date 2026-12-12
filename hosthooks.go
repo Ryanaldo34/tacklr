@@ -2,11 +2,16 @@ package tacklr
 
 import (
 	"context"
+	"errors"
 	"fmt"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -21,7 +26,7 @@ type ScopeRequest struct {
 // its knowledge tools reach, which they may only narrow, and the
 // principals whose records it reads.
 type KnowledgeScope struct {
-	Namespace  knowledge.Namespace
+	Namespace  Namespace
 	Principals []string
 }
 
@@ -34,7 +39,7 @@ type KnowledgeScope struct {
 type Authorization struct {
 	Caller                AuthCaller
 	Action, Session, Root string
-	Namespace             knowledge.Namespace
+	Namespace             Namespace
 }
 
 // AuthCaller is who calls the engine's host API: the subject of its
@@ -137,4 +142,70 @@ func hookOf[T any](e agenthost.Envelope, fn func(T) (any, error)) (any, error) {
 		return nil, fmt.Errorf("%w: %s: %w", ErrInvalid, e.Type, err)
 	}
 	return fn(body)
+}
+
+// The spans, attributes and events of a credential's get and refresh.
+const (
+	operationGetCredential     = "get_credential"
+	operationRefreshCredential = "refresh_credential"
+	attrCredentialProvider     = "tacklr.credential.provider"
+	eventAttrCredential        = "credential.name"
+)
+
+// traced is creds with a span for each Get (get_credential) and Refresh
+// (refresh_credential) in the trace of its ctx: the provider and the
+// outcome (ok, expired, error) are the span's, and the credential's name
+// and the error go in its log events. No token is ever logged. Nil is
+// nil.
+func traced(creds credential.Credentials) credential.Credentials {
+	if creds == nil {
+		return nil
+	}
+	return tracedCredentials{creds}
+}
+
+// tracedCredentials is an agent host's Credentials whose calls are
+// traced.
+type tracedCredentials struct {
+	creds credential.Credentials
+}
+
+// Get is the agent host's Get, in a get_credential span.
+func (t tracedCredentials) Get(ctx context.Context, session, name string) (credential.Credential, error) {
+	ctx, span := telemetry.Tracer().Start(ctx, operationGetCredential)
+	defer span.End()
+	c, err := t.creds.Get(ctx, session, name)
+	span.SetAttributes(attribute.String(attrCredentialProvider, c.Provider))
+	credentialOutcome(ctx, span, "credential.get_failed", name, err)
+	return c, err
+}
+
+// Refresh is the agent host's Refresh, in a refresh_credential span.
+func (t tracedCredentials) Refresh(ctx context.Context, session string, stale credential.Credential) (credential.Credential, error) {
+	ctx, span := telemetry.Tracer().Start(ctx, operationRefreshCredential, trace.WithAttributes(attribute.String(attrCredentialProvider, stale.Provider)))
+	defer span.End()
+	c, err := t.creds.Refresh(ctx, session, stale)
+	if credentialOutcome(ctx, span, "credential.refresh_failed", stale.Name, err) {
+		telemetry.EmitEvent(ctx, "credential.refreshed", attribute.String(eventAttrCredential, stale.Name))
+	}
+	return c, err
+}
+
+// credentialOutcome sets span's outcome for err, and logs failed with
+// name and err when it is not nil. It reports whether err is nil.
+func credentialOutcome(ctx context.Context, span trace.Span, failed, name string, err error) bool {
+	outcome := telemetry.OutcomeOK
+	switch {
+	case errors.Is(err, credential.ErrExpired):
+		outcome = telemetry.OutcomeExpired
+	case err != nil:
+		outcome = telemetry.OutcomeError
+	}
+	span.SetAttributes(attribute.String(telemetry.AttrOutcome, outcome))
+	if err == nil {
+		return true
+	}
+	span.SetStatus(codes.Error, outcome)
+	telemetry.EmitEventSeverity(ctx, failed, log.SeverityWarn, attribute.String(eventAttrCredential, name), attribute.String(telemetry.EventAttrError, err.Error()))
+	return false
 }

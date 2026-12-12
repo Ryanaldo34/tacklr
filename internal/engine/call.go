@@ -254,6 +254,10 @@ func (cc *callContext) queue(key string) (Job, bool, error) {
 // have, or whose agent host refused it.
 var errNoTool = fault.Correctionf(fault.ErrNotFound, "not found. That is not a registered tool. Use a name from the available tools")
 
+// errTimedOut is the cause of a call's context that ran out of its tool's
+// timeout (context.Cause).
+var errTimedOut = errors.New("the call ran out of its tool's timeout")
+
 // errInterrupted is the cause of a step's context that the user's
 // interrupt cancelled (context.Cause): each tool call of the step that has
 // not ended ends as failed with it, the result the model sees.

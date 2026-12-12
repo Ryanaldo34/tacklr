@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 )
 
@@ -49,7 +51,7 @@ func TestPlanChanges_refuseWhatTheyCannotApply(t *testing.T) {
 
 // TestBuiltins_aCallTheyCannotServeIsTheModelsToCorrect: a built-in's
 // arguments that do not decode, run_command without a command, and save
-// without a title name what is wrong.
+// without a title fail the call naming what is wrong.
 func TestBuiltins_aCallTheyCannotServeIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
 	ca := testtls.NewAuthority(t)
@@ -59,9 +61,9 @@ func TestBuiltins_aCallTheyCannotServeIsTheModelsToCorrect(t *testing.T) {
 		host       AgentHost
 		tool, args string
 	}{
-		"ask_user: the arguments do not fit the tool's schema": {AgentHost{}, "ask_user", `{"question":3}`},
-		"run_command: command is required":                     {AgentHost{Sandbox: &Sandbox{Supervisors: []SandboxSupervisor{{Address: "sbx-1:7443", CA: ca.PEM(), Cert: cert, Key: key}}}}, "run_command", `{"command":" "}`},
-		"save: title is required":                              {AgentHost{Knowledge: k}, "save", `{"kind":"note","title":" "}`},
+		"the arguments do not fit the tool's schema": {AgentHost{}, "ask_user", `{"question":3}`},
+		"command is required":                        {AgentHost{Sandbox: &Sandbox{Address: "sbx-1:7443", CA: ca.PEM(), Cert: cert, Key: key}}, "run_command", `{"command":" "}`},
+		"title is required":                          {AgentHost{Knowledge: k}, "save", `{"kind":"note","title":" "}`},
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
@@ -91,5 +93,80 @@ func TestReadSkill_readsTheSkillsInstructions(t *testing.T) {
 
 	if !strings.Contains(got, "Verify claims.") {
 		t.Fatalf("read_skill = %q, want the instructions", got)
+	}
+}
+
+// TestPlanChanges_applyWhatTheyAreAsked: create_plan starts the first open
+// todo and leaves the rest pending, installing the plan; edit_plan inserts
+// a todo at its order, pending when it has no status, and deletes another;
+// complete_todo completes a todo and starts the next open one, handing
+// off, or ends the plan.
+func TestPlanChanges_applyWhatTheyAreAsked(t *testing.T) {
+	t.Parallel()
+	created, _, createEffect, _, createErr := createPlanChange(createTodosArgs{Plan: "doc", Todos: []Todo{{Title: "done", Status: TodoStatusCompleted}, {Title: "next"}, {Title: "later"}}})(nil, "")
+	edited, editDoc, editEffect, _, editErr := editPlanChange(editTodosArgs{ToAdd: []todoEdit{{Todo: Todo{Title: "c"}, Order: 1}}, ToDelete: []string{"a"}})([]Todo{{Title: "a"}, {Title: "b", Status: TodoStatusCompleted}}, "doc")
+	completed, _, completeEffect, out, completeErr := completeTodoChange(completeTodoArgs{Title: "a"})([]Todo{{Title: "a", Status: TodoStatusInProgress}, {Title: "b"}}, "doc")
+
+	if createErr != nil || createEffect != PlanEffectInstall || !slices.Equal(created, []Todo{{Title: "done", Status: TodoStatusCompleted}, {Title: "next", Status: TodoStatusInProgress}, {Title: "later", Status: TodoStatusPending}}) {
+		t.Fatalf("create = %+v %v %v; want the first open todo started and the plan installed", created, createEffect, createErr)
+	}
+	if editErr != nil || editDoc != "doc" || editEffect != PlanEffectNone || !slices.Equal(edited, []Todo{{Title: "c", Status: TodoStatusPending}, {Title: "b", Status: TodoStatusCompleted}}) {
+		t.Fatalf("edit = %+v %v; want c added pending and a deleted", edited, editErr)
+	}
+	if completeErr != nil || completeEffect != PlanEffectHandoff || completed[1].Status != TodoStatusInProgress || !strings.Contains(out, `now starting "b"`) {
+		t.Fatalf("complete = %+v %v %q %v; want b started and a handoff", completed, completeEffect, out, completeErr)
+	}
+}
+
+// TestChildren_sayWhatTheEngineAnswered: spawn_specialist that does not
+// block names the child it started, list_children lists the running
+// children or says there are none, and cancel_child names the child it
+// stopped.
+func TestChildren_sayWhatTheEngineAnswered(t *testing.T) {
+	t.Parallel()
+	_, _, tools := manifestOf(t, AgentHost{
+		Agents:      []HostedAgent{{Name: "support", Default: true, Model: "main", Specialists: []string{"researcher"}}},
+		Specialists: []HostedSpecialist{{Name: "researcher", Model: "main"}},
+	})
+	engine := func(running []agenthost.Child) func(agenthost.Envelope) (any, *agenthost.Error) {
+		return func(e agenthost.Envelope) (any, *agenthost.Error) {
+			switch e.Type {
+			case agenthost.TypeChildrenSpawn:
+				return agenthost.Child{ID: "s/c1", Name: "researcher"}, nil
+			case agenthost.TypeChildrenList:
+				return agenthost.Children{Running: running}, nil
+			}
+			return struct{}{}, nil
+		}
+	}
+
+	spawned := endOf(t, tools["spawn_specialist"], `{"specialist":"researcher","task_description_and_context":"dig","block":false}`, nil, engine(nil))
+	none := endOf(t, tools["list_children"], `{}`, nil, engine(nil))
+	listed := endOf(t, tools["list_children"], `{}`, nil, engine([]agenthost.Child{{ID: "s/c1", Name: "researcher"}}))
+	cancelled := endOf(t, tools["cancel_child"], `{"child_id":"s/c1"}`, nil, engine(nil))
+
+	if !strings.HasPrefix(spawned.Output, "Specialist s/c1 started (name=researcher)") || none.Output != "No jobs." ||
+		!strings.Contains(listed.Output, "- id=s/c1 name=researcher") || cancelled.Output != "Job s/c1 cancelled and removed." {
+		t.Fatalf("outputs %q, %q, %q, %q; want each naming what the engine answered", spawned.Output, none.Output, listed.Output, cancelled.Output)
+	}
+}
+
+// TestAskUser_isTheUsersAnswer: ask_user run again with the user's answer
+// is the choice it names, or the text the user gave.
+func TestAskUser_isTheUsersAnswer(t *testing.T) {
+	t.Parallel()
+	_, _, tools := manifestOf(t, AgentHost{Agents: []HostedAgent{{Name: "support", Model: "main"}}})
+	one := 1
+	for want, answer := range map[string]session.Answer{
+		`The user chose "no"`:         {Choice: &one},
+		"The user answered: tomorrow": {Text: "tomorrow"},
+	} {
+		cc := &CallContext{runContext: runContext{ctx: t.Context()}, answer: &answer}
+
+		got, err := tools["ask_user"].handler(t.Context(), []byte(`{"question":"Ship?","choices":["yes"," no "]}`), cc)
+
+		if err != nil || got != want {
+			t.Fatalf("ask_user = %q %v; want %q", got, err, want)
+		}
 	}
 }

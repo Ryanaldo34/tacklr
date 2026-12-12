@@ -70,21 +70,21 @@ func entry(kind ledger.Kind, value string) ledger.Entry {
 	return ledger.Entry{Kind: kind, Value: json.RawMessage(value), At: created}
 }
 
-func put(kind, key, value string) session.RowChange {
-	return session.RowChange{Row: session.Row{Kind: kind, Key: key, Value: []byte(value)}}
+func put(kind, key, value string) ledger.RowChange {
+	return ledger.RowChange{Row: ledger.Row{Kind: kind, Key: key, Value: []byte(value)}}
 }
 
-func del(kind, key string) session.RowChange {
-	return session.RowChange{Row: session.Row{Kind: kind, Key: key}, Delete: true}
+func del(kind, key string) ledger.RowChange {
+	return ledger.RowChange{Row: ledger.Row{Kind: kind, Key: key}, Delete: true}
 }
 
-func commit(changes ...session.RowChange) ledger.Entry {
+func commit(changes ...ledger.RowChange) ledger.Entry {
 	e := entry("commit", `{}`)
 	e.Changes = changes
 	return e
 }
 
-func rows(entries []session.Row) []string {
+func rows(entries []ledger.Row) []string {
 	out := make([]string, len(entries))
 	for i, e := range entries {
 		out[i] = e.Kind + "/" + e.Key + "=" + string(e.Value)
@@ -154,10 +154,10 @@ func aBatchWritesEverySessionItNamesOrNone(t *testing.T, s ledger.Store) {
 	if err != nil || !slices.Equal(tails, []session.Seq{1, 2}) || c.Parent != "a" {
 		t.Fatalf("batch %v (%v), child %+v; want tails 1 and 2, and the child created under a", tails, err, c)
 	}
-	if !errors.Is(missing, session.ErrNotFound) || !errors.Is(taken, session.ErrExists) {
+	if !errors.Is(missing, ledger.ErrNotFound) || !errors.Is(taken, ledger.ErrExists) {
 		t.Fatalf("a batch to a missing session %v, one creating a taken id %v; want not found, then exists", missing, taken)
 	}
-	if a.Tail != 1 || b.Tail != 0 || !errors.Is(d, session.ErrNotFound) {
+	if a.Tail != 1 || b.Tail != 0 || !errors.Is(d, ledger.ErrNotFound) {
 		t.Fatalf("a at %d, b at %d, a/d %v; want nothing of either failed batch written", a.Tail, b.Tail, d)
 	}
 }
@@ -271,7 +271,7 @@ func deleteRemovesTheWholeTree(t *testing.T, s ledger.Store) {
 	if err != nil || again != nil {
 		t.Fatalf("delete %v, again %v", err, again)
 	}
-	if !errors.Is(rootErr, session.ErrNotFound) || !errors.Is(childErr, session.ErrNotFound) {
+	if !errors.Is(rootErr, ledger.ErrNotFound) || !errors.Is(childErr, ledger.ErrNotFound) {
 		t.Fatalf("root %v, child %v; want the tree gone", rootErr, childErr)
 	}
 	if keptErr != nil || !slices.Equal(rows(kept), []string{"message/0=shared"}) {
@@ -288,7 +288,7 @@ func anUnknownSessionIsNotFound(t *testing.T, s ledger.Store) {
 	publishErr := s.Publish(ctx, "nope", 1)
 
 	for name, err := range map[string]error{"session": getErr, "read": readErr, "state": stateErr, "publish": publishErr} {
-		if !errors.Is(err, session.ErrNotFound) {
+		if !errors.Is(err, ledger.ErrNotFound) {
 			t.Errorf("%s of an unknown session %v; want ErrNotFound", name, err)
 		}
 	}

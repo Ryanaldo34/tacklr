@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
@@ -223,7 +224,7 @@ func (t *sessionState) admit(prompts int, w wake) (bool, error) {
 		w.Kind == wakeResume && t.Round.answered(w.Resume.CallID):
 		return false, nil
 	case t.Ended && w.Kind != wakeClose:
-		return false, fmt.Errorf("%w: session %s ended", session.ErrNotFound, t.SessionID)
+		return false, fmt.Errorf("%w: session %s ended", ledger.ErrNotFound, t.SessionID)
 	case prompt && n > prompts+1:
 		return false, &PromptError{ID: t.SessionID, Number: n, Took: prompts}
 	case w.Kind == wakeResume && w.Resume.CallID != "":

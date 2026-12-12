@@ -21,7 +21,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
@@ -54,16 +53,10 @@ var (
 	errAborted  = errors.New("registry: the engine reset the stream")
 )
 
-// The store and graph kinds the engine opens a brain on.
-var (
-	storeKinds = []string{"memory", "postgres"}
-	graphKinds = []string{"helixgraph", "memory"}
-)
-
 // Config is the server's configuration.
 type Config struct {
 	// AttachTimeout is how long Open waits for the agent host to attach to a
-	// stream it asked for. Zero is 10 seconds.
+	// stream once it sent the work notification. Zero is 10 seconds.
 	AttachTimeout time.Duration
 }
 
@@ -167,8 +160,9 @@ type pending struct {
 // Open asks the agent host for a new stream on endpoint and returns it once
 // the agent host attached to it. ctx's trace goes with the work notification.
 // Open returns ErrRetired if the registration takes no new work, and an
-// error if the agent host does not attach within the attach timeout, the
-// registration hangs up first, or ctx ends first (its error).
+// error if the agent host does not attach within the attach timeout of
+// its work notification, the registration hangs up first, or ctx ends
+// first (its error).
 func (r *Registration) Open(ctx context.Context, endpoint agenthost.Endpoint) (*Stream, error) {
 	s := r.server
 	ticket := rand.Text()
@@ -181,25 +175,25 @@ func (r *Registration) Open(ctx context.Context, endpoint agenthost.Endpoint) (*
 	s.tickets[ticket] = p
 	s.mu.Unlock()
 
-	timed, stopTimer := context.WithTimeoutCause(ctx, s.attach, errNoAttach)
-	defer stopTimer()
-	wait, cancel := context.WithCancelCause(timed)
+	wait, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	defer context.AfterFunc(r.ctx, func() { cancel(context.Cause(r.ctx)) })()
 	select {
 	case r.outbox <- agenthost.New(agenthost.TypeWork, telemetry.Inject(ctx), agenthost.Work{Endpoint: endpoint, Ticket: ticket}):
 	case <-wait.Done():
 	}
+	timed, stopTimer := context.WithTimeoutCause(wait, s.attach, errNoAttach)
+	defer stopTimer()
 	select {
 	case <-p.attached:
-	case <-wait.Done():
+	case <-timed.Done():
 	}
 	s.mu.Lock()
 	_, waiting := s.tickets[ticket]
 	delete(s.tickets, ticket)
 	s.mu.Unlock()
 	if waiting {
-		return nil, context.Cause(wait)
+		return nil, context.Cause(timed)
 	}
 	<-p.attached
 	return p.stream, nil
@@ -287,13 +281,13 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		Digest: agenthost.Digest(req.Manifest), Manifest: manifest, Secrets: req.Secrets,
 		server: s, peer: peer(r), outbox: make(chan agenthost.Envelope), done: make(chan struct{}), ctx: regCtx, cancel: cancel,
 	}
+	s.install(reg)
 	w.WriteHeader(http.StatusOK)
 	stream := http.NewResponseController(w)
 	answer := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), agenthost.Registered{Digest: reg.Digest})
 	answer.Re = first.ID
 	_ = agenthost.Write(w, answer)
 	_ = stream.Flush()
-	s.install(reg)
 	span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRegistered))
 	span.End()
 	registrations.Add(ctx, 1, metric.WithAttributes(attribute.String(telemetry.LabelOutcome, telemetry.OutcomeRegistered)))
@@ -327,8 +321,9 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// check decodes req's manifest and checks it against req's secrets and
-// what the engine supports. It returns every failure, joined.
+// check decodes req's manifest and checks it against req's secrets
+// (agenthost.Validate) and the engine's protocol. It returns every
+// failure, joined.
 func (s *Server) check(req agenthost.Register) (agenthost.Manifest, error) {
 	var m agenthost.Manifest
 	var errs []error
@@ -338,16 +333,7 @@ func (s *Server) check(req agenthost.Register) (agenthost.Manifest, error) {
 	if err := frame.Decode(req.Manifest, &m); err != nil {
 		return m, errors.Join(append(errs, fmt.Errorf("manifest: %w", err))...)
 	}
-	errs = append(errs, agenthost.Validate(m, req.Secrets))
-	if k := m.Knowledge; k != nil {
-		if !slices.Contains(storeKinds, k.Store.Kind) {
-			errs = append(errs, fmt.Errorf("knowledge.store.kind %q is none of %v", k.Store.Kind, storeKinds))
-		}
-		if k.Graph != nil && !slices.Contains(graphKinds, k.Graph.Kind) {
-			errs = append(errs, fmt.Errorf("knowledge.graph.kind %q is none of %v", k.Graph.Kind, graphKinds))
-		}
-	}
-	return m, errors.Join(errs...)
+	return m, errors.Join(append(errs, agenthost.Validate(m, req.Secrets))...)
 }
 
 // install makes reg the active registration, and retires the one it

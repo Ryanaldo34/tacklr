@@ -116,7 +116,7 @@ func (r *run) write(in input) error {
 		case out.Start != nil:
 			ident := identity{Agent: next.Agent, Specialist: out.Start.Name, Parent: s.id, Mounts: next.Mounts, Task: true}
 			task := wake{Kind: wakePrompt, Prompt: session.Prompt{Text: out.Start.Task}, Trace: s.span}
-			var rows []session.RowChange
+			var rows []ledger.RowChange
 			if out.Start.Fork {
 				rows = stateRows(state{}, r.st.fork())
 			}
@@ -139,7 +139,7 @@ func (r *run) write(in input) error {
 	}
 	rows := stateRows(s.st, r.st)
 	for id := range r.done {
-		rows = append(rows, session.RowChange{Row: session.Row{Kind: rowCall, Key: id}, Delete: true})
+		rows = append(rows, ledger.RowChange{Row: ledger.Row{Kind: rowCall, Key: id}, Delete: true})
 	}
 	var drop []effectScope
 	for sc, recs := range s.records {
@@ -149,13 +149,13 @@ func (r *run) write(in input) error {
 		}
 		drop = append(drop, sc)
 		for key := range recs {
-			rows = append(rows, session.RowChange{Row: session.Row{Kind: rowEffect, Key: sc.key(key)}, Delete: true})
+			rows = append(rows, ledger.RowChange{Row: ledger.Row{Kind: rowEffect, Key: sc.key(key)}, Delete: true})
 		}
 	}
 	if r.spanMoved {
-		rows = append(rows, session.RowChange{Row: session.Row{Kind: rowSpan, Value: encode(s.span)}})
+		rows = append(rows, ledger.RowChange{Row: ledger.Row{Kind: rowSpan, Value: encode(s.span)}})
 	}
-	rows = append(rows, session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(next)}})
+	rows = append(rows, ledger.RowChange{Row: ledger.Row{Kind: rowEngine, Value: encode(next)}})
 	ctx := r.stepContext()
 	var err error
 	if children != nil {
@@ -654,7 +654,7 @@ func (r *run) runCall(ctx context.Context, h *harness, bindings []mount.Binding,
 		stop(err)
 	case err == nil:
 		c := roundCall{In: in, Out: out}
-		entry := ledger.Entry{Kind: kindCall, Changes: []session.RowChange{{Row: session.Row{Kind: rowCall, Key: in.Tool.ID, Value: encode(c)}}}}
+		entry := ledger.Entry{Kind: kindCall, Changes: []ledger.RowChange{{Row: ledger.Row{Kind: rowCall, Key: in.Tool.ID, Value: encode(c)}}}}
 		s.mu.Lock()
 		if _, err = s.append(ctx, ledger.Write{Entries: append(b.take(), entry)}); err != nil {
 			stop(err)

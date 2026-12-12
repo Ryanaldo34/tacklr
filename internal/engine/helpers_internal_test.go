@@ -1,27 +1,22 @@
 package engine
 
 import (
-	"cmp"
 	"context"
-	"crypto/tls"
 	"errors"
-	"net/http/httptest"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
-	"github.com/ryanaldo34/tacklr"
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
-	"github.com/ryanaldo34/tacklr/internal/mcp"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -101,65 +96,48 @@ func windowTokens(msgs []*message.Message) (int, error) {
 	return openaitest.ContentTokenEstimate(msgs[min(len(msgs), 1):]), nil
 }
 
-// linking is the engine side of a test's link: the model the agent host's
-// profile main runs on (nil: one that answers "done"), the engine's brain
-// (nil: none), and the session the harness runs.
-type linking struct {
-	model model.Model
-	brain *brain.Engine
-	turn  turn
+// agent is what a harness of the tests runs: its model profile main
+// (nil Model: one that answers "done"), the engine's brain (nil: none),
+// the manifest its agent host registers (registrytest.Manifest of the
+// host's tools, by name, when it has no agent) with secrets (with no
+// providers: registrytest.Secrets), and the agent host's side of the
+// streams the engine opens.
+type agent struct {
+	profile  modelSpec
+	brain    *brain.Engine
+	manifest agenthost.Manifest
+	secrets  agenthost.Secrets
+	host     registrytest.Tools
 }
 
-// linkedHarness serves b over a link to a registry until the test ends,
-// as tacklr.Serve does, and is the harness of l's session as the engine
-// builds it from b's registration. b's name is acme unless it has one;
-// its models, unless it has its own, are main, an openai profile of an
-// 8192-token window; its agents, unless it has its own, are support on
-// main with b's tools and no built-in.
-func linkedHarness(t *testing.T, b tacklr.AgentHost, l linking) *harness {
+// linked is the harness of the session tn of a, its agent host
+// registered with a registry, over in-memory streams, until the test
+// ends.
+func linked(t *testing.T, a agent, tn turn) *harness {
 	t.Helper()
-	b.Name = cmp.Or(b.Name, "acme")
-	if len(b.Models) == 0 {
-		b.Models = []tacklr.ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk-test", Model: "gpt-4o", Window: 8192}}
+	m := a.manifest
+	if len(m.Agents) == 0 {
+		m = registrytest.Manifest(slices.Sorted(maps.Keys(a.host.Tools))...)
 	}
-	if len(b.Agents) == 0 {
-		b.Agents = []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", BuiltinsDisabled: []string{"plan", "ask", "children"}}}
-		for _, tool := range b.Tools {
-			b.Agents[0].Tools = append(b.Agents[0].Tools, tool.Name())
-		}
+	if a.profile.Window > 0 {
+		m.Models[0].Window = int(a.profile.Window)
 	}
-	ca := testtls.NewAuthority(t)
-	server := ca.ServerConfig(t)
-	server.ClientAuth = tls.RequireAndVerifyClientCert
+	retry := agenthost.RetryOf(a.profile.Retry)
+	m.Models[0].Retry = &retry
+	if a.secrets.Providers == nil {
+		a.secrets.Providers = registrytest.Secrets("").Providers
+	}
 	reg := registry.New(registry.Config{})
-	srv := httptest.NewUnstartedServer(reg)
-	srv.EnableHTTP2 = true
-	srv.TLS = server
-	srv.StartTLS()
-	ctx, cancel := context.WithCancel(context.Background())
-	current, refused := context.WithCancelCause(t.Context())
-	ended := make(chan struct{})
-	go func() {
-		defer close(ended)
-		refused(tacklr.Serve(ctx, tacklr.Link{URL: srv.URL, TLS: testtls.ClientConfig(t, ca, ca), Backoff: time.Millisecond}, b))
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-ended
-		srv.CloseClientConnections()
-		srv.Close()
-	})
-	active, err := reg.Current(current)
-	if err != nil {
-		t.Fatal(context.Cause(current))
+	if _, err := registrytest.Register(t, reg, m, a.secrets, a.host.Serve); err != nil {
+		t.Fatal(err)
 	}
-	if l.model == nil {
-		l.model = openaitest.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+	if a.profile.Model == nil {
+		a.profile.Model = openaitest.HTTPModel(t, func(_ context.Context, _ []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 			ch <- openaitest.Text("done")
 		})
 	}
-	r := &registered{Registration: active, Models: map[string]model.Model{"main": l.model}, Brain: l.brain, MCP: mcp.Client{}}
-	h, err := r.harness(t.Context(), l.turn)
+	r := &registered{Registration: reg.Active(), Models: map[string]model.Model{"main": a.profile.Model}, Brain: a.brain}
+	h, err := r.harness(t.Context(), tn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,47 +146,11 @@ func linkedHarness(t *testing.T, b tacklr.AgentHost, l linking) *harness {
 }
 
 // modelSpec is the model profile main an agent runs on: its model, its
-// window in tokens, and how its requests run again.
+// window in tokens (zero: 8192), and how its requests run again.
 type modelSpec struct {
 	Model  model.Model
 	Window uint
 	Retry  fault.Retry
-}
-
-// agent is what a harness of the tests runs: its model profile, its tools,
-// served by an agent host over a link, the built-in groups it turns on
-// (none: no built-in), the specialists it may spawn, its agent host's
-// credentials, and the scope of its turn, where the messages that
-// leave its window are kept (empty: none).
-type agent struct {
-	profile     modelSpec
-	tools       []*tacklr.Tool
-	builtins    []string
-	specialists []string
-	creds       credential.Credentials
-	scope       brain.Scope
-}
-
-// linked is the harness of the session tn of a, its agent host linked to
-// a registry until the test ends.
-func linked(t *testing.T, a agent, tn turn) *harness {
-	t.Helper()
-	retry := tacklr.Retry(a.profile.Retry)
-	b := tacklr.AgentHost{Tools: a.tools, Credentials: a.creds, Models: []tacklr.ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk-test", Model: "gpt-4o", Window: int(a.profile.Window), Retry: &retry}}}
-	support := tacklr.HostedAgent{Name: "support", Default: true, Model: "main", Specialists: a.specialists}
-	for _, name := range a.specialists {
-		b.Specialists = append(b.Specialists, tacklr.HostedSpecialist{Name: name, Model: "main"})
-	}
-	for _, group := range []string{"plan", "ask", "children"} {
-		if !slices.Contains(a.builtins, group) {
-			support.BuiltinsDisabled = append(support.BuiltinsDisabled, group)
-		}
-	}
-	for _, tool := range a.tools {
-		support.Tools = append(support.Tools, tool.Name())
-	}
-	b.Agents = []tacklr.HostedAgent{support}
-	return linkedHarness(t, b, linking{model: a.profile.Model, turn: tn})
 }
 
 // commit commits in to st, and is the next state and the brain writes it
@@ -240,10 +182,11 @@ func roundOf(t *testing.T, h *harness, st state, tcs ...message.ToolCall) *round
 	return out
 }
 
-// runner is the harness of session "s" with tools, which runs no step.
-func runner(t *testing.T, tools ...*tacklr.Tool) *harness {
+// runner is the harness of session "s" whose agent host runs tools, by
+// name, and which runs no step.
+func runner(t *testing.T, tools map[string]func(registrytest.Call)) *harness {
 	t.Helper()
-	return linked(t, agent{profile: modelSpec{Window: 8192}, tools: tools}, turn{ID: "s"})
+	return linked(t, agent{host: registrytest.Tools{Tools: tools}}, turn{ID: "s"})
 }
 
 // recording is session s, on a memory ledger, which logs and keeps the

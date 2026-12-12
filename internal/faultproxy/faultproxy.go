@@ -1,9 +1,8 @@
 // Package faultproxy is an HTTP proxy that live tests put in front of a
-// backend (a container such as Helix, an S3 server or Azurite, or an mTLS
-// HTTP/2 server) to fail its traffic at the network. With no rule set, the
+// backend (a container such as Helix, an S3 server or Azurite) to fail its traffic at the network. With no rule set, the
 // proxy forwards every request, streaming its body both ways.
-// A rule makes it reset the connection, or answer with a status and body of
-// its own, for every request or for the requests that match. Rules are ordered: a request takes the first
+// A rule makes it reset the connection, hang, or answer with a status and
+// body of its own, for every request or for the requests that match. Rules are ordered: a request takes the first
 // rule that matches it, so a test scripts a sequence of answers with Once
 // rules.
 package faultproxy
@@ -11,7 +10,6 @@ package faultproxy
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"io"
 	"log"
 	"net"
@@ -47,9 +45,10 @@ type Rule struct {
 }
 
 // Fault is what the proxy does with a matched request: answer with a status
-// and body, or reset the connection.
+// and body, reset the connection, or hang.
 type Fault struct {
 	reset  bool
+	hang   bool
 	status int
 	body   string
 }
@@ -62,6 +61,9 @@ func Answer(status int, body string) Fault { return Fault{status: status, body: 
 // request's stream.
 func Reset() Fault { return Fault{reset: true} }
 
+// Hang answers nothing until the client gives up on the request.
+func Hang() Fault { return Fault{hang: true} }
+
 // Start starts a proxy in front of target, the backend's base URL. The proxy
 // stops when t ends.
 func Start(t testing.TB, target *url.URL) *Proxy {
@@ -69,25 +71,6 @@ func Start(t testing.TB, target *url.URL) *Proxy {
 	p := &Proxy{target: target, transport: http.DefaultTransport, live: map[*http.Request]func(){}}
 	p.srv = httptest.NewServer(p)
 	t.Cleanup(p.srv.Close)
-	return p
-}
-
-// StartTLS starts an HTTP/2 proxy in front of target that serves TLS with
-// server and dials target over HTTP/2 with client, so a test can fail an
-// mTLS link. The proxy stops when t ends, closing every connection.
-func StartTLS(t testing.TB, target *url.URL, server, client *tls.Config) *Proxy {
-	t.Helper()
-	protocols := new(http.Protocols)
-	protocols.SetHTTP2(true)
-	p := &Proxy{target: target, transport: &http.Transport{TLSClientConfig: client, Protocols: protocols}, live: map[*http.Request]func(){}}
-	p.srv = httptest.NewUnstartedServer(p)
-	p.srv.EnableHTTP2 = true
-	p.srv.TLS = server
-	p.srv.StartTLS()
-	t.Cleanup(func() {
-		p.srv.CloseClientConnections()
-		p.srv.Close()
-	})
 	return p
 }
 
@@ -131,6 +114,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = tcp.SetLinger(0)
 		}
 		_ = conn.Close()
+	case f.hang:
+		<-r.Context().Done()
 	default:
 		w.WriteHeader(f.status)
 		_, _ = io.WriteString(w, f.body)

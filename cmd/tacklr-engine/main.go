@@ -113,10 +113,7 @@ func run(ctx context.Context, cfg config) error {
 		return err
 	}
 	defer pool.Close()
-	ledger, err := postgres.New(pool, postgres.Options{Schema: cfg.schema})
-	if err != nil {
-		return err
-	}
+	ledger := postgres.New(pool, postgres.Options{Schema: cfg.schema})
 	if err := ledger.Setup(ctx); err != nil {
 		return err
 	}

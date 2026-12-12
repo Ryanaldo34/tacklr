@@ -70,7 +70,7 @@ func (s *Store) Session(_ context.Context, id session.ID) (ledger.Session, error
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
 	if !ok {
-		return ledger.Session{}, session.ErrNotFound
+		return ledger.Session{}, ledger.ErrNotFound
 	}
 	return r.session, nil
 }
@@ -84,9 +84,9 @@ func (s *Store) Append(_ context.Context, writes ...ledger.Write) ([]session.Seq
 	for _, w := range writes {
 		switch _, ok := s.sessions[w.ID]; {
 		case w.Create != nil && ok:
-			return nil, session.ErrExists
+			return nil, ledger.ErrExists
 		case w.Create == nil && !ok:
-			return nil, session.ErrNotFound
+			return nil, ledger.ErrNotFound
 		}
 	}
 	tails := make([]session.Seq, len(writes))
@@ -137,7 +137,7 @@ func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq, kin
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
 	if !ok {
-		return nil, session.ErrNotFound
+		return nil, ledger.ErrNotFound
 	}
 	from, to = max(from, 1), min(to, r.session.Tail)
 	if from > to {
@@ -153,7 +153,7 @@ func (s *Store) Read(_ context.Context, id session.ID, from, to session.Seq, kin
 	return out, nil
 }
 
-func (s *Store) State(_ context.Context, id session.ID, at session.Seq, kinds ...string) ([]session.Row, error) {
+func (s *Store) State(_ context.Context, id session.ID, at session.Seq, kinds ...string) ([]ledger.Row, error) {
 	if err := s.fault("State", id, nil); err != nil {
 		return nil, err
 	}
@@ -161,7 +161,7 @@ func (s *Store) State(_ context.Context, id session.ID, at session.Seq, kinds ..
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
 	if !ok {
-		return nil, session.ErrNotFound
+		return nil, ledger.ErrNotFound
 	}
 	newest := map[row]hash{}
 	for _, v := range r.rows {
@@ -175,10 +175,10 @@ func (s *Store) State(_ context.Context, id session.ID, at session.Seq, kinds ..
 	rows := slices.SortedFunc(maps.Keys(newest), func(a, b row) int {
 		return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.key, b.key))
 	})
-	out := make([]session.Row, 0, len(rows))
+	out := make([]ledger.Row, 0, len(rows))
 	for _, row := range rows {
 		if h := newest[row]; h != (hash{}) {
-			out = append(out, session.Row{Kind: row.kind, Key: row.key, Value: bytes.Clone(s.values[r.session.Root][h])})
+			out = append(out, ledger.Row{Kind: row.kind, Key: row.key, Value: bytes.Clone(s.values[r.session.Root][h])})
 		}
 	}
 	return out, nil
@@ -208,7 +208,7 @@ func (s *Store) Publish(_ context.Context, id session.ID, through session.Seq) e
 	defer s.mu.Unlock()
 	r, ok := s.sessions[id]
 	if !ok {
-		return session.ErrNotFound
+		return ledger.ErrNotFound
 	}
 	r.session.Published = max(r.session.Published, through)
 	return nil

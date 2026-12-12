@@ -13,21 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/brain"
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
-
-// hostedIn is the harness of session s of an agent host of b, linked to
-// an engine whose brain is mind (nil: none).
-func hostedIn(t *testing.T, b tacklr.AgentHost, mind *brain.Engine) *harness {
-	t.Helper()
-	return linkedHarness(t, b, linking{brain: mind, turn: turn{ID: "s"}})
-}
 
 // committed is st once h committed the round of the call in, which ended
 // with out.
@@ -84,45 +76,68 @@ func notesMind(t *testing.T, graph bool) *brain.Engine {
 	return b
 }
 
-// noting is an agent host whose agent support saves notes without a plan,
-// and calls tools.
-func noting(tools ...*tacklr.Tool) tacklr.AgentHost {
-	agent := tacklr.HostedAgent{Name: "support", Default: true, Model: "main", BuiltinsDisabled: []string{"plan"}}
-	for _, tool := range tools {
-		agent.Tools = append(agent.Tools, tool.Name())
+// noting is the harness of session s of an agent host with knowledge of
+// notes, whose agent support calls probe (relay), linked to an engine whose brain
+// is mind, which has a graph when graph is set.
+func noting(t *testing.T, mind *brain.Engine, graph bool) *harness {
+	t.Helper()
+	m := registrytest.Manifest("probe")
+	m.Knowledge = &agenthost.Knowledge{Store: agenthost.Backend{Kind: "memory"}, Namespace: acme, Kinds: knowledge.KindCatalog{"note": {Kind: "note", Description: "A note."}}, WriteKinds: []string{"note"}}
+	secrets := agenthost.Secrets{Brain: &agenthost.BrainSecrets{}}
+	if graph {
+		m.Knowledge.Graph = &agenthost.Backend{Kind: "memory"}
+		secrets.Brain.Graph = &agenthost.DSN{}
 	}
-	return tacklr.AgentHost{Tools: tools, Agents: []tacklr.HostedAgent{agent}, Knowledge: &tacklr.Knowledge{
-		Store: tacklr.KnowledgeBackend{Kind: "memory"}, Graph: &tacklr.KnowledgeBackend{Kind: "memory"}, Namespace: acme, Kinds: knowledge.KindCatalog{"note": {Kind: "note", Description: "A note."}}, WriteKinds: []string{"note"},
-	}}
+	return linked(t, agent{brain: mind, manifest: m, secrets: secrets, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){"probe": relay}}}, turn{ID: "s"})
 }
 
-// idOf is the id of the record a save result holds.
+// relay is a tool of the agent host that sends the hook request its
+// arguments name, {"type": ..., "body": ...}, and ends its call with the
+// engine's result, or its error.
+func relay(c registrytest.Call) {
+	var req struct {
+		Type string          `json:"type"`
+		Body json.RawMessage `json:"body"`
+	}
+	_ = json.Unmarshal([]byte(c.Call.Arguments), &req)
+	var got json.RawMessage
+	if _, err := c.Ask("", req.Type, req.Body, &got); err != nil {
+		_, _ = c.End(agenthost.End{Error: agenthost.ErrorOf(err)})
+		return
+	}
+	_, _ = c.End(agenthost.End{Output: string(got)})
+}
+
+// probing is the call id of probe, the relay tool, sending the hook request typ with body.
+func probing(id, typ, body string) callIn {
+	args, _ := json.Marshal(map[string]any{"type": typ, "body": json.RawMessage(body)})
+	return tc(id, "probe", string(args))
+}
+
+// idOf is the id of the record a knowledge.save result holds.
 func idOf(t *testing.T, result string) string {
 	t.Helper()
-	var saved struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal([]byte(result), &saved); err != nil || saved.ID == "" {
+	var saved agenthost.Saved
+	if err := json.Unmarshal([]byte(result), &saved); err != nil || saved.Object.ID.String() == "" {
 		t.Fatalf("save result %q holds no record: %v", result, err)
 	}
-	return saved.ID
+	return saved.Object.ID.String()
 }
 
-// TestHostedTools_theKnowledgeToolsWorkTheSessionsScope: an agent host
-// with knowledge gives its agents save, link, search, related and open
-// over the engine's brain, within the session's scope: a save's
-// namespace narrows the scope, search finds the agent's records, near a
-// record or within it, more pages a search on, related follows a link,
-// open reads a record in full, and a namespace outside the scope is
-// refused.
-func TestHostedTools_theKnowledgeToolsWorkTheSessionsScope(t *testing.T) {
+// TestHostedTools_theKnowledgeHooksWorkTheSessionsScope: an agent host
+// with knowledge saves, links, searches, relates and opens records in
+// the engine's brain within the session's scope: a save's namespace
+// narrows the scope, search finds the agent's records, near a record or
+// within it, more pages a search on, related follows a link, open reads
+// a record in full, and a namespace outside the scope is refused.
+func TestHostedTools_theKnowledgeHooksWorkTheSessionsScope(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	r := hostedIn(t, noting(), notesMind(t, true))
+	r := noting(t, notesMind(t, true), true)
 	st := state{Scope: brain.Scope{Namespace: acme}}
 	results := map[string]string{}
-	run := func(id, tool, args string) {
-		in := tc(id, tool, args)
+	run := func(id, typ, body string) {
+		in := probing(id, typ, body)
 		out, _, content, err := runIn(t, r, st, in, recording(t))
 		if err != nil {
 			t.Fatal(err)
@@ -131,62 +146,30 @@ func TestHostedTools_theKnowledgeToolsWorkTheSessionsScope(t *testing.T) {
 	}
 
 	// Act
-	run("s1", "save", `{"kind":"note","title":"Alpha","content":"alpha launch"}`)
-	run("s2", "save", `{"kind":"note","title":"Bravo","content":"bravo launch","namespace":[{"name":"team","value":"red"}]}`)
+	run("s1", agenthost.TypeKnowledgeSave, `{"object":{"kind":"note","title":"Alpha","content":"alpha launch"}}`)
+	run("s2", agenthost.TypeKnowledgeSave, `{"object":{"kind":"note","title":"Bravo","content":"bravo launch"},"namespace":[{"name":"team","value":"red"}]}`)
 	alpha := idOf(t, results["s1"])
-	run("l1", "link", fmt.Sprintf(`{"from":%q,"to":%q,"relation":"about"}`, alpha, idOf(t, results["s2"])))
-	run("q1", "search", `{"query":"launch","limit":1}`)
-	run("q3", "search", `{"query":"launch","limit":1,"more":true}`)
-	run("r1", "related", fmt.Sprintf(`{"ref":%q,"kind":"note"}`, alpha))
-	run("o1", "open", fmt.Sprintf(`{"ref":%q}`, alpha))
-	run("q2", "search", `{"query":"launch","namespace":[{"name":"org","value":"beta"}]}`)
-	run("q4", "search", fmt.Sprintf(`{"query":"launch","near":{"ref":%q}}`, alpha))
-	run("q5", "search", fmt.Sprintf(`{"query":"launch","within":%q}`, alpha))
+	run("l1", agenthost.TypeKnowledgeLink, fmt.Sprintf(`{"from":%q,"to":%q,"relation":"about"}`, alpha, idOf(t, results["s2"])))
+	run("q1", agenthost.TypeKnowledgeSearch, `{"query":"launch","limit":1}`)
+	run("q3", agenthost.TypeKnowledgeSearch, `{"query":"launch","limit":1,"more":true}`)
+	run("r1", agenthost.TypeKnowledgeRelated, fmt.Sprintf(`{"ref":%q,"kind":"note"}`, alpha))
+	run("o1", agenthost.TypeKnowledgeOpen, fmt.Sprintf(`{"ref":%q}`, alpha))
+	run("q2", agenthost.TypeKnowledgeSearch, `{"query":"launch","namespace":[{"name":"org","value":"beta"}]}`)
+	run("q4", agenthost.TypeKnowledgeSearch, fmt.Sprintf(`{"query":"launch","near":{"ref":%q}}`, alpha))
+	run("q5", agenthost.TypeKnowledgeSearch, fmt.Sprintf(`{"query":"launch","within":%q}`, alpha))
 
 	// Assert
-	if !strings.Contains(results["l1"], `"linked": true`) || !strings.Contains(results["r1"], "Bravo") || !strings.Contains(results["o1"], "alpha launch") {
+	if !strings.Contains(results["l1"], alpha) || !strings.Contains(results["r1"], "Bravo") || !strings.Contains(results["o1"], "alpha launch") {
 		t.Fatalf("link %q, related %q, open %q; want the link, Bravo related and Alpha in full", results["l1"], results["r1"], results["o1"])
 	}
 	pages := results["q1"] + results["q3"]
 	if !strings.Contains(pages, "Alpha") || !strings.Contains(pages, "Bravo") || strings.Contains(results["q1"], "Alpha") == strings.Contains(results["q1"], "Bravo") {
 		t.Fatalf("search %q, then more %q; want Alpha and Bravo a page each", results["q1"], results["q3"])
 	}
-	if !strings.Contains(results["q4"], "Bravo") || !strings.HasPrefix(results["q5"], "{") || !strings.Contains(results["q2"], "outside host scope") {
+	if !strings.Contains(results["q4"], "Bravo") || !strings.Contains(results["q5"], `"results"`) || !strings.Contains(results["q2"], "outside host scope") {
 		t.Fatalf("near Alpha %q, within it %q, outside the scope %q; want Bravo near it, a page within it, and the outside refused", results["q4"], results["q5"], results["q2"])
 	}
 }
-
-// knowledgeProbe is a tool of the agent host that sends the knowledge request
-// body of its op as the model gives it.
-var knowledgeProbe = tacklr.NewTool(tacklr.ToolConfig{Name: "probe", Access: tacklr.ToolReadAccess, Handler: func(ctx context.Context, args struct {
-	Op   string          `json:"op"`
-	Body json.RawMessage `json:"body"`
-}, cc *tacklr.CallContext) (string, error) {
-	var err error
-	switch args.Op {
-	case "search":
-		var q tacklr.KnowledgeSearch
-		_ = json.Unmarshal(args.Body, &q)
-		_, err = cc.SearchKnowledge(ctx, q)
-	case "open":
-		var q tacklr.KnowledgeOpen
-		_ = json.Unmarshal(args.Body, &q)
-		_, err = cc.OpenKnowledge(ctx, q)
-	case "related":
-		var q tacklr.KnowledgeRelated
-		_ = json.Unmarshal(args.Body, &q)
-		_, err = cc.RelatedKnowledge(ctx, q)
-	case "save":
-		var q tacklr.KnowledgeSave
-		_ = json.Unmarshal(args.Body, &q)
-		_, err = cc.SaveKnowledge(ctx, q)
-	default:
-		var q tacklr.KnowledgeLink
-		_ = json.Unmarshal(args.Body, &q)
-		_, _, err = cc.LinkKnowledge(ctx, q)
-	}
-	return "served", err
-}})
 
 // TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall: a
 // knowledge request of a ref or filter the brain cannot resolve, for more
@@ -195,34 +178,33 @@ var knowledgeProbe = tacklr.NewTool(tacklr.ToolConfig{Name: "probe", Access: tac
 func TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall(t *testing.T) {
 	t.Parallel()
 	cases := map[string]struct {
-		graph    bool
-		op, body string
-		want     string
+		graph     bool
+		typ, body string
+		want      string
 	}{
-		"a filter that does not decode":   {true, "search", `{"query":"x","filters":{"title":{"nope":1}}}`, `filter "title" must be a string or list of strings`},
-		"an unknown within":               {true, "search", `{"query":"x","within":"nope"}`, "within: "},
-		"an unknown near":                 {true, "search", `{"query":"x","near":{"ref":"nope"}}`, "near.ref: "},
-		"more of no page":                 {true, "search", `{"query":"x","more":true}`, "no more results; call probe again without more"},
-		"an unknown ref to open":          {true, "open", `{"ref":"nope"}`, "ref: "},
-		"an unknown ref to relate":        {true, "related", `{"ref":"nope"}`, "ref: "},
-		"a kind the agent may not save":   {true, "save", `{"object":{"kind":"memo","title":"t"}}`, `kind "memo" cannot be saved; kinds: note`},
-		"an id that is no UUID":           {true, "save", `{"object":{"kind":"note","title":"t","id":"x"}}`, "id must be a UUID"},
-		"an unknown from":                 {true, "link", `{"from":"nope","to":"KNOWN","relation":"about"}`, "from: "},
-		"an unknown to":                   {true, "link", `{"from":"KNOWN","to":"nope","relation":"about"}`, "to: "},
-		"a link in a brain with no graph": {false, "link", `{"from":"KNOWN","to":"KNOWN","relation":"about"}`, "the engine's brain has no graph to link in"},
+		"a filter that does not decode":   {true, agenthost.TypeKnowledgeSearch, `{"query":"x","filters":{"title":{"nope":1}}}`, `filter "title" must be a string or list of strings`},
+		"an unknown within":               {true, agenthost.TypeKnowledgeSearch, `{"query":"x","within":"nope"}`, "within: "},
+		"an unknown near":                 {true, agenthost.TypeKnowledgeSearch, `{"query":"x","near":{"ref":"nope"}}`, "near.ref: "},
+		"more of no page":                 {true, agenthost.TypeKnowledgeSearch, `{"query":"x","more":true}`, "no more results; call probe again without more"},
+		"an unknown ref to open":          {true, agenthost.TypeKnowledgeOpen, `{"ref":"nope"}`, "ref: "},
+		"an unknown ref to relate":        {true, agenthost.TypeKnowledgeRelated, `{"ref":"nope"}`, "ref: "},
+		"a kind the agent may not save":   {true, agenthost.TypeKnowledgeSave, `{"object":{"kind":"memo","title":"t"}}`, `kind "memo" cannot be saved; kinds: note`},
+		"an id that is no UUID":           {true, agenthost.TypeKnowledgeSave, `{"object":{"kind":"note","title":"t","id":"x"}}`, "id must be a UUID"},
+		"an unknown from":                 {true, agenthost.TypeKnowledgeLink, `{"from":"nope","to":"KNOWN","relation":"about"}`, "from: "},
+		"an unknown to":                   {true, agenthost.TypeKnowledgeLink, `{"from":"KNOWN","to":"nope","relation":"about"}`, "to: "},
+		"a link in a brain with no graph": {false, agenthost.TypeKnowledgeLink, `{"from":"KNOWN","to":"KNOWN","relation":"about"}`, "the engine's brain has no graph to link in"},
 	}
 	for name, c := range cases {
 		// Arrange
-		r := hostedIn(t, noting(knowledgeProbe), notesMind(t, c.graph))
+		r := noting(t, notesMind(t, c.graph), c.graph)
 		st := state{Scope: brain.Scope{Namespace: acme}}
-		_, _, saved, err := runIn(t, r, st, tc("s1", "save", `{"kind":"note","title":"Known"}`), recording(t))
+		_, _, saved, err := runIn(t, r, st, probing("s1", agenthost.TypeKnowledgeSave, `{"object":{"kind":"note","title":"Known"}}`), recording(t))
 		if err != nil {
 			t.Fatal(err)
 		}
-		args, _ := json.Marshal(map[string]any{"op": c.op, "body": json.RawMessage(strings.ReplaceAll(c.body, "KNOWN", idOf(t, saved)))})
 
 		// Act
-		_, _, got, err := runIn(t, r, st, tc("p1", "probe", string(args)), recording(t))
+		_, _, got, err := runIn(t, r, st, probing("p1", c.typ, strings.ReplaceAll(c.body, "KNOWN", idOf(t, saved))), recording(t))
 
 		// Assert
 		if err != nil || !strings.Contains(got, c.want) {
@@ -231,19 +213,20 @@ func TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall(t *testing
 	}
 }
 
-// TestHostedTools_onlyAToolThatUsesTheSandboxRunsScripts: on an agent
-// host with a sandbox, a script run of a tool that does not use the
-// sandbox is a protocol violation that fails its call.
+// TestHostedTools_onlyAToolThatUsesTheSandboxRunsScripts: a script run of
+// a tool that does not use the sandbox is a protocol violation that
+// fails its call.
 func TestHostedTools_onlyAToolThatUsesTheSandboxRunsScripts(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	ca := testtls.NewAuthority(t)
-	cert, key := ca.ClientPEM(t)
-	peek := tacklr.NewTool(tacklr.ToolConfig{Name: "peek", Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
-		_, err := cc.RunScript(ctx, "ls")
-		return "", err
+	r := runner(t, map[string]func(registrytest.Call){"peek": func(c registrytest.Call) {
+		_, _ = c.Ask("", agenthost.TypeSandboxRun, agenthost.Script{Script: "ls"}, new(agenthost.Ran))
+		for {
+			if _, err := c.Recv(); err != nil {
+				return
+			}
+		}
 	}})
-	r := hostedIn(t, tacklr.AgentHost{Tools: []*tacklr.Tool{peek}, Sandbox: &tacklr.Sandbox{Supervisors: []tacklr.SandboxSupervisor{{Address: "sbx-1:7443", CA: ca.PEM(), Cert: cert, Key: key}}}}, nil)
 
 	// Act
 	_, _, got, err := runIn(t, r, state{}, tc("p1", "peek", "{}"), recording(t))
@@ -254,28 +237,49 @@ func TestHostedTools_onlyAToolThatUsesTheSandboxRunsScripts(t *testing.T) {
 	}
 }
 
-// TestHostedTools_anAskParksTheCallWhichRunsAgainWithTheAnswer: an agent
-// host tool that asks its user parks its call on the question, and the
-// user's answer runs it again from the top, where its side effect
-// returns its record and Ask the answer.
+// endErr is err as a call's end gives it, nil for none.
+func endErr(err error) *agenthost.Error {
+	if err == nil {
+		return nil
+	}
+	return agenthost.ErrorOf(err)
+}
+
+// begin begins the side effect key of the call's run, and is its logged
+// value, or ok with none.
+func begin(t *testing.T, c registrytest.Call, key string, retry agenthost.Retry) (json.RawMessage, bool) {
+	var start agenthost.EffectStart
+	if _, err := c.Ask("", agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: key, Retry: retry}, &start); err != nil {
+		t.Error(err)
+	}
+	if start.Record != nil {
+		return start.Record.Value, false
+	}
+	return nil, true
+}
+
+// TestHostedTools_anAskParksTheCallWhichRunsAgainWithTheAnswer: a call
+// that asks its user parks on the question, and the user's answer runs
+// it again from the top, with the answer, where its side effect returns
+// its record.
 func TestHostedTools_anAskParksTheCallWhichRunsAgainWithTheAnswer(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	var looked, runs atomic.Int32
-	pick := tacklr.NewTool(tacklr.ToolConfig{Name: "pick", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
+	r := runner(t, map[string]func(registrytest.Call){"pick": func(c registrytest.Call) {
 		runs.Add(1)
-		n, err := tacklr.SideEffect(cc, "look", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) { return looked.Add(1), nil })
-		if err != nil {
-			return "", err
+		look, ok := begin(t, c, "look", agenthost.Retry{})
+		if ok {
+			look = json.RawMessage(fmt.Sprint(looked.Add(1)))
+			_, _ = c.Ask("", agenthost.TypeEffectEnd, agenthost.EffectEnd{Key: "look", Value: look}, new(struct{}))
 		}
-		choices := []string{"Ops", "Sales"}
-		ans, err := cc.Ask(session.QuestionAsk{Text: "Which account?", Choices: choices})
-		if err != nil {
-			return "", err
+		if c.Open.Answer == nil {
+			_, _ = c.Ask("", agenthost.TypeAsk, agenthost.Question{Text: "Which account?", Choices: []string{"Ops", "Sales"}}, new(struct{}))
+			_, _ = c.End(agenthost.End{})
+			return
 		}
-		return fmt.Sprintf("picked %s after look %d", choices[*ans.Choice], n), nil
+		_, _ = c.End(agenthost.End{Output: fmt.Sprintf("picked %d after look %s", *c.Open.Answer.Choice, look)})
 	}})
-	r := hostedIn(t, noting(pick), nil)
 	log := recording(t)
 	asked, _, _, askErr := runIn(t, r, state{}, tc("p1", "pick", "{}"), log)
 	answer := tc("p1", "pick", "{}")
@@ -288,27 +292,31 @@ func TestHostedTools_anAskParksTheCallWhichRunsAgainWithTheAnswer(t *testing.T) 
 	if askErr != nil || asked.Ask == nil || asked.Ask.Question == nil || asked.Ask.Question.Text != "Which account?" || !slices.Equal(asked.Ask.Question.Choices, []string{"Ops", "Sales"}) {
 		t.Fatalf("the call ended %+v %v; want the question asked", asked, askErr)
 	}
-	if err != nil || got != "picked Sales after look 1" || runs.Load() != 2 || looked.Load() != 1 {
+	if err != nil || got != "picked 1 after look 1" || runs.Load() != 2 || looked.Load() != 1 {
 		t.Fatalf("result %q %v after %d runs, %d looks; want the call run again with the answer and the look's record", got, err, runs.Load(), looked.Load())
 	}
 }
 
-// TestHostedTools_aToolSetsAndReadsThePlan: an agent host tool's plan is
-// the call's plan write, with its effect, and the next call reads the
-// committed plan and advances it.
+// TestHostedTools_aToolSetsAndReadsThePlan: a call's plan is its plan
+// write, with its effect, and the next call reads the committed plan and
+// advances it.
 func TestHostedTools_aToolSetsAndReadsThePlan(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	plan := tacklr.NewTool(tacklr.ToolConfig{Name: "plan", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		todos := []tacklr.Todo{{Title: "a", Status: tacklr.TodoStatusInProgress}, {Title: "b", Status: tacklr.TodoStatusPending}}
-		return "planned", cc.SetPlan(tacklr.Plan{Todos: todos, Document: "the plan"}, tacklr.PlanEffectInstall)
-	}})
-	advance := tacklr.NewTool(tacklr.ToolConfig{Name: "advance", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		p := cc.Plan()
-		p.Todos[0].Status, p.Todos[1].Status = tacklr.TodoStatusCompleted, tacklr.TodoStatusInProgress
-		return fmt.Sprintf("advanced %q", p.Document), cc.SetPlan(p, tacklr.PlanEffectHandoff)
-	}})
-	r := hostedIn(t, noting(plan, advance), nil)
+	r := runner(t, map[string]func(registrytest.Call){
+		"plan": func(c registrytest.Call) {
+			todos := []agenthost.Todo{{Title: "a", Status: agenthost.TodoInProgress}, {Title: "b", Status: agenthost.TodoPending}}
+			_, err := c.Ask("", agenthost.TypePlanSet, agenthost.PlanSet{Plan: agenthost.Plan{Todos: todos, Document: "the plan"}, Effect: agenthost.EffectInstall}, new(struct{}))
+			_, _ = c.End(agenthost.End{Output: "planned", Error: endErr(err)})
+		},
+		"advance": func(c registrytest.Call) {
+			var p agenthost.Plan
+			_, _ = c.Ask("", agenthost.TypePlanGet, struct{}{}, &p)
+			p.Todos[0].Status, p.Todos[1].Status = agenthost.TodoCompleted, agenthost.TodoInProgress
+			_, err := c.Ask("", agenthost.TypePlanSet, agenthost.PlanSet{Plan: p, Effect: agenthost.EffectHandoff}, new(struct{}))
+			_, _ = c.End(agenthost.End{Output: fmt.Sprintf("advanced %q", p.Document), Error: endErr(err)})
+		},
+	})
 	planned, _, _, err := runIn(t, r, state{}, tc("p1", "plan", "{}"), recording(t))
 	if err != nil {
 		t.Fatal(err)
@@ -328,33 +336,35 @@ func TestHostedTools_aToolSetsAndReadsThePlan(t *testing.T) {
 	}
 }
 
-// TestHostedTools_aToolStartsListsAndCancelsChildren: an agent host tool
-// that spawns a specialist and blocks starts it and waits on it; one
-// that lists the session's children and cancels them stops each; a
-// specialist the session may not start is the model's to correct.
+// TestHostedTools_aToolStartsListsAndCancelsChildren: a call that spawns
+// a specialist and blocks starts it and waits on it; one that lists the
+// session's children and cancels them stops each; a specialist the
+// session may not start is the model's to correct.
 func TestHostedTools_aToolStartsListsAndCancelsChildren(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	delegate := tacklr.NewTool(tacklr.ToolConfig{Name: "delegate", Handler: func(args struct {
-		Specialist string `json:"specialist"`
-	}, cc *tacklr.CallContext) (string, error) {
-		job, err := cc.Spawn(tacklr.Spawn{Specialist: args.Specialist, Task: "dig deep", Block: true})
-		return "started " + job.Name, err
-	}})
-	kids := tacklr.NewTool(tacklr.ToolConfig{Name: "kids", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		var names []string
-		for _, j := range cc.Children() {
-			if err := cc.CancelChild(j.ID); err != nil {
-				return "", err
+	m := registrytest.Manifest("delegate", "kids")
+	m.Agents[0].Specialists = []string{"researcher"}
+	m.Specialists = []agenthost.Specialist{{Name: "researcher", Model: "main"}}
+	r := linked(t, agent{manifest: m, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
+		"delegate": func(c registrytest.Call) {
+			var args agenthost.Spawn
+			_ = json.Unmarshal([]byte(c.Call.Arguments), &args)
+			var child agenthost.Child
+			_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: args.Specialist, Task: "dig deep", Block: true}, &child)
+			_, _ = c.End(agenthost.End{Output: "started " + child.Name, Error: endErr(err)})
+		},
+		"kids": func(c registrytest.Call) {
+			var children agenthost.Children
+			_, _ = c.Ask("", agenthost.TypeChildrenList, struct{}{}, &children)
+			var names []string
+			for _, j := range children.Running {
+				_, _ = c.Ask("", agenthost.TypeChildrenCancel, agenthost.ChildID{ID: j.ID}, new(struct{}))
+				names = append(names, j.Name)
 			}
-			names = append(names, j.Name)
-		}
-		return fmt.Sprintf("cancelled %v", names), nil
-	}})
-	b := noting(delegate, kids)
-	b.Agents[0].Specialists = []string{"researcher"}
-	b.Specialists = []tacklr.HostedSpecialist{{Name: "researcher", Model: "main"}}
-	r := hostedIn(t, b, nil)
+			_, _ = c.End(agenthost.End{Output: fmt.Sprintf("cancelled %v", names)})
+		},
+	}}}, turn{ID: "s"})
 	running := tc("k1", "kids", "{}")
 	running.Running = []Job{{ID: "s/j/researcher/1", Name: "researcher"}}
 
@@ -377,22 +387,17 @@ func TestHostedTools_aToolStartsListsAndCancelsChildren(t *testing.T) {
 
 // TestHostedTools_anInterruptDuringABackoffEndsTheCall: an interrupt
 // while the engine waits the backoff of a side effect's failed attempt
-// cancels the handler, whose side effect runs no further attempt, and
-// the call ends interrupted.
+// ends the call interrupted, with its stream reset before the backoff's
+// answer.
 func TestHostedTools_anInterruptDuringABackoffEndsTheCall(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	var attempts atomic.Int32
-	cancelled := make(chan error, 1)
-	block := tacklr.NewTool(tacklr.ToolConfig{Name: "block", Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		_, err := tacklr.SideEffect(cc, "fetch", tacklr.Retry{Attempts: 2, Backoff: time.Hour}, func(context.Context, tacklr.Attempt) (string, error) {
-			attempts.Add(1)
-			return "", fmt.Errorf("gateway: %w", tacklr.ErrNetwork)
-		})
-		cancelled <- err
-		return "", err
+	verdict := make(chan error, 1)
+	r := runner(t, map[string]func(registrytest.Call){"block": func(c registrytest.Call) {
+		begin(t, c, "fetch", agenthost.Retry{Attempts: 2, BackoffMS: int(time.Hour / time.Millisecond)})
+		_, err := c.Ask("", agenthost.TypeEffectFail, agenthost.EffectFail{Key: "fetch", Kind: "network", Text: "gateway"}, new(agenthost.Verdict))
+		verdict <- err
 	}})
-	r := hostedIn(t, noting(block), nil)
 	ctx, interrupt := context.WithCancelCause(t.Context())
 	defer interrupt(nil)
 
@@ -404,7 +409,45 @@ func TestHostedTools_anInterruptDuringABackoffEndsTheCall(t *testing.T) {
 	})
 
 	// Assert
-	if err != nil || out.Result == nil || out.Result.Content != "block: interrupted by the user" || <-cancelled == nil || attempts.Load() != 1 {
-		t.Fatalf("the call ended %+v %v after %d attempts; want one attempt, then the call interrupted", out.Result, err, attempts.Load())
+	if err != nil || out.Result == nil || out.Result.Content != "block: interrupted by the user" || <-verdict == nil {
+		t.Fatalf("the call ended %+v %v; want it interrupted before the backoff's answer", out.Result, err)
+	}
+}
+
+// TestHostedTools_aCallTheAgentHostRefusesOrBreaksTheProtocolOfFailsForTheModel:
+// a call of a tool the agent host refused is the unknown-tool correction;
+// a call whose agent host sends a frame a call cannot send, or whose
+// middleware answers with what is no instruction, fails, naming the
+// violation.
+func TestHostedTools_aCallTheAgentHostRefusesOrBreaksTheProtocolOfFailsForTheModel(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	m := registrytest.Manifest("ghost", "rogue", "guarded")
+	m.Tools[2].Middleware.Before = true
+	r := linked(t, agent{manifest: m, host: registrytest.Tools{
+		Tools: map[string]func(registrytest.Call){
+			"rogue": func(c registrytest.Call) {
+				_ = c.Notify("", "teleport", struct{}{})
+				for {
+					if _, err := c.Recv(); err != nil {
+						return
+					}
+				}
+			},
+			"guarded": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "ran"}) },
+		},
+		Middleware: func(string, agenthost.Invocation) (any, *agenthost.Error) { return map[string]int{"teleport": 1}, nil },
+	}}, turn{ID: "s"})
+
+	// Act
+	refused := text(ran(t, r, state{}, tc("g1", "ghost", "{}")))
+	rogue := text(ran(t, r, state{}, tc("r1", "rogue", "{}")))
+	guarded := text(ran(t, r, state{}, tc("m1", "guarded", "{}")))
+
+	// Assert
+	if !strings.HasPrefix(refused, "ghost: not found. That is not a registered tool") ||
+		!strings.Contains(rogue, `protocol violation: a call cannot send "teleport"`) ||
+		!strings.Contains(guarded, "protocol violation") {
+		t.Fatalf("results %q, %q, %q; want the unknown-tool correction and two violations", refused, rogue, guarded)
 	}
 }

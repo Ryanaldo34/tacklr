@@ -163,20 +163,22 @@ func Open(ctx context.Context, client *helix.Client, opts Options) (*Graph, erro
 }
 
 // poll runs try until it reports no need to try again, waiting backoff
-// between tries. When ctx ends first, poll returns the last try's error
+// between tries, and returns the last try's error. Once ctx ends, it
+// returns after the try or the wait it ended in, with that try's error
 // joined with ctx's.
 func poll(ctx context.Context, try func() (again bool, err error)) error {
 	for n := 0; ; n++ {
 		again, err := try()
-		if !again {
-			return err
+		if again {
+			pause, stop := context.WithTimeout(ctx, backoff(n))
+			<-pause.Done()
+			stop()
 		}
-		wait := time.NewTimer(backoff(n))
-		select {
-		case <-ctx.Done():
-			wait.Stop()
+		switch {
+		case ctx.Err() != nil:
 			return errors.Join(err, ctx.Err())
-		case <-wait.C:
+		case !again:
+			return err
 		}
 	}
 }

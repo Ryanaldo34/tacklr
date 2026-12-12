@@ -26,8 +26,8 @@ type Attempt struct {
 	run *credentialRun
 }
 
-// Credential is the credential name of the session's user, which the
-// host's Credentials gives for the root of the session's tree, and
+// Credential is the credential name of the session's user, which
+// AgentHost.Credentials gives for the root of the session's tree, and
 // records that the attempt used it: once SideEffect refreshed it, the
 // refreshed one. With no Credentials, and when the user has none, it is
 // a *credential.Expired naming it; Get's other errors are its own. Never log

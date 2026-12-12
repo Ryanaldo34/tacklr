@@ -56,11 +56,11 @@ func TestConnect_failsNamingEachServerThatDoesNotAnswer(t *testing.T) {
 		{Type: session.MCPSSE, Name: "events", URL: events.URL},
 	}
 
-	_, _, failed := Client{}.Connect(t.Context(), append([]session.MCPServer{
+	_, _, failed := Connect(t.Context(), append([]session.MCPServer{
 		{Type: session.MCPHTTP, Name: "gone", URL: gone.URL},
 		{Type: session.MCPHTTP, Name: "nolist", URL: noList.URL},
 	}, answering...))
-	tools, closeAll, err := Client{}.Connect(t.Context(), answering)
+	tools, closeAll, err := Connect(t.Context(), answering)
 
 	for _, name := range []string{`"gone": connect`, `"nolist": list tools`} {
 		if failed == nil || !strings.Contains(failed.Error(), name) {
@@ -122,13 +122,13 @@ func TestClient_callToolReturnsWhatTheServerAnswers(t *testing.T) {
 	}))
 	t.Cleanup(hs.Close)
 
-	tools, closeAll, err := Client{}.Connect(t.Context(), []session.MCPServer{
+	tools, closeAll, err := Connect(t.Context(), []session.MCPServer{
 		{Type: session.MCPHTTP, Name: "svc", URL: hs.URL, Headers: []session.MCPHeader{{Name: "Authorization", Value: "Bearer shhh"}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	byName := map[string]session.MCPTool{}
+	byName := map[string]Tool{}
 	for _, tool := range tools {
 		byName[tool.Name] = tool
 	}

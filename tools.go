@@ -12,30 +12,23 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 )
 
-type ToolPermission uint8
-
-const (
-	ReadPermission ToolPermission = 1 << iota
-	WritePermission
-	ExecutePermission
-)
-
-// ToolAccess is an immutable permission bitmask. Zero allows nothing.
+// ToolAccess is what a tool's calls may do, as a bitmask: read, write,
+// execute, or a union of them (ToolReadAccess|ToolWriteAccess). A tool
+// with ToolWriteAccess is held by the planning lock: in a session whose
+// agent has the plan built-ins, its calls fail until the session has a
+// plan. Zero claims none.
 type ToolAccess uint8
 
+// The accesses of a tool.
 const (
-	ToolReadAccess        ToolAccess = ToolAccess(ReadPermission)
-	ToolWriteAccess       ToolAccess = ToolAccess(WritePermission)
-	ToolReadWriteAccess   ToolAccess = ToolAccess(ReadPermission | WritePermission)
-	ToolExecuteAccess     ToolAccess = ToolAccess(ExecutePermission)
-	ToolReadExecuteAccess ToolAccess = ToolAccess(ReadPermission | ExecutePermission)
-	ToolFullAccess        ToolAccess = ToolAccess(ReadPermission | WritePermission | ExecutePermission)
+	ToolReadAccess ToolAccess = 1 << iota
+	ToolWriteAccess
+	ToolExecuteAccess
 )
 
-// Allows reports whether a includes p.
-func (a ToolAccess) Allows(p ToolPermission) bool { return a&ToolAccess(p) != 0 }
-
-// Tool is a registered harness tool. Construct with NewTool.
+// Tool is a tool an agent host serves (AgentHost.Tools): its definition,
+// which the model sees, its handler and its middleware, which run in the
+// agent host. Construct one with NewTool.
 type Tool struct {
 	displayName string
 	name        string
@@ -58,33 +51,39 @@ type Tool struct {
 	sandbox bool
 }
 
-// Name is the tool's name, without its namespace.
-func (t *Tool) Name() string { return t.name }
+// Name is the name the model calls the tool by, and HostedAgent.Tools
+// and HostedSpecialist.Tools list it by: namespace__name for a tool with
+// a namespace, else its name.
+func (t *Tool) Name() string { return message.QualifiedName(t.namespace, t.name) }
 
 // With is a copy of t whose calls also run m, after its own middleware:
-// a host attaches middleware to a tool another package built. t is not
-// changed.
+// an agent host attaches middleware to a tool another package built. t
+// is not changed.
 func (t *Tool) With(m ...Middleware) *Tool {
 	c := *t
 	c.middleware = slices.Concat(t.middleware, m)
 	return &c
 }
 
-// qualifiedName is the name the model calls the tool by: namespace__name
-// for a namespaced tool, else its name.
-func (t *Tool) qualifiedName() string {
-	return message.QualifiedName(t.namespace, t.name)
-}
-
+// ToolConfig configures a tool (NewTool).
 type ToolConfig struct {
-	Name        string
+	// Name is the tool's name, which the model calls it by; required.
+	Name string
+	// Description tells the model what the tool does and when to call
+	// it.
 	Description string
 	// DisplayName is the call's title for clients: {param} takes the
 	// call's top-level string argument param. Empty is Name.
 	DisplayName string
-	Namespace   string
-	Category    message.ToolCategory
-	Access      ToolAccess
+	// Namespace groups the tool with others: the model calls it by
+	// namespace__name (Tool.Name). It may not be an MCP server's name
+	// (HostedMCP).
+	Namespace string
+	// Category is the kind of work the tool does, for clients that show
+	// its calls.
+	Category message.ToolCategory
+	// Access is what the tool's calls may do.
+	Access ToolAccess
 	// Timeout bounds each call (zero: none): the handler's context ends at
 	// it, and once the handler returned, the call fails for the model to
 	// retry with a smaller request.
@@ -94,13 +93,13 @@ type ToolConfig struct {
 	// allow it, in a reply with more than one call, fails without running,
 	// for the model to make it alone.
 	AllowParallel *bool
-	// Middleware decides what the harness does with each call: run it,
+	// Middleware decides what the engine does with each call: run it,
 	// ask its user first, or deny it, and what its result is (see
 	// Middleware). None: each call runs its handler.
 	Middleware []Middleware
 	// Sandbox is whether the tool's calls may run scripts on the
-	// session's sandbox (CallContext.RunScript). A tool with it needs the
-	// agent host's Sandbox.
+	// session's sandbox (CallContext.RunScript). An agent host with such a
+	// tool needs AgentHost.Sandbox; Serve refuses it otherwise.
 	Sandbox bool
 
 	// Handler is a Go function. Close over clients in the constructor that

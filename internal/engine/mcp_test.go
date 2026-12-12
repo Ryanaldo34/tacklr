@@ -12,7 +12,7 @@ import (
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -60,7 +60,7 @@ func TestEngine_aSessionKeepsItsMCPConnectionUntilItsServersChange(t *testing.T)
 		}
 		return openaitest.Calls(message.ToolCall{ID: "s" + openaitest.LastMessage(msgs).Content, Name: "search", Namespace: "kb", Arguments: `{}`})
 	})
-	e, _ := hosted(t, model, tacklr.AgentHost{})
+	e, _ := hosted(t, model, registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, e, session.Create{})
 	server := session.MCPServer{Type: session.MCPHTTP, Name: "kb", URL: url}
 	moved := server

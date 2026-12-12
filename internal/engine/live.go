@@ -21,7 +21,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/brain/helixgraph"
 	"github.com/ryanaldo34/tacklr/internal/brain/postgres"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
-	"github.com/ryanaldo34/tacklr/internal/mcp"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/anthropic"
 	"github.com/ryanaldo34/tacklr/internal/model/openai"
@@ -64,7 +63,7 @@ func newLive(r *registry.Server, creds credential.Credentials) *live {
 // manifest and secrets. It fails naming the secret of what it cannot
 // build, never its value; the step that asked runs again.
 func (l *live) registered(ctx context.Context, reg *registry.Registration) (*registered, error) {
-	out := &registered{Registration: reg, Models: map[string]model.Model{}, MCP: mcp.Client{}}
+	out := &registered{Registration: reg, Models: map[string]model.Model{}}
 	for _, n := range l.needs(reg, out) {
 		v, err := l.get(ctx, reg, n.key, n.build)
 		if err != nil {
@@ -242,7 +241,7 @@ func brainOf(ctx context.Context, k agenthost.Knowledge, s agenthost.BrainSecret
 		if err != nil {
 			return nil, nil, fmt.Errorf("secrets.brain.store.dsn: %w", err)
 		}
-		pg, _ := postgres.Open(pool, postgres.Options{EmbeddingDim: dims, Embedding: embedding})
+		pg := postgres.Open(pool, postgres.Options{EmbeddingDim: dims, Embedding: embedding})
 		if err := pg.Setup(ctx, specs...); err != nil {
 			pool.Close()
 			return nil, nil, fmt.Errorf("secrets.brain.store.dsn: %w", err)
@@ -280,7 +279,7 @@ func pgPool(dsn string, opts postgres.Options) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = postgres.Configure(cfg, opts)
+	postgres.Configure(cfg, opts)
 	return pgxpool.NewWithConfig(context.Background(), cfg)
 }
 

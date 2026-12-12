@@ -9,11 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
@@ -38,8 +39,8 @@ func TestCheckRefusesWhatTheEngineCannotRun(t *testing.T) {
 		require.NoError(t, err)
 		return agenthost.Register{Protocol: protocol, Manifest: raw, Secrets: secrets}
 	}
-	unsupported := valid
-	unsupported.Knowledge = &agenthost.Knowledge{Store: agenthost.Backend{Kind: "sqlite"}, Graph: &agenthost.Backend{Kind: "neo4j"}, Namespace: valid.Knowledge.Namespace}
+	unnamed := valid
+	unnamed.AgentHost.Name = ""
 	cases := []struct {
 		name string
 		req  agenthost.Register
@@ -47,8 +48,8 @@ func TestCheckRefusesWhatTheEngineCannotRun(t *testing.T) {
 	}{
 		{"another protocol and a manifest that does not decode", agenthost.Register{Protocol: 2, Manifest: json.RawMessage(`{"extra":1}`)},
 			"protocol 2 is not the engine's 1\nmanifest: frame: body: json: unknown field \"extra\""},
-		{"store and graph kinds the engine cannot open", register(agenthost.Protocol, unsupported),
-			"knowledge.graph and secrets.brain.graph are not both set\nknowledge.store.kind \"sqlite\" is none of [memory postgres]\nknowledge.graph.kind \"neo4j\" is none of [helixgraph memory]"},
+		{"another protocol and a manifest its secrets do not fit", register(2, unnamed),
+			"protocol 2 is not the engine's 1\nthe agent host has no name: give it one"},
 	}
 	s := New(Config{})
 	for _, c := range cases {
@@ -126,6 +127,33 @@ func TestCurrentWaitsForARegistrationUntilItsContextEnds(t *testing.T) {
 	_, err := New(Config{}).Current(ctx)
 
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// waiting is a context that closes asked once Current waits on it.
+type waiting struct {
+	context.Context
+	asked chan struct{}
+	once  sync.Once
+}
+
+func (w *waiting) Done() <-chan struct{} {
+	w.once.Do(func() { close(w.asked) })
+	return w.Context.Done()
+}
+
+func TestCurrentWaitsForARegistrationToBeInstalled(t *testing.T) {
+	s := New(Config{})
+	ctx := &waiting{Context: t.Context(), asked: make(chan struct{})}
+	got := make(chan *Registration, 1)
+	go func() {
+		reg, _ := s.Current(ctx)
+		got <- reg
+	}()
+	<-ctx.asked
+
+	reg := registered(t, s, "host")
+
+	require.Same(t, reg, <-got)
 }
 
 // registered is s with a registration of the agent host whose client
@@ -211,15 +239,105 @@ func TestATicketAttachesOnlyFromItsOwnAgentHost(t *testing.T) {
 	require.False(t, open)
 }
 
-func TestATicketDoesNotAttachAfterTheAttachTimeout(t *testing.T) {
-	s := New(Config{AttachTimeout: time.Millisecond})
-	reg := registered(t, s, "host")
-	ticket, opened, _ := opening(t, reg)
+func TestOpenEndsWithItsContextBeforeTheAgentHostTakesTheWork(t *testing.T) {
+	s := New(Config{})
+	reg := &Registration{server: s, outbox: make(chan agenthost.Envelope), done: make(chan struct{}), ctx: t.Context()}
+	s.install(reg)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 
+	_, err := reg.Open(ctx, agenthost.EndpointCall)
+
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestATicketDoesNotAttachAfterTheAttachTimeout(t *testing.T) {
+	s := New(Config{})
+	reg := registered(t, s, "host")
+	ctx, timeOut := context.WithCancelCause(t.Context())
+	opened := make(chan error, 1)
+	go func() {
+		_, err := reg.Open(ctx, agenthost.EndpointCall)
+		opened <- err
+	}()
+	var work agenthost.Work
+	require.NoError(t, (<-reg.outbox).Decode(&work))
+
+	timeOut(errNoAttach)
 	openErr := <-opened
-	expired := <-attach(t, s, ticket, "host")
+	expired := <-attach(t, s, work.Ticket, "host")
 
 	require.ErrorIs(t, openErr, ErrLost)
 	require.ErrorContains(t, openErr, "did not attach in time")
 	require.Equal(t, agenthost.TypeViolation, expired.Type)
+}
+
+// echo serves an agent host's stream by sending back each frame it gets.
+func echo(s *registrytest.Stream) {
+	for {
+		e, err := s.Recv()
+		if err != nil || s.Send(e) != nil {
+			return
+		}
+	}
+}
+
+// echoed sends e on s and is what the agent host sent back.
+func echoed(t *testing.T, s *Stream, e agenthost.Envelope) agenthost.Envelope {
+	t.Helper()
+	require.NoError(t, s.Send(e))
+	got, err := s.Recv()
+	require.NoError(t, err)
+	return got
+}
+
+func TestALaterRegistrationReplacesTheActiveOneWhichDrains(t *testing.T) {
+	s := New(Config{})
+	first, second := registrytest.Manifest("lookup"), registrytest.Manifest()
+	secrets := registrytest.Secrets("")
+	raw, err := json.Marshal(first)
+	require.NoError(t, err)
+	_, err = registrytest.Register(t, s, first, secrets, echo)
+	require.NoError(t, err)
+	old := s.Active()
+	draining, err := old.Open(t.Context(), agenthost.EndpointCall)
+	require.NoError(t, err)
+	hello := agenthost.New("hello", map[string]string{}, struct{}{})
+
+	_, err = registrytest.Register(t, s, second, secrets, echo)
+	require.NoError(t, err)
+	<-old.Done()
+	latest := s.Active()
+	_, retiredErr := old.Open(t.Context(), agenthost.EndpointCall)
+	fresh, openErr := latest.Open(t.Context(), agenthost.EndpointCall)
+	drained := echoed(t, draining, hello)
+	draining.Close()
+
+	require.Equal(t, agenthost.Digest(raw), old.Digest)
+	require.Equal(t, first, old.Manifest)
+	require.Equal(t, secrets, old.Secrets)
+	require.Equal(t, second, latest.Manifest)
+	require.ErrorIs(t, retiredErr, ErrRetired)
+	require.NoError(t, openErr)
+	require.Equal(t, hello, echoed(t, fresh, hello))
+	require.Equal(t, hello, drained)
+}
+
+func TestAHungUpRegistrationIsRemovedAndItsStreamsReset(t *testing.T) {
+	s := New(Config{})
+	host, err := registrytest.Register(t, s, registrytest.Manifest(), registrytest.Secrets(""), echo)
+	require.NoError(t, err)
+	old := s.Active()
+	lost, err := old.Open(t.Context(), agenthost.EndpointCall)
+	require.NoError(t, err)
+
+	host.HangUp()
+	<-old.Done()
+	_, lostErr := lost.Recv()
+	sendErr := lost.Send(agenthost.New("hello", nil, struct{}{}))
+	active := s.Active()
+
+	require.ErrorIs(t, lostErr, ErrLost)
+	require.Error(t, sendErr)
+	require.Nil(t, active)
 }

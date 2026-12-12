@@ -33,6 +33,10 @@ type sess struct {
 	e  *Engine
 	id session.ID
 
+	// waiters is how many callers of Engine.await wait to lock s, under
+	// Engine.mu: drop keeps s in memory while there are any.
+	waiters int
+
 	mu    sync.Mutex
 	owned bool
 	rec   ledger.Session
@@ -93,7 +97,7 @@ var errStopped = errors.New("engine: shut down")
 // load reads the session from the ledger as of its tail: its state, its
 // running turn's span, its State, the calls of the Tools step it waits on
 // that ran, the side effects it keeps and its mailbox. Call it with s.mu
-// held. It fails with session.ErrNotFound, and for a log the engine did
+// held. It fails with ledger.ErrNotFound, and for a log the engine did
 // not write.
 func (s *sess) load(ctx context.Context) error {
 	L := s.e.cfg.Ledger
@@ -107,7 +111,7 @@ func (s *sess) load(ctx context.Context) error {
 	}
 	var state *sessionState
 	var span telemetry.Carrier
-	var own []session.Row
+	var own []ledger.Row
 	var prompts int
 	pending := map[string]roundCall{}
 	records := effectRecords{}
@@ -137,7 +141,7 @@ func (s *sess) load(ctx context.Context) error {
 		}
 	}
 	if state == nil {
-		return fmt.Errorf("%w: session %s has no state", session.ErrNotFound, s.id)
+		return fmt.Errorf("%w: session %s has no state", ledger.ErrNotFound, s.id)
 	}
 	st, err := loadState(own)
 	if err != nil {
@@ -172,7 +176,6 @@ func (s *sess) evict() {
 		return
 	}
 	s.closeHarness()
-	s.owned = false
 	s.e.drop(s)
 }
 
@@ -275,7 +278,7 @@ func (s *sess) deliver(ctx context.Context, w wake) error {
 	}
 	entry := wakeEntry(w)
 	if prompt {
-		entry.Changes = []session.RowChange{{Row: session.Row{Kind: rowPrompts, Value: encode(s.prompts + 1)}}}
+		entry.Changes = []ledger.RowChange{{Row: ledger.Row{Kind: rowPrompts, Value: encode(s.prompts + 1)}}}
 	}
 	if _, err := s.append(ctx, ledger.Write{Entries: []ledger.Entry{entry}}); err != nil {
 		return err
@@ -352,7 +355,6 @@ func (s *sess) loop() {
 	defer s.mu.Unlock()
 	s.stopJobs()
 	s.closeHarness()
-	s.owned = false
 	s.e.drop(s)
 	s.endSubscribers(gone)
 }

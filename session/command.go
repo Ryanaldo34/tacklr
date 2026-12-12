@@ -131,6 +131,7 @@ type Resume struct {
 // session whose turn asks its user stays running.
 type State string
 
+// The states of a session.
 const (
 	Running  State = "running"
 	Complete State = "complete"

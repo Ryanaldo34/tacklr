@@ -3,26 +3,28 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // engineOf is an engine whose agent host's agent runs on the provider at
-// the URL provider with tools.
-func engineOf(t *testing.T, provider string, tools ...*tacklr.Tool) *engine.Engine {
+// the URL provider with tools, by name.
+func engineOf(t *testing.T, provider string, tools map[string]func(registrytest.Call)) *engine.Engine {
 	t.Helper()
-	e, _ := hosted(t, provider, tacklr.AgentHost{Tools: tools})
+	e, _ := hosted(t, provider, registrytest.Manifest(slices.Sorted(maps.Keys(tools))...), registrytest.Tools{Tools: tools})
 	return e
 }
 
@@ -106,11 +108,10 @@ func TestEngine_anInterruptStopsAHangingToolAndAHangingModelRequest(t *testing.T
 	t.Parallel()
 	// Arrange
 	blocking, thinking := make(chan struct{}), make(chan struct{})
-	block := tacklr.NewTool(tacklr.ToolConfig{Name: "block", Handler: func(ctx context.Context) (string, error) {
+	block := func(c registrytest.Call) {
 		close(blocking)
-		<-ctx.Done()
-		return "", ctx.Err()
-	}})
+		untilReset(c)
+	}
 	model := openaitest.URL(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
 		if openaitest.LastMessage(msgs).Content == "go" {
 			ch <- openaitest.Calls(openaitest.Call("b1", "block", `{}`))
@@ -119,7 +120,7 @@ func TestEngine_anInterruptStopsAHangingToolAndAHangingModelRequest(t *testing.T
 		close(thinking)
 		<-ctx.Done()
 	})
-	e := engineOf(t, model, block)
+	e := engineOf(t, model, map[string]func(registrytest.Call){"block": block})
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
@@ -167,22 +168,22 @@ func TestEngine_aQueuedPromptWaitsForTheToolsAndAnInterruptingOneStopsThem(t *te
 			t.Parallel()
 			// Arrange
 			started, release := make(chan struct{}), make(chan struct{})
-			slow := tacklr.NewTool(tacklr.ToolConfig{Name: "slow", Handler: func(ctx context.Context) (string, error) {
+			slow := func(call registrytest.Call) {
 				close(started)
-				select {
-				case <-release:
-					return "slow-ok", nil
-				case <-ctx.Done():
-					return "", ctx.Err()
+				if c.interrupt {
+					untilReset(call)
+					return
 				}
-			}})
+				<-release
+				_, _ = call.End(agenthost.End{Output: "slow-ok"})
+			}
 			model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 				if openaitest.LastMessage(msgs).Content == "go" {
 					return openaitest.Calls(openaitest.Call("c1", "slow", `{}`))
 				}
 				return openaitest.Text("done: " + strings.Join(openaitest.ToolResults(msgs), ", "))
 			})
-			e := engineOf(t, model, slow)
+			e := engineOf(t, model, map[string]func(registrytest.Call){"slow": slow})
 			ctx := t.Context()
 			id := create(t, e, session.Create{})
 			sub := subscribe(t, e, id)
@@ -209,7 +210,7 @@ func TestEngine_aQueuedPromptWaitsForTheToolsAndAnInterruptingOneStopsThem(t *te
 func TestEngine_aPromptTheModelCannotReadFailsItsTurn(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	e := engineOf(t, openaitest.ScriptedURL(t, nil))
+	e := engineOf(t, openaitest.ScriptedURL(t, nil), nil)
 	image := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{{
 		Type: message.ContentTypeInputImage, FileData: &message.FileData{MIMEType: "image/png"},
 	}}}
@@ -224,26 +225,23 @@ func TestEngine_aPromptTheModelCannotReadFailsItsTurn(t *testing.T) {
 	}
 }
 
-// TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials:
-// a tool a specialist calls sees its own session, the root of its tree
-// and the folders the root's prompt mounts, and reads the root's
-// credentials.
-func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials(t *testing.T) {
+// TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMounts: a tool a
+// specialist calls runs in its own session, under the root of its tree,
+// with the folders the root's prompt mounts.
+func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMounts(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	seen := make(chan []string, 1)
-	whoami := tacklr.NewTool(tacklr.ToolConfig{Name: "whoami", Access: tacklr.ToolReadAccess, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-		token, err := tacklr.SideEffect(cc, "whoami", tacklr.Retry{}, func(ctx context.Context, at tacklr.Attempt) (string, error) {
-			c, err := at.Credential(ctx, "crm")
-			return c.Token, err
-		})
-		got := []string{cc.SessionID(), cc.RootID(), token}
-		for _, b := range cc.Bindings() {
-			got = append(got, b.Alias()+":"+b.Provider)
-		}
-		seen <- got
-		return token, err
-	}})
+	seen := make(chan agenthost.Session, 1)
+	tools := map[string]func(registrytest.Call){
+		"spawn_specialist": func(c registrytest.Call) {
+			_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: "researcher", Task: "look", Block: true}, new(agenthost.Child))
+			_, _ = c.End(agenthost.End{Error: errorOf(err)})
+		},
+		"whoami": func(c registrytest.Call) {
+			seen <- c.Session
+			_, _ = c.End(agenthost.End{Output: "me"})
+		},
+	}
 	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch last := openaitest.LastMessage(msgs); {
 		case last.Role == message.RoleTool:
@@ -251,13 +249,10 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials(t 
 		case last.Content == "look":
 			return openaitest.Calls(openaitest.Call("w1", "whoami", `{}`))
 		}
-		return openaitest.Calls(openaitest.Call("sp1", "spawn_specialist", `{"specialist":"researcher","task_description_and_context":"look","block":true}`))
+		return openaitest.Calls(openaitest.Call("sp1", "spawn_specialist", `{}`))
 	})
-	creds := testcreds.New(credential.Credential{Name: "crm", Token: "tok"})
 	L := memory.New()
-	b := researching(nil, []string{"whoami"}, whoami)
-	b.Credentials = creds
-	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, b)
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, researching([]string{"spawn_specialist"}, []string{"whoami"}), registrytest.Tools{Tools: tools})
 	id := create(t, e, session.Create{})
 	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
 
@@ -269,9 +264,18 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials(t 
 	if end.Type != session.EventComplete || err != nil || len(children) != 1 {
 		t.Fatalf("end %+v, children %v %v; want the turn answered by its specialist", end, children, err)
 	}
-	if got, want := <-seen, []string{string(children[0]), string(id), "tok", "docs:gdrive"}; !slices.Equal(got, want) || !slices.Equal(creds.Calls(), []testcreds.Call{{Op: "get", Session: string(id), Name: "crm"}}) {
-		t.Fatalf("the tool saw %q, the credential calls %+v; want %q and the root's crm read", got, creds.Calls(), want)
+	got := <-seen
+	if got.ID != string(children[0]) || got.Root != string(id) || len(got.Mounts) != 1 || got.Mounts[0].Alias()+":"+got.Mounts[0].Provider != "docs:gdrive" {
+		t.Fatalf("the tool ran in %+v; want the specialist's session under %s with docs:gdrive", got, id)
 	}
+}
+
+// errorOf is err as an end carries it; nil for none.
+func errorOf(err error) *agenthost.Error {
+	if err == nil {
+		return nil
+	}
+	return agenthost.ErrorOf(err)
 }
 
 // TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff: a prompt that
@@ -280,8 +284,19 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMountsAndCredentials(t 
 func TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	deploy := tacklr.NewTool(tacklr.ToolConfig{Name: "deploy", Middleware: []tacklr.Middleware{tacklr.UnlessAutoApprove(tacklr.AskPermission)}, Handler: func(context.Context) (string, error) { return "deployed", nil }})
-	e := engineOf(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("deploy", `{}`)), deploy)
+	m := registrytest.Manifest("deploy")
+	m.Tools[0].Middleware.Before = true
+	host := registrytest.Tools{
+		Tools: map[string]func(registrytest.Call){"deploy": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "deployed"}) }},
+		Middleware: func(_ string, inv agenthost.Invocation) (any, *agenthost.Error) {
+			kind := agenthost.InstructAsk
+			if inv.AutoApprove {
+				kind = agenthost.InstructRun
+			}
+			return agenthost.Instructions{Instructions: []agenthost.Instruction{{Kind: kind}}}, nil
+		},
+	}
+	e, _ := hosted(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("deploy", `{}`)), m, host)
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	auto := func(on *bool) []session.Event {
@@ -310,7 +325,7 @@ func TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff(t *testing.T) {
 func TestEngine_refusesABadRequest(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	e := engineOf(t, openaitest.ScriptedURL(t, nil))
+	e := engineOf(t, openaitest.ScriptedURL(t, nil), nil)
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	server := session.MCPServer{Name: "remote", Type: session.MCPHTTP, URL: "http://127.0.0.1:1/mcp"}
@@ -329,11 +344,11 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 
 	// Assert
 	for name, err := range invalid {
-		if !errors.Is(err, tacklr.ErrInvalid) {
+		if !errors.Is(err, fault.ErrInvalid) {
 			t.Errorf("%s: %v; want invalid", name, err)
 		}
 	}
-	if !errors.Is(nobody, tacklr.ErrNotFound) || !errors.Is(billing, tacklr.ErrNotFound) || !strings.Contains(billing.Error(), "agent billing is not in agent host acme") {
+	if !errors.Is(nobody, fault.ErrNotFound) || !errors.Is(billing, fault.ErrNotFound) || !strings.Contains(billing.Error(), "agent billing is not in agent host acme") {
 		t.Fatalf("a create of an unknown specialist %v, of an unknown agent %v; want both not found", nobody, billing)
 	}
 }
@@ -344,10 +359,10 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 func TestEngine_aCallThatLapsesNamingNoCredentialFailsTheTurn(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	open := tacklr.NewTool(tacklr.ToolConfig{Name: "open", Handler: func(context.Context) (string, error) {
-		return "", credential.ErrExpired
-	}})
-	e := engineOf(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("open", `{}`)), open)
+	open := func(c registrytest.Call) {
+		_, _ = c.End(agenthost.End{Error: agenthost.ErrorOf(credential.ErrExpired)})
+	}
+	e := engineOf(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("open", `{}`)), map[string]func(registrytest.Call){"open": open})
 	id := create(t, e, session.Create{})
 
 	// Act

@@ -1,20 +1,25 @@
 package engine_test
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -72,19 +77,87 @@ func librarian(t *testing.T) string {
 	})
 }
 
-// librarians is an agent host's agents: support, which saves without a
-// plan.
-var librarians = []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", BuiltinsDisabled: []string{"plan"}}}
+// registered is an engine of cfg, over a memory ledger unless cfg has
+// one, at proc unless cfg has an address, whose registry the test's
+// agent host registered m with, with secrets s, serving the streams the
+// engine opens with host.
+func registered(t *testing.T, cfg engine.Config, m agenthost.Manifest, s agenthost.Secrets, host registrytest.Tools) *engine.Engine {
+	t.Helper()
+	reg := registry.New(registry.Config{})
+	if _, err := registrytest.Register(t, reg, m, s, host.Serve); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Ledger == nil {
+		cfg.Ledger = memory.New()
+	}
+	cfg.Addr, cfg.Registry = cmp.Or(cfg.Addr, "proc"), reg
+	return start(t, cfg)
+}
 
 // notes is knowledge of notes in a memory store, embedded by the API at
-// url.
-func notes(url string) *tacklr.Knowledge {
-	return &tacklr.Knowledge{
-		Store:     tacklr.KnowledgeBackend{Kind: "memory"},
-		Embedder:  &tacklr.KnowledgeEmbedder{Model: "embed", Dimensions: 4, Endpoint: url, APIKey: "sk-embed"},
+// url, and the brain secrets that name the API.
+func notes(url string) (*agenthost.Knowledge, *agenthost.BrainSecrets) {
+	k := &agenthost.Knowledge{
+		Store:     agenthost.Backend{Kind: "memory"},
+		Embedder:  &agenthost.Embedder{Model: "embed", Dimensions: 4},
 		Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}},
 		Kinds:     knowledge.KindCatalog{"note": {Kind: "note"}}, WriteKinds: []string{"note"},
 	}
+	return k, &agenthost.BrainSecrets{Embedder: &agenthost.EmbedderSecrets{Endpoint: url, APIKey: "sk-embed"}}
+}
+
+// librarians is a manifest whose agent support calls the knowledge tools
+// (knows), over k, and its secrets, its brain's brain, on the provider at
+// the URL provider.
+func librarians(provider string, k *agenthost.Knowledge, brain *agenthost.BrainSecrets) (agenthost.Manifest, agenthost.Secrets) {
+	m := registrytest.Manifest(slices.Sorted(maps.Keys(knows()))...)
+	m.Knowledge = k
+	s := registrytest.Secrets(provider)
+	s.Brain = brain
+	return m, s
+}
+
+// knows are the agent host's knowledge tools: each sends its knowledge
+// hook with the call's arguments, and ends its call with the hook's
+// result, as indented JSON; save sends the record its arguments describe,
+// and ends with the record it saved.
+func knows() map[string]func(registrytest.Call) {
+	return map[string]func(registrytest.Call){
+		"save": asks(agenthost.TypeKnowledgeSave, func(args []byte) any {
+			var a struct {
+				Namespace            knowledge.Namespace
+				Kind, Title, Content string
+			}
+			_ = json.Unmarshal(args, &a)
+			return agenthost.Save{Namespace: a.Namespace, Object: agenthost.Object{Kind: a.Kind, Title: a.Title, Content: a.Content}}
+		}, func(s agenthost.Saved) any { return s.Object }),
+		"search":  asks(agenthost.TypeKnowledgeSearch, decoded[agenthost.Search], func(p agenthost.Page) any { return p.Page }),
+		"related": asks(agenthost.TypeKnowledgeRelated, decoded[agenthost.Related], func(p agenthost.Page) any { return p.Page }),
+		"open":    asks(agenthost.TypeKnowledgeOpen, decoded[agenthost.Ref], func(o agenthost.Opened) any { return o.Opened }),
+		"link":    asks(agenthost.TypeKnowledgeLink, decoded[agenthost.Link], func(l agenthost.Linked) any { return l }),
+	}
+}
+
+// asks is a tool of the agent host that sends the hook typ with the body
+// of its call's arguments, and ends its call with out of the hook's
+// result, as indented JSON, or with the hook's error.
+func asks[R any](typ string, body func(args []byte) any, out func(R) any) func(registrytest.Call) {
+	return func(c registrytest.Call) {
+		var got R
+		if _, err := c.Ask("", typ, body([]byte(c.Call.Arguments)), &got); err != nil {
+			_, _ = c.End(agenthost.End{Error: agenthost.ErrorOf(err)})
+			return
+		}
+		raw, _ := json.MarshalIndent(out(got), "", "  ")
+		_, _ = c.End(agenthost.End{Output: string(raw)})
+	}
+}
+
+// decoded is the B the call's arguments args hold.
+func decoded[B any](args []byte) any {
+	var b B
+	_ = json.Unmarshal(args, &b)
+	return b
 }
 
 // TestEngine_aStepWaitsForAnAgentHost: a turn prompted while no agent host
@@ -94,14 +167,21 @@ func TestEngine_aStepWaitsForAnAgentHost(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	provider := openaitest.ScriptedURL(t, nil)
-	l := link(t)
-	hangUp := l.serve(t, provider, tacklr.AgentHost{})
-	e := start(t, engine.Config{Ledger: memory.New(), Registry: l.registry, Addr: "proc"})
+	reg := registry.New(registry.Config{})
+	register := func() *registrytest.Host {
+		host, err := registrytest.Register(t, reg, registrytest.Manifest(), registrytest.Secrets(provider), registrytest.Tools{}.Serve)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return host
+	}
+	host := register()
+	e := start(t, engine.Config{Ledger: memory.New(), Registry: reg, Addr: "proc"})
 	id := create(t, e, session.Create{})
 	prompt(t, e, id, "hi")
-	reg := l.registry.Active()
-	hangUp()
-	<-reg.Done()
+	active := reg.Active()
+	host.HangUp()
+	<-active.Done()
 	_, unavailable := e.CreateSession(t.Context(), session.Create{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "again"}); err != nil {
@@ -109,7 +189,7 @@ func TestEngine_aStepWaitsForAnAgentHost(t *testing.T) {
 	}
 
 	// Act
-	l.serve(t, provider, tacklr.AgentHost{})
+	register()
 	end := last(untilEnd(t, sub))
 
 	// Assert
@@ -137,24 +217,31 @@ func TestEngine_aBuildThatHangsEndsOnceANewerRegistrationReplacesIts(t *testing.
 	t.Cleanup(graph.Close)
 	url, _ := embeddings(t)
 	provider := librarian(t)
-	hanging := notes(url)
-	hanging.Graph = &tacklr.KnowledgeBackend{Kind: "helixgraph", DSN: graph.URL}
-	l := link(t)
-	l.serve(t, provider, tacklr.AgentHost{Agents: librarians, Knowledge: hanging})
-	e := start(t, engine.Config{Ledger: memory.New(), Registry: l.registry, Addr: "proc"})
+	host := registrytest.Tools{Tools: knows()}
+	hanging, hangingBrain := notes(url)
+	hanging.Graph = &agenthost.Backend{Kind: "helixgraph"}
+	hangingBrain.Graph = &agenthost.DSN{DSN: graph.URL}
+	reg := registry.New(registry.Config{})
+	m, s := librarians(provider, hanging, hangingBrain)
+	if _, err := registrytest.Register(t, reg, m, s, host.Serve); err != nil {
+		t.Fatal(err)
+	}
+	e := start(t, engine.Config{Ledger: memory.New(), Registry: reg, Addr: "proc"})
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
 	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "save alpha"}); err != nil {
 		t.Fatal(err)
 	}
 	<-asked
+	k, brain := notes(url)
+	m, s = librarians(provider, k, brain)
 
 	// Act
-	l.serve(t, provider, tacklr.AgentHost{Agents: librarians, Knowledge: notes(url)})
+	_, registerErr := registrytest.Register(t, reg, m, s, host.Serve)
 	end := last(untilEnd(t, sub))
 
 	// Assert
-	if end.Type != session.EventComplete {
-		t.Fatalf("the turn ended %+v, want it answered on the newer registration", end)
+	if registerErr != nil || end.Type != session.EventComplete {
+		t.Fatalf("the newer registration %v, the turn ended %+v; want it answered on the newer registration", registerErr, end)
 	}
 }

@@ -1,18 +1,18 @@
 package engine
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 )
@@ -24,8 +24,8 @@ import (
 func overPressure(t *testing.T, count func([]*message.Message) (int, error), reply ...[]openaitest.Chunk) (*harness, state) {
 	t.Helper()
 	model, _ := counted(t, count, reply...)
-	opts := agent{profile: modelSpec{Model: model, Window: 1000, Retry: fault.Retry{Attempts: 1}}, scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
-	h, st := planned(t, "collapse", opts, tacklr.Todo{Title: "t"})
+	opts := agent{profile: modelSpec{Model: model, Window: 1000, Retry: fault.Retry{Attempts: 1}}}
+	h, st := planned(t, "collapse", opts, state{Scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}, agenthost.Todo{Title: "t", Status: agenthost.TodoInProgress})
 	st = prompt(t, h, st, strings.Repeat("a", 350))
 	return h, prompt(t, h, st, strings.Repeat("b", 350)+" "+collapsedToken)
 }
@@ -87,19 +87,23 @@ func TestCommit_aFailureDuringWindowUpkeepFailsTheCommit(t *testing.T) {
 	}
 }
 
-// TestCompleteTodo_handsOffTheRestOfThePlan: completing a todo while
-// others are open rebuilds the window as the goal, the plan, the model's
-// handoff and a nudge to continue; the messages it replaces are this
-// session's messages to save, with their text and their calls' results.
-// Completing the last open todo keeps the window.
-func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
+// TestCommit_aPlanHandedOffKeepsTheGoalThePlanAndTheHandoff: a plan
+// handed off while todos are open rebuilds the window as the goal, the
+// plan, the model's handoff and a nudge to continue; the messages it
+// replaces are this session's messages to save, with their text and
+// their calls' results. A plan left with no effect keeps the window.
+func TestCommit_aPlanHandedOffKeepsTheGoalThePlanAndTheHandoff(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	const token = "unique-retain-handoff-token"
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Text("the handoff")})
-	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(context.Context) (string, error) { return token, nil }})
-	opts := agent{profile: modelSpec{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup}, scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}
-	h, st := planned(t, "handoff", opts, tacklr.Todo{Title: "A", Description: "first"}, tacklr.Todo{Title: "B", Status: tacklr.TodoStatusCompleted}, tacklr.Todo{Title: "C", Description: "next"})
+	opts := agent{profile: modelSpec{Model: model}, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
+		"lookup": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: token}) },
+	}}}
+	a := agenthost.Todo{Title: "A", Description: "first", Status: agenthost.TodoInProgress}
+	b := agenthost.Todo{Title: "B", Status: agenthost.TodoCompleted}
+	c := agenthost.Todo{Title: "C", Description: "next", Status: agenthost.TodoPending}
+	h, st := planned(t, "handoff", opts, state{Scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}, a, b, c)
 	parts := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{
 		{Type: message.ContentTypeInputText, Text: "look it up"},
 		{Type: message.ContentTypeInputText},
@@ -107,24 +111,25 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 	}}
 	st, _ = commit(t, h, st, commitIn{Users: []*message.Message{parts}})
 	st, _ = commit(t, h, st, commitIn{Round: roundOf(t, h, st, call("call-session-1", "lookup", `{"q":"x"}`))})
-	first := roundOf(t, h, st, call("c3", "complete_todo", `{"title":"A"}`))
+	a.Status, c.Status = agenthost.TodoCompleted, agenthost.TodoInProgress
+	first := roundOf(t, h, st, planning("c3", agenthost.EffectHandoff, "ship", a, b, c))
 
 	// Act
 	handedOff, keeps, firstErr := h.commit(t.Context(), st, commitIn{Round: first}, newStream(t).out)
-	last := roundOf(t, h, handedOff, call("c4", "complete_todo", `{"title":"C"}`))
+	c.Status = agenthost.TodoCompleted
+	last := roundOf(t, h, handedOff, planning("c4", agenthost.EffectNone, "ship", a, b, c))
 	kept, _, lastErr := h.commit(t.Context(), handedOff, commitIn{Round: last}, newStream(t).out)
 
 	// Assert
 	window := handedOff.Window
-	if firstErr != nil || !strings.Contains(text(first.Calls[0].Out), `now starting "C"`) || len(window) != 4 ||
-		window[0].Content != "goal" || !isPlan(window[1]) || window[2].Content != "the handoff" || !strings.Contains(window[3].Content, "Continue executing") {
-		t.Fatalf("handoff = %v %q, window %q; want the goal, the plan, the handoff and the nudge", firstErr, text(first.Calls[0].Out), contents(window))
+	if firstErr != nil || len(window) != 4 || window[0].Content != "goal" || !isPlan(window[1]) || window[2].Content != "the handoff" || !strings.Contains(window[3].Content, "Continue executing") {
+		t.Fatalf("handoff = %v, window %q; want the goal, the plan, the handoff and the nudge", firstErr, contents(window))
 	}
 	if !archives(keeps, "handoff", "call-session-1", token) || !archives(keeps, "handoff", "look it up") {
 		t.Fatalf("keeps %+v; want the handed-off prompt and result saved", keeps)
 	}
-	if lastErr != nil || !strings.Contains(text(last.Calls[0].Out), "All todos completed") || len(kept.Window) != 6 {
-		t.Fatalf("complete the last todo = %v %q, window %q; want the window kept with the round", lastErr, text(last.Calls[0].Out), contents(kept.Window))
+	if lastErr != nil || len(kept.Window) != 6 {
+		t.Fatalf("a plan with no effect = %v, window %q; want the window kept with the round", lastErr, contents(kept.Window))
 	}
 }
 
@@ -133,8 +138,11 @@ func TestCompleteTodo_handsOffTheRestOfThePlan(t *testing.T) {
 func TestHandoff_fallsBackToThePlanWhenTheModelGivesNoHandoff(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Fail(http.StatusBadGateway, "handoff stream failed")})
-	h, st := planned(t, "fallback", agent{profile: modelSpec{Model: model, Window: 8192, Retry: fault.Retry{Attempts: 1}}}, tacklr.Todo{Title: "First"}, tacklr.Todo{Title: "Ship", Description: "finish"})
-	r := roundOf(t, h, st, call("c1", "complete_todo", `{"title":"First"}`))
+	first := agenthost.Todo{Title: "First", Status: agenthost.TodoInProgress}
+	ship := agenthost.Todo{Title: "Ship", Description: "finish", Status: agenthost.TodoPending}
+	h, st := planned(t, "fallback", agent{profile: modelSpec{Model: model, Retry: fault.Retry{Attempts: 1}}}, state{}, first, ship)
+	first.Status, ship.Status = agenthost.TodoCompleted, agenthost.TodoInProgress
+	r := roundOf(t, h, st, planning("c1", agenthost.EffectHandoff, "ship", first, ship))
 
 	st, _, err := h.commit(t.Context(), st, commitIn{Round: r}, newStream(t).out)
 
@@ -154,13 +162,12 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	t.Parallel()
 	// Arrange
 	const window = 100_000
-	big := tacklr.NewTool(tacklr.ToolConfig{Name: "big", Handler: func(context.Context) (string, error) {
-		return strings.Repeat("x", 2*window), nil
-	}})
 	thought := openaitest.Reasoning("read it all")
 	p := &provider{replies: [][]openaitest.Chunk{{openaitest.Text("reading")}, {thought, openaitest.Calls(call("b1", "big", "{}"))}, {openaitest.Text("summary")}}}
 	model := openaitest.CountedHTTPModel(t, p.respond, nil)
-	h := linked(t, agent{profile: modelSpec{Model: model, Window: window}, tools: []*tacklr.Tool{big}}, turn{ID: "uncounted"})
+	h := linked(t, agent{profile: modelSpec{Model: model, Window: window}, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
+		"big": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: strings.Repeat("x", 2*window)}) },
+	}}}, turn{ID: "uncounted"})
 	st := prompt(t, h, state{}, "go")
 	out := newStream(t).out
 	reading, _, _, err := h.infer(t.Context(), st, out)

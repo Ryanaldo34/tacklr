@@ -12,11 +12,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/session"
@@ -37,10 +38,10 @@ func TestRejection_isTheEnginesErrorByItsKind(t *testing.T) {
 		"a rejection":            {denied, *denied},
 		"another owner's":        {&engine.OwnerError{ID: "s1", Owner: "other"}, session.Rejection{Kind: session.RejectUnavailable, Owner: "other"}},
 		"a prompt past the next": {&engine.PromptError{ID: "s1", Number: 5, Took: 3}, session.Rejection{Kind: session.RejectConflict, Prompts: 3}},
-		"no session":             {session.ErrNotFound, session.Rejection{Kind: session.RejectNotFound}},
-		"no agent":               {fmt.Errorf("agent: %w", tacklr.ErrNotFound), session.Rejection{Kind: session.RejectNotFound}},
+		"no session":             {ledger.ErrNotFound, session.Rejection{Kind: session.RejectNotFound}},
+		"no agent":               {fmt.Errorf("agent: %w", fault.ErrNotFound), session.Rejection{Kind: session.RejectNotFound}},
 		"no record":              {brain.ErrNotFound, session.Rejection{Kind: session.RejectNotFound}},
-		"a bad request":          {tacklr.ErrInvalid, session.Rejection{Kind: session.RejectInvalid}},
+		"a bad request":          {fault.ErrInvalid, session.Rejection{Kind: session.RejectInvalid}},
 		"a bad file":             {brain.ErrInvalid, session.Rejection{Kind: session.RejectInvalid}},
 		"no agent host":          {engine.ErrUnavailable, session.Rejection{Kind: session.RejectUnavailable}},
 	}

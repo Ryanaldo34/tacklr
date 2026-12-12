@@ -1,5 +1,5 @@
-// Package message is the conversation data hosts, models and the harness
-// exchange: messages, their content parts, and tool calls.
+// Package message is the conversation data apps, agent hosts, models and
+// the engine exchange: messages, their content parts, and tool calls.
 package message
 
 import (
@@ -11,6 +11,7 @@ import (
 // Role indicates who sent a message.
 type Role string
 
+// The roles of a message.
 const (
 	RoleUser      Role = "user"
 	RoleAssistant Role = "assistant"
@@ -20,8 +21,11 @@ const (
 	RoleTool      Role = "tool"
 )
 
+// ToolCategory is the kind of work a tool does, which clients show with
+// its calls (ToolCall.Category).
 type ToolCategory string
 
+// The categories of a tool.
 const (
 	ToolCategoryRead    ToolCategory = "read"
 	ToolCategoryEdit    ToolCategory = "edit"
@@ -31,6 +35,7 @@ const (
 	ToolCategoryExecute ToolCategory = "execute"
 )
 
+// The types of a ContentPart.
 const (
 	ContentTypeOutputText = "output_text"
 	ContentTypeInputText  = "input_text"
@@ -67,7 +72,7 @@ type FileData struct {
 }
 
 // ToolCall is a model's call of a tool: its id, the tool by its name and
-// namespace, and its JSON arguments. The harness presents a call to
+// namespace, and its JSON arguments. The engine presents a call to
 // clients with its tool's Title and Category, and a call's result event
 // with Failed set when the call failed.
 type ToolCall struct {

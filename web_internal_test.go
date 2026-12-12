@@ -106,7 +106,7 @@ func TestSearch_retriesOnTheOpenWebWhenTheDomainFilterFails(t *testing.T) {
 	}{
 		"no hits":                {func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"results":[]}`)) }, 0, []string{"Open web hit", "retried on the open web"}},
 		"a filter exa rejects":   {func(w http.ResponseWriter) { http.Error(w, "bad domains", http.StatusBadRequest) }, 0, []string{"Open web hit", "retried on the open web"}},
-		"a retry that fails too": {func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"results":[]}`)) }, http.StatusUnauthorized, []string{"web_search: ", "HTTP 401"}},
+		"a retry that fails too": {func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"results":[]}`)) }, http.StatusUnauthorized, []string{"HTTP 401"}},
 	} {
 		client := exaAt(t, func(w http.ResponseWriter, r *http.Request) {
 			var req exaSearchRequest
@@ -198,16 +198,16 @@ func TestFetch_readsEachURLOnceAndReportsOnesExaCouldNotRead(t *testing.T) {
 
 // TestWebTools_failOnArgumentsTheyCannotSendAndOnProviderErrors: a search
 // without a query, a fetch with no URL or too many, and a provider that
-// fails, fail the call, named by its tool.
+// fails, fail the call.
 func TestWebTools_failOnArgumentsTheyCannotSendAndOnProviderErrors(t *testing.T) {
 	t.Parallel()
 	refused := exaAt(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
 	for name, tc := range map[string]struct {
 		tool, args, want string
 	}{
-		"no query":         {"web_search", `{"query":"  "}`, "web_search: query is required"},
-		"no urls":          {"web_fetch", `{}`, "web_fetch: at least one http(s) url is required"},
-		"too many urls":    {"web_fetch", `{"urls":["https://a","https://b","https://c","https://d","https://e","https://f"]}`, "web_fetch: at most 5"},
+		"no query":         {"web_search", `{"query":"  "}`, "query is required"},
+		"no urls":          {"web_fetch", `{}`, "at least one http(s) url is required"},
+		"too many urls":    {"web_fetch", `{"urls":["https://a","https://b","https://c","https://d","https://e","https://f"]}`, "at most 5"},
 		"a provider error": {"web_fetch", `{"urls":["https://example.gov/code"]}`, "HTTP 401"},
 	} {
 		got := runWeb(t, refused, tc.tool, tc.args)

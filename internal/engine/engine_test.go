@@ -11,11 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -56,27 +57,25 @@ func refusing(refused func(id session.ID, e ledger.Entry) bool) *memory.Store {
 }
 
 // waiter is a tool whose first run waits until release closes; every later
-// run returns at once. runs counts them, started closes when the first
-// begins, and thrice when the third does.
+// run ends at once. started closes when the first begins.
 type waiter struct {
-	tool                     *tacklr.Tool
-	runs                     atomic.Int32
-	started, release, thrice chan struct{}
+	name             string
+	runs             atomic.Int32
+	started, release chan struct{}
 }
 
 func newWaiter(name string) *waiter {
-	w := &waiter{started: make(chan struct{}), release: make(chan struct{}), thrice: make(chan struct{})}
-	w.tool = tacklr.NewTool(tacklr.ToolConfig{Name: name, Handler: func(context.Context) (string, error) {
-		switch w.runs.Add(1) {
-		case 1:
-			close(w.started)
-			<-w.release
-		case 3:
-			close(w.thrice)
-		}
-		return name + "-ok", nil
-	}})
-	return w
+	return &waiter{name: name, started: make(chan struct{}), release: make(chan struct{})}
+}
+
+// run is the waiter's tool in the agent host: it ends each call with its
+// name and ok.
+func (w *waiter) run(c registrytest.Call) {
+	if w.runs.Add(1) == 1 {
+		close(w.started)
+		<-w.release
+	}
+	_, _ = c.End(agenthost.End{Output: w.name + "-ok"})
 }
 
 // caller is a model that calls tool on "go", answers "done: " and the
@@ -108,23 +107,22 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	// Arrange
 	var requests, fastRuns, charges atomic.Int32
 	paying := make(chan struct{})
-	tools := func(holds bool) []*tacklr.Tool {
-		fast := tacklr.NewTool(tacklr.ToolConfig{Name: "fast", Handler: func(context.Context) (string, error) {
-			fastRuns.Add(1)
-			return "fast-ok", nil
-		}})
-		pay := tacklr.NewTool(tacklr.ToolConfig{Name: "pay", Handler: func(ctx context.Context, cc *tacklr.CallContext) (string, error) {
-			receipt, err := tacklr.SideEffect(cc, "charge", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (int32, error) {
-				return charges.Add(1), nil
-			})
-			if err == nil && holds {
-				close(paying)
-				<-ctx.Done()
-				err = ctx.Err()
-			}
-			return fmt.Sprintf("receipt %d", receipt), err
-		}})
-		return []*tacklr.Tool{fast, pay}
+	tools := func(holds bool) map[string]func(registrytest.Call) {
+		return map[string]func(registrytest.Call){
+			"fast": func(c registrytest.Call) {
+				fastRuns.Add(1)
+				_, _ = c.End(agenthost.End{Output: "fast-ok"})
+			},
+			"pay": func(c registrytest.Call) {
+				receipt, err := effect(c, "", "charge", func() int32 { return charges.Add(1) })
+				if err == nil && holds {
+					close(paying)
+					untilReset(c)
+					return
+				}
+				_, _ = c.End(agenthost.End{Output: fmt.Sprintf("receipt %d", receipt)})
+			},
+		}
 	}
 	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		requests.Add(1)
@@ -134,7 +132,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 		return openaitest.Calls(openaitest.Call("f1", "fast", `{}`), openaitest.Call("p1", "pay", `{}`))
 	})
 	L := memory.New()
-	first, _ := hostedWith(t, engine.Config{Ledger: L}, model, tacklr.AgentHost{Tools: tools(true)})
+	first, _ := hostedWith(t, engine.Config{Ledger: L}, model, registrytest.Manifest("fast", "pay"), registrytest.Tools{Tools: tools(true)})
 	ctx := t.Context()
 	id := create(t, first, session.Create{})
 	sub := subscribe(t, first, id)
@@ -148,7 +146,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	}
 
 	// Act
-	second, _ := hostedWith(t, engine.Config{Ledger: L}, model, tacklr.AgentHost{Tools: tools(false)})
+	second, _ := hostedWith(t, engine.Config{Ledger: L}, model, registrytest.Manifest("fast", "pay"), registrytest.Tools{Tools: tools(false)})
 	resumed := subscribe(t, second, id)
 	recoverErr := second.Recover(ctx)
 	end := last(untilEnd(t, resumed))
@@ -184,13 +182,12 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	// Arrange
 	var requests atomic.Int32
 	started := make(chan struct{})
-	slow := tacklr.NewTool(tacklr.ToolConfig{Name: "slow", Handler: func(ctx context.Context) (string, error) {
+	slow := registrytest.Tools{Tools: map[string]func(registrytest.Call){"slow": func(c registrytest.Call) {
 		close(started)
-		<-ctx.Done()
-		return "", ctx.Err()
-	}})
+		untilReset(c)
+	}}}
 	L := memory.New()
-	first, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), tacklr.AgentHost{Tools: []*tacklr.Tool{slow}})
+	first, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), registrytest.Manifest("slow"), slow)
 	ctx := t.Context()
 	id := create(t, first, session.Create{})
 	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
@@ -202,7 +199,7 @@ func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
 	}
 
 	// Act
-	second, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), tacklr.AgentHost{Tools: []*tacklr.Tool{slow}})
+	second, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), registrytest.Manifest("slow"), slow)
 	cancelErr := second.Interrupt(ctx, id, session.Interrupt{Cancel: true})
 	sub, err := second.Subscribe(ctx, id, 0)
 	if err != nil {
@@ -233,11 +230,11 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 		}
 		return openaitest.Calls(calls...)
 	})
-	echo := tacklr.NewTool(tacklr.ToolConfig{Name: "echo", Handler: func(context.Context) (string, error) { return "ok", nil }})
-	e, _ := hosted(t, "", tacklr.AgentHost{
-		Models: []tacklr.ModelProfile{{Name: "main", Kind: "openai", Endpoint: model, APIKey: "sk-test", Model: "gpt-4o", Window: 1 << 20}},
-		Tools:  []*tacklr.Tool{echo},
-	})
+	m := registrytest.Manifest("echo")
+	m.Models[0].Window = 1 << 20
+	e, _ := hosted(t, model, m, registrytest.Tools{Tools: map[string]func(registrytest.Call){"echo": func(c registrytest.Call) {
+		_, _ = c.End(agenthost.End{Output: "ok"})
+	}}})
 	ctx := t.Context()
 	id, err := e.CreateSession(ctx, session.Create{})
 	if err != nil {

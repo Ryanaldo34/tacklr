@@ -359,7 +359,6 @@ func (l *callStream) call(ctx context.Context, cc *callContext, r *route) (strin
 				l.mu.Unlock()
 				cc.host = l
 				return end.Output, end.Error.Err()
-			case e.Type == agenthost.TypeOpened:
 			case e.Type == agenthost.TypeRefused:
 				r.stop()
 				l.finish(false)
@@ -486,7 +485,9 @@ func (l *callStream) allows(typ string) bool {
 
 // take takes frame e of run rc, which is cc's call or, with a nil cc, a
 // job of it: an update goes to the subscribers, and a hook runs in the
-// background, answered once it is done. It reports false for a frame the
+// background, answered once it is done unless ctx, the run's, ended
+// meanwhile: the run's stream is then reset, or its job cancelled, which
+// ends the hook's wait in the agent host. It reports false for a frame the
 // run may not send.
 func (l *callStream) take(ctx context.Context, rc *runContext, cc *callContext, r *route, e agenthost.Envelope) bool {
 	var update agenthost.Update
@@ -496,6 +497,9 @@ func (l *callStream) take(ctx context.Context, rc *runContext, cc *callContext, 
 	case e.ID != 0 && (slices.Contains(runHooks, e.Type) || l.allows(e.Type) || cc != nil && slices.Contains(callHooks, e.Type)):
 		r.hooks.Go(func() {
 			body, err := l.hook(ctx, rc, cc, r, e)
+			if ctx.Err() != nil {
+				return
+			}
 			reply := agenthost.New(agenthost.TypeResult, telemetry.Inject(ctx), body)
 			if err != nil {
 				reply = agenthost.New(agenthost.TypeError, telemetry.Inject(ctx), agenthost.ErrorOf(err))
@@ -514,8 +518,7 @@ func (l *callStream) take(ctx context.Context, rc *runContext, cc *callContext, 
 // the session's state and plan, its ask, the children it starts and stops,
 // the side effects' records, verdicts and backoffs, the jobs' queue, the
 // knowledge scope and its rests, and the session's sandbox. A backoff
-// that ctx ends answers ctx's error, so the side effect runs no further
-// attempt.
+// stops once ctx ends.
 func (l *callStream) hook(ctx context.Context, rc *runContext, cc *callContext, r *route, e agenthost.Envelope) (any, error) {
 	switch e.Type {
 	case agenthost.TypeStateGet:

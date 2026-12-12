@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	helix "github.com/helixdb/helix-db/sdks/go"
@@ -58,10 +57,16 @@ func TestOpen_failsUntilHelixHasBuiltEveryIndex(t *testing.T) {
 		answer(status, http.StatusOK, build("succeeded")),
 	)
 	_, retried := helixgraph.Open(ctx, p.client, opts)
-	p.Set(accepted, answer(status, http.StatusOK, build("running")))
-	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	giveUp, cancel := context.WithCancel(ctx)
 	defer cancel()
-	_, building := helixgraph.Open(short, p.client, opts)
+	p.Set(accepted, faultproxy.Rule{Match: func(r *http.Request) bool {
+		if !query(status)(r) {
+			return false
+		}
+		cancel()
+		return true
+	}, Fault: faultproxy.Hang()})
+	_, building := helixgraph.Open(giveUp, p.client, opts)
 
 	for name, err := range errs {
 		if err == nil {
@@ -71,8 +76,8 @@ func TestOpen_failsUntilHelixHasBuiltEveryIndex(t *testing.T) {
 	if retried != nil {
 		t.Errorf("open through a reset, a gateway error, a conflict and a running build = %v, want it active", retried)
 	}
-	if !errors.Is(building, context.DeadlineExceeded) {
-		t.Errorf("open while a build keeps running = %v, want the context's end", building)
+	if !errors.Is(building, context.Canceled) {
+		t.Errorf("open whose context ends = %v, want the context's end", building)
 	}
 }
 

@@ -7,13 +7,13 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 )
 
-// Middleware tells the harness what to do with a tool's calls; it never
+// Middleware tells the engine what to do with a tool's calls; it never
 // calls the tool. A tool runs its own: ToolConfig.Middleware, or Tool.With
-// for a tool another package built; an MCP server's tools have none. An
-// agent host's middleware runs in the agent host, and sees the session's user state and todos, never
-// its window. Either func may be nil. The harness rules come
-// first: a call to no tool, ask_user, the planning lock, and the user's
-// remembered always-answers.
+// for a tool another package built; an MCP server's tools have none.
+// Middleware runs in the agent host, and sees the session's user state
+// and todos, never its context window. Either func may be nil. The
+// engine's own rules come first: a call to no tool, ask_user, the
+// planning lock (ToolAccess), and the user's remembered always-answers.
 //
 // Before runs before the call's tool, once: every Before of the tool
 // runs, and the strongest Instruction wins (Deny, then Ask, then Run),
@@ -46,7 +46,7 @@ type ToolInvocation struct {
 	AutoApprove bool
 }
 
-// InstructionKind is what a Before tells the harness to do with a call.
+// InstructionKind is what a Before tells the engine to do with a call.
 // A higher kind is stronger.
 type InstructionKind uint8
 
@@ -61,8 +61,8 @@ const (
 	InstructDeny
 )
 
-// instructionKinds are the kinds' names, in telemetry and on the agent host
-// link.
+// instructionKinds are the kinds' names, in telemetry and on the agent
+// host link.
 var instructionKinds = [...]string{InstructRun: agenthost.InstructRun, InstructAsk: agenthost.InstructAsk, InstructDeny: agenthost.InstructDeny}
 
 // String is the kind's name in telemetry: run, ask or deny.
@@ -70,12 +70,12 @@ func (k InstructionKind) String() string {
 	return instructionKinds[k]
 }
 
-// Instruction is what a Before tells the harness to do with a call, and
+// Instruction is what a Before tells the engine to do with a call, and
 // why. The zero Instruction runs the call; Ask and Deny make the
 // others.
 type Instruction struct {
-	Kind   InstructionKind `json:"kind,omitempty"`
-	Reason string          `json:"reason,omitempty"`
+	Kind   InstructionKind
+	Reason string
 }
 
 // Ask parks the call before its tool runs, asking its user for

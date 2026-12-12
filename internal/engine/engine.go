@@ -217,7 +217,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 
 // Delete erases every session of root's tree: their logs and States. Its
 // sessions in memory stop their jobs, their subscriptions end with
-// session.ErrNotFound, and they are forgotten; one that runs stops at its
+// ledger.ErrNotFound, and they are forgotten; one that runs stops at its
 // next append. Close a session before you delete it.
 func (e *Engine) Delete(ctx context.Context, root session.ID) error {
 	if err := e.cfg.Ledger.Delete(ctx, root); err != nil {
@@ -231,7 +231,7 @@ func (e *Engine) Delete(ctx context.Context, root session.ID) error {
 		if s.rec.Root == root {
 			e.drop(s)
 			s.stopJobs()
-			s.endSubscribers(fmt.Errorf("%w: session %s was deleted", session.ErrNotFound, s.id))
+			s.endSubscribers(fmt.Errorf("%w: session %s was deleted", ledger.ErrNotFound, s.id))
 			s.evict()
 		}
 		s.mu.Unlock()
@@ -241,47 +241,32 @@ func (e *Engine) Delete(ctx context.Context, root session.ID) error {
 
 // own is session id, which this process runs, with its mu held: read
 // from the ledger when it is not in memory, and started when it has work.
-// It fails with session.ErrNotFound, and with an *OwnerError for a
+// It fails with ledger.ErrNotFound, and with an *OwnerError for a
 // session another process owns: the one place an operation finds its
 // owner elsewhere.
 func (e *Engine) own(ctx context.Context, id session.ID) (*sess, error) {
-	for {
-		e.mu.Lock()
-		s, ok := e.sessions[id]
-		if !ok {
-			s = &sess{e: e, id: id}
-			e.sessions[id] = s
-		}
-		e.mu.Unlock()
-		s.mu.Lock()
-		e.mu.Lock()
-		kept := e.sessions[id] == s
-		e.mu.Unlock()
-		switch {
-		case !kept:
-			s.mu.Unlock()
-			continue
-		case s.owned:
-			return s, nil
-		}
-		err := s.load(ctx)
-		if err == nil && s.rec.Owner != e.cfg.Addr {
-			err = &OwnerError{ID: id, Owner: s.rec.Owner}
-		}
-		if err != nil {
-			e.drop(s)
-			s.mu.Unlock()
-			return nil, err
-		}
-		s.owned = true
-		if s.busy() {
-			s.startLocked()
-		}
-		s.stream.Lock()
-		s.outboxLocked()
-		s.stream.Unlock()
+	s := e.await(id)
+	e.locked(s)
+	if s.owned {
 		return s, nil
 	}
+	err := s.load(ctx)
+	if err == nil && s.rec.Owner != e.cfg.Addr {
+		err = &OwnerError{ID: id, Owner: s.rec.Owner}
+	}
+	if err != nil {
+		e.drop(s)
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.owned = true
+	if s.busy() {
+		s.startLocked()
+	}
+	s.stream.Lock()
+	s.outboxLocked()
+	s.stream.Unlock()
+	return s, nil
 }
 
 // client is session id for a client (own), with its mu held. A closed
@@ -294,7 +279,7 @@ func (e *Engine) client(ctx context.Context, id session.ID) (*sess, error) {
 	if s.state.closed() {
 		s.evict()
 		s.mu.Unlock()
-		return nil, fmt.Errorf("%w: session %s is closed", session.ErrNotFound, id)
+		return nil, fmt.Errorf("%w: session %s is closed", ledger.ErrNotFound, id)
 	}
 	return s, nil
 }
@@ -310,37 +295,62 @@ func (e *Engine) lock(s *sess, ids []session.ID) []*sess {
 		return nil
 	}
 	targets := make([]*sess, len(ids))
-	e.mu.Lock()
 	for i, id := range ids {
-		if targets[i] = e.sessions[id]; targets[i] == nil {
-			targets[i] = &sess{e: e, id: id}
-			e.sessions[id] = targets[i]
-		}
+		targets[i] = e.await(id)
 	}
-	e.mu.Unlock()
 	all := append([]*sess{s}, targets...)
 	slices.SortFunc(all, func(a, b *sess) int { return cmp.Compare(a.id, b.id) })
 	s.mu.Unlock()
 	for _, t := range all {
-		t.mu.Lock()
+		if t == s {
+			s.mu.Lock()
+		} else {
+			e.locked(t)
+		}
 	}
 	return targets
 }
 
-// drop forgets s in memory: the next own reads it again.
-func (e *Engine) drop(s *sess) {
+// await is session id in memory, one not read yet when it is not there,
+// which stays in memory until the caller locked it (locked). The caller
+// locks it next.
+func (e *Engine) await(id session.ID) *sess {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.sessions[s.id] == s {
+	s := e.sessions[id]
+	if s == nil {
+		s = &sess{e: e, id: id}
+		e.sessions[id] = s
+	}
+	s.waiters++
+	return s
+}
+
+// locked locks s, which await gave the caller.
+func (e *Engine) locked(s *sess) {
+	s.mu.Lock()
+	e.mu.Lock()
+	s.waiters--
+	e.mu.Unlock()
+}
+
+// drop forgets s in memory, with its mu held: the next own reads it
+// again. A session a caller of await waits to lock stays in memory, not
+// owned, for it to read again.
+func (e *Engine) drop(s *sess) {
+	s.owned = false
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sessions[s.id] == s && s.waiters == 0 {
 		delete(e.sessions, s.id)
 	}
 }
 
 // newSession is the write that creates session id as rec, owned by this
 // process, with its first state and State rows, and its first wakes.
-func (e *Engine) newSession(id session.ID, rec ledger.Session, st *sessionState, rows []session.RowChange, wakes ...wake) ledger.Write {
+func (e *Engine) newSession(id session.ID, rec ledger.Session, st *sessionState, rows []ledger.RowChange, wakes ...wake) ledger.Write {
 	rec.Created, rec.Owner = time.Now(), e.cfg.Addr
-	state := session.RowChange{Row: session.Row{Kind: rowEngine, Value: encode(st)}}
+	state := ledger.RowChange{Row: ledger.Row{Kind: rowEngine, Value: encode(st)}}
 	w := ledger.Write{ID: id, Create: &rec, Entries: []ledger.Entry{{Kind: kindStep, Changes: append(rows, state)}}}
 	for _, wk := range wakes {
 		w.Entries = append(w.Entries, wakeEntry(wk))
@@ -372,7 +382,7 @@ func check(servers []session.MCPServer, state map[string]any) error {
 // which must run in this process. It fails with ErrUnavailable while no
 // agent host is registered, with fault.ErrNotFound for an agent or a
 // specialist its agent host does not have, with fault.ErrInvalid for a
-// request it cannot run (check), with session.ErrExists for an id that is
+// request it cannot run (check), with ledger.ErrExists for an id that is
 // taken, and with an *OwnerError for a parent another process owns.
 func (e *Engine) CreateSession(ctx context.Context, req session.Create) (session.ID, error) {
 	if err := check(req.MCPServers, req.State); err != nil {
@@ -401,7 +411,7 @@ func (e *Engine) CreateSession(ctx context.Context, req session.Create) (session
 	st := newState(id, ident, req.State)
 	st.AutoApprove, st.MCP = req.AutoApprove, req.MCPServers
 	req.ID = id
-	created := []session.RowChange{{Row: session.Row{Kind: rowCreate, Value: encode(req)}}}
+	created := []ledger.RowChange{{Row: ledger.Row{Kind: rowCreate, Value: encode(req)}}}
 	if _, err := e.cfg.Ledger.Append(ctx, e.newSession(id, rec, st, created)); err != nil {
 		return "", err
 	}
@@ -440,7 +450,7 @@ func (e *Engine) Resume(ctx context.Context, id session.ID, r session.Resume) er
 // and every step and job of the tree that waits for one of them runs
 // again, from where it stopped. A session that waits for none ignores it.
 // It fails with fault.ErrInvalid without a name, with
-// session.ErrNotFound and with an *OwnerError.
+// ledger.ErrNotFound and with an *OwnerError.
 func (e *Engine) Renewed(ctx context.Context, id session.ID, names ...string) error {
 	if len(names) == 0 {
 		return fmt.Errorf("%w: Renewed needs the names of the credentials renewed", fault.ErrInvalid)
@@ -467,7 +477,7 @@ func (e *Engine) Interrupt(ctx context.Context, id session.ID, i session.Interru
 }
 
 // send delivers w, in the trace of ctx, to session id. It fails with
-// session.ErrNotFound and with an *OwnerError.
+// ledger.ErrNotFound and with an *OwnerError.
 func (e *Engine) send(ctx context.Context, id session.ID, w wake) error {
 	s, err := e.client(ctx, id)
 	if err != nil {
@@ -482,7 +492,7 @@ func (e *Engine) send(ctx context.Context, id session.ID, w wake) error {
 // and ends, and the session ends, stops its jobs, closes its specialists
 // and forgets the messages it saved. Its log stays until
 // Delete. Closing a closed session is not an error. It fails with
-// session.ErrNotFound, and with an *OwnerError.
+// ledger.ErrNotFound, and with an *OwnerError.
 func (e *Engine) Close(ctx context.Context, id session.ID) error {
 	s, err := e.own(ctx, id)
 	if err != nil {
@@ -496,7 +506,7 @@ func (e *Engine) Close(ctx context.Context, id session.ID) error {
 // asks its turn waits on, and the credentials it and its jobs wait for. A
 // session waiting on its user stays running. It reads the session's state
 // as the ledger has it now, wherever it runs. It fails with
-// session.ErrNotFound, also for a closed session, and with a decode error
+// ledger.ErrNotFound, also for a closed session, and with a decode error
 // for a log the engine did not write.
 func (e *Engine) Status(ctx context.Context, id session.ID) (session.Status, error) {
 	st, err := e.state(ctx, id)
@@ -533,20 +543,20 @@ func (e *Engine) state(ctx context.Context, id session.ID) (*sessionState, error
 		}
 	}
 	if st == nil {
-		return nil, fmt.Errorf("%w: session %s has no state", session.ErrNotFound, id)
+		return nil, fmt.Errorf("%w: session %s has no state", ledger.ErrNotFound, id)
 	}
 	if st.Mail, err = mailbox(ctx, e.cfg.Ledger, id, st.TakenThrough, math.MaxInt64); err != nil {
 		return nil, err
 	}
 	if st.closed() {
-		return nil, fmt.Errorf("%w: session %s is closed", session.ErrNotFound, id)
+		return nil, fmt.Errorf("%w: session %s is closed", ledger.ErrNotFound, id)
 	}
 	return st, nil
 }
 
 // Head is the Seq of the session's last entry. Pass it to Subscribe to
 // tail from now. It reads the session as the ledger has it now. It fails
-// with session.ErrNotFound.
+// with ledger.ErrNotFound.
 func (e *Engine) Head(ctx context.Context, id session.ID) (session.Seq, error) {
 	rec, err := e.cfg.Ledger.Session(ctx, id)
 	return rec.Tail, err
@@ -554,7 +564,7 @@ func (e *Engine) Head(ctx context.Context, id session.ID) (session.Seq, error) {
 
 // Created is the request that created session id, as the ledger has it:
 // none for a specialist a call started. It fails with
-// session.ErrNotFound.
+// ledger.ErrNotFound.
 func (e *Engine) Created(ctx context.Context, id session.ID) (session.Create, error) {
 	rows, err := e.cfg.Ledger.State(ctx, id, math.MaxInt64, rowCreate)
 	var req session.Create
@@ -565,7 +575,7 @@ func (e *Engine) Created(ctx context.Context, id session.ID) (session.Create, er
 }
 
 // Root is the root of the tree of session id, as the ledger has it now.
-// It fails with session.ErrNotFound.
+// It fails with ledger.ErrNotFound.
 func (e *Engine) Root(ctx context.Context, id session.ID) (session.ID, error) {
 	rec, err := e.cfg.Ledger.Session(ctx, id)
 	return rec.Root, err
@@ -574,7 +584,7 @@ func (e *Engine) Root(ctx context.Context, id session.ID) (session.ID, error) {
 // Events is a page of the session's logged events after after, as the
 // ledger has them now: those of its entries through after+limit, at most
 // recentEvents entries (limit zero or more: recentEvents). It fails with
-// session.ErrNotFound, and with a decode error for a log the engine did
+// ledger.ErrNotFound, and with a decode error for a log the engine did
 // not write.
 func (e *Engine) Events(ctx context.Context, id session.ID, after session.Seq, limit int) (session.EventPage, error) {
 	rec, err := e.cfg.Ledger.Session(ctx, id)

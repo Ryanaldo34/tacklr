@@ -10,8 +10,8 @@ import (
 )
 
 // The frame types of a call stream. The engine sends open, a notification,
-// once the agent host attached; the agent host answers opened, or refused when it
-// does not have the call's tool. Then the agent host sends
+// once the agent host attached; the agent host answers refused when it
+// does not have the call's tool. Else it runs the call and sends
 // hook requests, update notifications and end, which the engine answers
 // with a result whose body is Logged once the call's outcome is logged.
 // The jobs the call queued then run on the stream: their frames carry their
@@ -19,7 +19,6 @@ import (
 // job.cancel notification, and all of them with a stream reset.
 const (
 	TypeOpen           = "open"
-	TypeOpened         = "opened"
 	TypeRefused        = "refused"
 	TypeEnd            = "end"
 	TypeUpdate         = "update"

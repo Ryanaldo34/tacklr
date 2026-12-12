@@ -10,6 +10,7 @@ import (
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/mcp"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
@@ -57,15 +58,13 @@ type turn struct {
 // from its manifest and secrets for its sessions: the client of each of
 // its models, by name; its brain (nil: none), which its knowledge hooks
 // reach and which keeps the messages leaving a session's window for
-// search; its sandbox client (nil: none), which its scripts run on, each
-// session's on a worker of its own; and the client that connects MCP
-// servers.
+// search; and its sandbox client (nil: none), which its scripts run on,
+// each session's on a worker of its own.
 type registered struct {
 	*registry.Registration
 	Models  map[string]model.Model
 	Brain   *brain.Engine
 	Sandbox *sandbox.Client
-	MCP     session.MCPClient
 }
 
 // harness builds the harness of turn's session: it runs turn's agent, or
@@ -100,7 +99,7 @@ func (r *registered) harness(ctx context.Context, turn turn) (*harness, error) {
 	if m.Sandbox {
 		host.sandbox = sandbox.NewWarm(r.Sandbox, turn.ID, turn.Root)
 	}
-	mcpTools, mcpClose, err := connectMCP(ctx, r.MCP, servers, retries, turn)
+	mcpTools, mcpClose, err := connectMCP(ctx, servers, retries, turn)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +121,7 @@ func (r *registered) profile(name string) (profile, error) {
 	if p.Window == 0 {
 		window, err := p.Model.MaxContextWindow()
 		if err != nil {
-			return p, fmt.Errorf("%w: models[%d].window is not set: %w", fault.ErrInvalid, i, err)
+			return p, fmt.Errorf("%w: model profile %q has no window and its model reports none (%w): set the profile's window", fault.ErrInvalid, name, err)
 		}
 		p.Window = uint(window)
 	}
@@ -151,7 +150,7 @@ func checkMCP(servers []session.MCPServer) error {
 // token of its credential, which turn's Credentials give for the root
 // session (none: it expired). It fails with the error of a credential it
 // cannot read, an expiry naming it, or of the servers it cannot connect.
-func connectMCP(ctx context.Context, client session.MCPClient, servers []session.MCPServer, retries map[string]fault.Retry, turn turn) ([]*tool, func(), error) {
+func connectMCP(ctx context.Context, servers []session.MCPServer, retries map[string]fault.Retry, turn turn) ([]*tool, func(), error) {
 	if len(servers) == 0 {
 		return nil, nil, nil
 	}
@@ -170,7 +169,7 @@ func connectMCP(ctx context.Context, client session.MCPClient, servers []session
 		}
 		servers[i] = srv.WithToken(c.Token)
 	}
-	found, closeAll, err := client.Connect(ctx, servers)
+	found, closeAll, err := mcp.Connect(ctx, servers)
 	if err != nil {
 		return nil, nil, err
 	}

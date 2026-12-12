@@ -7,29 +7,29 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 )
 
-// The names of the tool permissions on the agent host link.
-var permissions = []struct {
+// accesses are the names of the tool accesses on the agent host link.
+var accesses = []struct {
 	name string
-	p    ToolPermission
-}{{agenthost.AccessRead, ReadPermission}, {agenthost.AccessWrite, WritePermission}, {agenthost.AccessExecute, ExecutePermission}}
+	a    ToolAccess
+}{{agenthost.AccessRead, ToolReadAccess}, {agenthost.AccessWrite, ToolWriteAccess}, {agenthost.AccessExecute, ToolExecuteAccess}}
 
 // accessOf is the access names grant.
 func accessOf(names []string) ToolAccess {
 	var a ToolAccess
-	for _, p := range permissions {
-		if slices.Contains(names, p.name) {
-			a |= ToolAccess(p.p)
+	for _, access := range accesses {
+		if slices.Contains(names, access.name) {
+			a |= access.a
 		}
 	}
 	return a
 }
 
-// accessNames are the names of the permissions a grants.
+// accessNames are the names of the accesses a grants.
 func accessNames(a ToolAccess) []string {
 	names := []string{}
-	for _, p := range permissions {
-		if a.Allows(p.p) {
-			names = append(names, p.name)
+	for _, access := range accesses {
+		if a&access.a != 0 {
+			names = append(names, access.name)
 		}
 	}
 	return names

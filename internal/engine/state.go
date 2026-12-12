@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -80,7 +81,7 @@ func position(n int) string { return fmt.Sprintf("%08d", n) }
 // loadState is the State whose rows are rows, in kind and key order, as
 // ledger.Store.State gives them. It fails on a row it cannot decode and on
 // one of a kind it does not know.
-func loadState(rows []session.Row) (state, error) {
+func loadState(rows []ledger.Row) (state, error) {
 	s := state{Values: map[string]json.RawMessage{}, Permissions: map[string]session.PermissionOption{}, Rests: map[string]brain.Rest{}}
 	for _, r := range rows {
 		var err error
@@ -125,13 +126,13 @@ func loadState(rows []session.Row) (state, error) {
 // its pointer, and a message is never changed in place), its count, the todos that changed or left, the plan document, the
 // user-state, permission and rest keys that changed or left, and the
 // scope when it changed.
-func stateRows(prev, next state) []session.RowChange {
-	var out []session.RowChange
+func stateRows(prev, next state) []ledger.RowChange {
+	var out []ledger.RowChange
 	put := func(kind, key string, value []byte) {
-		out = append(out, session.RowChange{Row: session.Row{Kind: kind, Key: key, Value: value}})
+		out = append(out, ledger.RowChange{Row: ledger.Row{Kind: kind, Key: key, Value: value}})
 	}
 	del := func(kind, key string) {
-		out = append(out, session.RowChange{Row: session.Row{Kind: kind, Key: key}, Delete: true})
+		out = append(out, ledger.RowChange{Row: ledger.Row{Kind: kind, Key: key}, Delete: true})
 	}
 	shared := 0
 	for shared < min(len(next.Window), len(prev.Window)) && next.Window[shared] == prev.Window[shared] {
@@ -171,7 +172,7 @@ func stateRows(prev, next state) []session.RowChange {
 	if scope := encode(next.Scope); !bytes.Equal(scope, encode(prev.Scope)) {
 		put(rowScope, "", scope)
 	}
-	slices.SortFunc(out, func(a, b session.RowChange) int {
+	slices.SortFunc(out, func(a, b ledger.RowChange) int {
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key))
 	})
 	return out

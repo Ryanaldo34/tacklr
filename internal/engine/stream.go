@@ -94,7 +94,7 @@ func (s *sess) endSubscribers(err error) {
 // them, which are never logged. A subscriber keeps the session in memory
 // until it closes, its ctx ends, the engine shuts down or the session is
 // gone. Only the
-// session's owner streams it: it fails with session.ErrNotFound, and with
+// session's owner streams it: it fails with ledger.ErrNotFound, and with
 // an *OwnerError.
 func (e *Engine) Subscribe(ctx context.Context, id session.ID, after session.Seq) (*Subscription, error) {
 	s, err := e.client(ctx, id)

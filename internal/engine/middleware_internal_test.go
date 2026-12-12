@@ -1,119 +1,146 @@
 package engine
 
 import (
-	"context"
-	"errors"
+	"encoding/json"
 	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// change is a tool with middleware m that counts its runs and says which
+// change is a tool of the agent host that counts its runs and says which
 // path it ran on.
-func change(name string, runs *atomic.Int32, m ...tacklr.Middleware) *tacklr.Tool {
-	return tacklr.NewTool(tacklr.ToolConfig{Name: name, DisplayName: "Change {path}", Middleware: m, Handler: func(_ context.Context, args struct {
-		Path string `json:"path"`
-	}) (string, error) {
+func change(name string, runs *atomic.Int32) func(registrytest.Call) {
+	return func(c registrytest.Call) {
+		var args struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal([]byte(c.Call.Arguments), &args)
 		runs.Add(1)
-		return name + " ran on " + args.Path, nil
-	}})
+		_, _ = c.End(agenthost.End{Output: name + " ran on " + args.Path})
+	}
 }
 
-// before is a Middleware whose Before gives each call decide's
-// instruction.
-func before(decide func(call tacklr.ToolInvocation) tacklr.Instruction) tacklr.Middleware {
-	return tacklr.Middleware{Before: func(_ context.Context, call tacklr.ToolInvocation) (tacklr.Instruction, error) {
-		return decide(call), nil
-	}}
+// guarded is the harness of session "s" whose agent host's tools, by
+// name, have middleware before and after, which mw answers, and run as
+// change does.
+func guarded(t *testing.T, runs *atomic.Int32, mw func(typ string, inv agenthost.Invocation) (any, *agenthost.Error), names ...string) *harness {
+	t.Helper()
+	m := registrytest.Manifest(names...)
+	tools := map[string]func(registrytest.Call){}
+	for i, name := range names {
+		m.Tools[i].Title = "Change {path}"
+		m.Tools[i].Middleware = agenthost.Middleware{Before: true, After: true}
+		tools[name] = change(name, runs)
+	}
+	return linked(t, agent{manifest: m, host: registrytest.Tools{Tools: tools, Middleware: mw}}, turn{ID: "s"})
+}
+
+// instructing answers before with the instructions decide gives the
+// invocation, and after with the tool's output as it is.
+func instructing(decide func(inv agenthost.Invocation) []agenthost.Instruction) func(string, agenthost.Invocation) (any, *agenthost.Error) {
+	return func(typ string, inv agenthost.Invocation) (any, *agenthost.Error) {
+		if typ == agenthost.TypeAfter {
+			return agenthost.Output{Output: inv.Output}, nil
+		}
+		return agenthost.Instructions{Instructions: decide(inv)}, nil
+	}
 }
 
 // TestMiddleware_anAskParksTheCallBeforeItsToolAndAnAllowRunsItOnce: a
-// Before's AskPermission parks the call before its tool runs, with its
-// reason; the user's allow-once runs the tool once without Before running
-// again, the round keeps the ask's instruction, and the tool's next call
-// asks again.
+// Before's ask parks the call before its tool runs, with its reason; the
+// user's allow-once runs the tool once without Before running again, the
+// round keeps the ask's instruction, and the tool's next call asks again.
 func TestMiddleware_anAskParksTheCallBeforeItsToolAndAnAllowRunsItOnce(t *testing.T) {
 	t.Parallel()
-	var runs, befores atomic.Int32
-	ask := before(func(tacklr.ToolInvocation) tacklr.Instruction {
-		befores.Add(1)
-		return tacklr.Ask("it writes files")
-	})
-	h := runner(t, change("mutate", &runs, ask))
+	// Arrange
+	var runs, asked atomic.Int32
+	h := guarded(t, &runs, instructing(func(agenthost.Invocation) []agenthost.Instruction {
+		asked.Add(1)
+		return []agenthost.Instruction{{Kind: agenthost.InstructAsk, Reason: "it writes files"}}
+	}), "mutate")
 	r := roundOf(t, h, state{}, call("m1", "mutate", `{"path":"/a"}`))
 	in, parked := r.Calls[0].In, r.Calls[0].Out
 	allowed := answered(in, session.Answer{Option: session.AllowOnce})
 
+	// Act
 	r.record(allowed, ran(t, h, state{}, allowed))
 	again := ran(t, h, state{}, callIn{Tool: call("m2", "mutate", `{"path":"/b"}`)})
 
+	// Assert
 	want := &session.Ask{CallID: "m1", Permission: &session.PermissionAsk{Tool: "mutate", Title: "Change /a", Reason: "it writes files"}}
 	if !reflect.DeepEqual(parked.Ask, want) || parked.Instruction != (instruction{Kind: instructAsk, Reason: "it writes files"}) {
 		t.Fatalf("parked %+v (instruction %+v), want the ask", parked.Ask, parked.Instruction)
 	}
-	if got := r.Calls[0].Out; text(got) != "mutate ran on /a" || runs.Load() != 1 || befores.Load() != 2 || got.Instruction != parked.Instruction || again.Ask == nil {
-		t.Fatalf("allowed %q (%+v), %d runs, %d befores, then %+v; want one run, Before once per call, and a new ask", text(got), got.Instruction, runs.Load(), befores.Load(), again.Ask)
+	if got := r.Calls[0].Out; text(got) != "mutate ran on /a" || runs.Load() != 1 || asked.Load() != 2 || got.Instruction != parked.Instruction || again.Ask == nil {
+		t.Fatalf("allowed %q (%+v), %d runs, %d befores, then %+v; want one run, Before once per call, and a new ask", text(got), got.Instruction, runs.Load(), asked.Load(), again.Ask)
 	}
 }
 
-// TestMiddleware_theStrongestInstructionWinsWhateverTheOrder: every Before
-// of a tool runs: a deny wins over an ask, which wins over a run, in
-// either order; a deny is the model's correction, and the asks' reasons
-// join.
+// TestMiddleware_theStrongestInstructionWinsWhateverTheOrder: a deny wins
+// over an ask, which wins over a run, in either order; a deny is the
+// model's correction, and the asks' reasons join.
 func TestMiddleware_theStrongestInstructionWinsWhateverTheOrder(t *testing.T) {
 	t.Parallel()
-	var runs atomic.Int32
-	middleware := []tacklr.Middleware{
-		before(func(call tacklr.ToolInvocation) tacklr.Instruction {
-			if call.Tool == "rm" {
-				return tacklr.Deny("it deletes files")
-			}
-			return tacklr.Instruction{}
-		}),
-		before(func(tacklr.ToolInvocation) tacklr.Instruction { return tacklr.Ask("review") }),
-		before(func(tacklr.ToolInvocation) tacklr.Instruction { return tacklr.Ask("audit") }),
-		before(func(tacklr.ToolInvocation) tacklr.Instruction { return tacklr.Instruction{} }),
-	}
-	reversed := slices.Clone(middleware)
-	slices.Reverse(reversed)
-	for _, order := range [][]tacklr.Middleware{middleware, reversed} {
-		h := runner(t, change("rm", &runs, order...), change("ls", &runs, order...))
-
-		denied := ran(t, h, state{}, callIn{Tool: call("r1", "rm", `{"path":"/a"}`)})
-		asked := ran(t, h, state{}, callIn{Tool: call("l1", "ls", `{"path":"/a"}`)})
-
-		if !denied.done() || !strings.HasPrefix(text(denied), "rm: denied: it deletes files") || denied.Instruction.Kind != instructDeny || asked.Ask == nil || !containsAll(asked.Ask.Permission.Reason, "review", "audit") {
-			t.Fatalf("rm = %q, ls asked %+v; want rm denied and ls asking for both reasons", text(denied), asked.Ask)
+	ins := func(inv agenthost.Invocation) []agenthost.Instruction {
+		first := agenthost.Instruction{Kind: agenthost.InstructRun}
+		if inv.Tool == "rm" {
+			first = agenthost.Instruction{Kind: agenthost.InstructDeny, Reason: "it deletes files"}
 		}
+		return []agenthost.Instruction{first, {Kind: agenthost.InstructAsk, Reason: "review"}, {Kind: agenthost.InstructAsk, Reason: "audit"}, {Kind: agenthost.InstructRun}}
+	}
+	reversed := func(inv agenthost.Invocation) []agenthost.Instruction {
+		got := ins(inv)
+		slices.Reverse(got)
+		return got
+	}
+	for name, decide := range map[string]func(agenthost.Invocation) []agenthost.Instruction{"in order": ins, "reversed": reversed} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// Arrange
+			var runs atomic.Int32
+			h := guarded(t, &runs, instructing(decide), "rm", "ls")
+
+			// Act
+			denied := ran(t, h, state{}, callIn{Tool: call("r1", "rm", `{"path":"/a"}`)})
+			asked := ran(t, h, state{}, callIn{Tool: call("l1", "ls", `{"path":"/a"}`)})
+
+			// Assert
+			if !denied.done() || !strings.HasPrefix(text(denied), "rm: denied: it deletes files") || denied.Instruction.Kind != instructDeny || asked.Ask == nil || !containsAll(asked.Ask.Permission.Reason, "review", "audit") {
+				t.Fatalf("rm = %q, ls asked %+v; want rm denied and ls asking for both reasons", text(denied), asked.Ask)
+			}
+		})
 	}
 }
 
 // TestMiddleware_theUsersAlwaysAnswersComeFirst: an always-answer is
 // kept with the call that got it; once the session's State has it, an
 // allow-always runs the tool's later calls its middleware asks for, but a
-// Deny still wins, and a reject-always rejects them.
+// deny still wins, and a reject-always rejects them.
 func TestMiddleware_theUsersAlwaysAnswersComeFirst(t *testing.T) {
 	t.Parallel()
+	// Arrange
 	var runs atomic.Int32
-	noProd := before(func(call tacklr.ToolInvocation) tacklr.Instruction {
-		if strings.Contains(call.Arguments, "/prod") {
-			return tacklr.Deny("production is off limits")
+	h := guarded(t, &runs, instructing(func(inv agenthost.Invocation) []agenthost.Instruction {
+		if inv.Tool == "mutate" && strings.Contains(inv.Arguments, "/prod") {
+			return []agenthost.Instruction{{Kind: agenthost.InstructAsk}, {Kind: agenthost.InstructDeny, Reason: "production is off limits"}}
 		}
-		return tacklr.Instruction{}
-	})
-	h := runner(t, change("mutate", &runs, tacklr.AskPermission, noProd), change("gate", &runs, tacklr.AskPermission))
+		return []agenthost.Instruction{{Kind: agenthost.InstructAsk}}
+	}), "mutate", "gate")
 	st := state{Permissions: map[string]session.PermissionOption{"mutate": session.AllowAlways, "gate": session.RejectAlways}}
 
+	// Act
 	rejectedOnce := ran(t, h, state{}, answered(callIn{Tool: call("g1", "gate", `{"path":"/a"}`)}, session.Answer{Option: session.RejectAlways, Text: "use the staging copy"}))
 	allowed := ran(t, h, st, callIn{Tool: call("m2", "mutate", `{"path":"/b"}`)})
 	denied := ran(t, h, st, callIn{Tool: call("m3", "mutate", `{"path":"/prod"}`)})
 	rejected := ran(t, h, st, callIn{Tool: call("g2", "gate", `{"path":"/b"}`)})
 
+	// Assert
 	if text(allowed) != "mutate ran on /b" || !strings.Contains(text(denied), "production is off limits") {
 		t.Fatalf("allow-always ran %q, then %q; want the run, then the deny", text(allowed), text(denied))
 	}
@@ -122,23 +149,25 @@ func TestMiddleware_theUsersAlwaysAnswersComeFirst(t *testing.T) {
 	}
 }
 
-// TestMiddleware_eachAfterRewritesTheResult: the Afters run in list order
-// on the tool's output, each on the previous one's, and the last one's
-// output is the call's result.
-func TestMiddleware_eachAfterRewritesTheResult(t *testing.T) {
+// TestMiddleware_theAftersOutputIsTheCallsResult: the output the agent
+// host's Afters leave, from the tool's, is the call's result.
+func TestMiddleware_theAftersOutputIsTheCallsResult(t *testing.T) {
 	t.Parallel()
-	cut := tacklr.Middleware{After: func(_ context.Context, _ tacklr.ToolInvocation, output string) (string, error) {
-		return output[:4], nil
-	}}
-	from := tacklr.Middleware{After: func(_ context.Context, call tacklr.ToolInvocation, output string) (string, error) {
-		return output + " from " + call.Tool, nil
-	}}
-	big := tacklr.NewTool(tacklr.ToolConfig{Name: "big", Middleware: []tacklr.Middleware{cut, from}, Handler: func(context.Context) (string, error) { return "very long output", nil }})
+	// Arrange
+	var runs atomic.Int32
+	h := guarded(t, &runs, func(typ string, inv agenthost.Invocation) (any, *agenthost.Error) {
+		if typ == agenthost.TypeBefore {
+			return agenthost.Instructions{}, nil
+		}
+		return agenthost.Output{Output: inv.Output + ", checked"}, nil
+	}, "big")
 
-	got := text(ran(t, runner(t, big), state{}, callIn{Tool: call("b1", "big", "{}")}))
+	// Act
+	got := text(ran(t, h, state{}, callIn{Tool: call("b1", "big", `{"path":"/a"}`)}))
 
-	if got != "very from big" {
-		t.Fatalf("result %q, want the cut output with its tool named", got)
+	// Assert
+	if got != "big ran on /a, checked" {
+		t.Fatalf("result %q, want the After's output", got)
 	}
 }
 
@@ -146,39 +175,24 @@ func TestMiddleware_eachAfterRewritesTheResult(t *testing.T) {
 // or of an After once the tool ran, is the call's failed result.
 func TestMiddleware_aBeforeOrAnAfterErrorFailsTheCall(t *testing.T) {
 	t.Parallel()
+	// Arrange
 	var runs atomic.Int32
-	policy := tacklr.Middleware{Before: func(_ context.Context, call tacklr.ToolInvocation) (tacklr.Instruction, error) {
-		if call.Tool == "a" {
-			return tacklr.Instruction{}, errors.New("policy store down")
+	h := guarded(t, &runs, func(typ string, inv agenthost.Invocation) (any, *agenthost.Error) {
+		switch {
+		case typ == agenthost.TypeBefore && inv.Tool == "a":
+			return nil, &agenthost.Error{Kind: "failed", Text: "policy store down"}
+		case typ == agenthost.TypeBefore:
+			return agenthost.Instructions{}, nil
 		}
-		return tacklr.Instruction{}, nil
-	}}
-	redactor := tacklr.Middleware{After: func(context.Context, tacklr.ToolInvocation, string) (string, error) {
-		return "", errors.New("redactor down")
-	}}
-	h := runner(t, change("a", &runs, policy, redactor), change("b", &runs, policy, redactor))
+		return nil, &agenthost.Error{Kind: "failed", Text: "redactor down"}
+	}, "a", "b")
 
+	// Act
 	beforeFailed := text(ran(t, h, state{}, callIn{Tool: call("a1", "a", `{"path":"/a"}`)}))
 	afterFailed := text(ran(t, h, state{}, callIn{Tool: call("b1", "b", `{"path":"/b"}`)}))
 
+	// Assert
 	if beforeFailed != "a: policy store down" || afterFailed != "b: redactor down" || runs.Load() != 1 {
 		t.Fatalf("results %q and %q after %d runs; want each middleware's error, with b's tool run", beforeFailed, afterFailed, runs.Load())
-	}
-}
-
-// TestTool_withAttachesMiddlewareToACopy: With gives a tool another
-// package built middleware of the host's: the copy asks before it runs,
-// and the tool it copied runs as it did.
-func TestTool_withAttachesMiddlewareToACopy(t *testing.T) {
-	t.Parallel()
-	var runs atomic.Int32
-	plain := change("mutate", &runs)
-	asking := plain.With(tacklr.AskPermission)
-
-	asked := ran(t, runner(t, asking), state{}, callIn{Tool: call("m1", "mutate", `{"path":"/a"}`)})
-	ran := text(ran(t, runner(t, plain), state{}, callIn{Tool: call("m2", "mutate", `{"path":"/b"}`)}))
-
-	if asked.Ask == nil || ran != "mutate ran on /b" {
-		t.Fatalf("copy asked %+v, original ran %q; want the copy asking and the original running", asked.Ask, ran)
 	}
 }

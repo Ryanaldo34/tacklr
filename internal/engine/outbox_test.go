@@ -9,9 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
@@ -145,7 +145,7 @@ func TestOutbox_aBusThatFailsIsPublishedToAgainOnceItTakesThem(t *testing.T) {
 	// Arrange
 	b := newBus()
 	b.fails, b.hold = 3, make(chan struct{})
-	e, _ := hostedWith(t, engine.Config{Bus: b}, hello(t), tacklr.AgentHost{})
+	e, _ := hostedWith(t, engine.Config{Bus: b}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, e, session.Create{})
 	turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{Text: "hi"}) })
 
@@ -168,7 +168,7 @@ func TestOutbox_aRestartedEnginePublishesFromWhereTheLedgerSaysTheBusHasEvents(t
 	// Arrange
 	L := memory.New()
 	first := newBus()
-	before, _ := hostedWith(t, engine.Config{Ledger: L, Bus: first}, hello(t), tacklr.AgentHost{})
+	before, _ := hostedWith(t, engine.Config{Ledger: L, Bus: first}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, before, session.Create{})
 	if err := before.Prompt(t.Context(), id, session.Prompt{Text: "hi"}); err != nil {
 		t.Fatal(err)
@@ -180,7 +180,7 @@ func TestOutbox_aRestartedEnginePublishesFromWhereTheLedgerSaysTheBusHasEvents(t
 		t.Fatal(err)
 	}
 	second := newBus()
-	after, _ := hostedWith(t, engine.Config{Ledger: L, Bus: second}, hello(t), tacklr.AgentHost{})
+	after, _ := hostedWith(t, engine.Config{Ledger: L, Bus: second}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 
 	// Act
 	err := after.Recover(t.Context())
@@ -209,7 +209,7 @@ func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
 	}
 	down := newBus()
 	down.setDown()
-	before, _ := hostedWith(t, engine.Config{Ledger: L, Bus: down}, hello(t), tacklr.AgentHost{})
+	before, _ := hostedWith(t, engine.Config{Ledger: L, Bus: down}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	create(t, before, session.Create{ID: "unreadable"})
 	id := create(t, before, session.Create{})
 	prompt(t, before, id, "hi")
@@ -218,7 +218,7 @@ func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
 	}
 	unreadable.Store(true)
 	b := newBus()
-	after, _ := hostedWith(t, engine.Config{Ledger: L, Bus: b}, hello(t), tacklr.AgentHost{})
+	after, _ := hostedWith(t, engine.Config{Ledger: L, Bus: b}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 
 	// Act
 	err := after.Recover(t.Context())
@@ -238,7 +238,7 @@ func TestOutbox_theEventsOfATreeDeletedWhileTheyPublishArrive(t *testing.T) {
 	// Arrange
 	b := newBus()
 	b.hold = make(chan struct{})
-	e, _ := hostedWith(t, engine.Config{Bus: b}, hello(t), tacklr.AgentHost{})
+	e, _ := hostedWith(t, engine.Config{Bus: b}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, e, session.Create{})
 	ctx := t.Context()
 	prompt(t, e, id, "hi")
@@ -275,7 +275,7 @@ func TestOutbox_aLedgerThatCannotRecordWhatTheBusHasHasItsEventsPublishedAgain(t
 		return nil
 	}
 	b := newBus()
-	e, _ := hostedWith(t, engine.Config{Ledger: L, Bus: b}, hello(t), tacklr.AgentHost{})
+	e, _ := hostedWith(t, engine.Config{Ledger: L, Bus: b}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, e, session.Create{})
 
 	// Act

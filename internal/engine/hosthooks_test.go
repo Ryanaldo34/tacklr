@@ -15,14 +15,15 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/testcreds"
 	"github.com/ryanaldo34/tacklr/internal/testdrive"
 	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
@@ -50,6 +51,39 @@ func kb(url string) []session.MCPServer {
 	return []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: url, Credential: "Authorization"}}
 }
 
+// credentialsOf answers the engine's credentials hooks from creds, and
+// any other host hook with other (nil: none).
+func credentialsOf(creds credential.Credentials, other func(e agenthost.Envelope) (any, *agenthost.Error)) func(e agenthost.Envelope) (any, *agenthost.Error) {
+	return func(e agenthost.Envelope) (any, *agenthost.Error) {
+		var got credential.Credential
+		var err error
+		switch e.Type {
+		case agenthost.TypeCredentialsGet:
+			var b agenthost.CredentialsGet
+			_ = e.Decode(&b)
+			got, err = creds.Get(context.Background(), b.Root, b.Name)
+		case agenthost.TypeCredentialsRefresh:
+			var b agenthost.CredentialsRefresh
+			_ = e.Decode(&b)
+			got, err = creds.Refresh(context.Background(), b.Root, credential.Credential(b.Stale))
+		default:
+			return other(e)
+		}
+		if err != nil {
+			return nil, agenthost.ErrorOf(err)
+		}
+		return agenthost.Credential(got), nil
+	}
+}
+
+// withCredentials is registrytest.Manifest whose agent host has the
+// credentials hook.
+func withCredentials() agenthost.Manifest {
+	m := registrytest.Manifest()
+	m.HostHooks.Credentials = true
+	return m
+}
+
 // TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed:
 // an MCP server's credential comes from the agent host's Credentials, for
 // the root of the session's tree. One the agent host has expired makes the
@@ -70,7 +104,7 @@ func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *t
 	creds := testcreds.New(credential.Credential{Name: "mcp:kb", Token: secret})
 	creds.Fail(credential.ErrExpired)
 	L := memory.New()
-	e, _ := hostedWith(t, engine.Config{Ledger: L}, searchesKB(t), tacklr.AgentHost{Credentials: creds})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, searchesKB(t), withCredentials(), registrytest.Tools{Hooks: credentialsOf(creds, nil)})
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
@@ -156,21 +190,25 @@ func TestHostHooks_aHostHookThatFailsRunsItsStepAgain(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	var asks atomic.Int32
-	scope := func(context.Context, tacklr.ScopeRequest) (tacklr.KnowledgeScope, error) {
+	scope := func(agenthost.Envelope) (any, *agenthost.Error) {
 		if asks.Add(1) == 1 {
-			return tacklr.KnowledgeScope{}, errors.New("the directory is down")
+			return nil, agenthost.ErrorOf(errors.New("the directory is down"))
 		}
-		return tacklr.KnowledgeScope{Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}}, nil
+		return agenthost.ScopeOf{Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}}, nil
 	}
 	creds := &flaky{Credentials: testcreds.New(credential.Credential{Name: "mcp:kb", Token: "kb-token"})}
-	e, _ := hosted(t, searchesKB(t), tacklr.AgentHost{Credentials: creds, Scope: scope, Knowledge: &tacklr.Knowledge{
-		Store: tacklr.KnowledgeBackend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}},
-	}})
+	servers := kb(mcpServer(t, func(*http.Request, []byte) {}))
+	m := withCredentials()
+	m.HostHooks.Scope = true
+	m.Knowledge = &agenthost.Knowledge{Store: agenthost.Backend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}}
+	s := registrytest.Secrets(searchesKB(t))
+	s.Brain = &agenthost.BrainSecrets{}
+	e := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: credentialsOf(creds, scope)})
 	id := create(t, e, session.Create{})
 
 	// Act
 	evs := turn(t, e, id, func() error {
-		return e.Prompt(t.Context(), id, session.Prompt{Text: "go", MCPServers: kb(mcpServer(t, func(*http.Request, []byte) {}))})
+		return e.Prompt(t.Context(), id, session.Prompt{Text: "go", MCPServers: servers})
 	})
 
 	// Assert
@@ -207,15 +245,21 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	ca := testtls.NewAuthority(t)
 	cert, key := ca.ClientPEM(t)
 	workspace := vfs.Tree(vfs.At("drive", vfs.Drive(api.URL+"/", api.Client())))
-	supervisors := []tacklr.SandboxSupervisor{{Address: sandboxtest.Start(t, ca, supervisor.Config{Workspace: workspace}), CA: ca.PEM(), Cert: cert, Key: key}}
-	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if openaitest.LastMessage(msgs).Content == "go" {
-			return openaitest.Calls(openaitest.Call("c1", "run_command", `{"command":"printf hello; echo oops >&2; exit 3"}`))
+			return openaitest.Calls(openaitest.Call("c1", "run_command", `{"script":"printf hello; echo oops >&2; exit 3"}`))
 		}
 		return openaitest.Text("done")
 	})
 	creds := testcreds.New(credential.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "stale"})
-	e, _ := hosted(t, m, tacklr.AgentHost{Credentials: creds, Sandbox: &tacklr.Sandbox{Supervisors: supervisors}})
+	m := withCredentials()
+	m.Tools, m.Agents[0].Tools = []agenthost.Tool{registrytest.Tool("run_command")}, []string{"run_command"}
+	m.Tools[0].Sandbox, m.Sandbox = true, true
+	s := registrytest.Secrets(model)
+	s.Sandbox = &agenthost.SandboxSecrets{Supervisors: []agenthost.Supervisor{{Address: sandboxtest.Start(t, ca, supervisor.Config{Workspace: workspace}), CA: ca.PEM(), Cert: cert, Key: key}}}
+	e := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: credentialsOf(creds, nil), Tools: map[string]func(registrytest.Call){
+		"run_command": asks(agenthost.TypeSandboxRun, decoded[agenthost.Script], func(r agenthost.Ran) any { return r }),
+	}})
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
@@ -235,7 +279,7 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	if waitingErr != nil || !reflect.DeepEqual(waiting.Expired, &credential.Expired{Credentials: []string{"drive"}}) {
 		t.Fatalf("status %+v %v; want the session waiting for drive", waiting, waitingErr)
 	}
-	if got := results(evs); renewErr != nil || last(evs).Type != session.EventComplete || !slices.Equal(got, []string{"exit=3 truncated=false\n--- stdout ---\nhello\n--- stderr ---\noops\n"}) {
+	if got := results(evs); renewErr != nil || last(evs).Type != session.EventComplete || !slices.Equal(got, []string{"{\n  \"exit\": 3,\n  \"truncated\": false,\n  \"stdout\": \"hello\",\n  \"stderr\": \"oops\\n\"\n}"}) {
 		t.Fatalf("renewed %v, then results %q, end %+v; want the script run on the mounted folder", renewErr, got, last(evs))
 	}
 	mu.Lock()

@@ -102,19 +102,13 @@ func testOpen(t *testing.T, opts postgres.Options) (*postgres.Store, *pgxpool.Po
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := postgres.Configure(cfg, opts); err != nil {
-		t.Fatal(err)
-	}
+	postgres.Configure(cfg, opts)
 	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	store, err := postgres.Open(pool, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return store, pool
+	return postgres.Open(pool, opts), pool
 }
 
 // TestPostgresStore_isolationContract: postgres.Store meets the store contract
@@ -144,7 +138,7 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := holder.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('tacklr.setup:' || $1))`, schema); err != nil {
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('tacklr.setup:"' || $1 || '"'))`, schema); err != nil {
 		t.Fatal(err)
 	}
 

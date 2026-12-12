@@ -2,7 +2,6 @@ package engine_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,11 +10,12 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -39,20 +39,29 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	jobsGo := make(chan struct{})
 	var marks, notes atomic.Int32
 	marked, noted := make(chan struct{}), make(chan struct{})
+	jobsStarted := make(chan struct{}, 2)
 	retried := func(runs *atomic.Int32, again chan struct{}) {
+		select {
+		case jobsStarted <- struct{}{}:
+		default:
+		}
 		<-jobsGo
 		if runs.Add(1) == 2 {
 			close(again)
 		}
 	}
-	mark := queue("mark", "mark", func(_ context.Context, jc *tacklr.JobContext) (string, error) {
-		retried(&marks, marked)
-		return tacklr.SideEffect(jc, "mark", tacklr.Retry{}, func(context.Context, tacklr.Attempt) (string, error) { return "marked", nil })
-	})
-	note := queue("note", "note", func(context.Context, *tacklr.JobContext) (string, error) {
-		retried(&notes, noted)
-		return "noted", nil
-	})
+	tools := map[string]func(registrytest.Call){
+		"wait": w.run,
+		"mark": queue("mark", func(c registrytest.Call) agenthost.End {
+			retried(&marks, marked)
+			v, err := effect(c, "mark", "mark", func() string { return "marked" })
+			return agenthost.End{Output: v, Error: errorOf(err)}
+		}),
+		"note": queue("note", func(registrytest.Call) agenthost.End {
+			retried(&notes, noted)
+			return agenthost.End{Output: "noted"}
+		}),
+	}
 	var mu sync.Mutex
 	var seen []string
 	answers := 0
@@ -70,7 +79,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, tacklr.AgentHost{Tools: []*tacklr.Tool{w.tool, mark, note}})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, registrytest.Manifest("mark", "note", "wait"), registrytest.Tools{Tools: tools})
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	sub, err := e.Subscribe(ctx, id, 0)
@@ -81,19 +90,14 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-w.started
-	running := 0
-	until(t, sub, func(ev session.Event) bool {
-		if ev.Type == session.EventToolResult && strings.HasPrefix(ev.Content, "queued") {
-			running++
-		}
-		return running == 2
-	})
+	<-jobsStarted
+	<-jobsStarted
 	down.Store(true)
 
 	// Act
 	close(w.release)
+	<-logs.logged(fmt.Sprintf(`msg="session run stopped" area=runtime session=%s`, id))
 	close(jobsGo)
-	<-w.thrice
 	<-logs.logged(fmt.Sprintf("job=%s/m1/mark", id))
 	<-logs.logged(fmt.Sprintf("job=%s/n1/note", id))
 	steer := e.Prompt(ctx, id, session.Prompt{Text: "steer"})
@@ -118,7 +122,7 @@ func TestEngine_aSessionGoesOnOnceItsLedgerTakesAppendsAgain(t *testing.T) {
 	if end.Type != session.EventComplete || stErr != nil || st.Result != "done" || answers < 2 || !arrived("marked") || !arrived("noted") {
 		t.Fatalf("end %+v, status %+v %v, %d answers, the model saw %q; want both jobs' outputs, the refused answer asked again, then the turn complete", end, st, stErr, answers, seen)
 	}
-	if lateErr != nil || late != "late" || !errors.Is(again, session.ErrExists) {
+	if lateErr != nil || late != "late" || !errors.Is(again, ledger.ErrExists) {
 		t.Fatalf("the create again %q %v, once more %v; want it completed, then taken", late, lateErr, again)
 	}
 }
@@ -155,7 +159,7 @@ func TestEngine_aLedgerThatFailsFailsItsReadsAndWrites(t *testing.T) {
 		}
 		return nil
 	}
-	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, nil), tacklr.AgentHost{})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, openaitest.ScriptedURL(t, nil), registrytest.Manifest(), registrytest.Tools{})
 	ctx := t.Context()
 	stopped, watched, idle := create(t, e, session.Create{ID: "stopped"}), create(t, e, session.Create{}), create(t, e, session.Create{})
 	stoppedSub := subscribe(t, e, stopped)
@@ -207,13 +211,13 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	// Arrange
 	var requests atomic.Int32
 	cfg := engine.Config{Ledger: memory.New(), Addr: "proc-a"}
-	first, l := hostedWith(t, cfg, caller(t, "none", &requests), tacklr.AgentHost{})
+	first, reg := hostedWith(t, cfg, caller(t, "none", &requests), registrytest.Manifest(), registrytest.Tools{})
 	ctx := t.Context()
 	id, err := first.CreateSession(ctx, session.Create{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Addr, cfg.Registry = "proc-b", l.registry
+	cfg.Addr, cfg.Registry = "proc-b", reg
 	second := start(t, cfg)
 
 	// Act

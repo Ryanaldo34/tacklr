@@ -49,7 +49,6 @@ func serveCall(ctx context.Context, tools map[string]*Tool, creds credential.Cre
 		h.notify(ctx, "", agenthost.TypeRefused, agenthost.Refused{Reason: agenthost.RefusedTool})
 		return
 	}
-	h.notify(ctx, "", agenthost.TypeOpened, struct{}{})
 
 	runCtx, stop := ctx, context.CancelFunc(func() {})
 	if open.Deadline != nil {

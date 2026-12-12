@@ -25,8 +25,8 @@ const (
 	// Attempts. Credentials that cannot refresh, and an expiry its RetryOn
 	// does not refresh, end the side effect with a *credential.Expired
 	// naming them, which nothing records: the call has no result, and its
-	// session waits until the host renews them or a prompt or resume
-	// comes, then runs it again.
+	// session waits until an app renews them (Client.Renewed) or a
+	// prompt or resume comes, then runs it again.
 	KindAuthExpired = fault.KindAuthExpired
 	// KindCorrection is ErrCorrection: an error the model fixes.
 	KindCorrection = fault.KindCorrection

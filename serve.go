@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"sync"
 	"time"
@@ -19,16 +20,13 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr/internal/wire/fault"
-	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
-
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/builtins"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/telemetry/credtrace"
 )
 
 // ErrReplaced is the error an agent host's serve loop ends with once a newer
@@ -46,10 +44,11 @@ const pingTimeout = 15 * time.Second
 
 // Link is how an agent host reaches its engine.
 type Link struct {
-	// URL is the engine's base URL, https://host:port.
+	// URL is the engine's agent host listener, https://host:port.
 	URL string
 	// TLS has the agent host's client certificate, and the roots and server
-	// name that verify the engine. The agent host requires TLS 1.3.
+	// name that verify the engine; required. The agent host requires TLS
+	// 1.3.
 	TLS *tls.Config
 	// Backoff is how long the agent host waits before it registers again after
 	// its registration hung up or could not be made; it doubles after each
@@ -67,24 +66,35 @@ type Link struct {
 // session's knowledge, and who may call the engine's host API. The
 // middleware of its tools runs in the agent host.
 //
-// Every agent and specialist has the built-in tools (protocol/builtins.json)
-// unless it disables them: ask_user, the plan tools, list_children and
+// Every agent and specialist has the built-in tools unless it disables
+// them (HostedAgent.BuiltinsDisabled): ask_user, the plan tools
+// (create_plan, edit_plan, complete_todo, list_plan), list_children and
 // cancel_child; spawn_specialist when it may spawn specialists; the
-// knowledge tools with Knowledge (save with its write kinds, link with its
-// graph); run_command with Sandbox; web_search and web_fetch with Exa; and
-// read_skill with skills. Its system prompt is the built-ins' sections,
-// with its instructions.
+// knowledge tools (search, open, related) with Knowledge, save with its
+// WriteKinds and link with its Graph; run_command with Sandbox;
+// web_search and web_fetch with Exa; and read_skill with Skills. Its
+// system prompt is the built-ins' sections, with its instructions.
 type AgentHost struct {
+	// Name names the agent host to the engine; required. Version tells
+	// its builds apart in the engine's logs.
 	Name, Version string
-	Models        []ModelProfile
-	Tools         []*Tool
-	MCP           []HostedMCP
-	Agents        []HostedAgent
-	Specialists   []HostedSpecialist
+	// Models are the model profiles its agents and specialists run on.
+	Models []ModelProfile
+	// Tools are its own tools, which its agents and specialists list by
+	// Tool.Name.
+	Tools []*Tool
+	// MCP are the MCP servers the engine connects for the agents that
+	// list them.
+	MCP []HostedMCP
+	// Agents are what its sessions run; at least one.
+	Agents []HostedAgent
+	// Specialists are what its agents and specialists spawn as child
+	// sessions.
+	Specialists []HostedSpecialist
 	// Knowledge is the agent host's brain; nil: none.
 	Knowledge *Knowledge
-	// Sandbox is the sandbox supervisors run_command's scripts run on; nil:
-	// none.
+	// Sandbox is the sandbox supervisor the scripts of run_command and of
+	// tools with ToolConfig.Sandbox run on; nil: none.
 	Sandbox *Sandbox
 	// Exa is the client web_search and web_fetch call; nil: no web tools.
 	Exa *Exa
@@ -104,17 +114,18 @@ type AgentHost struct {
 	// forget use it. Its error stops the step, which runs again. Nil is
 	// Knowledge's Namespace and Principals.
 	Scope func(ctx context.Context, s ScopeRequest) (KnowledgeScope, error)
-	// Authorize decides whether a caller of the engine's host API may
-	// take its action; its error is a request the engine cannot decide
+	// Authorize decides whether a caller of the engine's host API (Client)
+	// may take its action; its error is a request the engine cannot decide
 	// now. Nil admits every caller its mTLS verifies.
 	Authorize func(ctx context.Context, a Authorization) (Decision, error)
 }
 
 // ModelProfile is a model the agent host's agents run on, by Name: the
-// provider of Kind (anthropic or openai) at Endpoint with APIKey, the
-// provider's model id, its context window in tokens (zero: the model's),
-// the settings of its requests, and how a request, and a count of its
-// tokens, runs again when it fails (nil: 3 attempts).
+// provider of Kind (anthropic or openai) at Endpoint (empty: the
+// provider's own) with APIKey, the provider's model id (Model), its
+// context window in tokens (zero: the one the model reports), the
+// settings of its requests, and how a request, and a count of its tokens,
+// runs again when it fails (nil: 3 attempts).
 type ModelProfile struct {
 	Name, Kind, Endpoint, APIKey, Model string
 	Window                              int
@@ -136,36 +147,46 @@ type ModelProfile struct {
 	Retry        *Retry
 }
 
-// HostedMCP is an MCP server the engine connects for the agent host's agents
-// that list it: the server, whose static headers are secrets; how a call
-// of each of its tools, one side effect, runs again when it fails (nil:
-// once).
+// HostedMCP is an MCP server the engine connects for the agent host's
+// agents that list it (HostedAgent.MCP): the server, whose static headers
+// are secrets the engine keeps for the registration, and how a call of
+// each of its tools, one side effect, runs again when it fails (nil:
+// once). Its name is its tools' namespace.
 type HostedMCP struct {
 	Server session.MCPServer
 	Retry  *Retry
 }
 
-// HostedAgent is an agent of an agent host: the model profile it runs on,
-// its instructions, the qualified names of the agent host's tools it calls,
-// the names of the MCP servers it connects and of the specialists it may
-// spawn, the built-in tools and groups it turns off, and whether it is
-// the agent a session runs when it names none.
+// HostedAgent is an agent of an agent host, which a session runs
+// (session.Create.Agent).
 type HostedAgent struct {
-	Name             string
-	Default          bool
-	Model            string
-	Instructions     string
-	Tools            []string
-	MCP              []string
-	Specialists      []string
+	// Name is how a session names it.
+	Name string
+	// Default makes it the agent a session runs when it names none (none
+	// marked: the first agent).
+	Default bool
+	// Model is the name of the model profile it runs on (ModelProfile).
+	Model string
+	// Instructions are its part of the system prompt.
+	Instructions string
+	// Tools are the agent host's tools it calls, by Tool.Name.
+	Tools []string
+	// MCP are the names of the MCP servers it connects (HostedMCP).
+	MCP []string
+	// Specialists are the names of the specialists it may spawn.
+	Specialists []string
+	// BuiltinsDisabled are the built-in tools, or groups of them (plan,
+	// specialists, knowledge, sandbox, web, skills, ask, children), it
+	// turns off.
 	BuiltinsDisabled []string
 }
 
-// HostedSpecialist is a specialist of an agent host, which an agent or another
-// specialist spawns as a child session: what it does, for the model that
-// spawns it, the model profile it runs on, its instructions, the qualified
-// names of the agent host's tools it calls, the names of the specialists
-// it may spawn in turn, and the built-in tools and groups it turns off.
+// HostedSpecialist is a specialist of an agent host, which an agent or
+// another specialist spawns as a child session (spawn_specialist,
+// CallContext.Spawn): what it does, for the model that spawns it, and
+// like a HostedAgent, the model profile it runs on, its instructions,
+// the agent host's tools it calls, by Tool.Name, the specialists it may
+// spawn in turn, and the built-in tools and groups it turns off.
 type HostedSpecialist struct {
 	Name, Description, Model, Instructions string
 	Tools, Specialists, BuiltinsDisabled   []string
@@ -180,10 +201,10 @@ type Knowledge struct {
 	Store      KnowledgeBackend
 	Graph      *KnowledgeBackend
 	Embedder   *KnowledgeEmbedder
-	Namespace  knowledge.Namespace
+	Namespace  Namespace
 	Principals []string
-	Kinds      knowledge.KindCatalog
-	Relations  []knowledge.RelationSpec
+	Kinds      KindCatalog
+	Relations  []RelationSpec
 	WriteKinds []string
 }
 
@@ -200,34 +221,41 @@ type KnowledgeEmbedder struct {
 	Endpoint, APIKey string
 }
 
-// Sandbox is the sandbox supervisors an agent host's scripts run on.
+// Sandbox is the sandbox supervisor an agent host's scripts run on: its
+// address, host:port, the server name that verifies it (empty: Address's
+// host), and in PEM, the CA bundle that verifies it and the client
+// certificate and key the engine dials it with.
 type Sandbox struct {
-	Supervisors []SandboxSupervisor
-}
-
-// SandboxSupervisor is one sandbox supervisor: its address, the server
-// name and CA that verify it, and the client certificate and key the
-// engine dials it with, in PEM.
-type SandboxSupervisor struct {
 	Address, ServerName, CA, Cert, Key string
 }
 
 // Serve registers b with the engine at link and runs the calls of b's
 // tools the engine sends, built-ins included, and its host hooks the
 // engine asks, until ctx ends: each in the agent host's process, a call
-// with its state, side effects, jobs, knowledge and sandbox as the
-// engine's hooks. When the registration hangs up, or cannot
-// be made, it waits link's backoff and registers again. It returns ctx's
+// reaching its session's state, side effects, jobs, knowledge and sandbox
+// through the engine. When the registration hangs up, or cannot be made,
+// it waits link's backoff and registers again. It returns ctx's
 // error when ctx ends, the error of b's Skills when it cannot list them,
-// an error that is ErrInvalid listing every failure for a b the engine
-// would refuse, or that it refused, and ErrReplaced once a newer
-// registration replaced this one and its calls ended.
+// an error that is ErrInvalid naming each field of link, else of b, to
+// fix for a configuration the engine would refuse, or listing every
+// failure the engine found when it refused it, and ErrReplaced once a
+// newer registration replaced this one and its calls ended.
 func Serve(ctx context.Context, link Link, b AgentHost) error {
+	var errs []error
+	if link.TLS == nil {
+		errs = append(errs, errors.New("Link.TLS is required: the agent host's client certificate and the roots that verify the engine"))
+	}
+	if u, err := url.Parse(link.URL); err != nil || u.Scheme != "https" || u.Host == "" {
+		errs = append(errs, fmt.Errorf("Link.URL %q is not the engine's https://host:port", link.URL))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%w: %w", ErrInvalid, errors.Join(errs...))
+	}
 	manifest, secrets, tools, err := b.manifest(ctx)
 	if err != nil {
 		return err
 	}
-	creds := credtrace.Credentials(b.Credentials)
+	creds := traced(b.Credentials)
 	hooks := b.hostHooks(creds)
 	return serve(ctx, link, manifest, secrets, func(ctx context.Context, work agenthost.Work, s *hostStream) {
 		switch work.Endpoint {
@@ -242,11 +270,10 @@ func Serve(ctx context.Context, link Link, b AgentHost) error {
 }
 
 // manifest is b's manifest and secrets, and the tools it serves by
-// qualified name, its own and the built-ins its agents and specialists
-// turn on. It fails with the error of b's Skills when it cannot list them,
-// and with ErrInvalid listing every failure the engine would refuse b for,
-// a tool named as a built-in one of b's agents or specialists turns on
-// included, and a disabled built-in that is none of builtins.json's.
+// name, its own and the built-ins its agents and specialists turn on. It
+// fails with the error of b's Skills when it cannot list them, and with
+// ErrInvalid listing every failure the engine would refuse b for
+// (agenthost.Validate), and every disabled built-in that is none.
 func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.Secrets, map[string]*Tool, error) {
 	m := agenthost.Manifest{AgentHost: agenthost.Info{Name: b.Name, Version: b.Version}, HostHooks: implemented(b.hostHooks(b.Credentials))}
 	s := agenthost.Secrets{Providers: map[string]agenthost.Provider{}, MCP: map[string]agenthost.MCPSecrets{}}
@@ -254,7 +281,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 	if b.Skills != nil {
 		var err error
 		if catalog, err = b.Skills.List(ctx); err != nil {
-			return m, s, nil, fmt.Errorf("tacklr: list the agent host's skills: %w", err)
+			return m, s, nil, fmt.Errorf("tacklr: AgentHost.Skills cannot list the skills: %w", err)
 		}
 	}
 	for _, p := range b.Models {
@@ -269,11 +296,15 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		s.Providers[p.Name] = agenthost.Provider{Kind: p.Kind, Endpoint: p.Endpoint, APIKey: p.APIKey}
 	}
 	tools := map[string]*Tool{}
+	added := map[*Tool]bool{}
 	add := func(t *Tool) {
-		if tools[t.qualifiedName()] == t {
+		if added[t] {
 			return
 		}
-		tools[t.qualifiedName()] = t
+		added[t] = true
+		if tools[t.Name()] == nil {
+			tools[t.Name()] = t
+		}
 		m.Tools = append(m.Tools, wireTool(t))
 	}
 	for _, t := range b.Tools {
@@ -297,14 +328,14 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		return data.Prompt(on, values), slices.Concat(own, names), slices.Contains(names, "create_plan")
 	}
 	for i, a := range b.Agents {
-		prompt, names, lock := sessionOf(fmt.Sprintf("agents[%d]", i), a.Instructions, a.Tools, a.Specialists, a.BuiltinsDisabled)
+		prompt, names, lock := sessionOf(fmt.Sprintf("agent %q (agents[%d])", a.Name, i), a.Instructions, a.Tools, a.Specialists, a.BuiltinsDisabled)
 		m.Agents = append(m.Agents, agenthost.Agent{
 			Name: a.Name, Default: a.Default, Model: a.Model, Prompt: prompt, Tools: names, MCP: a.MCP,
 			Specialists: a.Specialists, PlanLock: lock,
 		})
 	}
 	for i, sp := range b.Specialists {
-		prompt, names, _ := sessionOf(fmt.Sprintf("specialists[%d]", i), sp.Instructions, sp.Tools, sp.Specialists, sp.BuiltinsDisabled)
+		prompt, names, _ := sessionOf(fmt.Sprintf("specialist %q (specialists[%d])", sp.Name, i), sp.Instructions, sp.Tools, sp.Specialists, sp.BuiltinsDisabled)
 		m.Specialists = append(m.Specialists, agenthost.Specialist{Name: sp.Name, Description: sp.Description, Model: sp.Model, Prompt: prompt, Tools: names, Specialists: sp.Specialists})
 	}
 	for _, server := range b.MCP {
@@ -327,10 +358,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		m.Knowledge, s.Brain = k.wire()
 	}
 	if m.Sandbox = slices.ContainsFunc(m.Tools, func(t agenthost.Tool) bool { return t.Sandbox }); m.Sandbox && b.Sandbox != nil {
-		s.Sandbox = &agenthost.SandboxSecrets{}
-		for _, sup := range b.Sandbox.Supervisors {
-			s.Sandbox.Supervisors = append(s.Sandbox.Supervisors, agenthost.Supervisor(sup))
-		}
+		s.Sandbox = &agenthost.SandboxSecrets{Supervisors: []agenthost.Supervisor{agenthost.Supervisor(*b.Sandbox)}}
 	}
 	if err := errors.Join(append(errs, agenthost.Validate(m, s))...); err != nil {
 		return m, s, nil, fmt.Errorf("%w: %w", ErrInvalid, err)
@@ -422,9 +450,11 @@ func serve(ctx context.Context, link Link, manifest agenthost.Manifest, secrets 
 }
 
 // register makes one registration of the agent host name at url and serves it
-// until it ends: it attaches a stream for each work notification, and on
-// replaced waits for its streams to end. It reports whether the engine
-// installed the registration, and returns why it ended.
+// until it ends: it reads the control stream, the engine's answer and then
+// its notifications, until a read fails or the stream ends; it attaches a
+// stream for each work notification, and on replaced waits for its streams
+// to end. It reports whether the engine installed the registration, and
+// returns why it ended.
 func register(ctx context.Context, client *http.Client, url, name string, manifest []byte, secrets agenthost.Secrets, handle workHandler) (bool, error) {
 	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanRegister, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String(telemetry.AttrAgentHostName, name)))
 	control, cancel := context.WithCancel(ctx)
@@ -441,40 +471,39 @@ func register(ctx context.Context, client *http.Client, url, name string, manife
 	}
 	defer res.Body.Close()
 	defer send.Close()
-	answer, err := agenthost.Read(res.Body)
-	var registered agenthost.Registered
-	var refused agenthost.Error
-	switch {
-	case err != nil:
-	case answer.Type == agenthost.TypeResult && answer.Decode(&registered) == nil:
-	case answer.Type == agenthost.TypeError && answer.Decode(&refused) == nil:
-		err = fmt.Errorf("%w: the engine refused the agent host:\n%s", ErrInvalid, refused.Text)
-	default:
-		err = fmt.Errorf("tacklr: the engine answered register with %q", answer.Type)
-	}
-	if err != nil {
-		span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRefused))
-		span.SetStatus(codes.Error, telemetry.OutcomeRefused)
-		span.End()
-		return false, err
-	}
-	span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRegistered))
-	span.End()
-	slog.InfoContext(ctx, "the agent host is registered", "area", telemetry.AreaAgentHost, "digest", registered.Digest, "local_digest", agenthost.Digest(manifest))
+	registered := false
 	for {
 		e, err := agenthost.Read(res.Body)
+		var answer agenthost.Registered
+		var refused agenthost.Error
 		var work agenthost.Work
 		switch {
 		case err != nil:
-			return true, err
+		case !registered && e.Type == agenthost.TypeResult && e.Decode(&answer) == nil:
+			registered = true
+			span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRegistered))
+			span.End()
+			slog.InfoContext(ctx, "the agent host is registered", "area", telemetry.AreaAgentHost, "digest", answer.Digest, "local_digest", agenthost.Digest(manifest))
+			continue
+		case !registered && e.Type == agenthost.TypeError && e.Decode(&refused) == nil:
+			err = fmt.Errorf("%w: the engine refused the agent host:\n%s", ErrInvalid, refused.Text)
+		case !registered:
+			err = fmt.Errorf("tacklr: the engine answered register with %q", e.Type)
 		case e.Type == agenthost.TypeWork && e.Decode(&work) == nil:
 			streams.Go(func() { attach(telemetry.Carrier(e.Trace).Context(ctx), client, url, work, handle) })
+			continue
 		case e.Type == agenthost.TypeReplaced:
 			streams.Wait()
-			return true, ErrReplaced
+			err = ErrReplaced
 		default:
-			return true, fmt.Errorf("tacklr: the engine sent %q on the control stream", e.Type)
+			err = fmt.Errorf("tacklr: the engine sent %q on the control stream", e.Type)
 		}
+		if !registered {
+			span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRefused))
+			span.SetStatus(codes.Error, telemetry.OutcomeRefused)
+			span.End()
+		}
+		return registered, err
 	}
 }
 

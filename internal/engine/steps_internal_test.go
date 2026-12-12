@@ -7,20 +7,23 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// lookup is a read tool of a minute's timeout that finds "found".
-func lookup() *tacklr.Tool {
-	return tacklr.NewTool(tacklr.ToolConfig{
-		Name: "lookup", DisplayName: "Look up {q}", Category: message.ToolCategoryRead, Timeout: time.Minute,
-		Handler: func(context.Context) (string, error) { return "found", nil },
-	})
+// lookup is an agent host whose read tool lookup, of a minute's timeout,
+// finds "found".
+func lookup() agent {
+	m := registrytest.Manifest("lookup")
+	m.Tools[0].Title, m.Tools[0].Category, m.Tools[0].TimeoutMS = "Look up {q}", string(message.ToolCategoryRead), 60_000
+	return agent{manifest: m, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
+		"lookup": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "found"}) },
+	}}}
 }
 
 // TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages: Infer streams
@@ -34,7 +37,9 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 		openaitest.Text("hel", "lo"),
 		openaitest.Calls(message.ToolCall{ID: "c1", Name: "lookup", Arguments: `{"q":"x"}`}),
 	})
-	h := linked(t, agent{profile: modelSpec{Model: model, Window: 8192}, tools: []*tacklr.Tool{lookup()}}, turn{ID: "infer"})
+	a := lookup()
+	a.profile.Model = model
+	h := linked(t, a, turn{ID: "infer"})
 	st := prompt(t, h, state{}, "go")
 	s := newStream(t)
 
@@ -70,9 +75,14 @@ func TestInfer_streamsAReplyAsDeltasThenItsCompleteMessages(t *testing.T) {
 // fails and changes nothing.
 func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	t.Parallel()
-	gate := tacklr.NewTool(tacklr.ToolConfig{Name: "gate", Middleware: []tacklr.Middleware{tacklr.AskPermission}, Handler: func(context.Context) (string, error) { return "gate-ok", nil }})
-	free := tacklr.NewTool(tacklr.ToolConfig{Name: "free", Handler: func(context.Context) (string, error) { return "free-ok", nil }})
-	h := linked(t, agent{profile: modelSpec{Model: openaitest.TextHTTPModel(t, nil), Window: 8192}, tools: []*tacklr.Tool{gate, free}}, turn{ID: "cancel-round"})
+	m := registrytest.Manifest("gate", "free")
+	m.Tools[0].Middleware.Before = true
+	h := linked(t, agent{profile: modelSpec{Model: openaitest.TextHTTPModel(t, nil)}, manifest: m, host: registrytest.Tools{
+		Tools: map[string]func(registrytest.Call){"free": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "free-ok"}) }},
+		Middleware: func(string, agenthost.Invocation) (any, *agenthost.Error) {
+			return agenthost.Instructions{Instructions: []agenthost.Instruction{{Kind: agenthost.InstructAsk}}}, nil
+		},
+	}}, turn{ID: "cancel-round"})
 	st := prompt(t, h, state{}, "go")
 	out := newStream(t).out
 	r := roundOf(t, h, st, call("g1", "gate", "{}"), call("f1", "free", "{}"))
@@ -96,7 +106,7 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	}
 	st, _, err := h.commit(t.Context(), st, in, out)
 
-	if len(asks) != 1 || asks[0].CallID != "g1" || complete || !errors.Is(failures[0], context.Canceled) || failures[1] == nil || !strings.Contains(failures[1].Error(), "image/png") || !errors.Is(failures[2], tacklr.ErrInvalid) {
+	if len(asks) != 1 || asks[0].CallID != "g1" || complete || !errors.Is(failures[0], context.Canceled) || failures[1] == nil || !strings.Contains(failures[1].Error(), "image/png") || !errors.Is(failures[2], fault.ErrInvalid) {
 		t.Fatalf("asks %+v, failed commits = %v; want the gate asking, then the cancel, the unsupported content and the unreadable content", asks, failures)
 	}
 	if got := contents(st.Window); err != nil || !slices.Equal(unchanged, []string{"go", "go", "go"}) ||

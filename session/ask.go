@@ -30,6 +30,7 @@ type PermissionAsk struct {
 // remembered for the tool for the session's life.
 type PermissionOption string
 
+// The answers to a PermissionAsk.
 const (
 	AllowOnce    PermissionOption = "allow_once"
 	AllowAlways  PermissionOption = "allow_always"

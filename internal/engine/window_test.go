@@ -1,17 +1,48 @@
 package engine_test
 
 import (
-	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
+
+// planning is a plan tool of the agent host that leaves the plan of todos
+// and the document ship with effect, and ends its call with out.
+func planning(effect, out string, todos ...agenthost.Todo) func(registrytest.Call) {
+	return func(c registrytest.Call) {
+		if _, err := c.Ask("", agenthost.TypePlanSet, agenthost.PlanSet{Plan: agenthost.Plan{Todos: todos, Document: "ship"}, Effect: effect}, new(struct{})); err != nil {
+			_, _ = c.End(agenthost.End{Error: agenthost.ErrorOf(err)})
+			return
+		}
+		_, _ = c.End(agenthost.End{Output: out})
+	}
+}
+
+// handingOff is an agent host whose agent support looks up with lookup
+// and calls the knowledge tools (knows), and whose create_plan installs
+// the plan of todos A and B, and complete_todo completes A, which hands
+// off to B.
+func handingOff(lookup string, k *agenthost.Knowledge) (agenthost.Manifest, registrytest.Tools) {
+	tools := knows()
+	tools["lookup"] = func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: lookup}) }
+	tools["create_plan"] = planning(agenthost.EffectInstall, "Plan created successfully",
+		agenthost.Todo{Title: "A", Status: agenthost.TodoInProgress}, agenthost.Todo{Title: "B", Status: agenthost.TodoPending})
+	tools["complete_todo"] = planning(agenthost.EffectHandoff, `Todo completed successfully, now starting "B"`,
+		agenthost.Todo{Title: "A", Status: agenthost.TodoCompleted}, agenthost.Todo{Title: "B", Status: agenthost.TodoInProgress})
+	m := registrytest.Manifest(slices.Sorted(maps.Keys(tools))...)
+	m.Knowledge = k
+	return m, registrytest.Tools{Tools: tools}
+}
 
 // TestEngine_whatAStepKeepsIsSavedOnceItIsLogged: the messages a step's
 // handoff replaced, which it keeps, are saved in the agent host's brain
@@ -20,7 +51,6 @@ func TestEngine_whatAStepKeepsIsSavedOnceItIsLogged(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	const token = "unique-handoff-token"
-	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(context.Context) (string, error) { return token, nil }})
 	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch last := openaitest.LastMessage(msgs).Content; {
 		case last == "go":
@@ -36,9 +66,10 @@ func TestEngine_whatAStepKeepsIsSavedOnceItIsLogged(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e, _ := hosted(t, model, tacklr.AgentHost{Tools: []*tacklr.Tool{lookup}, Knowledge: &tacklr.Knowledge{
-		Store: tacklr.KnowledgeBackend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}},
-	}})
+	m, host := handingOff(token, &agenthost.Knowledge{Store: agenthost.Backend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}})
+	s := registrytest.Secrets(model)
+	s.Brain = &agenthost.BrainSecrets{}
+	e := registered(t, engine.Config{}, m, s, host)
 	id := create(t, e, session.Create{})
 
 	// Act
@@ -60,7 +91,6 @@ func TestEngine_whatAStepKeepsIsSavedOnceItIsLogged(t *testing.T) {
 func TestEngine_aCloseForgetsWhatTheSessionKeptBeforeItIsTold(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup", Handler: func(context.Context) (string, error) { return "looked up", nil }})
 	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		switch last := openaitest.LastMessage(msgs).Content; {
 		case last == "go":
@@ -77,7 +107,11 @@ func TestEngine_aCloseForgetsWhatTheSessionKeptBeforeItIsTold(t *testing.T) {
 		return openaitest.Text("done")
 	})
 	url, _ := embeddings(t)
-	e, _ := hosted(t, model, tacklr.AgentHost{Tools: []*tacklr.Tool{lookup}, Knowledge: notes(url)})
+	k, brain := notes(url)
+	m, host := handingOff("looked up", k)
+	s := registrytest.Secrets(model)
+	s.Brain = brain
+	e := registered(t, engine.Config{}, m, s, host)
 	ctx := t.Context()
 	recalled := func(id session.ID) string {
 		if err := e.Delete(ctx, id); err != nil {

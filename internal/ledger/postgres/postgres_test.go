@@ -34,10 +34,7 @@ func pool(t *testing.T) *pgxpool.Pool {
 
 func setUp(t *testing.T, p *pgxpool.Pool) *postgres.Store {
 	t.Helper()
-	s, err := postgres.New(p, postgres.Options{Schema: pgtest.Schema(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := postgres.New(p, postgres.Options{Schema: pgtest.Schema(t)})
 	if err := s.Setup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -57,10 +54,7 @@ func TestStore(t *testing.T) {
 func TestSetup_deploysThatStartTogetherAllSetUpAndALaterOneKeepsTheData(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	s, err := postgres.New(pool(t), postgres.Options{Schema: pgtest.Schema(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := postgres.New(pool(t), postgres.Options{Schema: pgtest.Schema(t)})
 	errs := make(chan error, 8)
 
 	// Act
@@ -84,8 +78,7 @@ func TestSetup_deploysThatStartTogetherAllSetUpAndALaterOneKeepsTheData(t *testi
 	}
 }
 
-// TestStore_failsWithPostgresError: a schema that is not a plain
-// identifier is refused, an append Postgres refuses fails with its error,
+// TestStore_failsWithPostgresError: an append Postgres refuses fails with its error,
 // and every read and write of a store whose pool is closed fails with the
 // pool's error.
 func TestStore_failsWithPostgresError(t *testing.T) {
@@ -94,7 +87,6 @@ func TestStore_failsWithPostgresError(t *testing.T) {
 	p := pool(t)
 	s := setUp(t, p)
 	ctx := t.Context()
-	_, badSchema := postgres.New(p, postgres.Options{Schema: "bad schema"})
 	_, refused := s.Append(ctx, ledger.Write{ID: "\xff", Create: &ledger.Session{Root: "\xff", Owner: "proc"}})
 	p.Close()
 
@@ -114,8 +106,8 @@ func TestStore_failsWithPostgresError(t *testing.T) {
 	}
 
 	// Assert
-	if badSchema == nil || refused == nil || !strings.Contains(refused.Error(), "SQLSTATE") {
-		t.Fatalf("a bad schema %v, an append of an id that is not UTF-8 %v; want both refused", badSchema, refused)
+	if refused == nil || !strings.Contains(refused.Error(), "SQLSTATE") {
+		t.Fatalf("an append of an id that is not UTF-8 = %v; want Postgres's refusal", refused)
 	}
 	for name, err := range failed {
 		if err == nil || !strings.Contains(err.Error(), "closed pool") {

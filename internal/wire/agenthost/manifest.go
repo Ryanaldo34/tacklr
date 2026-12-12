@@ -1,6 +1,8 @@
 package agenthost
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"maps"
@@ -295,53 +297,61 @@ var (
 	reasoningSummaries = []string{"auto", "concise", "detailed"}
 )
 
+// The store and graph kinds the engine opens a brain on.
+var (
+	storeKinds = []string{"memory", "postgres"}
+	graphKinds = []string{"helixgraph", "memory"}
+)
+
 // Validate checks the manifest and its secrets against each other and
-// returns every failure, joined: the SDK before it builds an agent host, and the
-// engine on every register. A failure names a secret by its path, never
-// its value.
+// returns every failure, joined: the SDK before it registers, and the
+// engine on every register. A failure names what to fix by the name an
+// agent host gives it, with its index in the manifest, and never a
+// secret's value.
 func Validate(m Manifest, s Secrets) error {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 	if m.AgentHost.Name == "" {
-		fail("agent_host.name is required")
+		fail("the agent host has no name: give it one")
 	}
 
 	models := map[string]bool{}
 	for i, model := range m.Models {
+		at := fmt.Sprintf("model profile %q (models[%d])", model.Name, i)
 		if model.Name == "" || models[model.Name] {
-			fail("models[%d]: name %q is empty or another model's", i, model.Name)
+			fail("%s has no name or another profile's: give each profile a name of its own", at)
 		}
 		models[model.Name] = true
 		if model.Model == "" {
-			fail("models[%d]: model is required", i)
+			fail("%s has no model: set the provider's model id", at)
 		}
 		p, ok := s.Providers[model.Provider]
 		st := model.Settings
 		switch {
 		case !ok:
-			fail("models[%d]: provider %q has no secrets.providers.%s", i, model.Provider, model.Provider)
+			fail("%s has no provider secrets (secrets.providers.%s): give it its provider's kind and key", at, model.Provider)
 		case !slices.Contains(ProviderKinds, p.Kind):
-			fail("secrets.providers.%s.kind %q is none of %v", model.Provider, p.Kind, ProviderKinds)
+			fail("%s: provider kind %q is none of %v", at, p.Kind, ProviderKinds)
 		case p.Kind == "anthropic" && (st.ReasoningLevel != "" || st.ReasoningSummary != "" || len(st.ProviderOnly) > 0):
-			fail("models[%d]: reasoning_level, reasoning_summary and provider_only are openai settings", i)
+			fail("%s is anthropic: reasoning level, reasoning summary and provider only are openai settings; use effort and max tokens", at)
 		case p.Kind == "openai" && (st.MaxTokens != 0 || st.Effort != ""):
-			fail("models[%d]: max_tokens and effort are anthropic settings", i)
+			fail("%s is openai: max tokens and effort are anthropic settings; use reasoning level and reasoning summary", at)
 		}
 		if st.MaxTokens < 0 {
-			fail("models[%d]: max_tokens %d is negative", i, st.MaxTokens)
+			fail("%s: max tokens %d is negative", at, st.MaxTokens)
 		}
 		for _, set := range []struct {
 			name, value string
 			values      []string
-		}{{"effort", st.Effort, efforts}, {"reasoning_level", st.ReasoningLevel, reasoningLevels}, {"reasoning_summary", st.ReasoningSummary, reasoningSummaries}} {
+		}{{"effort", st.Effort, efforts}, {"reasoning level", st.ReasoningLevel, reasoningLevels}, {"reasoning summary", st.ReasoningSummary, reasoningSummaries}} {
 			if set.value != "" && !slices.Contains(set.values, set.value) {
-				fail("models[%d]: %s %q is none of %v", i, set.name, set.value, set.values)
+				fail("%s: %s %q is none of %v", at, set.name, set.value, set.values)
 			}
 		}
 	}
 	for name := range s.Providers {
 		if !slices.ContainsFunc(m.Models, func(model Model) bool { return model.Provider == name }) {
-			fail("secrets.providers.%s is no model's provider", name)
+			fail("secrets.providers.%s is no model profile's provider", name)
 		}
 	}
 
@@ -351,7 +361,7 @@ func Validate(m Manifest, s Secrets) error {
 			fail("mcp[%d]: %w", i, err)
 		}
 		if servers[server.Server.Name] {
-			fail("mcp[%d]: server name %q is another server's", i, server.Server.Name)
+			fail("MCP server %q (mcp[%d]) has another server's name: give each server a name of its own", server.Server.Name, i)
 		}
 		servers[server.Server.Name] = true
 	}
@@ -364,15 +374,16 @@ func Validate(m Manifest, s Secrets) error {
 	tools := map[string]bool{}
 	for i, tool := range m.Tools {
 		name := tool.QualifiedName()
+		at := fmt.Sprintf("tool %q (tools[%d])", name, i)
 		if tool.Name == "" || tools[name] {
-			fail("tools[%d]: name %q is empty or another tool's", i, name)
+			fail("%s has no name or another tool's: rename it, or turn off the built-in of that name", at)
 		}
 		tools[name] = true
 		if tool.Schema["type"] != "object" {
-			fail("tools[%d]: %s's schema is not a JSON Schema object", i, name)
+			fail("%s: its schema is not a JSON Schema object", at)
 		}
 		if tool.Namespace != "" && servers[tool.Namespace] {
-			fail("tools[%d]: namespace %q is an MCP server's name", i, tool.Namespace)
+			fail("%s: its namespace is an MCP server's name: rename the namespace or the server", at)
 		}
 	}
 
@@ -383,12 +394,18 @@ func Validate(m Manifest, s Secrets) error {
 		fail("knowledge has no secrets.brain")
 	case k != nil:
 		if err := k.Namespace.Validate(); err != nil {
-			fail("knowledge.namespace: %w", err)
+			fail("knowledge namespace: %w", err)
 		}
 		for _, kind := range k.WriteKinds {
 			if _, ok := k.Kinds[kind]; !ok {
-				fail("knowledge.write_kinds: %q is none of knowledge.kinds", kind)
+				fail("knowledge write kind %q is none of the knowledge kinds: add it to the kinds", kind)
 			}
+		}
+		if !slices.Contains(storeKinds, k.Store.Kind) {
+			fail("knowledge store kind %q is none of %v", k.Store.Kind, storeKinds)
+		}
+		if k.Graph != nil && !slices.Contains(graphKinds, k.Graph.Kind) {
+			fail("knowledge graph kind %q is none of %v", k.Graph.Kind, graphKinds)
 		}
 		if (k.Graph == nil) != (s.Brain.Graph == nil) {
 			fail("knowledge.graph and secrets.brain.graph are not both set")
@@ -398,61 +415,79 @@ func Validate(m Manifest, s Secrets) error {
 		}
 	}
 
-	refs := func(path, model string, toolNames, specialists []string) {
+	refs := func(at, model string, toolNames, specialists []string) {
 		if !models[model] {
-			fail("%s: model %q is none of models", path, model)
+			fail("%s: model profile %q is none of the agent host's: name one of its model profiles", at, model)
 		}
 		for _, name := range toolNames {
 			if !tools[name] {
-				fail("%s: tool %q is none of tools", path, name)
+				fail("%s: tool %q is none of the agent host's tools", at, name)
 			}
 		}
 		for _, name := range specialists {
 			if !slices.ContainsFunc(m.Specialists, func(sp Specialist) bool { return sp.Name == name }) {
-				fail("%s: specialist %q is none of specialists", path, name)
+				fail("%s: specialist %q is none of the agent host's specialists", at, name)
 			}
 		}
 	}
 	if len(m.Agents) == 0 {
-		fail("agents: at least one agent is required")
+		fail("the agent host has no agents: give it at least one")
 	}
 	agents, defaults := map[string]bool{}, 0
 	for i, a := range m.Agents {
-		path := fmt.Sprintf("agents[%d]", i)
+		at := fmt.Sprintf("agent %q (agents[%d])", a.Name, i)
 		if a.Name == "" || agents[a.Name] {
-			fail("%s: name %q is empty or another agent's", path, a.Name)
+			fail("%s has no name or another agent's: give each agent a name of its own", at)
 		}
 		agents[a.Name] = true
 		if a.Default {
 			defaults++
 		}
-		refs(path, a.Model, a.Tools, a.Specialists)
+		refs(at, a.Model, a.Tools, a.Specialists)
 		for _, name := range a.MCP {
 			if !servers[name] {
-				fail("%s: MCP server %q is none of mcp", path, name)
+				fail("%s: MCP server %q is none of the agent host's MCP servers", at, name)
 			}
 		}
 	}
 	if defaults > 1 {
-		fail("agents: %d agents are the default; at most one may be", defaults)
+		fail("%d agents are the default: mark at most one", defaults)
 	}
 	specialists := map[string]bool{}
 	for i, sp := range m.Specialists {
-		path := fmt.Sprintf("specialists[%d]", i)
+		at := fmt.Sprintf("specialist %q (specialists[%d])", sp.Name, i)
 		if sp.Name == "" || specialists[sp.Name] {
-			fail("%s: name %q is empty or another specialist's", path, sp.Name)
+			fail("%s has no name or another specialist's: give each specialist a name of its own", at)
 		}
 		specialists[sp.Name] = true
-		refs(path, sp.Model, sp.Tools, sp.Specialists)
+		refs(at, sp.Model, sp.Tools, sp.Specialists)
 	}
 
 	switch sandboxed := slices.ContainsFunc(m.Tools, func(t Tool) bool { return t.Sandbox }); {
 	case m.Sandbox != sandboxed:
 		fail("sandbox is %v, but a tool uses the sandbox: %v", m.Sandbox, sandboxed)
 	case m.Sandbox && (s.Sandbox == nil || len(s.Sandbox.Supervisors) == 0):
-		fail("sandbox has no secrets.sandbox.supervisors")
+		for i, tool := range m.Tools {
+			if tool.Sandbox {
+				fail("tool %q (tools[%d]) uses the sandbox, but the agent host has none: give it a sandbox supervisor", tool.QualifiedName(), i)
+			}
+		}
 	case !m.Sandbox && s.Sandbox != nil:
 		fail("secrets.sandbox is set without sandbox")
+	}
+	if s.Sandbox != nil {
+		for i, sup := range s.Sandbox.Supervisors {
+			at := fmt.Sprintf("sandbox supervisor %d", i)
+			if sup.Address == "" {
+				fail("%s has no address: set its host:port", at)
+			}
+			if _, err := tls.X509KeyPair([]byte(sup.Cert), []byte(sup.Key)); err != nil {
+				fail("%s: its cert and key are no PEM certificate and key the engine can dial it with: %w", at, err)
+			}
+			if !x509.NewCertPool().AppendCertsFromPEM([]byte(sup.CA)) {
+				fail("%s: its CA holds no PEM certificate to verify it with", at)
+			}
+		}
 	}
 	return errors.Join(errs...)
 }

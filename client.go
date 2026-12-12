@@ -16,7 +16,6 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
-	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -34,8 +33,8 @@ type Client struct {
 }
 
 // NewClient is a client of the host API at base, https://host:port, whose
-// TLS config has the client's certificate, and the roots and server name
-// that verify the engine.
+// TLS config, which is required, has the client's certificate, and the
+// roots and server name that verify the engine.
 func NewClient(base string, config *tls.Config) *Client {
 	socket := config.Clone()
 	socket.NextProtos = []string{"http/1.1"}
@@ -118,8 +117,9 @@ func (c *Client) Delete(ctx context.Context, root session.ID) error {
 	return c.call(ctx, http.MethodDelete, wire.PathSession, root, nil, nil, new(struct{}))
 }
 
-// Renewed tells the session's tree that the agent host's credentials hook
-// holds new tokens for the credentials names.
+// Renewed tells the session's tree that the agent host's Credentials
+// hold new tokens for the credentials names: the sessions and jobs that
+// wait for them (session.EventExpired) run again.
 func (c *Client) Renewed(ctx context.Context, id session.ID, names ...string) error {
 	return c.call(ctx, http.MethodPost, wire.PathRenewed, id, nil, wire.Renewed{Names: names}, new(struct{}))
 }
@@ -159,7 +159,7 @@ func (c *Client) Events(ctx context.Context, id session.ID, after session.Seq, l
 // host's brain, in its knowledge namespace narrowed by f.Namespace; it
 // returns the record's id. The knowledge tools find the record, and name
 // it by its path.
-func (c *Client) Ingest(ctx context.Context, f knowledge.File) (string, error) {
+func (c *Client) Ingest(ctx context.Context, f KnowledgeFile) (string, error) {
 	var out wire.Ingested
 	err := c.call(ctx, http.MethodPut, wire.PathFiles, "", nil, f, &out)
 	return out.ID, err
@@ -206,6 +206,7 @@ type Socket struct {
 	qmu    sync.Mutex
 	queue  []session.Event
 	deltas int
+	ended  bool
 	wake   chan struct{}
 }
 
@@ -213,7 +214,13 @@ type Socket struct {
 // answers to the commands that wait, until the socket ends. It never
 // waits on Events being read, so a command's answer always arrives.
 func (s *Socket) read(ctx context.Context) {
-	defer close(s.done)
+	defer func() {
+		close(s.done)
+		s.qmu.Lock()
+		s.ended = true
+		s.qmu.Unlock()
+		s.signal()
+	}()
 	for {
 		var m wire.Message
 		if err := wsjson.Read(ctx, s.conn, &m); err != nil {
@@ -248,6 +255,11 @@ func (s *Socket) enqueue(ev session.Event) {
 		}
 	}
 	s.qmu.Unlock()
+	s.signal()
+}
+
+// signal wakes pump.
+func (s *Socket) signal() {
 	select {
 	case s.wake <- struct{}{}:
 	default:
@@ -258,34 +270,25 @@ func (s *Socket) enqueue(ev session.Event) {
 // the socket ended and none wait.
 func (s *Socket) pump(ctx context.Context) {
 	defer close(s.events)
-	for {
+	for range s.wake {
 		s.qmu.Lock()
-		if len(s.queue) == 0 {
-			s.qmu.Unlock()
-			select {
-			case <-s.wake:
-			case <-s.done:
-				s.qmu.Lock()
-				empty := len(s.queue) == 0
-				s.qmu.Unlock()
-				if empty {
-					return
-				}
-			}
-			continue
-		}
-		ev := s.queue[0]
-		s.queue = s.queue[1:]
+		queued, ended := s.queue, s.ended
+		s.queue = nil
 		s.qmu.Unlock()
-		select {
-		case s.events <- ev:
-		case <-ctx.Done():
-			return
+		for _, ev := range queued {
+			select {
+			case s.events <- ev:
+			case <-ctx.Done():
+				return
+			}
+			if ev.Live() {
+				s.qmu.Lock()
+				s.deltas--
+				s.qmu.Unlock()
+			}
 		}
-		if ev.Live() {
-			s.qmu.Lock()
-			s.deltas--
-			s.qmu.Unlock()
+		if ended {
+			return
 		}
 	}
 }

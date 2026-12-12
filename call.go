@@ -155,7 +155,7 @@ func (e PlanEffect) String() string {
 // once the call's round commits; the call's last SetPlan wins. A todo
 // whose status is none of pending, in_progress and completed, and an
 // effect that is none of PlanEffect's, fail with a correction, as does
-// any other error of the engine's hook.
+// any other error the engine answers.
 func (cc *CallContext) SetPlan(p Plan, effect PlanEffect) error {
 	return cc.hooks.request(cc.ctx, "", agenthost.TypePlanSet, agenthost.PlanSet{Plan: wirePlan(p), Effect: effect.String()}, new(struct{}))
 }
@@ -213,7 +213,7 @@ func (cc *CallContext) StateGet(key string) (any, bool) {
 
 // StateSet records a write of key on the run; the engine applies it once
 // the call's round commits. It fails for a value JSON cannot hold, and
-// with the error of its engine's hook.
+// with the error the engine answers.
 func (cc *CallContext) StateSet(key string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -304,7 +304,8 @@ type JobContext struct {
 // returns its id without running. A job whose key the tool's rerun does
 // not queue again fails, so a tool queues each of its jobs on every run.
 // A job whose side effect ends with credentials that lapsed (SideEffect)
-// waits, as a call does, until the host renews them, then runs again.
+// waits, as a call does, until an app renews them (Client.Renewed),
+// then runs again.
 func (cc *CallContext) Queue(key string, fn func(ctx context.Context, jc *JobContext) (string, error)) (Job, error) {
 	return cc.hooks.queue(cc, key, fn)
 }

@@ -1,60 +1,70 @@
 package engine
 
 import (
-	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// planned is the harness of session id of a, with the plan tools, and
-// its State: a goal and its plan of todos, committed as the model's
-// create_plan.
-func planned(t *testing.T, id string, a agent, todos ...tacklr.Todo) (*harness, state) {
+// setsPlan is a tool of the agent host that leaves the plan its arguments
+// give, a plan.set body, and ends its call with "planned", or with the
+// engine's error.
+func setsPlan(c registrytest.Call) {
+	var p agenthost.PlanSet
+	_ = json.Unmarshal([]byte(c.Call.Arguments), &p)
+	_, err := c.Ask("", agenthost.TypePlanSet, p, new(struct{}))
+	_, _ = c.End(agenthost.End{Output: "planned", Error: endErr(err)})
+}
+
+// planning is a call id of setsPlan, plan, leaving todos with the plan
+// document doc and effect.
+func planning(id string, effect, doc string, todos ...agenthost.Todo) message.ToolCall {
+	args, _ := json.Marshal(agenthost.PlanSet{Plan: agenthost.Plan{Todos: todos, Document: doc}, Effect: effect})
+	return call(id, "plan", string(args))
+}
+
+// planned is the harness of session id of a, whose agent host also has
+// plan (setsPlan), and its State from st: a goal and its plan of todos,
+// the document ship, installed by a call of plan.
+func planned(t *testing.T, id string, a agent, st state, todos ...agenthost.Todo) (*harness, state) {
 	t.Helper()
-	a.builtins = append(a.builtins, "plan")
+	tools := maps.Clone(a.host.Tools)
+	if tools == nil {
+		tools = map[string]func(registrytest.Call){}
+	}
+	tools["plan"] = setsPlan
+	a.host.Tools = tools
 	h := linked(t, a, turn{ID: id})
-	st := prompt(t, h, state{Scope: a.scope}, "goal")
-	args, _ := json.Marshal(map[string]any{"plan": "ship", "todos": todos})
-	st, _ = commit(t, h, st, commitIn{Round: roundOf(t, h, st, call("plan", "create_plan", string(args)))})
+	st = prompt(t, h, st, "goal")
+	st, _ = commit(t, h, st, commitIn{Round: roundOf(t, h, st, planning("plan", agenthost.EffectInstall, "ship", todos...))})
 	return h, st
 }
 
-func titles(todos []agenthost.Todo) []string {
-	var out []string
-	for _, td := range todos {
-		out = append(out, td.Title)
-	}
-	return out
-}
-
-// TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo:
-// create_plan installs the plan document after the goal, starts the first
-// open todo (leaving the rest pending) and streams the todos.
-func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *testing.T) {
+// TestCommit_anInstalledPlanFollowsTheGoalAndIsStreamed: a call's plan
+// installed once its round commits is the session's plan, its document
+// follows the goal in the window, and its todos stream to the
+// subscribers.
+func TestCommit_anInstalledPlanFollowsTheGoalAndIsStreamed(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
-	h := linked(t, agent{profile: modelSpec{Model: model, Window: 8192}, builtins: []string{"plan"}}, turn{ID: "create"})
+	h := linked(t, agent{profile: modelSpec{Model: model}, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){"plan": setsPlan}}}, turn{ID: "create"})
 	st := prompt(t, h, state{}, "goal")
 	out := newStream(t)
-	r := roundOf(t, h, st, call("p2", "create_plan", `{"plan":"CoS: ship it","todos":[{"title":"done","status":"completed"},{"title":"next"},{"title":"later"}]}`))
+	todos := []agenthost.Todo{{Title: "done", Status: agenthost.TodoCompleted}, {Title: "next", Status: agenthost.TodoInProgress}, {Title: "later", Status: agenthost.TodoPending}}
+	r := roundOf(t, h, st, planning("p2", agenthost.EffectInstall, "CoS: ship it", todos...))
 
 	st, _, err := h.commit(t.Context(), st, commitIn{Round: r}, out.out)
 
-	window, todos := st.Window, st.Todos
-	var statuses []string
-	for _, td := range todos {
-		statuses = append(statuses, td.Status)
-	}
-	if err != nil || text(r.Calls[0].Out) != "Plan created successfully" || len(window) != 2 || !isPlan(window[1]) || !strings.HasSuffix(window[1].Content, "CoS: ship it") ||
-		!slices.Equal(statuses, []string{agenthost.TodoCompleted, agenthost.TodoInProgress, agenthost.TodoPending}) {
-		t.Fatalf("create = %v %q, window %q, todos %+v; want the plan after the goal and the first open todo started", err, text(r.Calls[0].Out), contents(window), todos)
+	if window := st.Window; err != nil || text(r.Calls[0].Out) != "planned" || len(window) != 2 || !isPlan(window[1]) || !strings.HasSuffix(window[1].Content, "CoS: ship it") || !slices.Equal(st.Todos, todos) {
+		t.Fatalf("plan = %v %q, window %q, todos %+v; want the plan after the goal", err, text(r.Calls[0].Out), contents(window), st.Todos)
 	}
 	var streamed []agenthost.Todo
 	for _, ev := range out.events() {
@@ -67,63 +77,50 @@ func TestCreatePlan_installsThePlanAfterTheGoalAndStartsTheFirstOpenTodo(t *test
 	}
 }
 
-// TestEditPlan_addsAndDeletesTodos: edit_plan inserts a todo at its order,
-// pending when it has no status, and deletes another, keeping the document.
-func TestEditPlan_addsAndDeletesTodos(t *testing.T) {
-	t.Parallel()
-	model, _ := scripted(t)
-	h, st := planned(t, "edit", agent{profile: modelSpec{Model: model, Window: 8192}}, tacklr.Todo{Title: "a"}, tacklr.Todo{Title: "b", Status: tacklr.TodoStatusCompleted})
-	edited := roundOf(t, h, st, call("e2", "edit_plan", `{"toAdd":[{"todo":{"title":"c"},"order":1}],"toDelete":["a"]}`))
-
-	st, _, err := h.commit(t.Context(), st, commitIn{Round: edited}, newStream(t).out)
-
-	if err != nil || text(edited.Calls[0].Out) != "Plan edited successfully" || !slices.Equal(titles(st.Todos), []string{"c", "b"}) || st.Todos[0].Status != agenthost.TodoPending || st.Document != "ship" {
-		t.Fatalf("edit = %v %q with todos %v, want c added pending and a deleted", err, text(edited.Calls[0].Out), st.Todos)
-	}
-}
-
-// TestEditPlan_aRevisedDocumentHandsOffWithIt: an edit with a revised
-// document hands off the window with the new document.
-func TestEditPlan_aRevisedDocumentHandsOffWithIt(t *testing.T) {
+// TestCommit_aPlanHandedOffRebuildsTheWindowWithItsDocument: a plan
+// handed off with a revised document rebuilds the window with the new
+// document and the model's handoff.
+func TestCommit_aPlanHandedOffRebuildsTheWindowWithItsDocument(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Text("the handoff")})
-	h, st := planned(t, "revise", agent{profile: modelSpec{Model: model, Window: 8192}}, tacklr.Todo{Title: "a"})
-	revised := roundOf(t, h, st, call("e3", "edit_plan", `{"plan":"new full plan"}`))
+	h, st := planned(t, "revise", agent{profile: modelSpec{Model: model}}, state{}, agenthost.Todo{Title: "a", Status: agenthost.TodoInProgress})
+	revised := roundOf(t, h, st, planning("e3", agenthost.EffectHandoff, "new full plan", st.Todos...))
 
 	st, _, err := h.commit(t.Context(), st, commitIn{Round: revised}, newStream(t).out)
 
-	if window := st.Window; err != nil || text(revised.Calls[0].Out) != "Plan edited successfully" || len(window) != 4 || !strings.HasSuffix(window[1].Content, "new full plan") || window[2].Content != "the handoff" {
+	if window := st.Window; err != nil || len(window) != 4 || !strings.HasSuffix(window[1].Content, "new full plan") || window[2].Content != "the handoff" {
 		t.Fatalf("revise = %v, window %q; want a handoff with the revised plan", err, contents(window))
 	}
 }
 
-// TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect: a plan
-// tool's call in a reply with other calls comes back as a correction.
-func TestPlanTools_inAReplyWithOtherCallsAreTheModelsToCorrect(t *testing.T) {
+// TestInfer_aToolThatRunsAloneIsTheModelsToCorrectInAReplyWithOtherCalls:
+// a call of a tool that does not run in parallel, in a reply with other
+// calls, comes back as a correction.
+func TestInfer_aToolThatRunsAloneIsTheModelsToCorrectInAReplyWithOtherCalls(t *testing.T) {
 	t.Parallel()
-	model, _ := scripted(t, []openaitest.Chunk{openaitest.Calls(call("c1", "complete_todo", `{"title":"a"}`), call("l1", "list_plan", "{}"))})
-	h, st := planned(t, "plan-alone", agent{profile: modelSpec{Model: model, Window: 8192}}, tacklr.Todo{Title: "a"})
+	model, _ := scripted(t, []openaitest.Chunk{openaitest.Calls(planning("c1", agenthost.EffectNone, "ship"), call("l1", "look", "{}"))})
+	m := registrytest.Manifest("plan", "look")
+	m.Tools[0].Parallel = false
+	h := linked(t, agent{profile: modelSpec{Model: model}, manifest: m}, turn{ID: "plan-alone"})
+	st := prompt(t, h, state{}, "go")
 
 	r, _, _, err := h.infer(t.Context(), st, newStream(t).out)
 
-	if err != nil || !r.Calls[0].Out.done() || !strings.Contains(text(r.Calls[0].Out), "complete_todo: cannot run in parallel with other calls") {
-		t.Fatalf("round = %+v %v; want complete_todo corrected", r.Calls, err)
+	if err != nil || !r.Calls[0].Out.done() || !strings.Contains(text(r.Calls[0].Out), "plan: cannot run in parallel with other calls") || r.Calls[1].Out.done() {
+		t.Fatalf("round = %+v %v; want plan corrected and look left to run", r.Calls, err)
 	}
 }
 
 // TestSetPlan_aStatusOrAnEffectItDoesNotKnowIsTheModelsToCorrect: a plan
 // whose todo has a status none of pending, in_progress and completed, and
-// an effect none of PlanEffect's, fail their call with a correction.
+// an effect none of none, handoff and install, fail their call with a
+// correction.
 func TestSetPlan_aStatusOrAnEffectItDoesNotKnowIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
-	set := func(name string, status tacklr.TodoStatus, effect tacklr.PlanEffect) *tacklr.Tool {
-		return tacklr.NewTool(tacklr.ToolConfig{Name: name, Handler: func(_ context.Context, cc *tacklr.CallContext) (string, error) {
-			return "set", cc.SetPlan(tacklr.Plan{Todos: []tacklr.Todo{{Title: "a", Status: status}}}, effect)
-		}})
-	}
-	r := runner(t, set("status", "blocked", tacklr.PlanEffectNone), set("effect", tacklr.TodoStatusPending, tacklr.PlanEffectInstall+1))
+	r := runner(t, map[string]func(registrytest.Call){"plan": setsPlan})
 
-	status, effect := result(t, r, state{}, call("s1", "status", "{}")), result(t, r, state{}, call("e1", "effect", "{}"))
+	status := result(t, r, state{}, planning("s1", agenthost.EffectNone, "", agenthost.Todo{Title: "a", Status: "blocked"}))
+	effect := result(t, r, state{}, planning("e1", "3", "", agenthost.Todo{Title: "a", Status: agenthost.TodoPending}))
 
 	if !strings.Contains(status, `todo "a" has status "blocked"`) || !strings.Contains(effect, `plan effect "3" is none of none, handoff, install`) {
 		t.Fatalf("results %q, %q; want the status and the effect refused", status, effect)

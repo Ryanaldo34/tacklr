@@ -71,8 +71,8 @@ type callEffect struct {
 
 // effectEntry is the entry that logs rec, a record of sc.
 func effectEntry(sc effectScope, rec effect) ledger.Entry {
-	row := session.Row{Kind: rowEffect, Key: sc.key(rec.Key), Value: encode(callEffect{effectScope: sc, Effect: rec})}
-	return ledger.Entry{Kind: kindEffect, Changes: []session.RowChange{{Row: row}}}
+	row := ledger.Row{Kind: rowEffect, Key: sc.key(rec.Key), Value: encode(callEffect{effectScope: sc, Effect: rec})}
+	return ledger.Entry{Kind: kindEffect, Changes: []ledger.RowChange{{Row: row}}}
 }
 
 // queued is a wake in the mailbox: the Seq of its entry, and the wake.

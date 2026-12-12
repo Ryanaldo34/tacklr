@@ -86,7 +86,7 @@ func (r *harness) runCall(ctx context.Context, s *sess, stop context.CancelCause
 	callCtx := ctx
 	if tool != nil && tool.timeout > 0 {
 		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, tool.timeout)
+		callCtx, cancel = context.WithTimeoutCause(ctx, tool.timeout, errTimedOut)
 		defer cancel()
 	}
 	cc := r.callContext(callCtx, s, stop, in, st, bindings, emit)
@@ -95,7 +95,7 @@ func (r *harness) runCall(ctx context.Context, s *sess, stop context.CancelCause
 		output, rewritten, err = r.runTool(callCtx, tool, cc)
 		err = cmp.Or(interrupted(ctx), err)
 	}
-	if err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+	if err != nil && errors.Is(context.Cause(callCtx), errTimedOut) {
 		err = fault.Correctionf(fault.ErrInvalid, "timed out after %s. Retry with a smaller request, fewer URLs, or a narrower search", tool.timeout)
 	}
 	out := cc.out

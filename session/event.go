@@ -10,6 +10,7 @@ import (
 // EventType categorizes events sent to the caller.
 type EventType string
 
+// The types of an event.
 const (
 	EventMessage      EventType = "message"
 	EventReasoning    EventType = "reasoning"
@@ -97,6 +98,7 @@ type Failure struct {
 // a request over the context window. Empty is any other failure.
 type FailKind string
 
+// The kinds of a failure.
 const (
 	FailRefused       FailKind = "refused"
 	FailMaxTokens     FailKind = "max_tokens"

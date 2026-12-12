@@ -31,6 +31,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
@@ -143,7 +144,7 @@ func (s *Server) run(ctx context.Context, c wire.Command) (any, error) {
 	case wire.ActionCreate:
 		c.Create.ID = c.Session
 		id, err := e.CreateSession(ctx, c.Create)
-		if !errors.Is(err, session.ErrExists) {
+		if !errors.Is(err, ledger.ErrExists) {
 			return wire.Created{ID: id}, err
 		}
 		was, err := e.Created(ctx, c.Session)
@@ -231,7 +232,7 @@ func rejection(err error) *session.Rejection {
 		r.Owner = owner.Owner
 	case conflict:
 		r.Kind, r.Prompts = session.RejectConflict, prompt.Took
-	case errors.Is(err, session.ErrNotFound), errors.Is(err, fault.ErrNotFound), errors.Is(err, brain.ErrNotFound):
+	case errors.Is(err, ledger.ErrNotFound), errors.Is(err, fault.ErrNotFound), errors.Is(err, brain.ErrNotFound):
 		r.Kind = session.RejectNotFound
 	case errors.Is(err, fault.ErrInvalid), errors.Is(err, brain.ErrInvalid):
 		r.Kind = session.RejectInvalid

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
@@ -44,7 +45,7 @@ func TestRows_loadBackAsTheStateTheyWrite(t *testing.T) {
 		Rests:       map[string]brain.Rest{},
 		Scope:       st.Scope,
 	}
-	rows := map[[2]string]session.Row{}
+	rows := map[[2]string]ledger.Row{}
 	apply := func(prev, to state) (state, error) {
 		for _, c := range stateRows(prev, to) {
 			if c.Delete {
@@ -54,7 +55,7 @@ func TestRows_loadBackAsTheStateTheyWrite(t *testing.T) {
 			}
 		}
 		keys := slices.SortedFunc(maps.Keys(rows), func(a, b [2]string) int { return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1])) })
-		var ordered []session.Row
+		var ordered []ledger.Row
 		for _, k := range keys {
 			ordered = append(ordered, rows[k])
 		}

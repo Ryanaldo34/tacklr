@@ -55,7 +55,7 @@ func (s *sess) publishAll(root session.ID) {
 			var err error
 			through, reason, err = s.publishBatch(ctx, root, from, to)
 			from = max(from, through)
-			if gone = errors.Is(err, session.ErrNotFound); gone {
+			if gone = errors.Is(err, ledger.ErrNotFound); gone {
 				return nil
 			}
 			busFailed(ctx, s.id, reason, err)

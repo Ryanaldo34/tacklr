@@ -5,6 +5,7 @@ package engine_test
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -16,12 +17,12 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr"
 	"github.com/ryanaldo34/tacklr/internal/engine"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger/postgres"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/pgtest"
-	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -36,13 +37,6 @@ import (
 func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	deploy := tacklr.NewTool(tacklr.ToolConfig{
-		Name: "deploy", Middleware: []tacklr.Middleware{tacklr.AskPermission},
-		Handler: func(context.Context) (string, error) { return "deployed", nil },
-	})
-	lookup := tacklr.NewTool(tacklr.ToolConfig{
-		Name: "lookup", Handler: func(context.Context) (string, error) { return "42", nil },
-	})
 	call := func(ch chan<- openaitest.Chunk, tc message.ToolCall) {
 		ch <- openaitest.Calls(tc)
 	}
@@ -66,11 +60,6 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 			say(ch, "all done")
 		}
 	})
-	ledger := pgLedger(t)
-	host := researching([]string{"deploy"}, []string{"lookup"}, deploy, lookup)
-	host.Agents[0].Name = "releases"
-	sessions, _ := hostedWith(t, engine.Config{Ledger: ledger}, model, host)
-	ctx := t.Context()
 	mcpTraces := make(chan trace.TraceID, 64)
 	mcpURL := mcpServer(t, func(r *http.Request, _ []byte) {
 		if sc := trace.SpanContextFromContext(telemetry.FromHeaders(r.Context(), r.Header)); sc.IsValid() {
@@ -80,6 +69,29 @@ func TestEngine_aTurnIsOneTraceThroughEverySystemItTouches(t *testing.T) {
 			}
 		}
 	})
+	ledger := pgLedger(t)
+	m := researching([]string{"deploy", "spawn_specialist"}, []string{"lookup"})
+	m.Agents[0].Name = "releases"
+	m.Tools[0].Middleware.Before = true
+	sessions, _ := hostedWith(t, engine.Config{Ledger: ledger}, model, m, registrytest.Tools{
+		Tools: map[string]func(registrytest.Call){
+			"deploy": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "deployed"}) },
+			"lookup": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "42"}) },
+			"spawn_specialist": func(c registrytest.Call) {
+				var args struct {
+					Specialist string `json:"specialist"`
+					Task       string `json:"task_description_and_context"`
+				}
+				_ = json.Unmarshal([]byte(c.Call.Arguments), &args)
+				_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: args.Specialist, Task: args.Task, Block: true}, new(agenthost.Child))
+				_, _ = c.End(agenthost.End{Error: errorOf(err)})
+			},
+		},
+		Middleware: func(string, agenthost.Invocation) (any, *agenthost.Error) {
+			return agenthost.Instructions{Instructions: []agenthost.Instruction{{Kind: agenthost.InstructAsk}}}, nil
+		},
+	})
+	ctx := t.Context()
 	id, err := sessions.CreateSession(ctx, session.Create{MCPServers: []session.MCPServer{{Type: session.MCPHTTP, Name: "kb", URL: mcpURL}}})
 	if err != nil {
 		t.Fatal(err)
@@ -206,11 +218,8 @@ func pgLedger(t *testing.T) *postgres.Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	s, err := postgres.New(pool, postgres.Options{Schema: pgtest.Schema(t)})
-	if err == nil {
-		err = s.Setup(t.Context())
-	}
-	if err != nil {
+	s := postgres.New(pool, postgres.Options{Schema: pgtest.Schema(t)})
+	if err := s.Setup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -224,17 +233,18 @@ func TestEngine_anAgentHostsBrainIsBuiltFromItsSecrets(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	url, embedded := embeddings(t)
-	k := notes(url)
-	k.Store = tacklr.KnowledgeBackend{Kind: "postgres", DSN: pgtest.Conn(t)}
-	k.Graph = &tacklr.KnowledgeBackend{Kind: "memory"}
-	k.Relations = []knowledge.RelationSpec{{Relation: "about", From: []string{"note"}, To: []string{"note"}}}
-	m := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
+	k, brain := notes(url)
+	k.Store = agenthost.Backend{Kind: "postgres"}
+	brain.Store = agenthost.DSN{DSN: pgtest.Conn(t)}
+	k.Graph, brain.Graph = &agenthost.Backend{Kind: "memory"}, &agenthost.DSN{}
+	k.Relations = []agenthost.Relation{{Relation: "about", From: []string{"note"}, To: []string{"note"}}}
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		results := openaitest.ToolResults(msgs)
 		switch len(results) {
 		case 0:
 			return openaitest.Calls(
 				openaitest.Call("s1", "save", `{"kind":"note","title":"Alpha","content":"alpha launch"}`),
-				openaitest.Call("s2", "save", `{"kind":"note","title":"Bravo","content":"bravo launch"}`))
+				openaitest.Call("s2", "save", `{"kind":"note","title":"Bravo","content":"bravo launches"}`))
 		case 2:
 			return openaitest.Calls(openaitest.Call("l1", "link", fmt.Sprintf(`{"from":%q,"to":%q,"relation":"about"}`, idOf(t, results[0]), idOf(t, results[1]))))
 		case 3:
@@ -244,7 +254,8 @@ func TestEngine_anAgentHostsBrainIsBuiltFromItsSecrets(t *testing.T) {
 		}
 		return openaitest.Text("done")
 	})
-	e, _ := hosted(t, m, tacklr.AgentHost{Agents: librarians, Knowledge: k})
+	manifest, secrets := librarians(model, k, brain)
+	e := registered(t, engine.Config{}, manifest, secrets, registrytest.Tools{Tools: knows()})
 	id := create(t, e, session.Create{})
 
 	// Act
@@ -252,7 +263,7 @@ func TestEngine_anAgentHostsBrainIsBuiltFromItsSecrets(t *testing.T) {
 
 	// Assert
 	all := strings.Join(got, "\n")
-	if len(got) != 5 || !strings.Contains(all, `"linked": true`) || !strings.Contains(all, `"type": "about"`) || !strings.Contains(all, `"score"`) || embedded.Load() == 0 {
+	if len(got) != 5 || !strings.Contains(all, `"type": "about"`) || !strings.Contains(all, `"score"`) || embedded.Load() == 0 {
 		t.Fatalf("results %q, %d embeddings; want Alpha found and Bravo related, embedded by the API", got, embedded.Load())
 	}
 }

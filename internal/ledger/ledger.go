@@ -10,10 +10,36 @@ package ledger
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/ryanaldo34/tacklr/session"
 )
+
+var (
+	// ErrNotFound is a session that is unknown, closed, or already torn
+	// down.
+	ErrNotFound = errors.New("session not found")
+	// ErrExists is a session to create whose id is taken.
+	ErrExists = errors.New("session already exists")
+)
+
+// Row is one row of a session's State: one message of the window, the
+// count, one todo, the plan, one user-state key, one permission decision
+// or one search rest. Kind names what it is and Key which one; only the
+// engine reads Value.
+type Row struct {
+	Kind  string `json:"kind"`
+	Key   string `json:"key,omitempty"`
+	Value []byte `json:"value"`
+}
+
+// RowChange is one change a step makes to its session's State: a put of
+// the row, or with Delete the removal of the row its Kind and Key name.
+type RowChange struct {
+	Row
+	Delete bool `json:"delete,omitempty"`
+}
 
 // Kind says what an entry records.
 type Kind string
@@ -27,7 +53,7 @@ type Entry struct {
 	// Changes are the State rows the entry's step changed. The Store keeps
 	// them as the State's rows from this entry on, and State reads them
 	// back; Read returns entries without them.
-	Changes []session.RowChange
+	Changes []RowChange
 	At      time.Time
 }
 
@@ -77,26 +103,26 @@ type Store interface {
 	// entry changes a row at most once. It returns each write's new tail,
 	// in writes' order. A row value is stored once per session tree,
 	// however many rows and commits hold it. It fails with
-	// session.ErrExists when a session to create is taken, and with
-	// session.ErrNotFound when one to add to is not there.
+	// ErrExists when a session to create is taken, and with
+	// ErrNotFound when one to add to is not there.
 	Append(ctx context.Context, writes ...Write) ([]session.Seq, error)
-	// Session is id's record. It fails with session.ErrNotFound.
+	// Session is id's record. It fails with ErrNotFound.
 	Session(ctx context.Context, id session.ID) (Session, error)
 	// Read is id's entries from from through to, in order, of kinds only
 	// (all kinds when kinds is empty); a to past the tail reads to the tail.
-	// It fails with session.ErrNotFound.
+	// It fails with ErrNotFound.
 	Read(ctx context.Context, id session.ID, from, to session.Seq, kinds ...Kind) ([]Entry, error)
 	// State is id's State as of entry at: the newest value of each row the
 	// entries through at put and did not delete, of kinds only (all kinds
 	// when kinds is empty), in kind and key order; an at past the tail
-	// reads as of the tail. It fails with session.ErrNotFound.
-	State(ctx context.Context, id session.ID, at session.Seq, kinds ...string) ([]session.Row, error)
+	// reads as of the tail. It fails with ErrNotFound.
+	State(ctx context.Context, id session.ID, at session.Seq, kinds ...string) ([]Row, error)
 	// Owned is the IDs of the sessions addr owns that have not ended, in
 	// ID order.
 	Owned(ctx context.Context, addr string) ([]session.ID, error)
 	// Publish records that the engine's event bus has session id's events
 	// through through: its Published moves up to it, never down. It fails
-	// with session.ErrNotFound.
+	// with ErrNotFound.
 	Publish(ctx context.Context, id session.ID, through session.Seq) error
 	// Unpublished is the IDs of the sessions addr owns, ended or not,
 	// whose Published is behind their Tail, in ID order.

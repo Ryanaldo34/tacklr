@@ -1,34 +1,32 @@
 package engine
 
 import (
-	"context"
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr"
-
-	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// ask is the outcome of an ask_user call with args, answered by answer.
-func ask(t *testing.T, args string, answer *session.Answer) callOut {
-	t.Helper()
-	h := linkedHarness(t, tacklr.AgentHost{Agents: []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", BuiltinsDisabled: []string{"plan", "children"}}}}, linking{turn: turn{ID: "s"}})
-	out, _, err := ranOn(t.Context(), h, recording(t), state{}, callIn{Tool: message.ToolCall{ID: "q1", Name: "ask_user", Arguments: args}, Answer: answer}, func(session.Event) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return out
+// asksUser is a tool of the agent host that asks its user the question its
+// arguments give, and ends its call parked, or with the engine's error.
+func asksUser(c registrytest.Call) {
+	var q agenthost.Question
+	_ = json.Unmarshal([]byte(c.Call.Arguments), &q)
+	_, err := c.Ask("", agenthost.TypeAsk, q, new(struct{}))
+	_, _ = c.End(agenthost.End{Error: endErr(err)})
 }
 
-// TestAskUser_parksTheCallOnTheQuestion: ask_user parks its call on the
+// TestAsk_parksTheCallOnTheTrimmedQuestion: a call that asks parks on the
 // question, trimmed, with its choices, by the call's id.
-func TestAskUser_parksTheCallOnTheQuestion(t *testing.T) {
+func TestAsk_parksTheCallOnTheTrimmedQuestion(t *testing.T) {
 	t.Parallel()
+	r := runner(t, map[string]func(registrytest.Call){"ask": asksUser})
 
-	parked := ask(t, `{"question":" Which approach? ","choices":["Fast"," Careful "]}`, nil)
+	parked := ran(t, r, state{}, tc("q1", "ask", `{"text":" Which approach? ","choices":["Fast"," Careful "]}`))
 
 	want := &session.Ask{CallID: "q1", Question: &session.QuestionAsk{Text: "Which approach?", Choices: []string{"Fast", "Careful"}}}
 	if !reflect.DeepEqual(parked.Ask, want) {
@@ -36,80 +34,41 @@ func TestAskUser_parksTheCallOnTheQuestion(t *testing.T) {
 	}
 }
 
-// TestAskUser_aBadQuestionIsTheModelsToCorrect: a question ask_user
-// cannot ask, empty or with a repeated choice, is the call's result for
-// the model to correct.
-func TestAskUser_aBadQuestionIsTheModelsToCorrect(t *testing.T) {
+// TestAsk_aBadQuestionIsTheModelsToCorrect: a question with no text, or
+// with a repeated choice, is the call's result for the model to correct.
+func TestAsk_aBadQuestionIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
+	r := runner(t, map[string]func(registrytest.Call){"ask": asksUser})
 	for args, want := range map[string]string{
-		`{"question":" "}`:                      "ask_user: question is required",
-		`{"question":"q","choices":["a"," a"]}`: `ask_user: choice "a" is empty or repeated`,
+		`{"text":" "}`:                      "ask: question is required",
+		`{"text":"q","choices":["a"," a"]}`: `ask: choice "a" is empty or repeated`,
 	} {
-		t.Run(want, func(t *testing.T) {
-			t.Parallel()
+		out := ran(t, r, state{}, tc("q1", "ask", args))
 
-			out := ask(t, args, nil)
-
-			if out.Result == nil || !strings.HasPrefix(out.Result.Content, want) {
-				t.Fatalf("ask = %+v, want %q", out, want)
-			}
-		})
-	}
-}
-
-// TestAskUser_theAnswerIsTheCallsResult: the user's choice, or their own
-// text, is the call's result.
-func TestAskUser_theAnswerIsTheCallsResult(t *testing.T) {
-	t.Parallel()
-	for want, ans := range map[string]session.Answer{
-		`The user chose "Careful"`:         {Choice: new(1)},
-		"The user answered: neither, ship": {Text: "neither, ship"},
-	} {
-		t.Run(want, func(t *testing.T) {
-			t.Parallel()
-
-			chosen := ask(t, `{"question":"Which?","choices":["Fast","Careful"]}`, &ans)
-
-			if chosen.Result == nil || chosen.Result.Content != want {
-				t.Fatalf("answered = %+v, want %q", chosen, want)
-			}
-		})
+		if out.Ask != nil || !strings.HasPrefix(text(out), want) {
+			t.Errorf("ask %s = %+v, want %q", args, out, want)
+		}
 	}
 }
 
 // TestPlanLock_writeToolsRunOnceThePlanExists: before the agent's plan,
-// a tool with write access is locked and list_plan has nothing to list;
-// after create_plan both run, and a second create_plan is the model's to
-// correct.
+// a tool with write access is locked; once a plan is committed it runs.
 func TestPlanLock_writeToolsRunOnceThePlanExists(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	mutate := tacklr.NewTool(tacklr.ToolConfig{Name: "mutate", Access: tacklr.ToolWriteAccess, Handler: func(context.Context) (string, error) { return "mutated", nil }})
-	r := linkedHarness(t, tacklr.AgentHost{Tools: []*tacklr.Tool{mutate}, Agents: []tacklr.HostedAgent{{Name: "support", Default: true, Model: "main", Tools: []string{"mutate"}, BuiltinsDisabled: []string{"ask", "children"}}}}, linking{turn: turn{ID: "s"}})
-	results := map[string]string{}
-	st := state{}
-	run := func(id, tool, args string) {
-		in := tc(id, tool, args)
-		out, _, content, err := runIn(t, r, st, in, recording(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		results[id], st = content, committed(t, r, st, in, out)
-	}
+	m := registrytest.Manifest("mutate")
+	m.Tools[0].Access = []string{agenthost.AccessWrite}
+	m.Agents[0].PlanLock = true
+	r := linked(t, agent{manifest: m, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
+		"mutate": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "mutated"}) },
+	}}}, turn{ID: "s"})
 
 	// Act
-	run("w0", "mutate", "{}")
-	run("l0", "list_plan", "{}")
-	run("p1", "create_plan", `{"plan":"doc","todos":[{"title":"a"}]}`)
-	run("w1", "mutate", "{}")
-	run("l1", "list_plan", "{}")
-	run("p2", "create_plan", `{"plan":"doc","todos":[{"title":"b"}]}`)
+	locked := text(ran(t, r, state{}, tc("w0", "mutate", "{}")))
+	unlocked := text(ran(t, r, state{Todos: []agenthost.Todo{{Title: "a", Status: agenthost.TodoInProgress}}}, tc("w1", "mutate", "{}")))
 
 	// Assert
-	if !strings.Contains(results["w0"], "write tools are locked until create_plan") || !strings.Contains(results["l0"], "no plan exists") {
-		t.Fatalf("before a plan = %q, %q; want the lock and nothing to list", results["w0"], results["l0"])
-	}
-	if results["w1"] != "mutated" || !strings.HasPrefix(results["l1"], "Active plan (1 todos):") || !strings.Contains(results["p2"], "active plan already exists") {
-		t.Fatalf("after the plan: %q, list %q, again %q; want write tools unlocked, the plan listed and a second plan refused", results["w1"], results["l1"], results["p2"])
+	if !strings.Contains(locked, "write tools are locked until create_plan") || unlocked != "mutated" {
+		t.Fatalf("before a plan %q, after %q; want the lock, then the tool run", locked, unlocked)
 	}
 }

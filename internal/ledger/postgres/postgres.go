@@ -10,6 +10,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -22,7 +23,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ryanaldo34/tacklr/internal/ledger"
-	"github.com/ryanaldo34/tacklr/internal/pgschema"
 	"github.com/ryanaldo34/tacklr/internal/pgtrace"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -40,14 +40,9 @@ type Store struct {
 	schema string
 }
 
-// New returns the ledger tables of opts.Schema in pool. It does no I/O. It
-// fails when the schema is not a plain identifier.
-func New(pool *pgxpool.Pool, opts Options) (*Store, error) {
-	name, err := pgschema.Name(opts.Schema)
-	if err != nil {
-		return nil, err
-	}
-	return &Store{pool: pool, schema: pgx.Identifier{name}.Sanitize()}, nil
+// New returns the ledger tables of opts.Schema in pool. It does no I/O.
+func New(pool *pgxpool.Pool, opts Options) *Store {
+	return &Store{pool: pool, schema: pgx.Identifier{cmp.Or(opts.Schema, "tacklr")}.Sanitize()}
 }
 
 // Configure sets the tracer of a host's pool config, before
@@ -70,7 +65,7 @@ func (s *Store) Setup(ctx context.Context) error {
 }
 
 const setupScript = `
-SELECT pg_advisory_xact_lock(hashtext('tacklr.ledger_setup:' || '{s}'));
+SELECT pg_advisory_xact_lock(hashtext('tacklr.ledger_setup'));
 CREATE SCHEMA IF NOT EXISTS {s};
 
 CREATE TABLE IF NOT EXISTS {s}.ledger_sessions (
@@ -124,7 +119,7 @@ func (s *Store) Session(ctx context.Context, id session.ID) (ledger.Session, err
 		FROM {s}.ledger_sessions WHERE id = $1`), id).
 		Scan(&sess.Root, &sess.Parent, &sess.Created, &tail, &sess.Owner, &sess.Ended, &published)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ledger.Session{}, session.ErrNotFound
+		return ledger.Session{}, ledger.ErrNotFound
 	}
 	if err != nil {
 		return ledger.Session{}, err
@@ -143,9 +138,9 @@ func (s *Store) Append(ctx context.Context, writes ...ledger.Write) ([]session.S
 			case err != nil:
 				return err
 			case tail == nil && w.Create != nil:
-				return session.ErrExists
+				return ledger.ErrExists
 			case tail == nil:
-				return session.ErrNotFound
+				return ledger.ErrNotFound
 			}
 			tails[i] = session.Seq(*tail)
 			return nil
@@ -275,12 +270,12 @@ func (s *Store) Read(ctx context.Context, id session.ID, from, to session.Seq, k
 		return nil
 	})
 	if err == nil && !found {
-		err = session.ErrNotFound
+		err = ledger.ErrNotFound
 	}
 	return out, err
 }
 
-func (s *Store) State(ctx context.Context, id session.ID, at session.Seq, kinds ...string) ([]session.Row, error) {
+func (s *Store) State(ctx context.Context, id session.ID, at session.Seq, kinds ...string) ([]ledger.Row, error) {
 	rows, err := s.pool.Query(ctx, s.sql(`
 		SELECT r.kind, r.key, v.data
 		FROM {s}.ledger_sessions s
@@ -292,19 +287,19 @@ func (s *Store) State(ctx context.Context, id session.ID, at session.Seq, kinds 
 	if err != nil {
 		return nil, err
 	}
-	var out []session.Row
+	var out []ledger.Row
 	found := false
 	var kind, key *string
 	var data []byte
 	_, err = pgx.ForEachRow(rows, []any{&kind, &key, &data}, func() error {
 		found = true
 		if kind != nil {
-			out = append(out, session.Row{Kind: *kind, Key: *key, Value: data})
+			out = append(out, ledger.Row{Kind: *kind, Key: *key, Value: data})
 		}
 		return nil
 	})
 	if err == nil && !found {
-		err = session.ErrNotFound
+		err = ledger.ErrNotFound
 	}
 	return out, err
 }
@@ -320,7 +315,7 @@ func (s *Store) Owned(ctx context.Context, addr string) ([]session.ID, error) {
 func (s *Store) Publish(ctx context.Context, id session.ID, through session.Seq) error {
 	tag, err := s.pool.Exec(ctx, s.sql(`UPDATE {s}.ledger_sessions SET published = GREATEST(published, $2) WHERE id = $1`), id, bigint(uint64(through)))
 	if err == nil && tag.RowsAffected() == 0 {
-		err = session.ErrNotFound
+		err = ledger.ErrNotFound
 	}
 	return err
 }

@@ -3,6 +3,7 @@ package fault
 import (
 	"cmp"
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"time"
@@ -108,8 +109,8 @@ func (r Retry) Wait(failed int) time.Duration {
 // attempts failed before; after each failed attempt, fail gets the count
 // of failed attempts and the error, and gives the wait before the next
 // attempt, or the error that ends the run. Each attempt runs in ctx
-// bounded by Timeout; an attempt that ran out of it failed on the
-// network. A cancel of ctx ends the run with ctx's error, unless the
+// bounded by Timeout; an attempt that ran out of a deadline, its own or
+// one of its requests', failed on the network. A cancel of ctx ends the run with ctx's error, unless the
 // attempt it came during succeeded.
 func (r Retry) Loop(ctx context.Context, failed int, attempt func(ctx context.Context) error, fail func(failed int, err error) (time.Duration, error)) error {
 	for {
@@ -118,7 +119,7 @@ func (r Retry) Loop(ctx context.Context, failed int, attempt func(ctx context.Co
 			attemptCtx, cancel = context.WithTimeout(ctx, r.Timeout)
 		}
 		err := attempt(attemptCtx)
-		if err != nil && ctx.Err() == nil && attemptCtx.Err() != nil {
+		if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 			err = Network(err)
 		}
 		cancel()

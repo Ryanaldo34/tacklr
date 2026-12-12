@@ -19,6 +19,7 @@ import (
 // TodoStatus is where a todo of the plan stands.
 type TodoStatus string
 
+// The statuses of a todo.
 const (
 	TodoStatusPending    TodoStatus = agenthost.TodoPending
 	TodoStatusCompleted  TodoStatus = agenthost.TodoCompleted
@@ -351,7 +352,7 @@ func cancelChildTool(d builtins.Data) *Tool {
 // workspace: a call that runs again after a crash gets the logged output
 // back. A script that hit a folder whose credentials lapsed ends the call
 // with a *credential.Expired naming them, and its session waits until the
-// host renews them. It asks no permission itself: a host that wants one
+// app renews them. It asks no permission itself: a host that wants one
 // disables it and defines its own.
 func runCommandTool(d builtins.Data) *Tool {
 	t := builtin(d, "run_command", func(_ context.Context, args struct {

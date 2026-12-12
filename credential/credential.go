@@ -22,10 +22,12 @@ type Expired struct {
 	Credentials []string `json:"credentials,omitempty"`
 }
 
+// Error is ErrExpired's text with the credentials' names.
 func (e *Expired) Error() string {
 	return fmt.Sprintf("%s: %v", ErrExpired, e.Credentials)
 }
 
+// Is reports whether target is ErrExpired.
 func (e *Expired) Is(target error) bool { return target == ErrExpired }
 
 // Named is err, an error of credential name: any ErrExpired as an
