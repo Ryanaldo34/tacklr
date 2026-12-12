@@ -2,9 +2,12 @@ package tacklr
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 
+	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 )
 
@@ -28,34 +31,75 @@ func asked(t *testing.T, hooks map[string]hookFunc, e agenthost.Envelope) agenth
 	return got
 }
 
-// TestServeHost_answersTheHostHooksItImplementsAndViolatesTheRest: an
-// agent host with Authorize answers authorize with its decision, and a
-// request it cannot decode with an error; a request of a hook it does not
-// implement is a protocol violation; its manifest names the hooks it
-// implements.
-func TestServeHost_answersTheHostHooksItImplementsAndViolatesTheRest(t *testing.T) {
+// TestServeHost_answersEachHostHookWithWhatTheAgentHostGives: credentials
+// get and refresh are the user's credential of the session tree's root,
+// or the source's error, an expiry as auth_expired; scope is the
+// session's knowledge scope; authorize is the decision; a request that
+// does not decode is an error.
+func TestServeHost_answersEachHostHookWithWhatTheAgentHostGives(t *testing.T) {
+	t.Parallel()
+	crm := func() *credstest.Store {
+		creds := credstest.New(credential.Credential{Name: "crm", Token: "tok"})
+		creds.Renews(credential.Credential{Name: "crm", Token: "tok2"})
+		return creds
+	}
+	down := credstest.New()
+	down.Fail(errors.New("vault down"))
+	b := AgentHost{
+		Scope: func(_ context.Context, s ScopeRequest) (KnowledgeScope, error) {
+			return KnowledgeScope{Namespace: Namespace{{Name: "org", Value: s.Root}}, Principals: []string{s.Agent}}, nil
+		},
+		Authorize: func(_ context.Context, a Authorization) (Decision, error) {
+			return Decision{Allow: a.Caller.Subject == "spiffe://acme/ops" && a.Action == "prompt", Reason: "ops prompts " + a.Session}, nil
+		},
+	}
+	for name, tc := range map[string]struct {
+		creds   credential.Credentials
+		request agenthost.Envelope
+		typ     string
+		body    string
+	}{
+		"credentials.get": {crm(), agenthost.New(agenthost.TypeCredentialsGet, nil, agenthost.CredentialsGet{Root: "root", Name: "crm"}),
+			agenthost.TypeResult, `{"name":"crm","token":"tok"}`},
+		"credentials.refresh": {crm(), agenthost.New(agenthost.TypeCredentialsRefresh, nil, agenthost.CredentialsRefresh{Root: "root", Stale: agenthost.Credential{Name: "crm", Token: "tok"}}),
+			agenthost.TypeResult, `{"name":"crm","token":"tok2"}`},
+		"credentials.get of a credential the user has none of": {crm(), agenthost.New(agenthost.TypeCredentialsGet, nil, agenthost.CredentialsGet{Root: "root", Name: "drive"}),
+			agenthost.TypeError, `{"kind":"auth_expired","text":"credential expired"}`},
+		"credentials.get of a source that is down": {down, agenthost.New(agenthost.TypeCredentialsGet, nil, agenthost.CredentialsGet{Root: "root", Name: "crm"}),
+			agenthost.TypeError, `{"kind":"other","text":"vault down"}`},
+		"scope": {nil, agenthost.New(agenthost.TypeScope, nil, agenthost.ScopeRequest{Session: "s1", Root: "acme", Agent: "support"}),
+			agenthost.TypeResult, `{"namespace":[{"name":"org","value":"acme"}],"principals":["support"]}`},
+		"authorize": {nil, agenthost.New(agenthost.TypeAuthorize, nil, agenthost.Authorize{Caller: agenthost.Caller{Subject: "spiffe://acme/ops"}, Action: "prompt", Session: "s1", Root: "s1"}),
+			agenthost.TypeResult, `{"allow":true,"reason":"ops prompts s1"}`},
+		"an authorize that does not decode": {nil, agenthost.New(agenthost.TypeAuthorize, nil, "not an authorize"),
+			agenthost.TypeError, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tc.request.ID = 1
+
+			got := asked(t, b.hostHooks(traced(tc.creds)), tc.request)
+
+			if got.Type != tc.typ || got.Re != 1 || tc.body != "" && string(got.Body) != tc.body {
+				t.Fatalf("%s answered %s %s to %d; want %s %s to 1", name, got.Type, got.Body, got.Re, tc.typ, tc.body)
+			}
+		})
+	}
+}
+
+// TestServeHost_aHookTheAgentHostDoesNotImplementIsAViolation: the
+// manifest names the hooks an agent host implements, and a request of
+// another is a protocol violation.
+func TestServeHost_aHookTheAgentHostDoesNotImplementIsAViolation(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	b := AgentHost{Authorize: func(_ context.Context, a Authorization) (Decision, error) {
-		return Decision{Allow: a.Caller.Subject == "spiffe://acme/ops" && a.Action == "prompt", Reason: "ops prompts " + a.Session}, nil
-	}}
+	b := AgentHost{Authorize: func(context.Context, Authorization) (Decision, error) { return Decision{}, nil }}
 	hooks := b.hostHooks(nil)
-	authorize := agenthost.New(agenthost.TypeAuthorize, nil, agenthost.Authorize{Caller: agenthost.Caller{Subject: "spiffe://acme/ops"}, Action: "prompt", Session: "s1", Root: "s1"})
-	authorize.ID = 1
 
 	// Act
-	decided := asked(t, hooks, authorize)
 	scope := asked(t, hooks, agenthost.New(agenthost.TypeScope, nil, agenthost.ScopeRequest{Session: "s1"}))
-	garbled := asked(t, hooks, agenthost.New(agenthost.TypeAuthorize, nil, "not an authorize"))
 
 	// Assert
-	var d agenthost.Decision
-	if err := decided.Decode(&d); err != nil || decided.Type != agenthost.TypeResult || decided.Re != 1 || d != (agenthost.Decision{Allow: true, Reason: "ops prompts s1"}) {
-		t.Fatalf("authorize answered %+v %v; want ops allowed to prompt s1", decided, err)
-	}
-	if garbled.Type != agenthost.TypeError {
-		t.Fatalf("a garbled authorize answered %q; want an error", garbled.Type)
-	}
 	if scope.Type != agenthost.TypeViolation || implemented(hooks) != (agenthost.HostHooks{Authorize: true}) {
 		t.Fatalf("scope answered %q, the manifest names %+v; want a violation, and authorize alone", scope.Type, implemented(hooks))
 	}

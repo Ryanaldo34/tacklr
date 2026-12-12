@@ -236,20 +236,13 @@ type Sandbox struct {
 // through the engine. When the registration hangs up, or cannot be made,
 // it waits link's backoff and registers again. It returns ctx's
 // error when ctx ends, the error of b's Skills when it cannot list them,
-// an error that is ErrInvalid naming each field of link, else of b, to
-// fix for a configuration the engine would refuse, or listing every
-// failure the engine found when it refused it, and ErrReplaced once a
-// newer registration replaced this one and its calls ended.
+// an error that is ErrInvalid naming link's URL when it is no https URL,
+// each field of b to fix for a configuration the engine would refuse, or
+// every failure the engine found when it refused it, and ErrReplaced once
+// a newer registration replaced this one and its calls ended.
 func Serve(ctx context.Context, link Link, b AgentHost) error {
-	var errs []error
-	if link.TLS == nil {
-		errs = append(errs, errors.New("Link.TLS is required: the agent host's client certificate and the roots that verify the engine"))
-	}
 	if u, err := url.Parse(link.URL); err != nil || u.Scheme != "https" || u.Host == "" {
-		errs = append(errs, fmt.Errorf("Link.URL %q is not the engine's https://host:port", link.URL))
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("%w: %w", ErrInvalid, errors.Join(errs...))
+		return fmt.Errorf("%w: Link.URL %q is not the engine's https://host:port", ErrInvalid, link.URL)
 	}
 	manifest, secrets, tools, err := b.manifest(ctx)
 	if err != nil {
@@ -302,9 +295,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 			return
 		}
 		added[t] = true
-		if tools[t.Name()] == nil {
-			tools[t.Name()] = t
-		}
+		tools[t.Name()] = t
 		m.Tools = append(m.Tools, wireTool(t))
 	}
 	for _, t := range b.Tools {

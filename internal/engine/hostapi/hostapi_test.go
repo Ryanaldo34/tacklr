@@ -69,10 +69,7 @@ func serveQueue(t *testing.T, m agenthost.Manifest, secrets agenthost.Secrets, h
 		t.Fatal(err)
 	}
 	L := memory.New()
-	e, err := engine.New(engine.Config{Ledger: L, Registry: reg, Addr: "proc", Backoff: 5 * time.Millisecond, Bus: events})
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := engine.New(engine.Config{Ledger: L, Registry: reg, Addr: "proc", Backoff: 5 * time.Millisecond, Bus: events})
 	t.Cleanup(func() {
 		if err := e.Shutdown(context.Background()); err != nil {
 			t.Error(err)
@@ -291,10 +288,7 @@ func TestHostAPI_aSessionIsDrivenOverHTTPAndItsSocketToItsDeletion(t *testing.T)
 	// Arrange
 	a := serve(t, registrytest.Manifest(), registrytest.Secrets(answers(t)), registrytest.Tools{})
 	ctx := t.Context()
-	other, err := engine.New(engine.Config{Ledger: a.ledger, Registry: a.reg, Addr: "other"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := engine.New(engine.Config{Ledger: a.ledger, Registry: a.reg, Addr: "other"})
 	t.Cleanup(func() { _ = other.Shutdown(context.Background()) })
 	if _, err := other.CreateSession(ctx, session.Create{ID: "theirs"}); err != nil {
 		t.Fatal(err)

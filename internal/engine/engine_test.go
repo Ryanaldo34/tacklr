@@ -39,10 +39,7 @@ import (
 func start(t *testing.T, cfg engine.Config) *engine.Engine {
 	t.Helper()
 	cfg.Backoff = cmp.Or(cfg.Backoff, 5*time.Millisecond)
-	e, err := engine.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := engine.New(cfg)
 	t.Cleanup(func() {
 		if err := e.Shutdown(context.Background()); err != nil {
 			t.Error(err)
@@ -433,22 +430,6 @@ func hosted(t *testing.T, provider string, m agenthost.Manifest, host registryte
 func hostedWith(t *testing.T, cfg engine.Config, provider string, m agenthost.Manifest, host registrytest.Tools) (*engine.Engine, *registry.Server) {
 	t.Helper()
 	return registered(t, cfg, m, registrytest.Secrets(provider), host)
-}
-
-// TestNew_refusesAConfigWithoutALedgerARegistryOrAnAddress: an engine
-// needs a ledger, a registry for its agent hosts, and its own address.
-func TestNew_refusesAConfigWithoutALedgerARegistryOrAnAddress(t *testing.T) {
-	t.Parallel()
-	full := engine.Config{Ledger: memory.New(), Registry: registry.New(registry.Config{}), Addr: "proc"}
-	for name, cfg := range map[string]engine.Config{
-		"no ledger":   {Registry: full.Registry, Addr: full.Addr},
-		"no registry": {Ledger: full.Ledger, Addr: full.Addr},
-		"no address":  {Ledger: full.Ledger, Registry: full.Registry},
-	} {
-		if _, err := engine.New(cfg); err == nil {
-			t.Errorf("an engine with %s was made", name)
-		}
-	}
 }
 
 // TestEngine_deleteErasesAClosedTree: closing a session closes the sessions

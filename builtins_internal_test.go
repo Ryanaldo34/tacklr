@@ -28,6 +28,7 @@ func TestPlanChanges_refuseWhatTheyCannotApply(t *testing.T) {
 		change planChange
 	}{
 		"plan document text is required":    {nil, createPlanChange(createTodosArgs{Plan: "  ", Todos: []Todo{{Title: "a"}}})},
+		"an active plan already exists":     {plan, createPlanChange(createTodosArgs{Plan: "valid", Todos: []Todo{{Title: "c"}}})},
 		"at least one todo":                 {nil, createPlanChange(createTodosArgs{Plan: "valid"})},
 		"no plan exists":                    {nil, editPlanChange(editTodosArgs{ToDelete: []string{"a"}})},
 		"plan document is unchanged":        {plan, editPlanChange(editTodosArgs{Plan: " doc "})},
@@ -68,7 +69,7 @@ func TestBuiltins_aCallTheyCannotServeIsTheModelsToCorrect(t *testing.T) {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()
 
-			got := called(t, tc.host, message.ToolCall{ID: "c1", Name: tc.tool, Arguments: tc.args})
+			got, _ := called(t, tc.host, message.ToolCall{ID: "c1", Name: tc.tool, Arguments: tc.args}, nil)
 
 			if !strings.HasPrefix(got, want) {
 				t.Fatalf("call = %q, want %q", got, want)
@@ -89,7 +90,7 @@ func TestReadSkill_readsTheSkillsInstructions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := called(t, AgentHost{Skills: skills.Dir{Root: root}}, message.ToolCall{ID: "c1", Name: "read_skill", Arguments: `{"name":"research"}`})
+	got, _ := called(t, AgentHost{Skills: skills.Dir{Root: root}}, message.ToolCall{ID: "c1", Name: "read_skill", Arguments: `{"name":"research"}`}, nil)
 
 	if !strings.Contains(got, "Verify claims.") {
 		t.Fatalf("read_skill = %q, want the instructions", got)
@@ -121,7 +122,7 @@ func TestPlanChanges_applyWhatTheyAreAsked(t *testing.T) {
 // TestChildren_sayWhatTheEngineAnswered: spawn_specialist that does not
 // block names the child it started, list_children lists the running
 // children or says there are none, and cancel_child names the child it
-// stopped.
+// stopped; a spawn or a cancel the engine refuses is its error.
 func TestChildren_sayWhatTheEngineAnswered(t *testing.T) {
 	t.Parallel()
 	_, _, tools := manifestOf(t, AgentHost{
@@ -144,18 +145,35 @@ func TestChildren_sayWhatTheEngineAnswered(t *testing.T) {
 	none := endOf(t, tools["list_children"], `{}`, nil, engine(nil))
 	listed := endOf(t, tools["list_children"], `{}`, nil, engine([]agenthost.Child{{ID: "s/c1", Name: "researcher"}}))
 	cancelled := endOf(t, tools["cancel_child"], `{"child_id":"s/c1"}`, nil, engine(nil))
+	refuse := func(agenthost.Envelope) (any, *agenthost.Error) {
+		return nil, &agenthost.Error{Kind: agenthost.KindInvalid, Text: "no such child"}
+	}
+	spawnRefused := endOf(t, tools["spawn_specialist"], `{"specialist":"researcher","task_description_and_context":"dig"}`, nil, refuse)
+	cancelRefused := endOf(t, tools["cancel_child"], `{"child_id":"ghost"}`, nil, refuse)
 
 	if !strings.HasPrefix(spawned.Output, "Specialist s/c1 started (name=researcher)") || none.Output != "No jobs." ||
 		!strings.Contains(listed.Output, "- id=s/c1 name=researcher") || cancelled.Output != "Job s/c1 cancelled and removed." {
 		t.Fatalf("outputs %q, %q, %q, %q; want each naming what the engine answered", spawned.Output, none.Output, listed.Output, cancelled.Output)
 	}
+	if spawnRefused.Error == nil || spawnRefused.Error.Text != "no such child" || cancelRefused.Error == nil || cancelRefused.Error.Text != "no such child" {
+		t.Fatalf("refused spawn %+v and cancel %+v; want the engine's error", spawnRefused.Error, cancelRefused.Error)
+	}
 }
 
-// TestAskUser_isTheUsersAnswer: ask_user run again with the user's answer
-// is the choice it names, or the text the user gave.
+// TestAskUser_isTheUsersAnswer: ask_user's first run asks the question and
+// parks; run again with the user's answer it is the choice it names, or
+// the text the user gave.
 func TestAskUser_isTheUsersAnswer(t *testing.T) {
 	t.Parallel()
 	_, _, tools := manifestOf(t, AgentHost{Agents: []HostedAgent{{Name: "support", Model: "main"}}})
+	var asked string
+	parked := endOf(t, tools["ask_user"], `{"question":"Ship?","choices":["yes","no"]}`, nil, func(e agenthost.Envelope) (any, *agenthost.Error) {
+		asked = string(e.Body)
+		return struct{}{}, nil
+	})
+	if parked != (agenthost.End{}) || asked != `{"text":"Ship?","choices":["yes","no"]}` {
+		t.Fatalf("the first run asked %s and ended %+v; want the question asked and the call parked", asked, parked)
+	}
 	one := 1
 	for want, answer := range map[string]session.Answer{
 		`The user chose "no"`:         {Choice: &one},
@@ -168,5 +186,81 @@ func TestAskUser_isTheUsersAnswer(t *testing.T) {
 		if err != nil || got != want {
 			t.Fatalf("ask_user = %q %v; want %q", got, err, want)
 		}
+	}
+}
+
+// TestPlanTools_leaveThePlanTheirChangeMakes: each plan tool reads the
+// session's plan, leaves the plan its change makes with the window effect
+// it asks for, and says what it did; list_plan lists the plan, or says
+// there is none; a plan the engine refuses is the tool's error.
+func TestPlanTools_leaveThePlanTheirChangeMakes(t *testing.T) {
+	t.Parallel()
+	_, _, tools := manifestOf(t, AgentHost{Agents: []HostedAgent{{Name: "support", Default: true, Model: "main"}}})
+	open := agenthost.Plan{Document: "doc", Todos: []agenthost.Todo{{Title: "a", Status: agenthost.TodoInProgress, Description: "first"}}}
+	for name, tc := range map[string]struct {
+		tool, args string
+		plan       agenthost.Plan
+		refuse     bool
+		set, out   string
+	}{
+		"create_plan installs the plan it creates": {"create_plan", `{"plan":"doc","todos":[{"title":"a"}]}`, agenthost.Plan{}, false,
+			`{"todos":[{"title":"a","status":"in_progress"}],"document":"doc","effect":"install"}`, "Plan created successfully"},
+		"complete_todo of the last open todo completes the plan": {"complete_todo", `{"title":"a"}`, open, false,
+			`{"todos":[{"title":"a","status":"completed","description":"first"}],"document":"doc","effect":"none"}`, "All todos completed successfully"},
+		"edit_plan with a revised document hands off": {"edit_plan", `{"plan":"new doc"}`, open, false,
+			`{"todos":[{"title":"a","status":"in_progress","description":"first"}],"document":"new doc","effect":"handoff"}`, "Plan edited successfully"},
+		"list_plan lists the plan":                {"list_plan", `{}`, open, false, "", agenthost.FormatPlan(open.Todos)},
+		"list_plan of no plan says to create one": {"list_plan", `{}`, agenthost.Plan{}, false, "", "no plan exists yet; call create_plan first"},
+		"a plan the engine refuses is the error":  {"create_plan", `{"plan":"doc","todos":[{"title":"a"}]}`, agenthost.Plan{}, true, "", "todo status is invalid"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var set string
+
+			end := endOf(t, tools[tc.tool], tc.args, nil, func(e agenthost.Envelope) (any, *agenthost.Error) {
+				switch {
+				case e.Type == agenthost.TypePlanGet:
+					return tc.plan, nil
+				case tc.refuse:
+					return nil, &agenthost.Error{Kind: agenthost.KindInvalid, Text: "todo status is invalid"}
+				}
+				set = string(e.Body)
+				return struct{}{}, nil
+			})
+
+			got := end.Output
+			if end.Error != nil {
+				got = end.Error.Text
+			}
+			if set != tc.set || got != tc.out {
+				t.Fatalf("%s left %s and answered %q; want %s and %q", tc.tool, set, got, tc.set, tc.out)
+			}
+		})
+	}
+}
+
+// TestRunCommand_isTheScriptsExitAndOutput: run_command runs its command,
+// trimmed, as the script of one side effect, and is the script's exit,
+// whether its output was cut, and its stdout, ended by a newline, and
+// stderr; a script the sandbox cannot run fails the call with its error.
+func TestRunCommand_isTheScriptsExitAndOutput(t *testing.T) {
+	t.Parallel()
+	host := AgentHost{Sandbox: sandboxOf(t)}
+	for name, tc := range map[string]struct {
+		answer any
+		want   string
+	}{
+		"a script that ran":               {agenthost.Ran{Exit: 2, Truncated: true, Stdout: "a", Stderr: "e\n"}, "exit=2 truncated=true\n--- stdout ---\na\n--- stderr ---\ne\n"},
+		"a script the sandbox cannot run": {&agenthost.Error{Kind: agenthost.KindInvalid, Text: "no worker"}, "no worker"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got, sent := called(t, host, message.ToolCall{ID: "c1", Name: "run_command", Arguments: `{"command":" ls work "}`}, map[string]any{agenthost.TypeSandboxRun: tc.answer})
+
+			if sent[agenthost.TypeSandboxRun] != `{"script":"ls work"}` || !strings.Contains(got, tc.want) {
+				t.Fatalf("run_command sent %s and answered %q; want the script and %q", sent[agenthost.TypeSandboxRun], got, tc.want)
+			}
+		})
 	}
 }

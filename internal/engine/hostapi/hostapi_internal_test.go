@@ -93,10 +93,7 @@ func TestCaller_aGatewayNamesItsCallerAndAnyOtherClientIsItsCertificate(t *testi
 func TestServe_aRequestTheEngineCannotTakeIsRejectedByItsKind(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	e, err := engine.New(engine.Config{Ledger: memory.New(), Registry: registry.New(registry.Config{}), Addr: "proc"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := engine.New(engine.Config{Ledger: memory.New(), Registry: registry.New(registry.Config{}), Addr: "proc"})
 	s := New(Config{Engine: e})
 	cases := map[string]struct {
 		r      *http.Request
@@ -127,10 +124,7 @@ func TestServe_aRequestTheEngineCannotTakeIsRejectedByItsKind(t *testing.T) {
 func TestRun_aCommandTheEngineCannotRunIsRejectedByItsKind(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	e, err := engine.New(engine.Config{Ledger: memory.New(), Registry: registry.New(registry.Config{}), Addr: "proc"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := engine.New(engine.Config{Ledger: memory.New(), Registry: registry.New(registry.Config{}), Addr: "proc"})
 	s := New(Config{Engine: e})
 
 	// Act

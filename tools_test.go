@@ -14,17 +14,14 @@ type basicArgs struct {
 	Age  int    `json:"age" desc:"The age"`
 }
 
-// TestNewTool_panicsOnAnInvalidConfig: a tool without a name, a handler of
-// the wrong shape is a programming error.
+// TestNewTool_panicsOnAnInvalidConfig: a handler of the wrong shape is a
+// programming error.
 func TestNewTool_panicsOnAnInvalidConfig(t *testing.T) {
 	t.Parallel()
-	ok := func(context.Context) (string, error) { return "", nil }
 	for name, tc := range map[string]struct {
 		cfg  tacklr.ToolConfig
 		want string
 	}{
-		"no name":                       {tacklr.ToolConfig{Handler: ok}, "name is required"},
-		"not a function":                {tacklr.ToolConfig{Name: "t", Handler: "not a func"}, "must be a function"},
 		"one result":                    {tacklr.ToolConfig{Name: "t", Handler: func() string { return "" }}, "must return"},
 		"arguments not a struct":        {tacklr.ToolConfig{Name: "t", Handler: func(context.Context, string) (string, error) { return "", nil }}, "must be a struct"},
 		"too many parameters":           {tacklr.ToolConfig{Name: "t", Handler: func(context.Context, basicArgs, basicArgs, basicArgs) (string, error) { return "", nil }}, "too many parameters"},

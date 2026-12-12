@@ -15,10 +15,7 @@ func TestOwn_aSessionDroppedWhileACallerWaitsToLockItIsReadAgainForThatCaller(t 
 	t.Parallel()
 	// Arrange
 	L := memory.New()
-	e, err := New(Config{Ledger: L, Registry: registry.New(registry.Config{}), Addr: "proc"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := New(Config{Ledger: L, Registry: registry.New(registry.Config{}), Addr: "proc"})
 	ctx := t.Context()
 	if _, err := L.Append(ctx, e.newSession("s", ledger.Session{Root: "s"}, newState("s", identity{}, nil), nil)); err != nil {
 		t.Fatal(err)

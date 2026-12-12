@@ -142,10 +142,7 @@ func run(ctx context.Context, cfg config) error {
 	}
 
 	reg := registry.New(registry.Config{AttachTimeout: cfg.attach})
-	e, err := engine.New(engine.Config{Ledger: ledger, Registry: reg, Addr: cfg.addr, Backoff: cfg.backoff, Bus: events})
-	if err != nil {
-		return err
-	}
+	e := engine.New(engine.Config{Ledger: ledger, Registry: reg, Addr: cfg.addr, Backoff: cfg.backoff, Bus: events})
 	api := hostapi.New(hostapi.Config{
 		Engine: e, TLS: cfg.hostAPITLS, Gateways: cfg.gateways, SubjectHeader: cfg.subjectHeader, ClaimsHeader: cfg.claimsHeader,
 		Queue: queue, SubjectAttribute: cfg.subjectAttribute, ClaimsAttribute: cfg.claimsAttribute, Backoff: cfg.backoff,

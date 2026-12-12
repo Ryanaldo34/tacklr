@@ -18,6 +18,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
 )
 
@@ -129,35 +130,122 @@ func TestServeRunsEachStreamItIsAskedForAndEndsOnceReplacedAndDrained(t *testing
 	require.Equal(t, hello, <-echoes)
 }
 
-func TestServeRegistersAgainOnceItsRegistrationHungUp(t *testing.T) {
+func TestServeRegistersAgainOnceItsRegistrationEnds(t *testing.T) {
+	for name, ended := range map[string]func(w http.ResponseWriter, registered agenthost.Envelope){
+		"the engine hung up": func(w http.ResponseWriter, registered agenthost.Envelope) { answer(w, registered) },
+		"the engine answered register with no result": func(w http.ResponseWriter, _ agenthost.Envelope) {
+			answer(w, agenthost.New("teleport", nil, struct{}{}))
+		},
+		"the engine sent a frame the control stream cannot take": func(w http.ResponseWriter, registered agenthost.Envelope) {
+			answer(w, registered)
+			send(w, agenthost.New("teleport", nil, struct{}{}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			registers := make(chan agenthost.Register, 2)
+			link := engineAt(t, func(w http.ResponseWriter, r *http.Request) {
+				first, _ := agenthost.Read(r.Body)
+				var req agenthost.Register
+				_ = first.Decode(&req)
+				select {
+				case registers <- req:
+				case <-r.Context().Done():
+					return
+				}
+				registered := agenthost.New(agenthost.TypeResult, nil, agenthost.Registered{Digest: agenthost.Digest(req.Manifest)})
+				registered.Re = first.ID
+				ended(w, registered)
+			})
+			manifest, secrets := testManifest("1")
+			ctx, cancel := context.WithCancel(t.Context())
+			served := make(chan error, 1)
+			go func() { served <- serve(ctx, link, manifest, secrets, echo) }()
+
+			// Act
+			first := <-registers
+			again := <-registers
+			cancel()
+
+			// Assert
+			require.Equal(t, first, again)
+			require.ErrorIs(t, <-served, context.Canceled)
+		})
+	}
+}
+
+func TestServeAnswersEachStreamWithTheAgentHostsToolsMiddlewareAndHooks(t *testing.T) {
 	// Arrange
-	registers := make(chan agenthost.Register, 2)
+	ping := NewTool(ToolConfig{Name: "ping", Middleware: []Middleware{AskPermission}, Handler: func() (string, error) { return "pong", nil }})
+	b := AgentHost{
+		Name: "acme", Models: []ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk", Model: "gpt"}}, Tools: []*Tool{ping},
+		Agents:    []HostedAgent{{Name: "support", Model: "main", Tools: []string{"ping"}}},
+		Authorize: func(context.Context, Authorization) (Decision, error) { return Decision{Allow: true}, nil },
+	}
+	answered := make(chan string, 3)
 	link := engineAt(t, func(w http.ResponseWriter, r *http.Request) {
-		first, _ := agenthost.Read(r.Body)
-		var req agenthost.Register
-		_ = first.Decode(&req)
-		select {
-		case registers <- req:
-		case <-r.Context().Done():
+		_, _ = agenthost.Read(r.Body)
+		var request agenthost.Envelope
+		switch r.URL.Path {
+		case agenthost.PathRegister:
+			answer(w, agenthost.New(agenthost.TypeResult, nil, agenthost.Registered{}))
+			for _, endpoint := range []agenthost.Endpoint{agenthost.EndpointCall, agenthost.EndpointMiddleware, agenthost.EndpointHost} {
+				send(w, agenthost.New(agenthost.TypeWork, nil, agenthost.Work{Endpoint: endpoint, Ticket: string(endpoint)}))
+			}
+			<-r.Context().Done()
 			return
+		case agenthost.EndpointCall.Path():
+			request = agenthost.New(agenthost.TypeOpen, nil, agenthost.Open{Call: agenthost.Call{ID: "c1", Tool: "ping", Arguments: "{}"}})
+		case agenthost.EndpointMiddleware.Path():
+			request = agenthost.New(agenthost.TypeBefore, nil, agenthost.Invocation{Tool: "ping", CallID: "c1", Arguments: "{}"})
+		case agenthost.EndpointHost.Path():
+			request = agenthost.New(agenthost.TypeAuthorize, nil, agenthost.Authorize{Caller: agenthost.Caller{Subject: "ops"}, Action: "prompt"})
 		}
-		registered := agenthost.New(agenthost.TypeResult, nil, agenthost.Registered{Digest: agenthost.Digest(req.Manifest)})
-		registered.Re = first.ID
-		answer(w, registered)
+		request.ID = 1
+		answer(w, request)
+		reply, _ := agenthost.Read(r.Body)
+		if reply.Type == agenthost.TypeEnd {
+			logged := agenthost.New(agenthost.TypeResult, nil, agenthost.Logged{})
+			logged.Re = reply.ID
+			send(w, logged)
+		}
+		answered <- r.URL.Path + " " + string(reply.Body)
 	})
-	manifest, secrets := testManifest("1")
 	ctx, cancel := context.WithCancel(t.Context())
 	served := make(chan error, 1)
-	go func() { served <- serve(ctx, link, manifest, secrets, echo) }()
+	go func() { served <- Serve(ctx, link, b) }()
 
 	// Act
-	first := <-registers
-	again := <-registers
+	got := []string{<-answered, <-answered, <-answered}
 	cancel()
 
 	// Assert
-	require.Equal(t, first, again)
+	require.ElementsMatch(t, []string{
+		agenthost.EndpointCall.Path() + ` {"output":"pong"}`,
+		agenthost.EndpointMiddleware.Path() + ` {"instructions":[{"kind":"ask"}]}`,
+		agenthost.EndpointHost.Path() + ` {"allow":true}`,
+	}, got)
 	require.ErrorIs(t, <-served, context.Canceled)
+}
+
+func TestManifestCarriesEachRetryAndKeepsMCPHeadersInTheSecrets(t *testing.T) {
+	// Arrange
+	crm := session.MCPServer{Name: "crm", URL: "https://crm.example/mcp", Headers: []session.MCPHeader{{Name: "X-Key", Value: "secret"}}}
+	b := AgentHost{
+		Name:   "acme",
+		Models: []ModelProfile{{Name: "main", Kind: "openai", APIKey: "sk", Model: "gpt", Retry: &Retry{Attempts: 2}}},
+		MCP:    []HostedMCP{{Server: crm, Retry: &Retry{Attempts: 3}}},
+		Agents: []HostedAgent{{Name: "support", Model: "main", MCP: []string{"crm"}}},
+	}
+
+	// Act
+	m, s, _, err := b.manifest(t.Context())
+
+	// Assert
+	require.NoError(t, err)
+	require.Equal(t, 2, m.Models[0].Retry.Attempts)
+	require.Equal(t, agenthost.MCP{Server: agenthost.MCPServer{Name: "crm", URL: "https://crm.example/mcp"}, Retry: &agenthost.Retry{Attempts: 3}}, m.MCP[0])
+	require.Equal(t, map[string]agenthost.MCPSecrets{"crm": {Headers: map[string]string{"X-Key": "secret"}}}, s.MCP)
 }
 
 func TestServeRefusesAConfigurationItCannotServeWithEveryFailure(t *testing.T) {
@@ -171,8 +259,8 @@ func TestServeRefusesAConfigurationItCannotServeWithEveryFailure(t *testing.T) {
 		is   error
 		want []string
 	}{
-		"a link with no TLS and no https URL": {Link{URL: "engine:7443"}, AgentHost{}, ErrInvalid, []string{
-			"Link.TLS is required", `Link.URL "engine:7443" is not the engine's https://host:port`,
+		"a link with no https URL": {Link{URL: "engine:7443"}, AgentHost{}, ErrInvalid, []string{
+			`Link.URL "engine:7443" is not the engine's https://host:port`,
 		}},
 		"skills that cannot be listed": {link, AgentHost{Skills: skills.Dir{Root: notDir}}, syscall.ENOTDIR, []string{
 			"tacklr: AgentHost.Skills cannot list the skills",
@@ -202,26 +290,33 @@ func TestServeRefusesAConfigurationItCannotServeWithEveryFailure(t *testing.T) {
 
 // called is the output, or the error text, of a call tc of b's built-in
 // tool, served as b serves it on the default agent, all its built-ins but
-// the plan's on, by an engine that runs each side effect, stops one whose
-// attempt failed with its error, and answers each other hook with an
-// empty result.
-func called(t *testing.T, b AgentHost, tc message.ToolCall) string {
+// the plan's on, and the body of each hook request it sent, by type, to
+// an engine that runs each side effect, stops one whose attempt failed
+// with its error, answers each hook of answers with its answer, an
+// *agenthost.Error as an error, and each other with an empty result.
+func called(t *testing.T, b AgentHost, tc message.ToolCall, answers map[string]any) (string, map[string]string) {
 	t.Helper()
 	b.Agents = []HostedAgent{{Name: "support", Default: true, Model: "main", BuiltinsDisabled: []string{"plan"}}}
 	_, _, tools := manifestOf(t, b)
+	sent := map[string]string{}
 	end := endOf(t, tools[tc.Name], tc.Arguments, nil, func(e agenthost.Envelope) (any, *agenthost.Error) {
-		switch e.Type {
-		case agenthost.TypeEffectBegin:
+		sent[e.Type] = string(e.Body)
+		switch answer := answers[e.Type]; {
+		case e.Type == agenthost.TypeEffectBegin:
 			return agenthost.EffectStart{Go: &agenthost.Go{StableKey: "c1/effect"}}, nil
-		case agenthost.TypeEffectFail:
+		case e.Type == agenthost.TypeEffectFail:
 			return agenthost.Verdict{Verdict: agenthost.VerdictStop}, nil
+		case answer == nil:
+			return struct{}{}, nil
+		default:
+			failed, _ := answer.(*agenthost.Error)
+			return answer, failed
 		}
-		return struct{}{}, nil
 	})
 	if end.Error != nil {
-		return end.Error.Text
+		return end.Error.Text, sent
 	}
-	return end.Output
+	return end.Output, sent
 }
 
 // manifestOf is b's manifest and secrets, with the main model, and the

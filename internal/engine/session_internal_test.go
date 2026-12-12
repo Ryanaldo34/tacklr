@@ -19,10 +19,7 @@ func TestCommit_aWakeToASessionNotInMemoryIsLoggedForItsNextRead(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	L := memory.New()
-	e, err := New(Config{Ledger: L, Registry: registry.New(registry.Config{}), Addr: "proc"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := New(Config{Ledger: L, Registry: registry.New(registry.Config{}), Addr: "proc"})
 	ctx := t.Context()
 	for _, id := range []session.ID{"parent", "child"} {
 		if _, err := L.Append(ctx, e.newSession(id, ledger.Session{Root: "parent"}, newState(id, identity{}, nil), nil)); err != nil {

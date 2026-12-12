@@ -27,7 +27,8 @@ func exaAt(t *testing.T, handler http.HandlerFunc) *Exa {
 // client.
 func runWeb(t *testing.T, client *Exa, name, args string) string {
 	t.Helper()
-	return called(t, AgentHost{Exa: client}, message.ToolCall{ID: "c", Name: name, Arguments: args})
+	got, _ := called(t, AgentHost{Exa: client}, message.ToolCall{ID: "c", Name: name, Arguments: args}, nil)
+	return got
 }
 
 // TestSearchRequest_movesSiteOperatorsAndBoundsTheCount: a site: operator

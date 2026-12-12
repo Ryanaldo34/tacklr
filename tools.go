@@ -116,17 +116,11 @@ var (
 	ctxType         = reflect.TypeFor[context.Context]()
 )
 
-// NewTool builds the tool cfg configures. A config without a name, or
-// whose Handler is not a function of the shape ToolConfig.Handler names,
-// panics: it is a programming error.
+// NewTool builds the tool cfg configures. A Handler that is not a
+// function of the shape ToolConfig.Handler names panics: it is a
+// programming error.
 func NewTool(cfg ToolConfig) *Tool {
-	if cfg.Name == "" {
-		panic("tool name is required")
-	}
 	fnType := reflect.TypeOf(cfg.Handler)
-	if fnType == nil || fnType.Kind() != reflect.Func {
-		panic(fmt.Sprintf("tool %q: handler must be a function", cfg.Name))
-	}
 	if fnType.NumOut() != 2 || !fnType.Out(1).Implements(reflect.TypeFor[error]()) {
 		panic(fmt.Sprintf("tool %q: handler must return (T, error)", cfg.Name))
 	}

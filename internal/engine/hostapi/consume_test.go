@@ -198,10 +198,7 @@ func TestConsume_aQueuedCommandRunsForTheCallerItsAttributesNameAndIsAckedOnceDo
 // until the test ends.
 func consuming(t *testing.T, events bus.Publisher, q bus.Queue) {
 	t.Helper()
-	e, err := engine.New(engine.Config{Ledger: memory.New(), Registry: registry.New(registry.Config{}), Addr: "proc", Backoff: time.Millisecond, Bus: events})
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := engine.New(engine.Config{Ledger: memory.New(), Registry: registry.New(registry.Config{}), Addr: "proc", Backoff: time.Millisecond, Bus: events})
 	s := hostapi.New(hostapi.Config{Engine: e, Queue: q, SubjectAttribute: "subject", ClaimsAttribute: "claims", Backoff: time.Millisecond})
 	ctx, cancel := context.WithCancel(context.Background())
 	consumed := make(chan error, 1)

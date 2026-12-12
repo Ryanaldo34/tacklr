@@ -139,21 +139,12 @@ type Engine struct {
 	sessions map[session.ID]*sess
 }
 
-// New returns an engine for cfg. It fails without cfg.Ledger, cfg.Registry
-// or cfg.Addr. Call Recover once it can serve, and Shutdown when the
-// process stops.
-func New(cfg Config) (*Engine, error) {
-	switch {
-	case cfg.Ledger == nil:
-		return nil, errors.New("engine: Config.Ledger is required")
-	case cfg.Registry == nil:
-		return nil, errors.New("engine: Config.Registry is required")
-	case cfg.Addr == "":
-		return nil, errors.New("engine: Config.Addr is required")
-	}
+// New returns an engine for cfg. Call Recover once it can serve, and
+// Shutdown when the process stops.
+func New(cfg Config) *Engine {
 	run, stop := context.WithCancel(context.Background())
 	creds := hostCredentials{Registry: cfg.Registry}
-	return &Engine{cfg: cfg, live: newLive(cfg.Registry, creds), creds: creds, ctx: run, stop: stop, sessions: map[session.ID]*sess{}}, nil
+	return &Engine{cfg: cfg, live: newLive(cfg.Registry, creds), creds: creds, ctx: run, stop: stop, sessions: map[session.ID]*sess{}}
 }
 
 // Recover takes back the sessions the ledger records this process as the

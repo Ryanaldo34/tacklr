@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"strconv"
 	"sync"
 
 	"github.com/ryanaldo34/tacklr/credential"
@@ -141,21 +140,16 @@ const (
 // planEffects are the effects' names on the agent host link.
 var planEffects = [...]string{PlanEffectNone: agenthost.EffectNone, PlanEffectHandoff: agenthost.EffectHandoff, PlanEffectInstall: agenthost.EffectInstall}
 
-// String is the effect's name: none, handoff or install; its number for
-// a value that is none of the effects.
+// String is the effect's name: none, handoff or install.
 func (e PlanEffect) String() string {
-	if e < 0 || int(e) >= len(planEffects) {
-		return strconv.Itoa(int(e))
-	}
 	return planEffects[e]
 }
 
 // SetPlan records p as the plan the call leaves, which the engine makes
 // the session's once the call is done, with effect on the context window
 // once the call's round commits; the call's last SetPlan wins. A todo
-// whose status is none of pending, in_progress and completed, and an
-// effect that is none of PlanEffect's, fail with a correction, as does
-// any other error the engine answers.
+// whose status is none of pending, in_progress and completed fails with a
+// correction, as does any other error the engine answers.
 func (cc *CallContext) SetPlan(p Plan, effect PlanEffect) error {
 	return cc.hooks.request(cc.ctx, "", agenthost.TypePlanSet, agenthost.PlanSet{Plan: wirePlan(p), Effect: effect.String()}, new(struct{}))
 }

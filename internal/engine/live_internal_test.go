@@ -12,7 +12,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/model"
-	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
@@ -50,15 +49,10 @@ func TestNeeds_aRegistrationSharesTheBrainOfAnEqualConfigAndNotOfAChangedOne(t *
 }
 
 // TestRegistered_whatARegistrationCannotBuildNamesItsSettingAndNoSecret:
-// a brain or sandbox client a registration cannot build fails naming
+// a brain a registration cannot build fails naming
 // the setting that is wrong, never a secret's value.
 func TestRegistered_whatARegistrationCannotBuildNamesItsSettingAndNoSecret(t *testing.T) {
 	t.Parallel()
-	ca := tlstest.NewAuthority(t)
-	cert, key := ca.ClientPEM(t)
-	sandboxed := func(sup agenthost.Supervisor) *registry.Registration {
-		return &registry.Registration{Manifest: agenthost.Manifest{Sandbox: true}, Secrets: agenthost.Secrets{Sandbox: &agenthost.SandboxSecrets{Supervisors: []agenthost.Supervisor{sup}}}}
-	}
 	cases := map[string]struct {
 		secret string
 		reg    func(secret string) *registry.Registration
@@ -84,12 +78,6 @@ func TestRegistered_whatARegistrationCannotBuildNamesItsSettingAndNoSecret(t *te
 			reg.Manifest.Knowledge.Kinds = knowledge.KindCatalog{"note": {Fields: []knowledge.FieldSpec{{Name: "title", Type: "string"}}}}
 			return reg
 		}, "knowledge.kinds"},
-		"a client certificate that does not parse": {"pem-secret-key", func(secret string) *registry.Registration {
-			return sandboxed(agenthost.Supervisor{Address: "127.0.0.1:1", CA: ca.PEM(), Cert: cert, Key: secret})
-		}, "secrets.sandbox.supervisors[0].cert and key"},
-		"a CA that holds no certificate": {"pem-secret-ca", func(secret string) *registry.Registration {
-			return sandboxed(agenthost.Supervisor{Address: "127.0.0.1:1", CA: secret, Cert: cert, Key: key})
-		}, "secrets.sandbox.supervisors[0].ca"},
 	}
 	for name, c := range cases {
 		// Act

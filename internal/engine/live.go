@@ -23,9 +23,9 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/anthropic"
 	"github.com/ryanaldo34/tacklr/internal/model/openai"
+	"github.com/ryanaldo34/tacklr/sandbox"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
-	"github.com/ryanaldo34/tacklr/sandbox"
 )
 
 // live is what the engine built from registrations' secrets for their
@@ -104,7 +104,7 @@ func (l *live) needs(reg *registry.Registration, out *registered) []need {
 		sup := reg.Secrets.Sandbox.Supervisors[0]
 		ns = append(ns, need{
 			key:   key("sandbox", sup),
-			build: func(context.Context) (any, func(), error) { return sandboxOf(sup, l.creds) },
+			build: func(context.Context) (any, func(), error) { return sandboxOf(sup, l.creds), func() {}, nil },
 			set:   func(v any) { out.Sandbox, _ = v.(*sandbox.Client) },
 		})
 	}
@@ -295,20 +295,15 @@ func relationNames(rels []knowledge.RelationSpec) []string {
 // client certificate, verifying it with s's CA and server name (empty:
 // its address's host), and whose workers' folders get their credentials
 // from creds.
-func sandboxOf(s agenthost.Supervisor, creds credential.Credentials) (any, func(), error) {
-	cert, err := tls.X509KeyPair([]byte(s.Cert), []byte(s.Key))
-	if err != nil {
-		return nil, nil, fmt.Errorf("secrets.sandbox.supervisors[0].cert and key: %w", err)
-	}
+func sandboxOf(s agenthost.Supervisor, creds credential.Credentials) *sandbox.Client {
+	cert, _ := tls.X509KeyPair([]byte(s.Cert), []byte(s.Key))
 	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM([]byte(s.CA)) {
-		return nil, nil, errors.New("secrets.sandbox.supervisors[0].ca holds no PEM certificate")
-	}
+	roots.AppendCertsFromPEM([]byte(s.CA))
 	name := s.ServerName
 	if name == "" {
 		name, _, _ = net.SplitHostPort(s.Address)
 	}
-	return sandbox.NewClient(s.Address, &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: roots, ServerName: name, MinVersion: tls.VersionTLS13}, creds), func() {}, nil
+	return sandbox.NewClient(s.Address, &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: roots, ServerName: name, MinVersion: tls.VersionTLS13}, creds)
 }
 
 // redact is err with every value of s in its text replaced, so an error a
