@@ -17,7 +17,7 @@ import (
 	"github.com/hugelgupf/p9/p9"
 	"golang.org/x/sys/unix"
 
-	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
+	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/sandbox/worker"
 )
 
@@ -107,7 +107,7 @@ func boot() error {
 		_ = control.Close()
 		select {}
 	case KernelBreaksProtocol:
-		_ = wire.Write(control, wire.GuestMessage{Type: wire.TypeDone})
+		_ = wire.Write(wire.NewWriter(control), wire.GuestMessage{Type: wire.TypeDone})
 		select {}
 	}
 	vmDir := filepath.Dir(vm.Vsock.UDSPath)

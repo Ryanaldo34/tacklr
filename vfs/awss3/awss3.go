@@ -7,13 +7,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/ryanaldo34/tacklr/vfs"
-	"github.com/ryanaldo34/tacklr/vfs/internal/httprange"
 )
 
 // API is a vfs.S3API over the AWS SDK v2 client (AWS S3, MinIO, and the S3
@@ -45,7 +45,7 @@ func (a API) Get(ctx context.Context, bucket, key string, off, n int64) (io.Read
 	out, err := a.Client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
-		Range:  aws.String(httprange.Header(off, n)),
+		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", off, off+n-1)),
 	})
 	if err != nil {
 		return nil, mapS3Error(err)

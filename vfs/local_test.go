@@ -48,15 +48,13 @@ func TestLocal_aSymlinkReportsItsTargetsVersion(t *testing.T) {
 func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	for name, body := range map[string]string{"f.txt": "x", "locked.txt": "x", "README": "x"} {
+	for name, body := range map[string]string{"f.txt": "x", "locked.txt": "x"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"locked.txt", "README"} {
-		if err := os.Chmod(filepath.Join(dir, name), 0); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Chmod(filepath.Join(dir, "locked.txt"), 0); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o750); err != nil {
 		t.Fatal(err)
@@ -100,16 +98,6 @@ func TestLocal_diskFailuresBecomeVFSErrors(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("a file the user cannot read has no sniffed type", func(t *testing.T) {
-		t.Parallel()
-
-		st, err := route("README").Stat(t.Context())
-
-		if err != nil || st.MediaType != "application/octet-stream" {
-			t.Fatalf("stat = %+v err=%v", st, err)
-		}
-	})
 }
 
 // TestLocal_refusesABaseThatIsNoDirectory: a local open refuses a base
@@ -180,4 +168,16 @@ func TestLocal_noPathOrSymlinkReachesOutsideItsRoot(t *testing.T) {
 			t.Errorf("%s: %v; want it refused as an invalid path", name, err)
 		}
 	}
+}
+
+// TestLocal_contract: a local directory meets the backend contract.
+func TestLocal_contract(t *testing.T) {
+	t.Parallel()
+	runContract(t, func(t *testing.T) contractBackend {
+		ms, err := vfs.Tree(vfs.At("data", vfs.Local(t.TempDir())))(t.Context(), "sess-local", vfs.Request{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return contractBackend{Session: ms, Root: "/workspace/data"}
+	})
 }

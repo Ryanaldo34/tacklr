@@ -2,17 +2,19 @@ package tacklr
 
 import (
 	"context"
-	"strings"
+	"encoding/json"
+	"fmt"
 
-	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 )
 
-// Middleware tells the harness what to do with a tool's calls; it never
-// calls the tool. A tool runs its own: ToolConfig.Middleware, Tool.With
-// for a tool another package built, and AgentOptions.MCPMiddleware for an
-// MCP server's tools. Either func may be nil. The harness rules come
-// first: a call to no tool, ask_user, the planning lock, and the user's
-// remembered always-answers.
+// Middleware tells the engine what to do with a tool's calls; it never
+// calls the tool. A tool runs its own: ToolConfig.Middleware, or Tool.With
+// for a tool another package built; an MCP server's tools have none.
+// Middleware runs in the agent host, and sees the session's user state
+// and todos, never its context window. Either func may be nil. The
+// engine's own rules come first: a call to no tool, ask_user, the
+// planning lock (ToolAccess), and the user's remembered always-answers.
 //
 // Before runs before the call's tool, once: every Before of the tool
 // runs, and the strongest Instruction wins (Deny, then Ask, then Run),
@@ -33,18 +35,19 @@ type Middleware struct {
 
 // ToolInvocation is a tool call as middleware sees it: the tool by the
 // name the model calls it (namespace__name for a namespaced tool), the
-// call's id and JSON arguments, the session's State as the call sees it
-// (with its own writes, for After), and whether the session's auto-approve
-// is on.
+// call's id and JSON arguments, the session's user state, by key as JSON,
+// and its todos as the call sees them (with its own writes, for After),
+// and whether the session's auto-approve is on.
 type ToolInvocation struct {
 	Tool        string
 	ID          string
 	Arguments   string
-	State       State
+	Values      map[string]json.RawMessage
+	Todos       []Todo
 	AutoApprove bool
 }
 
-// InstructionKind is what a Before tells the harness to do with a call.
+// InstructionKind is what a Before tells the engine to do with a call.
 // A higher kind is stronger.
 type InstructionKind uint8
 
@@ -59,17 +62,25 @@ const (
 	InstructDeny
 )
 
-// String is the kind's name in telemetry: run, ask or deny.
+// instructionKinds are the kinds' names, in telemetry and on the agent
+// host link.
+var instructionKinds = [...]string{InstructRun: agenthost.InstructRun, InstructAsk: agenthost.InstructAsk, InstructDeny: agenthost.InstructDeny}
+
+// String is the kind's name in telemetry: run, ask or deny, and
+// InstructionKind(n) for a kind that is none of them.
 func (k InstructionKind) String() string {
-	return [...]string{"run", "ask", "deny"}[k]
+	if int(k) < len(instructionKinds) {
+		return instructionKinds[k]
+	}
+	return fmt.Sprintf("InstructionKind(%d)", k)
 }
 
-// Instruction is what a Before tells the harness to do with a call, and
+// Instruction is what a Before tells the engine to do with a call, and
 // why. The zero Instruction runs the call; Ask and Deny make the
 // others.
 type Instruction struct {
-	Kind   InstructionKind `json:"kind,omitempty"`
-	Reason string          `json:"reason,omitempty"`
+	Kind   InstructionKind
+	Reason string
 }
 
 // Ask parks the call before its tool runs, asking its user for
@@ -104,38 +115,35 @@ func UnlessAutoApprove(m Middleware) Middleware {
 	}
 }
 
-// decide is what the harness does with a call given the instructions its
-// Befores gave, whatever their order, and the user's answer to it (the
-// call's own answer, else the tool's remembered always-answer, with the
-// user's note): the instruction it runs or asks under, or the correction
-// it fails with. A rejection fails it; then the strongest instruction
-// wins, with the reasons of its kind joined; a deny fails it, and an
-// allow-always turns an ask into a run.
-func decide(ins []Instruction, answer session.PermissionOption, note string) (Instruction, error) {
-	var won Instruction
-	for _, in := range ins {
-		switch {
-		case in.Kind > won.Kind:
-			won = in
-		case in.Kind == won.Kind && in.Reason != "":
-			won.Reason = strings.TrimPrefix(won.Reason+"; "+in.Reason, "; ")
+// befores runs every Before of mws on call, and is the instructions they
+// gave, in order. It fails with the first Before's error.
+func befores(ctx context.Context, mws []Middleware, call ToolInvocation) ([]Instruction, error) {
+	var ins []Instruction
+	for _, m := range mws {
+		if m.Before == nil {
+			continue
+		}
+		in, err := m.Before(ctx, call)
+		if err != nil {
+			return nil, err
+		}
+		ins = append(ins, in)
+	}
+	return ins, nil
+}
+
+// afters runs each After of mws on call, in order, each on the output the
+// previous one left, from the tool's output, and is the output the last
+// one left. It fails with the first After's error.
+func afters(ctx context.Context, mws []Middleware, call ToolInvocation, output string) (string, error) {
+	for _, m := range mws {
+		if m.After == nil {
+			continue
+		}
+		var err error
+		if output, err = m.After(ctx, call, output); err != nil {
+			return "", err
 		}
 	}
-	switch {
-	case answer == session.RejectOnce || answer == session.RejectAlways:
-		msg := "rejected by the user. Do not retry this tool unless the task can proceed another way"
-		if note != "" {
-			msg += ". The user said: " + note
-		}
-		return won, Correction(nil, msg)
-	case won.Kind == InstructDeny:
-		msg := "denied"
-		if won.Reason != "" {
-			msg += ": " + won.Reason
-		}
-		return won, Correction(nil, msg+". Do not retry this tool unless the task can proceed another way")
-	case won.Kind == InstructAsk && answer == session.AllowAlways:
-		return Instruction{}, nil
-	}
-	return won, nil
+	return output, nil
 }

@@ -20,9 +20,7 @@ import (
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/httpstatus"
-	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 )
 
 // Client calls one API. Base is the API root and ends in "/"; relative
@@ -32,18 +30,20 @@ type Client struct {
 	HTTP *http.Client
 	// Header is sent with every request, such as an API key.
 	Header http.Header
-	// Token holds the bearer token a request sends; nil sends none. An
-	// error getting it ends the call before anything is sent. A token the
-	// API refuses with 401 is refreshed, and the request goes once more
-	// with the new one; an error refreshing it ends the call.
-	Token *credential.Holder
+	// Token is the bearer token a request sends; nil sends none. An error
+	// getting it ends the call before anything is sent. A token the API
+	// refuses with 401 goes to Refresh, required with Token, and the
+	// request goes once more with the new one; an error refreshing it ends
+	// the call.
+	Token   func(ctx context.Context) (string, error)
+	Refresh func(ctx context.Context, stale string) error
 	// MapError is the error a call returns for a non-2xx reply.
 	MapError func(*Error) error
 }
 
 // Error is a non-2xx reply: the HTTP status, the API's error message
 // (Google and Graph both send {"error": {"message": "..."}}), and the
-// reply's body as far as it was read, up to httpstatus.MaxErrorBody.
+// reply's body as far as it was read, up to maxErrorBody.
 type Error struct {
 	Code    int
 	Message string
@@ -83,6 +83,9 @@ func (c Client) Send(ctx context.Context, method, path string, q url.Values, con
 func (c Client) Media(ctx context.Context, path string, q url.Values, header http.Header) (*http.Response, error) {
 	return c.send(ctx, http.MethodGet, path, q, nil, "", header)
 }
+
+// maxErrorBody is the most of an error reply's body a call reads.
+const maxErrorBody = 64 << 10
 
 // The span of a call, its attributes, and the event of a call that
 // failed, with its path and error.
@@ -136,7 +139,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 	for sent := false; ; sent = true {
 		token := ""
 		if c.Token != nil {
-			if token, err = c.Token.Token(ctx); err != nil {
+			if token, err = c.Token(ctx); err != nil {
 				return nil, err
 			}
 			req.Header.Set("Authorization", "Bearer "+token)
@@ -150,7 +153,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 			break
 		}
 		_ = res.Body.Close()
-		if err := c.Token.Refresh(ctx, token); err != nil {
+		if err := c.Refresh(ctx, token); err != nil {
 			return nil, err
 		}
 		if req.GetBody != nil {
@@ -166,7 +169,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	b, _ := io.ReadAll(io.LimitReader(res.Body, httpstatus.MaxErrorBody))
+	b, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody))
 	_ = json.Unmarshal(b, &reply)
 	return nil, c.MapError(&Error{Code: res.StatusCode, Message: reply.Error.Message, Body: b})
 }

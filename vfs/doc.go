@@ -6,7 +6,7 @@
 //   - Tree / At / OpenVFS — the host builds one /workspace tree per session;
 //     each member is one source at /workspace/<name>.
 //   - Request / Slot — the session's bindings and credentials, and what Tree
-//     hands each member's Open: its binding and, when bound, a credential.Holder
+//     hands each member's Open: its binding and, when bound, a Holder
 //     of the host's credential.Credentials named by the member's name.
 //   - MountSession / Route — path I/O and ReadText.
 //   - Files / OpenFile — the POSIX view a shell sees (the sandbox's 9P server).
@@ -36,5 +36,4 @@
 //
 // This package never imports brain. Host paths and bucket details stay
 // inside providers; MountSession only keeps the members and routes paths.
-// Longer guide: docs/workspace.md in the repo root.
 package vfs

@@ -20,20 +20,15 @@ exclude:
   paths:
     - cmd/
     - openai/openaitest
-    - internal/testdrive
+    - internal/drivetest
     # Store isolation contract, run from each store's tests.
     - brain/storetest
     # Ledger store contract, run from each ledger store's tests.
     - ledger/ledgertest
-    - vfs/internal/vfstest
-    - brain/graphtest
-    # In-process git host (HTTP + SSH) for vfs.Git tests.
-    - internal/testgit
-    - internal/helixtest
     - internal/pgtest
-    - internal/faultproxy
-    - internal/s3test
-    - internal/azuritetest
+    - internal/proxytest
+    - engine/bus/bustest
+    - internal/tlstest
     # The sandbox supervisor and worker for tests.
     - sandbox/sandboxtest
 

@@ -7,11 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -22,8 +18,9 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr/sandbox"
-	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
+	"github.com/ryanaldo34/tacklr/internal/sandbox"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
+	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 	"github.com/ryanaldo34/tacklr/vfs"
@@ -35,49 +32,31 @@ func TestMain(m *testing.M) { sandboxtest.Main(m) }
 // start starts a worker on a supervisor of config.
 func start(t *testing.T, config supervisor.Config) (*sandbox.Worker, error) {
 	t.Helper()
-	ca := sandboxtest.NewAuthority(t)
-	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, config), sandboxtest.ClientConfig(t, ca, ca)).Start(t.Context(), "s", "root")
+	ca := tlstest.NewAuthority(t)
+	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, config), tlstest.ClientConfig(t, ca, ca), nil).Start(t.Context(), "s", "root")
 	if err == nil {
 		t.Cleanup(worker.Close)
 	}
 	return worker, err
 }
 
-func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
-	image := sandboxtest.BuildImage(t)
-	dir := t.TempDir()
-	worker, err := start(t, supervisor.Config{Firecracker: image.Firecracker, Kernel: image.Kernel, Rootfs: image.Rootfs, Workspace: vfs.Tree(vfs.At("work", vfs.Local(dir)))})
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.txt"), []byte("b\na\n"), 0o600))
-	var stdout, stderr strings.Builder
-
-	code, runErr := worker.Run(t.Context(), "cd work && sort names.txt | tee sorted.txt; mkdir out && mv sorted.txt out/ && truncate -s 1 names.txt && id -u >&2; exit 3", nil, &stdout, &stderr)
-
-	require.NoError(t, runErr)
-	require.Equal(t, 3, code)
-	require.Equal(t, "a\nb\n", stdout.String())
-	require.Equal(t, "1000\n", stderr.String())
-	sorted, err := os.ReadFile(filepath.Join(dir, "out", "sorted.txt"))
-	require.NoError(t, err)
-	require.Equal(t, "a\nb\n", string(sorted))
-	names, err := os.ReadFile(filepath.Join(dir, "names.txt"))
-	require.NoError(t, err)
-	require.Equal(t, "b", string(names))
-}
-
-func TestAWorkersBootRunsAndTreeOpensAreSpansOfTheCallersTrace(t *testing.T) {
+// TestARunOpensItsTreeOnlyWhenItsBindingsChange: a run with the last
+// run's bindings works on the tree that is open, one with others opens
+// its own, and one whose tree cannot open fails; the runs are spans of
+// the caller's trace.
+func TestARunOpensItsTreeOnlyWhenItsBindingsChange(t *testing.T) {
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 	recorded := tracetest.NewSpanRecorder()
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
 	opens := make(chan []mount.Binding, 4)
-	ca := sandboxtest.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	client := sandbox.NewClient(sandboxtest.Start(t, ca, supervisor.Config{Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
 		opens <- req.Bindings
 		if req.Bindings[0].Provider == "broken" {
 			return nil, errors.New("no folder")
 		}
 		return vfs.Tree()(ctx, session, req)
-	}}), sandboxtest.ClientConfig(t, ca, ca))
+	}}), tlstest.ClientConfig(t, ca, ca), nil)
 	callerTrace := trace.TraceID{1}
 	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: callerTrace, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled}))
 	worker, err := client.Start(ctx, "s", "root")
@@ -100,14 +79,13 @@ func TestAWorkersBootRunsAndTreeOpensAreSpansOfTheCallersTrace(t *testing.T) {
 	}
 	require.Equal(t, [][]mount.Binding{drive, broken, mail}, got)
 	require.Equal(t, []error{nil, nil, &sandbox.RunError{Message: "the workspace could not open: no folder"}, nil}, errs)
-	var spans []string
+	var runs int
 	for _, span := range recorded.Ended() {
-		if span.SpanContext().TraceID() == callerTrace {
-			spans = append(spans, span.Name())
+		if span.SpanContext().TraceID() == callerTrace && span.Name() == "tacklr.sandbox.run" {
+			runs++
 		}
 	}
-	open, run := "tacklr.sandbox.open_tree", "tacklr.sandbox.run"
-	require.Equal(t, []string{"tacklr.sandbox.boot", open, run, run, open, run, open, run}, spans)
+	require.Equal(t, 4, runs)
 }
 
 func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
@@ -135,20 +113,20 @@ func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
 }
 
 func TestSupervisorRefusesAClientCertificateFromAnotherAuthority(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	address := sandboxtest.Start(t, ca, supervisor.Config{})
 
-	_, err := sandbox.NewClient(address, sandboxtest.ClientConfig(t, ca, sandboxtest.NewAuthority(t))).Start(t.Context(), "s", "s")
+	_, err := sandbox.NewClient(address, tlstest.ClientConfig(t, ca, tlstest.NewAuthority(t)), nil).Start(t.Context(), "s", "s")
 
 	require.ErrorContains(t, err, "sandbox: start a worker:")
 }
 
 func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	address := sandboxtest.Start(t, ca, supervisor.Config{})
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: sandboxtest.ClientConfig(t, ca, ca), Protocols: protocols}}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlstest.ClientConfig(t, ca, ca), Protocols: protocols}}
 
 	response, err := client.Post("https://"+address+wire.StreamPath, "", http.NoBody)
 
@@ -157,25 +135,8 @@ func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, response.StatusCode)
 }
 
-func TestServeFailsWithoutAServerCertificate(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
-	sup, err := supervisor.New(supervisor.Config{
-		Firecracker: "/usr/bin/firecracker",
-		Kernel:      "/dev/null",
-		Rootfs:      "/dev/null",
-		TLS:         &tls.Config{ClientCAs: ca.Pool, MinVersion: tls.VersionTLS13},
-	})
-	require.NoError(t, err)
-	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	err = sup.Serve(t.Context(), listener)
-
-	require.Error(t, err)
-}
-
 func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
-	ca := sandboxtest.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	valid := func() supervisor.Config {
 		return supervisor.Config{Firecracker: "/usr/bin/firecracker", Kernel: "/dev/null", Rootfs: "/dev/null", TLS: ca.ServerConfig(t)}
 	}

@@ -5,92 +5,70 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/model"
 )
 
-type ToolPermission uint8
-
-const (
-	ReadPermission ToolPermission = 1 << iota
-	WritePermission
-	ExecutePermission
-)
-
-// ToolAccess is an immutable permission bitmask. Zero allows nothing.
+// ToolAccess is what a tool's calls may do, as a bitmask: read, write,
+// execute, or a union of them (ToolReadAccess|ToolWriteAccess). A tool
+// with ToolWriteAccess is held by the planning lock: in a session whose
+// agent has the plan built-ins, its calls fail until the session has a
+// plan. Zero claims none.
 type ToolAccess uint8
 
+// The accesses of a tool.
 const (
-	ToolReadAccess        ToolAccess = ToolAccess(ReadPermission)
-	ToolWriteAccess       ToolAccess = ToolAccess(WritePermission)
-	ToolReadWriteAccess   ToolAccess = ToolAccess(ReadPermission | WritePermission)
-	ToolExecuteAccess     ToolAccess = ToolAccess(ExecutePermission)
-	ToolReadExecuteAccess ToolAccess = ToolAccess(ReadPermission | ExecutePermission)
-	ToolFullAccess        ToolAccess = ToolAccess(ReadPermission | WritePermission | ExecutePermission)
+	ToolReadAccess ToolAccess = 1 << iota
+	ToolWriteAccess
+	ToolExecuteAccess
 )
 
-// Allows reports whether a includes p.
-func (a ToolAccess) Allows(p ToolPermission) bool { return a&ToolAccess(p) != 0 }
-
-// Tool is a registered harness tool. Construct with NewTool.
+// Tool is a tool an agent host serves (AgentHost.Tools): its definition,
+// which the model sees, its handler and its middleware, which run in the
+// agent host. Construct one with NewTool.
 type Tool struct {
-	displayName string
-	name        string
-	description string
-	namespace   string
-	category    message.ToolCategory
-	access      ToolAccess
-	timeout     time.Duration
-	// alone is true for a tool whose calls run alone in their reply's
-	// round (ToolConfig.AllowParallel false).
-	alone      bool
+	def        agenthost.Tool
 	middleware []Middleware
 	handler    func(ctx context.Context, args json.RawMessage, cc *CallContext) (string, error)
-	parameters map[string]any
-	// strict is whether parameters is a strict schema (schemaOf), which a
-	// provider may enforce.
-	strict bool
 }
 
-// Name is the tool's name, without its namespace.
-func (t *Tool) Name() string { return t.name }
+// Name is the name the model calls the tool by, and HostedAgent.Tools
+// and HostedSpecialist.Tools list it by: namespace__name for a tool with
+// a namespace, else its name.
+func (t *Tool) Name() string { return t.def.QualifiedName() }
 
 // With is a copy of t whose calls also run m, after its own middleware:
-// a host attaches middleware to a tool another package built. t is not
-// changed.
+// an agent host attaches middleware to a tool another package built. t
+// is not changed.
 func (t *Tool) With(m ...Middleware) *Tool {
 	c := *t
 	c.middleware = slices.Concat(t.middleware, m)
 	return &c
 }
 
-// qualifiedName is the name the model calls the tool by: namespace__name
-// for a namespaced tool, else its name.
-func (t *Tool) qualifiedName() string {
-	return message.QualifiedName(t.namespace, t.name)
-}
-
-// def is the tool as a model request offers it: strict when NewTool made
-// it a strict schema (schemaOf); an MCP server's schema is its own, and
-// never strict.
-func (t *Tool) def() model.ToolDef {
-	return model.ToolDef{Name: t.qualifiedName(), Description: t.description, Parameters: t.parameters, Strict: t.strict}
-}
-
+// ToolConfig configures a tool (NewTool).
 type ToolConfig struct {
-	Name        string
+	// Name is the tool's name, which the model calls it by; required.
+	Name string
+	// Description tells the model what the tool does and when to call
+	// it.
 	Description string
 	// DisplayName is the call's title for clients: {param} takes the
 	// call's top-level string argument param. Empty is Name.
 	DisplayName string
-	Namespace   string
-	Category    message.ToolCategory
-	Access      ToolAccess
+	// Namespace groups the tool with others: the model calls it by
+	// namespace__name (Tool.Name). It may not be an MCP server's name
+	// (HostedMCP).
+	Namespace string
+	// Category is the kind of work the tool does, for clients that show
+	// its calls.
+	Category message.ToolCategory
+	// Access is what the tool's calls may do.
+	Access ToolAccess
 	// Timeout bounds each call (zero: none): the handler's context ends at
 	// it, and once the handler returned, the call fails for the model to
 	// retry with a smaller request.
@@ -100,10 +78,14 @@ type ToolConfig struct {
 	// allow it, in a reply with more than one call, fails without running,
 	// for the model to make it alone.
 	AllowParallel *bool
-	// Middleware decides what the harness does with each call: run it,
+	// Middleware decides what the engine does with each call: run it,
 	// ask its user first, or deny it, and what its result is (see
 	// Middleware). None: each call runs its handler.
 	Middleware []Middleware
+	// Sandbox is whether the tool's calls may run scripts on the
+	// session's sandbox (CallContext.RunScript). An agent host with such a
+	// tool needs AgentHost.Sandbox; Serve refuses it otherwise.
+	Sandbox bool
 
 	// Handler is a Go function. Close over clients in the constructor that
 	// calls NewTool. It takes, in order and each optional, a
@@ -119,17 +101,11 @@ var (
 	ctxType         = reflect.TypeFor[context.Context]()
 )
 
-// NewTool builds the tool cfg configures. A config without a name, or
-// whose Handler is not a function of the shape ToolConfig.Handler names,
-// panics: it is a programming error.
+// NewTool builds the tool cfg configures. A Handler that is not a
+// function of the shape ToolConfig.Handler names panics: it is a
+// programming error.
 func NewTool(cfg ToolConfig) *Tool {
-	if cfg.Name == "" {
-		panic("tool name is required")
-	}
 	fnType := reflect.TypeOf(cfg.Handler)
-	if fnType == nil || fnType.Kind() != reflect.Func {
-		panic(fmt.Sprintf("tool %q: handler must be a function", cfg.Name))
-	}
 	if fnType.NumOut() != 2 || !fnType.Out(1).Implements(reflect.TypeFor[error]()) {
 		panic(fmt.Sprintf("tool %q: handler must return (T, error)", cfg.Name))
 	}
@@ -162,20 +138,15 @@ func NewTool(cfg ToolConfig) *Tool {
 	}
 
 	t := &Tool{
-		name:        cfg.Name,
-		displayName: cfg.DisplayName,
-		description: cfg.Description,
-		namespace:   cfg.Namespace,
-		category:    cfg.Category,
-		access:      cfg.Access,
-		timeout:     cfg.Timeout,
-		alone:       cfg.AllowParallel != nil && !*cfg.AllowParallel,
-		middleware:  slices.Clone(cfg.Middleware),
-		parameters:  map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false, "required": []string{}},
-		strict:      true,
+		def: agenthost.Tool{
+			Name: cfg.Name, Namespace: cfg.Namespace, Title: cfg.DisplayName, Description: cfg.Description, Category: string(cfg.Category),
+			Access: accessNames(cfg.Access), TimeoutMS: int(cfg.Timeout / time.Millisecond), Parallel: cfg.AllowParallel == nil || *cfg.AllowParallel,
+			Strict: true, Schema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false, "required": []string{}}, Sandbox: cfg.Sandbox,
+		},
+		middleware: slices.Clone(cfg.Middleware),
 	}
 	if argsType != nil {
-		t.parameters, t.strict = schemaOf(argsType, 0)
+		t.def.Schema, t.def.Strict = schemaOf(argsType, 0)
 	}
 	handler := reflect.ValueOf(cfg.Handler)
 	t.handler = func(ctx context.Context, args json.RawMessage, cc *CallContext) (string, error) {
@@ -218,24 +189,6 @@ func NewTool(cfg ToolConfig) *Tool {
 // tool's.
 func badArguments(err error) error {
 	return Correctionf(ErrInvalid, "the arguments do not fit the tool's schema (%v). Check the schema and retry with a JSON object", err)
-}
-
-// titleParam matches a {param} placeholder of a DisplayName.
-var titleParam = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
-
-// title is the title of a call of t with args, for clients: its
-// DisplayName with each {param} filled from args' top-level string
-// arguments (empty when there is none), else its qualified name.
-func (t *Tool) title(args string) string {
-	if t.displayName == "" {
-		return t.qualifiedName()
-	}
-	var values map[string]any
-	_ = json.Unmarshal([]byte(args), &values)
-	return titleParam.ReplaceAllStringFunc(t.displayName, func(m string) string {
-		s, _ := values[m[1:len(m)-1]].(string)
-		return s
-	})
 }
 
 // schemaOf is the JSON Schema of rt, as encoding/json gives it, and

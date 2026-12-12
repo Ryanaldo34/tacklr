@@ -1,0 +1,251 @@
+//go:build integration
+
+package postgres_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/brain/postgres"
+	"github.com/ryanaldo34/tacklr/internal/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/pgtest"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
+)
+
+// TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer: the server
+// cancels a write or an engine soft delete that waits past StatementTimeout; with the timeout off, only the caller's
+// deadline ends it.
+func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		timeout time.Duration
+		want    func(error) bool
+	}{
+		"with a timeout": {100 * time.Millisecond, func(err error) bool {
+			pgErr, ok := errors.AsType[*pgconn.PgError](err)
+			return ok && pgErr.Code == "57014"
+		}},
+		"with the timeout off": {-1, func(err error) bool { return errors.Is(err, context.DeadlineExceeded) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store, schema := testDBWith(t, postgres.Options{StatementTimeout: tc.timeout})
+			scope := storetest.Scope(t, storetest.Namespace(t, "org", "a"))
+			doc := brain.Object{ID: uuid.New(), Kind: "Document", Namespace: scope.Namespace()}
+			if err := storetest.Put(t.Context(), store, doc); err != nil {
+				t.Fatal(err)
+			}
+			holder, err := pgtest.Admin(t).Begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = holder.Rollback(context.Background()) })
+			if _, err := holder.Exec(t.Context(), `SELECT 1 FROM `+schema+`.objects WHERE id = $1 FOR UPDATE`, doc.ID); err != nil {
+				t.Fatal(err)
+			}
+			eng, err := brain.NewEngine(store, brain.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			blocked := func(call func(context.Context) error) error {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				return call(ctx)
+			}
+
+			putErr := blocked(func(ctx context.Context) error {
+				_, err := store.Put(ctx, scope, brain.Indexed{Object: doc})
+				return err
+			})
+			deleteErr := blocked(func(ctx context.Context) error { return eng.SoftDelete(ctx, scope, doc.ID) })
+
+			if !tc.want(putErr) || !tc.want(deleteErr) {
+				t.Fatalf("blocked write = %v, engine soft delete = %v", putErr, deleteErr)
+			}
+		})
+	}
+}
+
+// testDB is a set-up store over its own schema, so a test never sees or
+// resets another test's rows, and the schema.
+func testDB(t *testing.T) (*postgres.Store, string) {
+	t.Helper()
+	return testDBWith(t, postgres.Options{})
+}
+
+// testDBWith is testDB with opts; Schema and EmbeddingDim are the test's own.
+func testDBWith(t *testing.T, opts postgres.Options) (*postgres.Store, string) {
+	t.Helper()
+	opts.Schema, opts.EmbeddingDim = pgtest.Schema(t), 3
+	store := testOpen(t, opts)
+	if err := store.Setup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return store, opts.Schema
+}
+
+// testOpen is a Store with opts on the container, closed when t ends.
+func testOpen(t *testing.T, opts postgres.Options) *postgres.Store {
+	t.Helper()
+	store, err := postgres.Open(t.Context(), pgtest.Conn(t), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	return store
+}
+
+// TestPostgresStore_isolationContract: postgres.Store meets the store contract
+// every brain store must meet.
+func TestPostgresStore_isolationContract(t *testing.T) {
+	t.Parallel()
+	storetest.Run(t, func(t *testing.T, emb brain.Embedder) brain.Store {
+		store, _ := testDBWith(t, postgres.Options{Embedding: brain.Embedding{Embedder: emb}})
+		return store
+	})
+}
+
+// TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension: setups that run
+// at the same time wait for the one that holds the lock, even past the
+// statement timeout, then all succeed and register their kinds; a setup with
+// another embedding dimension fails.
+func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	schema := pgtest.Schema(t)
+	newStore := func(dim int) *postgres.Store {
+		return testOpen(t, postgres.Options{Schema: schema, EmbeddingDim: dim, StatementTimeout: 50 * time.Millisecond})
+	}
+	deal := knowledge.KindSpec{Kind: "Deal", IsParent: true, Description: "sales"}
+	holder, err := pgtest.Admin(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('tacklr.setup:"' || $1 || '"'))`, schema); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Go(func() { errs[i] = newStore(3).Setup(ctx, deal) })
+	}
+	if _, err := holder.Exec(ctx, `DO $$ BEGIN
+		LOOP
+			PERFORM pg_stat_clear_snapshot();
+			EXIT WHEN (SELECT count(*) FROM pg_stat_activity
+				WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
+					AND clock_timestamp() - query_start > interval '200 milliseconds') = 4;
+			PERFORM pg_sleep(0.01);
+		END LOOP;
+	END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	resized := newStore(5).Setup(ctx)
+	store := newStore(3)
+	kinds, kindErr := store.ListKinds(ctx)
+
+	if err := errors.Join(errs...); err != nil {
+		t.Fatalf("setups that waited for the lock: %v", err)
+	}
+	if kindErr != nil || len(kinds) != 1 || kinds[0].Description != "sales" || !kinds[0].IsParent {
+		t.Errorf("kinds after setup = %+v %v, want Deal", kinds, kindErr)
+	}
+	if resized == nil || !strings.Contains(resized.Error(), "EmbeddingDim") {
+		t.Errorf("setup with a new dimension = %v, want the EmbeddingDim error", resized)
+	}
+}
+
+// TestStore_aClosedPoolFailsEveryCall: after the store closes, an engine
+// call that reads a row, reads rows, writes or searches in a batch returns
+// the driver's error.
+func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, _ := testDB(t)
+	eng, err := brain.NewEngine(store, brain.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := storetest.Scope(t, storetest.Namespace(t, "org", uuid.NewString()))
+	scope.SessionID = "s1"
+	for _, title := range []string{"one shared", "two shared"} {
+		if _, err := eng.Save(ctx, scope, brain.Object{Kind: "Document", Title: title}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, rest, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+
+	_, rowErr := eng.Save(ctx, scope, brain.Object{Kind: "Document"})
+	_, _, rowsErr := eng.Next(ctx, scope, rest, 1)
+	_, execErr := eng.PurgeDeleted(ctx, scope, time.Now())
+	_, _, batchErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared"})
+
+	for name, err := range map[string]error{"row": rowErr, "rows": rowsErr, "exec": execErr, "batch": batchErr} {
+		if err == nil || !strings.Contains(err.Error(), "closed pool") {
+			t.Errorf("%s on a closed pool = %v, want the driver's error", name, err)
+		}
+	}
+}
+
+// TestStore_searchRanksByTheWordsTheWayAReaderExpects: full-text search ranks
+// a title hit over a body hit and a part with both terms over a part with one,
+// and an exact search finds a phrase deep in a long body.
+func TestStore_searchRanksByTheWordsTheWayAReaderExpects(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, _ := testDB(t)
+	ns := storetest.Namespace(t, "org", "fts")
+	doc := brain.Object{ID: uuid.New(), Kind: "Document", Title: "Guide", Namespace: ns}
+	chunk := func(title, content string, position int) brain.Indexed {
+		c := storetest.Chunk(doc, content, position)
+		c.Title = title
+		return c
+	}
+	titleHit := chunk("zymurgy", "shipping notes "+strings.Repeat("filler ", 100), 0)
+	bodyHit := chunk("weekly", "zymurgy", 1)
+	both := chunk("alphaonlyterm betaonlyterm", "paired", 2)
+	onlyA, onlyB := chunk("notes", "alphaonlyterm", 3), chunk("notes", "betaonlyterm", 4)
+	deep := chunk("long", strings.Repeat("padding word ", 80)+"grace window", 5)
+	if _, err := store.PutTree(ctx, storetest.Scope(t, ns), brain.Indexed{Object: doc}, storetest.Parts(titleHit, bodyHit, both, onlyA, onlyB, deep)); err != nil {
+		t.Fatal(err)
+	}
+	search := func(query string, exact bool) []brain.ScoredID {
+		hits, err := store.Search(ctx, storetest.Scope(t, ns), brain.RecordSearch{Query: query, Exact: exact, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hits
+	}
+
+	zymurgy := search("zymurgy", false)
+	terms := search("alphaonlyterm betaonlyterm", false)
+	phrase := search("grace window", true)
+
+	if len(zymurgy) != 2 || zymurgy[0].ID != titleHit.ID || zymurgy[1].ID != bodyHit.ID {
+		t.Errorf("a title hit and a body hit = %v, want the title hit first", storetest.IDs(zymurgy))
+	}
+	if len(terms) != 3 || terms[0].ID != both.ID {
+		t.Errorf("two terms = %v, want the part holding both first, then each part holding one", storetest.IDs(terms))
+	}
+	if len(phrase) == 0 || phrase[0].ID != deep.ID {
+		t.Errorf("exact search for a phrase deep in a long body = %v, want that part", storetest.IDs(phrase))
+	}
+}

@@ -1,25 +1,52 @@
-// Package tacklr is the harness: Harness runs one session's steps (a
-// model request through its model.Model, a tool call on its ToolRunner
-// with its CallContext, a commit into the window) on the session's State,
-// and the root package owns tool registration, the window and plan, the
-// State's row encoding, and the brain and MCP tools. Other packages:
-//   - model is the contract with a model provider (Model, Request, Reply).
-//   - message holds the conversation data (Message, ContentPart, ToolCall).
-//   - session is what the packages share: session ids, Event, the failure
-//     kinds, mount recipes and MCP server configuration; engine runs
-//     sessions and decides each of their steps.
-//   - ledger is the durable record of sessions; ledger/memory and
-//     ledger/postgres are its stores.
-//   - brain owns knowledge retrieval; brain/postgres and brain/helixgraph
-//     are the store and graph adapters.
-//   - vfs owns virtual filesystem mounts and the backend constructors;
-//     vfs/mount holds the mount bindings a client sends and the host's
-//     Credentials interface.
-//   - anthropic and openai are the model clients (Claude, and OpenAI-compatible
-//     endpoints); web and sandbox hold optional host tools.
-//   - mcp owns MCP connection configuration.
+// Package tacklr is the Go SDK of tacklr: it builds agent hosts, the
+// programs that serve an engine their agents and run their tools, and
+// apps that drive the engine's sessions (Client). The engine is its own
+// executable; this package links none of its code.
 //
-// New APIs should use the canonical domain packages and must not add server
-// transport, wire protocol, persistence backend, or provider-client details
-// here.
+// An agent host defines its model profiles, tools, agents and
+// specialists, and serves them to its engine over mTLS. The engine runs
+// every session and calls back into the agent host for each call of its
+// tools, their middleware and its host hooks:
+//
+//	lookup := tacklr.NewTool(tacklr.ToolConfig{
+//		Name:        "lookup_order",
+//		Description: "Look up an order by its id.",
+//		Handler: func(args struct{ ID string `json:"id"` }) (string, error) {
+//			return orders[args.ID], nil
+//		},
+//	})
+//	err := tacklr.Serve(ctx, tacklr.Link{URL: "https://engine:7443", TLS: tlsConfig}, tacklr.AgentHost{
+//		Name:   "shop",
+//		Models: []tacklr.ModelProfile{{Name: "main", Kind: "anthropic", Model: "claude-opus-5-5", APIKey: key}},
+//		Tools:  []*tacklr.Tool{lookup},
+//		Agents: []tacklr.HostedAgent{{Name: "support", Model: "main", Tools: []string{lookup.Name()}}},
+//	})
+//
+// A tool's handler gets a *CallContext for the session's state, plan,
+// children and knowledge; SideEffect runs its external effects once
+// however often the call runs again, and CallContext.Queue runs a job in
+// the background.
+//
+// An app creates sessions, prompts them and follows their events through
+// the engine's host API:
+//
+//	c := tacklr.NewClient("https://engine:8443", tlsConfig)
+//	id, err := c.Create(ctx, session.Create{ID: "s1"})
+//	sock, err := c.Subscribe(ctx, id, 0)
+//	err = sock.Prompt(ctx, session.Prompt{Text: "Where is order A100?"})
+//	for ev := range sock.Events() {
+//		...
+//	}
+//
+// Other packages:
+//   - session is the data an app and the engine exchange: Create,
+//     Prompt, Resume, Event, Status and the rejections.
+//   - message is the conversation data (Message, ToolCall).
+//   - credential is the users' credentials an agent host keeps
+//     (AgentHost.Credentials).
+//   - skills lists and reads an agent host's skills (AgentHost.Skills).
+//   - vfs/mount holds the mounts a prompt binds to the session's sandbox
+//     workspace.
+//   - telemetry/export wires the spans, metrics and logs to an
+//     OpenTelemetry collector.
 package tacklr

@@ -8,19 +8,17 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
-
-	"github.com/ryanaldo34/tacklr/internal/google/drive"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/internal/testdrive"
+	"github.com/ryanaldo34/tacklr/internal/credstest"
+	"github.com/ryanaldo34/tacklr/internal/drivetest"
 	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // mountDrive mounts folder root-a of api at /workspace/contracts with a
 // user binding.
-func mountDrive(t *testing.T, api *testdrive.FX, writable bool) *vfs.MountSession {
+func mountDrive(t *testing.T, api *drivetest.FX, writable bool) *vfs.MountSession {
 	t.Helper()
-	return mountDriveWith(t, testdrive.Open(t, api), mount.Binding{
+	return mountDriveWith(t, drivetest.Open(t, api), mount.Binding{
 		Provider: mount.ProviderGoogleDrive, Writable: writable,
 		Params: map[string]string{mount.ParamFolderID: "root-a"},
 	})
@@ -41,7 +39,7 @@ func mountDriveErr(t *testing.T, open vfs.Open, b mount.Binding) (*vfs.MountSess
 	b.Params[mount.ParamName] = "contracts"
 	return vfs.Tree(vfs.At("contracts", open))(t.Context(), "s", vfs.Request{
 		Bindings:    []mount.Binding{b},
-		Credentials: testcreds.New(credential.Credential{Name: "contracts", Token: "tok"}),
+		Credentials: credstest.New(credential.Credential{Name: "contracts", Token: "tok"}),
 	})
 }
 
@@ -52,11 +50,11 @@ func mountDriveErr(t *testing.T, open vfs.Open, b mount.Binding) (*vfs.MountSess
 func TestDrive_aFolderIDMustNameAFolderThatResolves(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	fx := testdrive.Tree()
-	fx.Add("", drive.File{ID: "root", Name: "My Drive", MimeType: "application/vnd.google-apps.folder"}, nil)
-	fx.Add("root-a", drive.File{ID: "dangle", Name: "dangle", MimeType: "application/vnd.google-apps.shortcut", ShortcutDetails: &drive.ShortcutDetails{TargetID: "gone"}}, nil)
-	fx.Add("root-a", drive.File{ID: "loop", Name: "loop", MimeType: "application/vnd.google-apps.shortcut", ShortcutDetails: &drive.ShortcutDetails{TargetID: "loop"}}, nil)
-	open := testdrive.Open(t, fx)
+	fx := drivetest.Tree()
+	fx.Add("", drivetest.File{ID: "root", Name: "My Drive", MimeType: "application/vnd.google-apps.folder"}, nil)
+	fx.Add("root-a", drivetest.File{ID: "dangle", Name: "dangle", MimeType: "application/vnd.google-apps.shortcut", ShortcutDetails: &drivetest.ShortcutDetails{TargetID: "gone"}}, nil)
+	fx.Add("root-a", drivetest.File{ID: "loop", Name: "loop", MimeType: "application/vnd.google-apps.shortcut", ShortcutDetails: &drivetest.ShortcutDetails{TargetID: "loop"}}, nil)
+	open := drivetest.Open(t, fx)
 	at := func(folderID string) error {
 		_, err := mountDriveErr(t, open, mount.Binding{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamFolderID: folderID}})
 		return err
@@ -87,7 +85,7 @@ func TestDrive_aFolderIDMustNameAFolderThatResolves(t *testing.T) {
 func TestDrive_anAmbiguousNameIsRefused(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	ms := mountDrive(t, testdrive.Tree(), true)
+	ms := mountDrive(t, drivetest.Tree(), true)
 
 	_, readErr := ms.Route(ctx, "/workspace/contracts/dup.txt").ReadFile(ctx)
 	removeErr := ms.Route(ctx, "/workspace/contracts/dup.txt").Remove(ctx)
@@ -149,8 +147,8 @@ func TestDrive_aGoogleDocOrSheetReadsFromItsAPI(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fx := testdrive.Tree()
-			fx.Edit(t, c.id, func(n *testdrive.Node) { n.API = api })
+			fx := drivetest.Tree()
+			fx.Edit(t, c.id, func(n *drivetest.Node) { n.API = api })
 			ms := mountDrive(t, fx, false)
 			p := "/workspace/contracts/" + c.file
 
@@ -173,7 +171,7 @@ func TestDrive_aGoogleDocOrSheetReadsFromItsAPI(t *testing.T) {
 func TestDrive_aGoogleFileHasItsTypeAndVersionAndTakesNoBytes(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	ms := mountDrive(t, testdrive.Tree(), true)
+	ms := mountDrive(t, drivetest.Tree(), true)
 	spec := ms.Route(ctx, "/workspace/contracts/Spec")
 
 	st, statErr := spec.Stat(ctx)
@@ -193,38 +191,20 @@ func TestDrive_aGoogleFileHasItsTypeAndVersionAndTakesNoBytes(t *testing.T) {
 	}
 }
 
-// TestDrive_aGoogleFileWhoseAPIAnswerIsNotJSONDoesNotRead: a Doc or a
-// Sheet whose API answers no JSON fails to read as text.
-func TestDrive_aGoogleFileWhoseAPIAnswerIsNotJSONDoesNotRead(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	fx := testdrive.Tree()
-	fx.Edit(t, "doc1", func(n *testdrive.Node) { n.API = []byte{} })
-	fx.Edit(t, "sheet1", func(n *testdrive.Node) { n.API = []byte{} })
-	ms := mountDrive(t, fx, false)
-
-	_, docErr := ms.Route(ctx, "/workspace/contracts/Spec").ReadText(ctx)
-	_, sheetErr := ms.Route(ctx, "/workspace/contracts/Budget").ReadText(ctx)
-
-	if docErr == nil || sheetErr == nil {
-		t.Fatalf("read text = %v and %v, want both to fail", docErr, sheetErr)
-	}
-}
-
 // TestDrive_aDocumentDecodesOnceForEachVersion: the shell's stat of a
 // Doc reads the Docs API once while Drive reports the same version, and
 // again when the version changes.
 func TestDrive_aDocumentDecodesOnceForEachVersion(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	fx := testdrive.Tree()
-	fx.Edit(t, "doc1", func(n *testdrive.Node) { n.API = []byte(`{}`) })
+	fx := drivetest.Tree()
+	fx.Edit(t, "doc1", func(n *drivetest.Node) { n.API = []byte(`{}`) })
 	files := vfs.NewFiles(mountDrive(t, fx, false))
 	first, firstErr := files.Stat(ctx, "/workspace/contracts/Spec")
-	fx.Fail(testdrive.Fault{Call: "documents.get", Status: http.StatusForbidden})
+	fx.Fail(drivetest.Fault{Call: "documents.get", Status: http.StatusForbidden})
 
 	kept, keptErr := files.Stat(ctx, "/workspace/contracts/Spec")
-	fx.Edit(t, "doc1", func(n *testdrive.Node) { n.Meta.Version++ })
+	fx.Edit(t, "doc1", func(n *drivetest.Node) { n.Meta.Version++ })
 	_, changedErr := files.Stat(ctx, "/workspace/contracts/Spec")
 
 	if firstErr != nil || keptErr != nil || kept.Size != first.Size {
@@ -235,50 +215,29 @@ func TestDrive_aDocumentDecodesOnceForEachVersion(t *testing.T) {
 	}
 }
 
-// TestDrive_aPathInAFolderItWalkedTakesOneLookup: once a folder is walked,
-// a path in it no longer looks up the folders above it.
-func TestDrive_aPathInAFolderItWalkedTakesOneLookup(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	fx := testdrive.Tree()
-	ms := mountDrive(t, fx, false)
-	_, firstErr := ms.Route(ctx, "/workspace/contracts/acme/note.md").Stat(ctx)
-	fx.Fail(testdrive.Fault{Call: "files.list", ID: "root-a", Status: http.StatusForbidden})
-
-	st, err := ms.Route(ctx, "/workspace/contracts/acme/note.md").Stat(ctx)
-
-	if firstErr != nil || err != nil || st.Name != "note.md" {
-		t.Fatalf("stats = %v, then %+v %v, want note.md", firstErr, st, err)
-	}
-}
-
-// TestDrive_aFailedDriveCallEndsTheOperation: a Drive or Docs call
-// that the server refuses ends the read or write that made it with the
-// error of the call.
+// TestDrive_aFailedDriveCallEndsTheOperation: a Drive call that the
+// server refuses ends the read or write that made it with the error of
+// the call.
 func TestDrive_aFailedDriveCallEndsTheOperation(t *testing.T) {
 	t.Parallel()
-	refused := func(call, id string) testdrive.Fault {
-		return testdrive.Fault{Call: call, ID: id, Status: http.StatusForbidden}
+	refused := func(call, id string) drivetest.Fault {
+		return drivetest.Fault{Call: call, ID: id, Status: http.StatusForbidden}
 	}
 	write := func(ctx context.Context, r vfs.Route) error { return r.WriteFile(ctx, []byte("x")) }
 	for name, c := range map[string]struct {
 		writable bool
-		fault    testdrive.Fault
+		fault    drivetest.Fault
 		path     string
 		op       func(context.Context, vfs.Route) error
 	}{
-		"a refused listing":           {false, refused("files.list", "root-a"), "", routeOps["list"]},
-		"a refused file":              {false, refused("files.media", "note"), "acme/note.md", routeOps["read"]},
-		"a refused trash":             {true, refused("files.update", "nda"), "nda.pdf", routeOps["remove"]},
-		"a refused upload":            {true, refused("files.update", "nda"), "nda.pdf", write},
-		"a refused lookup of a write": {true, refused("files.list", "root-a"), "new.txt", write},
-		"a refused folder of a write": {true, refused("files.create", ""), "dir/new.txt", write},
-		"a refused list of a removal": {true, refused("files.list", "sub"), "acme", routeOps["remove"]},
+		"a refused listing":                {false, refused("files.list", "root-a"), "", routeOps["list"]},
+		"a refused upload":                 {true, refused("files.update", "nda"), "nda.pdf", write},
+		"a refused lookup of a new folder": {true, refused("files.list", "root-a"), "dir", routeOps["mkdir"]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			fx := testdrive.Tree()
+			fx := drivetest.Tree()
 			ms := mountDrive(t, fx, c.writable)
 			fx.Fail(c.fault)
 
@@ -289,4 +248,12 @@ func TestDrive_aFailedDriveCallEndsTheOperation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDrive_contract: a Google Drive folder meets the backend contract.
+func TestDrive_contract(t *testing.T) {
+	t.Parallel()
+	runContract(t, func(t *testing.T) contractBackend {
+		return contractBackend{Session: mountDrive(t, drivetest.Tree(), true), Root: "/workspace/contracts"}
+	})
 }

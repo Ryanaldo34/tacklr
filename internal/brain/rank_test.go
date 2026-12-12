@@ -1,0 +1,55 @@
+package brain_test
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
+)
+
+// TestRanking_fusesListsByRankAfterAgingEach: an id high in two lists
+// leads; with decay, a fresh hit passes an equal stale one, and a hit with no
+// time keeps its score. Edges fuse the same way, and decay ages them by their
+// own time.
+func TestRanking_fusesListsByRankAfterAgingEach(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	a, b, c := uuid.New(), uuid.New(), uuid.New()
+	stale, fresh, timeless := uuid.New(), uuid.New(), uuid.New()
+	from, staleTo, freshTo := uuid.New(), uuid.New(), uuid.New()
+	oldEdge := brain.EdgeSearchHit{FromID: from, ToID: staleTo, RelationType: "about", Score: 1, Meta: knowledge.EdgeMeta{UpdatedAt: now.AddDate(0, -6, 0)}}
+	newEdge := brain.EdgeSearchHit{FromID: from, ToID: freshTo, RelationType: "about", Score: 0.9, Meta: knowledge.EdgeMeta{UpdatedAt: now}}
+
+	fused := brain.Ranking{}.Fuse(now,
+		[]brain.ScoredID{{ID: a, Score: 9, UpdatedAt: now.Add(-time.Hour)}, {ID: b, Score: 8}, {ID: c, Score: 1}},
+		[]brain.ScoredID{{ID: c, Score: 9}, {ID: a, Score: 5}},
+	)
+	aged := brain.Ranking{Decay: 0.02}.Fuse(now, []brain.ScoredID{
+		{ID: stale, Score: 1, UpdatedAt: now.AddDate(0, 0, -30)},
+		{ID: fresh, Score: 1, UpdatedAt: now.AddDate(0, 0, -1)},
+		{ID: timeless, Score: 0.9},
+	})
+	plainEdges := brain.Ranking{}.FuseEdges(now, []brain.EdgeSearchHit{oldEdge, newEdge})
+	agedEdges := brain.Ranking{Decay: 0.05}.FuseEdges(now, []brain.EdgeSearchHit{oldEdge, newEdge}, []brain.EdgeSearchHit{newEdge})
+
+	ids := func(hits []brain.ScoredID) []uuid.UUID {
+		out := make([]uuid.UUID, len(hits))
+		for i, h := range hits {
+			out[i] = h.ID
+		}
+		return out
+	}
+	if !slices.Equal(ids(fused), []uuid.UUID{a, c, b}) {
+		t.Errorf("fused = %v, want a (in both lists high), c, b", ids(fused))
+	}
+	if !slices.Equal(ids(aged), []uuid.UUID{fresh, timeless, stale}) {
+		t.Errorf("aged = %v, want the fresh hit, the hit with no time, then the stale hit", ids(aged))
+	}
+	if plainEdges[0].ToID != staleTo || len(agedEdges) != 2 || agedEdges[0].ToID != freshTo {
+		t.Errorf("edges without decay lead with %s, with decay %+v, want the stale edge, then the fresh one", plainEdges[0].ToID, agedEdges)
+	}
+}

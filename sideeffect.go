@@ -9,59 +9,11 @@ import (
 	"maps"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 )
-
-// Effect is the record of one side effect of a call, by its key: the
-// value it ended with as JSON, or its terminal error; while it runs
-// again, how many of its attempts failed. A job the call queued is one of
-// its side effects, by the job's key: its record is the job's end.
-type Effect struct {
-	Key    string          `json:"key"`
-	Value  json.RawMessage `json:"value,omitempty"`
-	Err    *EffectError    `json:"err,omitempty"`
-	Failed int             `json:"failed,omitempty"`
-}
-
-// EffectError is the terminal error of a side effect, as its record keeps
-// it and SideEffect returns it, when it ran and on every rerun: the text
-// and the kind of the error its last attempt failed with, and whether it
-// failed its call. errors.Is matches the sentinel of its kind.
-type EffectError struct {
-	Text  string    `json:"text"`
-	Kind  ErrorKind `json:"kind"`
-	Fatal bool      `json:"fatal,omitempty"`
-}
-
-func (e *EffectError) Error() string { return e.Text }
-
-func (e *EffectError) Is(target error) bool {
-	i := slices.IndexFunc(kinds, func(k sentinel) bool { return k.kind == e.Kind })
-	return i >= 0 && kinds[i].err == target
-}
-
-// Effects are the side effects of a call, or of one of its jobs, as its
-// session's log holds them, by key (KeepEffect), and Record, which logs
-// one before SideEffect goes on: a side effect that ended, or a failed
-// attempt of one that runs again. Record is required; its error ends the
-// side effect with it, unrecorded.
-type Effects struct {
-	Recorded map[string]Effect
-	Record   func(ctx context.Context, e Effect) error
-}
-
-// KeepEffect is recorded with rec as the record of its key, the one a
-// rerun gets: of the records logged for a key, the last wins. A nil
-// recorded is a new map.
-func KeepEffect(recorded map[string]Effect, rec Effect) map[string]Effect {
-	if recorded == nil {
-		recorded = map[string]Effect{}
-	}
-	recorded[rec.Key] = rec
-	return recorded
-}
 
 // Attempt is one attempt of a side effect: its stable key, and the
 // credentials of the session's user it reads (Credential).
@@ -73,8 +25,8 @@ type Attempt struct {
 	run *credentialRun
 }
 
-// Credential is the credential name of the session's user, which the
-// host's Credentials gives for the root of the session's tree, and
+// Credential is the credential name of the session's user, which
+// AgentHost.Credentials gives for the root of the session's tree, and
 // records that the attempt used it: once SideEffect refreshed it, the
 // refreshed one. With no Credentials, and when the user has none, it is
 // a *credential.Expired naming it; Get's other errors are its own. Never log
@@ -93,7 +45,7 @@ func (at Attempt) Credential(ctx context.Context, name string) (credential.Crede
 	}
 	c, err := r.creds.Get(ctx, r.session, name)
 	if err != nil {
-		return credential.Credential{}, credential.Named(name, err)
+		return credential.Credential{}, fault.Named(name, err)
 	}
 	r.mu.Lock()
 	r.read[name] = c
@@ -180,109 +132,71 @@ func (r *credentialRun) refresh(ctx context.Context, err error, done map[string]
 // them as KindAuthExpired says.
 func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx context.Context, at Attempt) (T, error)) (T, error) {
 	var v T
-	cc := rc.run()
-	rec, err := cc.beginEffect(key)
+	r := rc.run()
+	var start agenthost.EffectStart
+	err := r.hooks.request(r.ctx, r.job, agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: key, Retry: wireRetry(retry)}, &start)
 	switch {
 	case err != nil:
 		return v, err
-	case rec.Err != nil:
-		return v, rec.Err
-	case rec.Value != nil:
-		if err := json.Unmarshal(rec.Value, &v); err != nil {
-			return v, cc.fail(fmt.Errorf("side effect %q: its record is not a %T: %w", key, v, err))
+	case start.Record != nil && start.Record.Error != nil:
+		return v, start.Record.Error.Effect()
+	case start.Record != nil:
+		if err := json.Unmarshal(start.Record.Value, &v); err != nil {
+			return v, r.fail(fmt.Errorf("side effect %q: its record is not a %T: %w", key, v, err))
 		}
 		return v, nil
-	case cc.replay:
-		return v, fmt.Errorf("%w: side effect %q of call %s has no record to replay. A tool must run the same side effects on every run", ErrInvalid, key, cc.callID)
 	}
-	stable := cc.scope + "/" + key
-	run := &credentialRun{creds: cc.creds, session: cc.root, fresh: map[string]credential.Credential{}}
-	refreshes := slices.Contains(retry.retryOn(), KindAuthExpired)
-	err = retry.loop(cc.ctx, rec.Failed, func(ctx context.Context) error {
-		done := map[string]bool{}
-		for {
-			run.mu.Lock()
-			run.read = map[string]credential.Credential{}
-			run.mu.Unlock()
-			var err error
-			v, err = fn(ctx, Attempt{Key: stable, run: run})
-			if err == nil || !refreshes || KindOf(err) != KindAuthExpired {
-				return err
-			}
-			if err := run.refresh(ctx, err, done); err != nil {
-				return err
-			}
+	run := &credentialRun{creds: r.creds, session: r.root, fresh: map[string]credential.Credential{}}
+	var zero T
+	for {
+		if v, err = attempt(r.ctx, run, start.Go, fn); err == nil {
+			break
 		}
-	}, func(failed int, err error) (time.Duration, error) {
-		rec, wait, recErr := cc.failEffect(cc.ctx, key, retry, failed, KindOf(err), err.Error())
-		switch {
-		case recErr != nil:
-			return 0, recErr
-		case rec.Err != nil:
-			return 0, rec.Err
-		case rec.Failed == 0:
-			return 0, err
+		w := agenthost.ErrorOf(err)
+		var got agenthost.Verdict
+		if reqErr := r.hooks.request(r.ctx, r.job, agenthost.TypeEffectFail, agenthost.EffectFail{Key: key, Kind: w.Kind, Text: w.Text, Expired: w.Expired}, &got); reqErr != nil {
+			return zero, reqErr
 		}
-		return wait, nil
-	})
-	if err != nil {
-		var zero T
-		return zero, err
+		switch got.Verdict {
+		case agenthost.VerdictRetry:
+			continue
+		case agenthost.VerdictStop:
+			return zero, err
+		}
+		return zero, got.Error.Effect()
 	}
 	raw, err := json.Marshal(v)
 	if err != nil {
-		return v, cc.fail(fmt.Errorf("side effect %q: its value cannot be logged: %w", key, err))
+		return v, r.fail(fmt.Errorf("side effect %q: its value cannot be logged: %w", key, err))
 	}
-	return v, cc.effects.Record(cc.ctx, Effect{Key: key, Value: raw})
+	return v, r.hooks.request(r.ctx, r.job, agenthost.TypeEffectEnd, agenthost.EffectEnd{Key: key, Value: raw}, new(struct{}))
 }
 
-// beginEffect starts side effect key of the run: its record, which has
-// its outcome once it ended, or how many of its attempts failed. A key
-// the run used already fails the run, and so does a fatal outcome.
-func (cc *runContext) beginEffect(key string) (Effect, error) {
-	cc.mu.Lock()
-	used := cc.used[key]
-	if cc.used == nil {
-		cc.used = map[string]bool{}
+// attempt is one attempt of fn under start, bounded by its timeout in
+// ctx: an attempt that ran out of a deadline, its own or one of its
+// requests', failed on the network. An attempt whose credentials expired
+// refreshes them, when start says so, and runs fn again at once with
+// them, as KindAuthExpired says.
+func attempt[T any](ctx context.Context, run *credentialRun, start *agenthost.Go, fn func(ctx context.Context, at Attempt) (T, error)) (T, error) {
+	attemptCtx, cancel := ctx, context.CancelFunc(func() {})
+	if start.TimeoutMS > 0 {
+		attemptCtx, cancel = context.WithTimeout(ctx, agenthost.Duration(start.TimeoutMS))
 	}
-	cc.used[key] = true
-	cc.mu.Unlock()
-	if used {
-		return Effect{}, cc.fail(fmt.Errorf("%w: side effect %q ran twice in one run of call %s. Give each side effect of a call its own key", ErrInvalid, key, cc.callID))
+	defer cancel()
+	done := map[string]bool{}
+	for {
+		run.mu.Lock()
+		run.read = map[string]credential.Credential{}
+		run.mu.Unlock()
+		v, err := fn(attemptCtx, Attempt{Key: start.StableKey, run: run})
+		if err != nil && start.Refresh && KindOf(err) == KindAuthExpired {
+			if err = run.refresh(attemptCtx, err, done); err == nil {
+				continue
+			}
+		}
+		if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			err = fault.Network(err)
+		}
+		return v, err
 	}
-	rec, ok := cc.effects.Recorded[key]
-	if !ok {
-		rec.Key = key
-	}
-	if rec.Err != nil && rec.Err.Fatal {
-		_ = cc.fail(rec.Err)
-	}
-	return rec, nil
-}
-
-// failEffect is what follows the failed-th failed attempt of side effect
-// key under retry, whose error was of kind with text: the record it
-// logged and the backoff before its next attempt. The record has Failed
-// for an attempt that runs again, and Err for the error that ends the
-// side effect, which a fatal one fails the call with; it has neither for
-// an end nothing logs (a cancel, credentials that lapsed). It fails with
-// Record's error.
-func (cc *runContext) failEffect(ctx context.Context, key string, retry Retry, failed int, kind ErrorKind, text string) (Effect, time.Duration, error) {
-	v, wait := retry.next(failed, kind)
-	rec := Effect{Key: key}
-	switch v {
-	case verdictStop:
-		return rec, 0, nil
-	case verdictRetry:
-		rec.Failed = failed
-	default:
-		rec.Err = &EffectError{Text: text, Kind: kind, Fatal: v == verdictFatal}
-	}
-	if err := cc.effects.Record(ctx, rec); err != nil {
-		return Effect{}, 0, err
-	}
-	if v == verdictFatal {
-		_ = cc.fail(rec.Err)
-	}
-	return rec, wait, nil
 }

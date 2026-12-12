@@ -1,0 +1,56 @@
+package brain
+
+import (
+	"context"
+	"fmt"
+	"path"
+
+	"github.com/google/uuid"
+
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
+)
+
+// openChildren is how many children Open lists.
+const openChildren = 10
+
+// Resolve returns the id ref names under scope: ref is a UUID, or the
+// virtual path of an indexed file (its PropVFSPath property).
+func (e *Engine) Resolve(ctx context.Context, scope Scope, ref string) (uuid.UUID, error) {
+	if id, err := uuid.Parse(ref); err == nil {
+		return id, nil
+	}
+	if !path.IsAbs(ref) {
+		return uuid.Nil, fmt.Errorf("%w: %q is neither a UUID nor a path", ErrInvalid, ref)
+	}
+	obj, err := e.store.GetByPath(ctx, scope, path.Clean(ref))
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return obj.ID, nil
+}
+
+// Open reads the object id names in full under scope, with its first
+// children, in one store read, with its kind when the kind is registered.
+func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (knowledge.Opened, error) {
+	tree, err := e.store.GetTree(ctx, scope, id, PartQuery{Limit: openChildren + 1})
+	if err != nil {
+		return knowledge.Opened{}, err
+	}
+	out := knowledge.Opened{Object: tree.Object.Rich(true)}
+	if spec, ok := e.kinds[tree.Object.Kind]; ok {
+		out.Kind = &spec
+	}
+	if !tree.Object.IsPart() {
+		out.MoreChildren = len(tree.Parts) > openChildren
+		for _, k := range tree.Parts[:min(len(tree.Parts), openChildren)] {
+			out.Children = append(out.Children, k.Rich(false))
+		}
+	}
+	return out, nil
+}
+
+// Get returns the stored object id names under scope, as the store holds it
+// (with Readers and properties), for hosts. The agent tools use Open.
+func (e *Engine) Get(ctx context.Context, scope Scope, id uuid.UUID) (Object, error) {
+	return e.store.Get(ctx, scope, id)
+}

@@ -1,0 +1,55 @@
+# The engine example: Postgres, the engine and the example agent host,
+# over the development mTLS material of cmd/certs in ./certs.
+name: tacklr-example
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: tacklr
+      POSTGRES_PASSWORD: tacklr
+      POSTGRES_DB: tacklr
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tacklr", "-d", "tacklr"]
+      interval: 2s
+      retries: 30
+
+  engine:
+    build:
+      context: ../..
+      dockerfile: cmd/tacklr-engine/Dockerfile
+    environment:
+      TACKLR_ADDR: engine:8443
+      TACKLR_LEDGER_DSN: postgres://tacklr:tacklr@postgres:5432/tacklr?sslmode=disable
+      TACKLR_TLS_CERT: /certs/engine.pem
+      TACKLR_TLS_KEY: /certs/engine-key.pem
+      TACKLR_AGENTHOST_CLIENT_CA: /certs/agenthost-ca.pem
+      TACKLR_AGENTHOST_IDS: spiffe://tacklr.example/agenthost
+      TACKLR_HOSTAPI_CLIENT_CA: /certs/app-ca.pem
+    volumes:
+      - ./certs:/certs:ro
+    ports:
+      - "8443:8443"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: on-failure
+
+  agenthost:
+    build:
+      context: ../..
+      dockerfile: examples/engine/cmd/agenthost/Dockerfile
+    environment:
+      ENGINE_URL: https://engine:7443
+      ENGINE_CA: /certs/ca.pem
+      AGENT_HOST_CERT: /certs/agenthost.pem
+      AGENT_HOST_KEY: /certs/agenthost-key.pem
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-anthropic}
+      MODEL_ID: ${MODEL_ID:-}
+      MODEL_ENDPOINT: ${MODEL_ENDPOINT:-}
+      MODEL_API_KEY: ${MODEL_API_KEY:?set MODEL_API_KEY to the provider's API key}
+    volumes:
+      - ./certs:/certs:ro
+    depends_on:
+      - engine
+    restart: on-failure

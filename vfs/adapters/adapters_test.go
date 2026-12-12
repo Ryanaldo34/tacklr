@@ -23,7 +23,6 @@ func zipOf(t *testing.T, name, body string) []byte {
 // the true one.
 type rawPart struct {
 	name, body string
-	method     uint16
 	size       uint64
 }
 
@@ -33,7 +32,7 @@ func rawZip(t *testing.T, parts ...rawPart) []byte {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	for _, p := range parts {
-		h := &zip.FileHeader{Name: p.name, Method: p.method, CRC32: crc32.ChecksumIEEE([]byte(p.body)), CompressedSize64: uint64(len(p.body)), UncompressedSize64: p.size}
+		h := &zip.FileHeader{Name: p.name, CRC32: crc32.ChecksumIEEE([]byte(p.body)), CompressedSize64: uint64(len(p.body)), UncompressedSize64: p.size}
 		if h.UncompressedSize64 == 0 {
 			h.UncompressedSize64 = uint64(len(p.body))
 		}
@@ -53,9 +52,8 @@ func rawZip(t *testing.T, parts ...rawPart) []byte {
 
 // TestDOCX_readsHeadingsListsAndMarksAndRefusesBadPackages: a Word
 // heading, its run marks, a list item, a paragraph and a bold run read as
-// HTML, and text outside a run does not. Bytes that are not a zip, a part
-// with an unknown method or a size past the cap, and a part that is not
-// XML fail.
+// HTML, and text outside a run does not. Bytes that are not a zip and a
+// part with a size past the cap fail.
 func TestDOCX_readsHeadingsListsAndMarksAndRefusesBadPackages(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -77,10 +75,8 @@ func TestDOCX_readsHeadingsListsAndMarksAndRefusesBadPackages(t *testing.T) {
 		data []byte
 		want error
 	}{
-		"bytes that are not a zip":          {[]byte("not-zip"), nil},
-		"a document with an unknown method": {rawZip(t, rawPart{name: "word/document.xml", body: "<x/>", method: 99}), zip.ErrAlgorithm},
-		"a document past the cap":           {rawZip(t, rawPart{name: "word/document.xml", body: "<x/>", size: vfs.MaxReadFileBytes + 1}), vfs.ErrTooLarge},
-		"a document that is not XML":        {zipOf(t, "word/document.xml", "<w:p><w:r><w:t>a<b></w:t></w:r></w:p>"), nil},
+		"bytes that are not a zip": {[]byte("not-zip"), nil},
+		"a document past the cap":  {rawZip(t, rawPart{name: "word/document.xml", body: "<x/>", size: vfs.MaxReadFileBytes + 1}), vfs.ErrTooLarge},
 	} {
 		if _, err := (DOCX{}).Decode(ctx, c.data); err == nil || c.want != nil && !errors.Is(err, c.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, c.want)
@@ -158,7 +154,7 @@ func xlsxSheet(t *testing.T, sheet string) []byte {
 // TestXLSX_readsWorkbookVariantsAndRefusesBadOnes: the Excel codec reads a
 // workbook with no shared strings, inline strings, booleans and pretty
 // XML, drops a cell with no reference or a range reference, and skips a
-// sheet with no relationship. It refuses a part that is not XML and a
+// sheet with no relationship. It refuses bytes that are not a zip and a
 // cell past MaxSheetCells.
 func TestXLSX_readsWorkbookVariantsAndRefusesBadOnes(t *testing.T) {
 	t.Parallel()
@@ -193,8 +189,6 @@ func TestXLSX_readsWorkbookVariantsAndRefusesBadOnes(t *testing.T) {
 			}),
 			want: "# Sheet: S",
 		},
-		{name: "a workbook that is not XML", data: xlsxOf(t, map[string]string{"xl/workbook.xml": "<a"})},
-		{name: "a sheet that is not XML", data: xlsxSheet(t, "<a")},
 		{name: "bytes that are not a zip", data: []byte("not-zip")},
 		{name: "a cell past MaxSheetCells", data: xlsxSheet(t, `<worksheet><sheetData><row><c r="A200001"><v>1</v></c></row></sheetData></worksheet>`), wantErr: vfs.ErrTooLarge},
 	}

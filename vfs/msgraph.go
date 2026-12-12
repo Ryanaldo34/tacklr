@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/internal/rest"
-	"github.com/ryanaldo34/tacklr/vfs/internal/httprange"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -168,11 +167,11 @@ func (p *graphProvider) Open(ctx context.Context, name string) (File, error) {
 		return nil, ErrNoCodec
 	}
 	return &remoteFile{info: graphFileInfo(item), fetch: func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
-		res, err := p.c.Media(ctx, p.itemPath(item.ID, "")+"/content", nil, http.Header{"Range": {httprange.Header(off, n)}}) //nolint:bodyclose // httprange.Body returns the body or closes it
+		res, err := p.c.Media(ctx, p.itemPath(item.ID, "")+"/content", nil, http.Header{"Range": {rangeHeader(off, n)}}) //nolint:bodyclose // rangeBody returns the body or closes it
 		if err != nil {
 			return nil, err
 		}
-		return httprange.Body(res, off, n)
+		return rangeBody(res, off, n)
 	}}, nil
 }
 

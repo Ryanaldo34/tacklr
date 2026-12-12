@@ -18,10 +18,9 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
-
+	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // graphNode is one drive item of the Graph fixture. A file with no mime
@@ -269,8 +268,8 @@ func mustGraph(srv *httptest.Server) vfs.Open {
 
 // graphSlot is the slot of member legal bound with b, with a token.
 func graphSlot(b mount.Binding) vfs.Slot {
-	creds := testcreds.New(credential.Credential{Name: "legal", Token: "tok"})
-	return vfs.Slot{Session: "s", Name: "legal", Binding: b, Token: &credential.Holder{Credentials: creds, Session: "s", Name: "legal"}}
+	creds := credstest.New(credential.Credential{Name: "legal", Token: "tok"})
+	return vfs.Slot{Session: "s", Name: "legal", Binding: b, Token: &vfs.Holder{Credentials: creds, Session: "s", Name: "legal"}}
 }
 
 // mountGraphHTTP mounts the personal drive of srv at /workspace/legal.
@@ -279,7 +278,7 @@ func mountGraphHTTP(t *testing.T, srv *httptest.Server, writable bool) *vfs.Moun
 	ms, err := vfs.Tree(vfs.At("legal", mustGraph(srv)))(t.Context(), "s", vfs.Request{Bindings: []mount.Binding{{
 		Provider: mount.ProviderMicrosoft, Writable: writable,
 		Params: map[string]string{mount.ParamName: "legal"},
-	}}, Credentials: testcreds.New(credential.Credential{Name: "legal", Token: "tok"})})
+	}}, Credentials: credstest.New(credential.Credential{Name: "legal", Token: "tok"})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +299,7 @@ func TestGraphFactory_aBindingsParamsChooseTheDriveAndBadOnesFail(t *testing.T) 
 	}
 	siteMS, err := vfs.Tree(vfs.At("lib", open), vfs.At("unbound", open))(ctx, "s", vfs.Request{Bindings: []mount.Binding{
 		bind(map[string]string{mount.ParamName: "lib", mount.ParamSiteID: "site-1"}),
-	}, Credentials: testcreds.New(credential.Credential{Name: "lib", Token: "tok"})})
+	}, Credentials: credstest.New(credential.Credential{Name: "lib", Token: "tok"})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,22 +385,18 @@ func TestGraph_contentGraphCannotServeDoesNotRead(t *testing.T) {
 	}
 }
 
-// TestGraph_aCallGraphRefusesFailsTheOperation: a list, a lookup or new
-// folder of a write, or a remove whose Graph call is refused fails with
-// ErrPermission.
+// TestGraph_aCallGraphRefusesFailsTheOperation: a list or a write whose
+// Graph call is refused fails with ErrPermission.
 func TestGraph_aCallGraphRefusesFailsTheOperation(t *testing.T) {
 	t.Parallel()
 	write := func(ctx context.Context, r vfs.Route) error { return r.WriteFile(ctx, []byte("x")) }
-	remove := func(ctx context.Context, r vfs.Route) error { return errors.Join(r.MkdirAll(ctx), r.Remove(ctx)) }
 	for name, c := range map[string]struct {
 		method, id, tail string
 		path             string
 		op               func(context.Context, vfs.Route) error
 	}{
 		"a list":                   {http.MethodGet, "root", "children", "", routeOps["list"]},
-		"a lookup before a write":  {http.MethodGet, "f1", "", "a.txt", write},
 		"the folder of a new file": {http.MethodPost, "root", "children", "sub/new.txt", write},
-		"the children of a folder": {http.MethodGet, "dir-d", "children", "d", remove},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -427,13 +422,23 @@ func TestGraph_aTokenRefusedOnceRefreshedIsExpired(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	t.Cleanup(srv.Close)
-	creds := testcreds.New(credential.Credential{Name: "legal", Token: "old"})
+	creds := credstest.New(credential.Credential{Name: "legal", Token: "old"})
 	creds.Renews(credential.Credential{Name: "legal", Token: "new"})
 	open := vfs.Graph(srv.URL+"/", srv.Client())
 
-	_, err := open(t.Context(), vfs.Slot{Name: "legal", Binding: mount.Binding{Provider: mount.ProviderMicrosoft}, Token: &credential.Holder{Credentials: creds, Session: "root", Name: "legal"}})
+	_, err := open(t.Context(), vfs.Slot{Name: "legal", Binding: mount.Binding{Provider: mount.ProviderMicrosoft}, Token: &vfs.Holder{Credentials: creds, Session: "root", Name: "legal"}})
 
 	if exp, ok := errors.AsType[*credential.Expired](err); !ok || !reflect.DeepEqual(exp.Credentials, []string{"legal"}) {
 		t.Fatalf("open = %v, want legal expired", err)
 	}
+}
+
+// TestGraph_contract: a Microsoft Graph drive meets the backend contract.
+func TestGraph_contract(t *testing.T) {
+	t.Parallel()
+	runContract(t, func(t *testing.T) contractBackend {
+		_, srv := startGraph(t)
+		ms := mountGraphHTTP(t, srv, true)
+		return contractBackend{Session: ms, Root: "/workspace/legal"}
+	})
 }

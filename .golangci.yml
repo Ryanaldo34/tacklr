@@ -13,6 +13,8 @@ run:
   go: "1.27"
   timeout: 5m
   tests: true
+  build-tags:
+    - integration
 
 formatters:
   enable:
@@ -192,12 +194,6 @@ linters:
       - path: _test\.go
         linters:
           - usestdlibvars
-
-      # Local MCP stdio launches trusted config commands.
-      - path: ^mcp/
-        text: "G204"
-        linters:
-          - gosec
 
     warn-unused: true
 

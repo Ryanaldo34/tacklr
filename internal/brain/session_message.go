@@ -1,0 +1,81 @@
+package brain
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	// KindSessionWindow is the kind of one saved context window, a record
+	// whose parts are its messages.
+	KindSessionWindow = "SessionWindow"
+	// KindSessionMessage is the kind of one saved context message.
+	KindSessionMessage = "SessionMessage"
+)
+
+// SessionMessage is one exact message saved from a context window, under
+// its ID. Body is the message JSON. SearchText is its visible text, which
+// search matches.
+type SessionMessage struct {
+	ID         uuid.UUID
+	Role       string
+	Body       []byte
+	SearchText string
+}
+
+// SaveSessionMessages saves one context window of sessionID under
+// host.Session(sessionID): a KindSessionWindow record with id, with one
+// KindSessionMessage part per message with its ID, in order. A
+// part's title is its role, its summary the SearchText, and its content the
+// exact Body. Only scopes whose
+// SessionID is sessionID read the window, and their searches rank its
+// messages. PurgeDeleted removes windows last saved before its cutoff, and
+// Erase under the session's namespace removes the session's windows.
+// Saving an id again saves the same window. sessionID and id are required
+// (ErrInvalid otherwise); each message has its own ID and a JSON Body. An
+// embedding failure fails the save.
+func (e *Engine) SaveSessionMessages(ctx context.Context, host Scope, sessionID string, id uuid.UUID, messages []SessionMessage) error {
+	switch {
+	case sessionID == "":
+		return fmt.Errorf("%w: session id is required", ErrInvalid)
+	case id == uuid.Nil:
+		return fmt.Errorf("%w: window id is required", ErrInvalid)
+	}
+	scope := host.Session(sessionID)
+	now := time.Now().UTC()
+	window := Object{
+		ID: id, Kind: KindSessionWindow,
+		Namespace: scope.namespace, CreatedAt: now, UpdatedAt: now,
+	}
+	parts := func(yield func(Indexed, error) bool) {
+		for i, msg := range messages {
+			text := strings.TrimSpace(msg.SearchText)
+			part := Object{
+				ID: msg.ID, Kind: KindSessionMessage, Title: msg.Role, Summary: text, Content: string(msg.Body),
+				ParentID: &window.ID, Position: new(i), Namespace: window.Namespace, CreatedAt: now, UpdatedAt: now,
+			}
+			if !yield(Indexed{Object: part, Text: text}, nil) {
+				return
+			}
+		}
+	}
+	_, err := e.store.PutTree(ctx, scope, Indexed{Object: window}, parts)
+	return err
+}
+
+// allowsSessionMessages reports whether a search with f also ranks the
+// session's messages: f is empty or names only their kind.
+func (f Filter) allowsSessionMessages() bool {
+	if f.Title.set() || !f.unbounded() || len(f.Props) > 0 {
+		return false
+	}
+	if f.Kind.Eq != "" && f.Kind.Eq != KindSessionMessage {
+		return false
+	}
+	return len(f.Kind.In) == 0 || slices.Contains(f.Kind.In, KindSessionMessage)
+}

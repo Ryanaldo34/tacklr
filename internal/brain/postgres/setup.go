@@ -1,0 +1,203 @@
+package postgres
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/pgtrace"
+	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
+)
+
+// DefaultEmbeddingDim is the pgvector column size when Options.EmbeddingDim is 0.
+const DefaultEmbeddingDim = 1536
+
+// DefaultSchema is the Postgres schema for tacklr tables when Options.Schema is empty.
+const DefaultSchema = "tacklr"
+
+// DefaultStatementTimeout caps one statement when Options.StatementTimeout is 0.
+const DefaultStatementTimeout = 30 * time.Second
+
+// Options configures Open. Zero fields take the defaults.
+type Options struct {
+	// Schema holds the tacklr tables. Default DefaultSchema.
+	Schema string
+	// EmbeddingDim is the pgvector column size; it must match the embedder.
+	// Default DefaultEmbeddingDim.
+	EmbeddingDim int
+	// StatementTimeout is the server-side statement_timeout, so a slow
+	// statement is cancelled even when the client is gone (a frozen or
+	// torn-down worker). Zero means DefaultStatementTimeout; negative turns
+	// it off.
+	StatementTimeout time.Duration
+	// Embedding embeds objects, parts and queries; its
+	// vectors must have EmbeddingDim values. No Embedder means search ranks
+	// by the words alone.
+	Embedding brain.Embedding
+}
+
+// Open is a Store over a pool of its own on the database at dsn, which
+// Close closes: each connection's search_path is opts.Schema, then
+// public, with the server-side statement timeout, statements prepared once
+// per connection and cached, and a span per statement under the caller's
+// trace. It connects lazily, and fails only for a dsn that does not
+// parse, or a pool config pgxpool refuses; the Store is then of no use.
+//
+// A direct connection or a session-mode pooler works as is. A
+// transaction-mode pooler (such as port 6543 on hosted Postgres) must
+// support prepared statements (PgBouncer 1.21+ with max_prepared_statements,
+// Supavisor) and must forward the search_path and statement_timeout startup
+// parameters.
+func Open(ctx context.Context, dsn string, opts Options) (*Store, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	schema := pgx.Identifier{cmp.Or(opts.Schema, DefaultSchema)}.Sanitize()
+	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema + ", public"
+	timeout := cmp.Or(opts.StatementTimeout, DefaultStatementTimeout)
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(max(timeout.Milliseconds(), 0), 10)
+	cfg.ConnConfig.Tracer = pgtrace.Tracer()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	return &Store{db: pool, schema: schema, dim: cmp.Or(opts.EmbeddingDim, DefaultEmbeddingDim), embedding: opts.Embedding}, err
+}
+
+// Close closes the Store's pool.
+func (s *Store) Close() {
+	s.db.Close()
+}
+
+// Setup creates the schema, tables, indexes and functions the Store uses,
+// then upserts kinds into object_kinds. Every statement is idempotent, so run
+// it on each deploy; concurrent runs wait for each other on an advisory lock.
+// Setup fails when the vector column has another size than
+// Options.EmbeddingDim (changing it needs a re-embed, which Setup does not do).
+func (s *Store) Setup(ctx context.Context, kinds ...knowledge.KindSpec) error {
+	script := fmt.Sprintf(schemaScript, s.schema, strings.ReplaceAll(s.schema, "'", "''"), s.dim)
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, script, pgx.QueryExecModeSimpleProtocol)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("postgres: setup: %w", err)
+	}
+	return brain.PersistKinds(ctx, s, kinds...)
+}
+
+// schemaScript is the whole schema. Arguments: the schema as a quoted
+// identifier, the same inside a string literal, and the vector size.
+const schemaScript = `
+SET LOCAL statement_timeout = 0;
+SELECT pg_advisory_xact_lock(hashtext('tacklr.setup:%[2]s'));
+CREATE SCHEMA IF NOT EXISTS %[1]s;
+-- Keep the connection's path: extension types (vector) may live elsewhere.
+SELECT set_config('search_path', '%[2]s, ' || current_setting('search_path'), true);
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+CREATE TABLE IF NOT EXISTS object_kinds (
+	kind        text PRIMARY KEY,
+	description text NOT NULL DEFAULT '',
+	is_parent   boolean NOT NULL DEFAULT false,
+	is_part     boolean NOT NULL DEFAULT false,
+	fields      jsonb NOT NULL DEFAULT '[]',
+	created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- Pages keep free space, and position is not indexed, so moving a reused
+-- tree part is a heap-only (HOT) update with no index writes.
+CREATE TABLE IF NOT EXISTS objects (
+	id                   uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+	kind                 text NOT NULL,
+	title                text,
+	summary              text,
+	properties           jsonb NOT NULL DEFAULT '{}',
+	content              text,
+	content_type         text,
+	parent_id            uuid REFERENCES objects(id) ON DELETE CASCADE,
+	position             integer,
+	embedding            vector(%[3]d),
+	embedding_model      text,
+	embedding_updated_at timestamptz,
+	search_tsv           tsvector GENERATED ALWAYS AS (
+		setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+		setweight(to_tsvector('english', coalesce(summary, '')), 'B') ||
+		setweight(to_tsvector('english', coalesce(content, '')), 'C')
+	) STORED,
+	namespace            jsonb NOT NULL,
+	-- The first namespace attr. Every scoped statement matches it by equality.
+	tenant               jsonb GENERATED ALWAYS AS (namespace->0) STORED,
+	readers              text[] NOT NULL DEFAULT '{}',
+	-- Every tree commit increments it; a commit that read an older one fails.
+	tree_rev             bigint NOT NULL DEFAULT 0,
+	created_at           timestamptz NOT NULL DEFAULT now(),
+	updated_at           timestamptz NOT NULL DEFAULT now(),
+	deleted_at           timestamptz
+) WITH (fillfactor = 85);
+CREATE INDEX IF NOT EXISTS idx_objects_tenant ON objects (tenant);
+CREATE INDEX IF NOT EXISTS idx_objects_namespace ON objects USING GIN (namespace jsonb_path_ops);
+CREATE INDEX IF NOT EXISTS idx_objects_parent_id ON objects (parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_parents_kind ON objects (kind) WHERE deleted_at IS NULL AND parent_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_records_recent ON objects (tenant, updated_at DESC, id) WHERE deleted_at IS NULL AND parent_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_readers ON objects USING GIN (readers) WHERE cardinality(readers) > 0;
+CREATE INDEX IF NOT EXISTS idx_objects_deleted ON objects (deleted_at) WHERE deleted_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_embedding_hnsw ON objects
+	USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)
+	WHERE embedding IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_fts ON objects USING GIN (search_tsv) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_objects_vfs_path ON objects (tenant, (properties->>'vfs_path')) WHERE deleted_at IS NULL AND properties->>'vfs_path' IS NOT NULL;
+
+-- Parts of tree writes in progress. Unlogged and without vector or text
+-- indexes: rows are written once, read once by the commit, and lost on a
+-- crash, which only abandons uncommitted writes.
+CREATE UNLOGGED TABLE IF NOT EXISTS objects_staging (
+	run             uuid NOT NULL,
+	id              uuid NOT NULL,
+	reused          boolean NOT NULL,
+	parent_id       uuid NOT NULL,
+	position        integer,
+	properties      jsonb NOT NULL DEFAULT '{}',
+	kind            text,
+	title           text,
+	summary         text,
+	content         text,
+	content_type    text,
+	embedding       real[],
+	embedding_model text,
+	namespace       jsonb NOT NULL,
+	tenant          jsonb GENERATED ALWAYS AS (namespace->0) STORED,
+	readers         text[] NOT NULL DEFAULT '{}',
+	created_at      timestamptz,
+	updated_at      timestamptz,
+	staged_at       timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (run, id)
+);
+
+-- websearch_to_tsquery ANDs plain words; match_all false ORs them. Empty and
+-- stopword-only input returns NULL.
+CREATE OR REPLACE FUNCTION tacklr_web_terms(q text, match_all boolean) RETURNS tsquery
+LANGUAGE sql IMMUTABLE AS $$
+	SELECT CASE
+		WHEN q IS NULL OR btrim(q) = '' THEN NULL
+		WHEN numnode(websearch_to_tsquery('english', q)) = 0 THEN NULL
+		WHEN match_all THEN websearch_to_tsquery('english', q)
+		ELSE replace(websearch_to_tsquery('english', q)::text, ' & ', ' | ')::tsquery
+	END
+$$;
+
+DO $check$ DECLARE have text; BEGIN
+	SELECT format_type(atttypid, atttypmod) INTO have FROM pg_attribute
+	WHERE attrelid = 'objects'::regclass AND attname = 'embedding';
+	IF have <> 'vector(%[3]d)' THEN
+		RAISE EXCEPTION 'objects.embedding is %%, want vector(%[3]d): EmbeddingDim does not match the database', have;
+	END IF;
+END $check$;
+`

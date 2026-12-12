@@ -1,6 +1,9 @@
+// Package session is the host API's contract, which apps, agent hosts
+// and the engine share: the commands a session takes, the events and the
+// status it gives, and the names they use. It is data and the validation
+// both sides agree on, and imports only the other contract packages
+// (message, vfs/mount).
 package session
-
-import "errors"
 
 // ID is a session's durable identifier.
 type ID string
@@ -8,10 +11,3 @@ type ID string
 // Seq is the position of an entry in a session's log: entries are
 // numbered from 1 with no gaps.
 type Seq uint64
-
-var (
-	// ErrNotFound is a session that is unknown, closed, or already torn down.
-	ErrNotFound = errors.New("session not found")
-	// ErrExists is CreateSession with an id that is already live.
-	ErrExists = errors.New("session already exists")
-)

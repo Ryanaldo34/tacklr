@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
+	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 )
 
 // outputDelay is how long a run waits for its output after bash exits. A
@@ -88,14 +88,12 @@ func (s stream) Write(p []byte) (int, error) {
 // ctx. Serve returns once the run ended, with an error if the connection
 // fails or carries a frame it cannot read.
 func Serve(ctx context.Context, conn io.ReadWriter, runner Runner) error {
-	if err := wire.Write(conn, wire.GuestMessage{Type: wire.TypeReady}); err != nil {
+	send, recv := wire.NewWriter(conn), wire.NewReader(conn)
+	if err := wire.Write(send, wire.GuestMessage{Type: wire.TypeReady}); err != nil {
 		return err
 	}
-	var mu sync.Mutex
 	output := func(kind byte, data []byte) error {
-		mu.Lock()
-		defer mu.Unlock()
-		return wire.WriteFrame(conn, wire.Frame[wire.GuestMessage]{Kind: kind, Data: data})
+		return send.Write(kind, data)
 	}
 	var runs sync.WaitGroup
 	defer runs.Wait()
@@ -103,7 +101,7 @@ func Serve(ctx context.Context, conn io.ReadWriter, runner Runner) error {
 	defer cancel()
 	stop := context.CancelFunc(func() {})
 	for {
-		f, err := wire.Read[wire.GuestMessage](conn)
+		f, err := wire.Read[wire.GuestMessage](recv)
 		switch {
 		case errors.Is(err, io.EOF):
 			return nil
@@ -121,9 +119,7 @@ func Serve(ctx context.Context, conn io.ReadWriter, runner Runner) error {
 				if err != nil {
 					done.Error = err.Error()
 				}
-				mu.Lock()
-				defer mu.Unlock()
-				_ = wire.Write(conn, done)
+				_ = wire.Write(send, done)
 			})
 		}
 	}

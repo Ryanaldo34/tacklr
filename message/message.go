@@ -1,16 +1,17 @@
-// Package message is the conversation data hosts, models and the harness
-// exchange: messages, their content parts, and tool calls.
+// Package message is the conversation data apps, agent hosts, models and
+// the engine exchange: messages, their content parts, and tool calls. It
+// is a contract both sides of the link share: data only, on the standard
+// library alone.
 package message
 
 import (
-	"fmt"
-	"slices"
 	"strings"
 )
 
 // Role indicates who sent a message.
 type Role string
 
+// The roles of a message.
 const (
 	RoleUser      Role = "user"
 	RoleAssistant Role = "assistant"
@@ -20,8 +21,11 @@ const (
 	RoleTool      Role = "tool"
 )
 
+// ToolCategory is the kind of work a tool does, which clients show with
+// its calls (ToolCall.Category).
 type ToolCategory string
 
+// The categories of a tool.
 const (
 	ToolCategoryRead    ToolCategory = "read"
 	ToolCategoryEdit    ToolCategory = "edit"
@@ -31,6 +35,7 @@ const (
 	ToolCategoryExecute ToolCategory = "execute"
 )
 
+// The types of a ContentPart.
 const (
 	ContentTypeOutputText = "output_text"
 	ContentTypeInputText  = "input_text"
@@ -67,7 +72,7 @@ type FileData struct {
 }
 
 // ToolCall is a model's call of a tool: its id, the tool by its name and
-// namespace, and its JSON arguments. The harness presents a call to
+// namespace, and its JSON arguments. The engine presents a call to
 // clients with its tool's Title and Category, and a call's result event
 // with Failed set when the call failed.
 type ToolCall struct {
@@ -123,62 +128,4 @@ type Message struct {
 	ContentParts []ContentPart `json:"content_parts,omitempty"`
 	ToolCalls    []ToolCall    `json:"tool_calls,omitempty"`
 	ToolCallID   string        `json:"tool_call_id,omitempty"`
-}
-
-// MIMETypes are the binary MIME types of m's image and file parts, each
-// once, in first-seen order: a file's own, an image's from its data URL.
-// Text files and https images have none. It fails on a part a model
-// cannot read: an image without a URL or with a data URL that is not
-// base64, and a file with neither its data and MIME type nor an id.
-func (m *Message) MIMETypes() ([]string, error) {
-	var out []string
-	for i, p := range m.ContentParts {
-		var mime string
-		switch p.Type {
-		case ContentTypeInputImage:
-			if p.ImageURL == nil || p.ImageURL.URL == "" {
-				return nil, fmt.Errorf("content part %d: an image needs a URL", i)
-			}
-			var isBase64 bool
-			if mime, _, isBase64 = ParseDataURL(p.ImageURL.URL); mime != "" && !isBase64 {
-				return nil, fmt.Errorf("content part %d: an image's data URL must be base64", i)
-			}
-		case ContentTypeInputFile:
-			if fd := p.FileData; fd == nil || fd.FileID == "" && (fd.Data == "" || fd.MIMEType == "") {
-				return nil, fmt.Errorf("content part %d: a file needs its data and MIME type, or a file id", i)
-			}
-			mime = NormalizeMIME(p.FileData.MIMEType)
-		}
-		if !IsTextMIME(mime) && !slices.Contains(out, mime) {
-			out = append(out, mime)
-		}
-	}
-	return out, nil
-}
-
-// NormalizeMIME lowercases a MIME type and strips parameters (after ';').
-func NormalizeMIME(mime string) string {
-	mime = strings.TrimSpace(strings.ToLower(mime))
-	if before, _, ok := strings.Cut(mime, ";"); ok {
-		mime = strings.TrimSpace(before)
-	}
-	return mime
-}
-
-// IsTextMIME is true for an empty type and a text/* one, as NormalizeMIME
-// gives it.
-func IsTextMIME(mime string) bool {
-	return mime == "" || strings.HasPrefix(mime, "text/")
-}
-
-// ParseDataURL is the MIME type (NormalizeMIME) and the data of a data:
-// URL, and whether the data is base64. Any other URL has none.
-func ParseDataURL(u string) (mime, data string, isBase64 bool) {
-	rest, ok := strings.CutPrefix(u, "data:")
-	if !ok {
-		return "", "", false
-	}
-	meta, data, _ := strings.Cut(rest, ",")
-	meta, isBase64 = strings.CutSuffix(meta, ";base64")
-	return NormalizeMIME(meta), data, isBase64
 }

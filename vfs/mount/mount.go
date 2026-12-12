@@ -1,5 +1,6 @@
 // Package mount is how a host names a cloud folder for a session to mount:
-// the binding and the parameter names providers read.
+// the binding and the parameter names providers read. It is a contract the
+// SDK, the engine and the supervisor share: data only, with no imports.
 package mount
 
 // Binding is one user-owned cloud folder under /workspace/<alias>. Alias
