@@ -14,9 +14,8 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
-	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // recentEvents is how many of a session's latest events an owner keeps in
@@ -370,14 +369,14 @@ func (s *sess) runOnce() error {
 }
 
 // retry runs attempt until it succeeds: after a failure it waits as
-// fault.Retry.Wait says for a Retry of backoff, whatever the error. It
+// Backoff says for backoff, whatever the error. It
 // returns ctx's error once ctx ends after a failure.
 func retry(ctx context.Context, backoff time.Duration, attempt func() error) error {
 	for failed := 1; attempt() != nil; failed++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(fault.Retry{Backoff: backoff}.Wait(failed)):
+		case <-time.After(Backoff(backoff, 0, failed)):
 		}
 	}
 	return nil

@@ -13,7 +13,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/internal/wire"
-	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 )
 
 // Model holds only model and endpoint settings; each
@@ -366,7 +366,7 @@ func roleContent(msg *message.Message) any {
 		case message.ContentTypeInputFile:
 			file := wire.InputFile{Type: "input_file", FileID: p.FileData.FileID}
 			if p.FileData.FileID == "" {
-				file.Filename, file.FileData = cmp.Or(p.FileData.Filename, "document.pdf"), "data:"+message.NormalizeMIME(p.FileData.MIMEType)+";base64,"+p.FileData.Data
+				file.Filename, file.FileData = cmp.Or(p.FileData.Filename, "document.pdf"), "data:"+model.NormalizeMIME(p.FileData.MIMEType)+";base64,"+p.FileData.Data
 			}
 			parts = append(parts, file)
 		}

@@ -404,7 +404,7 @@ func content(raw json.RawMessage) (string, []message.ContentPart) {
 		case "input_file":
 			var f wire.InputFile
 			_ = json.Unmarshal(p, &f)
-			mime, data, _ := message.ParseDataURL(f.FileData)
+			mime, data, _ := model.ParseDataURL(f.FileData)
 			out = append(out, message.ContentPart{Type: message.ContentTypeInputFile, FileData: &message.FileData{Data: data, Filename: f.Filename, FileID: f.FileID, MIMEType: mime}})
 		default:
 			var t wire.InputText

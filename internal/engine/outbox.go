@@ -12,8 +12,8 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // outboxLocked starts the session's publisher when the engine has a bus,

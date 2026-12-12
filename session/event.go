@@ -3,7 +3,6 @@ package session
 import (
 	"time"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
 )
 
@@ -58,9 +57,9 @@ type Event struct {
 	Failure *Failure `json:"failure,omitempty"`
 	// Ask is what a parked call asks its user, on its ask event.
 	Ask *Ask `json:"ask,omitempty"`
-	// Expired is the user credentials the session waits for, on its
-	// expired event.
-	Expired *credential.Expired `json:"expired,omitempty"`
+	// Expired is the user credentials the session waits for, by name, on
+	// its expired event.
+	Expired []string `json:"expired,omitempty"`
 	// Job is the id of the job or specialist whose end a delivered event
 	// is.
 	Job string `json:"job,omitempty"`

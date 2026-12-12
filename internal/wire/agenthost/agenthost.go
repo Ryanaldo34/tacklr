@@ -10,9 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
-	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 )
@@ -149,14 +147,4 @@ type Error struct {
 func Digest(manifest []byte) string {
 	sum := sha256.Sum256(manifest)
 	return hex.EncodeToString(sum[:])
-}
-
-// Join is the system prompt of sections: each section's text, in order,
-// followed by a newline.
-func Join(sections []Section) string {
-	var b strings.Builder
-	for _, s := range sections {
-		fmt.Fprintln(&b, s.Text)
-	}
-	return b.String()
 }

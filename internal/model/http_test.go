@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/model"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // answer is a handler that answers status and body. A length longer than

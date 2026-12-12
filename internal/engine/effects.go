@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/internal/ledger"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -68,7 +69,7 @@ type effectStart struct {
 // startEffect starts side effect key of the run under retry (beginEffect):
 // its record once it ended, else how its attempts run. A run that replays
 // fails with ErrInvalid for a key with no record, without running it.
-func (r *runContext) startEffect(key string, retry fault.Retry) (effectStart, error) {
+func (r *runContext) startEffect(key string, retry agenthost.Retry) (effectStart, error) {
 	rec, err := r.beginEffect(key)
 	running := rec.Value == nil && rec.Err == nil
 	switch {
@@ -79,7 +80,7 @@ func (r *runContext) startEffect(key string, retry fault.Retry) (effectStart, er
 	case r.replay:
 		return effectStart{}, fmt.Errorf("%w: side effect %q of call %s has no record to replay. A tool must run the same side effects on every run", fault.ErrInvalid, key, r.callID)
 	}
-	return effectStart{Failed: rec.Failed, Stable: r.scope + "/" + key, Timeout: retry.Timeout, Refresh: retry.Retries(fault.KindAuthExpired)}, nil
+	return effectStart{Failed: rec.Failed, Stable: r.scope + "/" + key, Timeout: agenthost.Duration(retry.TimeoutMS), Refresh: retries(retry, fault.KindAuthExpired)}, nil
 }
 
 // beginEffect starts side effect key of the run: its record, which has
@@ -117,24 +118,24 @@ func (r *runContext) beginEffect(key string) (effect, error) {
 // nothing. One that runs again is a live EventRetrying for the
 // subscribers that listen now, and a fatal one fails the run. It fails
 // with the ledger's error (record).
-func (r *runContext) failEffect(ctx context.Context, key string, retry fault.Retry, failed int, kind fault.Kind, text string) (fault.Verdict, time.Duration, *fault.EffectError, error) {
-	v, wait := retry.Next(failed, kind)
+func (r *runContext) failEffect(ctx context.Context, key string, retry agenthost.Retry, failed int, kind fault.Kind, text string) (string, time.Duration, *fault.EffectError, error) {
+	v, wait := verdict(retry, failed, kind)
 	rec := effect{Key: key}
 	switch v {
-	case fault.VerdictStop:
+	case agenthost.VerdictStop:
 		return v, 0, nil, nil
-	case fault.VerdictRetry:
+	case agenthost.VerdictRetry:
 		rec.Failed = failed
 	default:
-		rec.Err = &fault.EffectError{Text: text, Kind: kind, Fatal: v == fault.VerdictFatal}
+		rec.Err = &fault.EffectError{Text: text, Kind: kind, Fatal: v == agenthost.VerdictFatal}
 	}
 	if err := r.record(ctx, rec); err != nil {
 		return v, 0, nil, err
 	}
 	switch v {
-	case fault.VerdictRetry:
+	case agenthost.VerdictRetry:
 		r.emit(session.Event{Type: session.EventRetrying, MessageID: r.callID, Retrying: &session.Retrying{Key: key, Attempt: failed, Wait: wait, Kind: string(kind)}})
-	case fault.VerdictFatal:
+	case agenthost.VerdictFatal:
 		_ = r.fail(rec.Err)
 	}
 	return v, wait, rec.Err, nil
@@ -146,7 +147,7 @@ func (r *runContext) failEffect(ctx context.Context, key string, retry fault.Ret
 // gets that outcome back without running fn. retry is how fn runs again
 // when it fails; each failed attempt is logged. An error that runs it no
 // more is logged and returned as a *fault.EffectError.
-func (r *runContext) sideEffect(key string, retry fault.Retry, fn func(ctx context.Context) (string, error)) (string, error) {
+func (r *runContext) sideEffect(key string, retry agenthost.Retry, fn func(ctx context.Context) (string, error)) (string, error) {
 	start, err := r.startEffect(key, retry)
 	switch {
 	case err != nil:
@@ -161,16 +162,21 @@ func (r *runContext) sideEffect(key string, retry fault.Retry, fn func(ctx conte
 		return out, nil
 	}
 	var out string
-	err = fault.Retry{Timeout: start.Timeout}.Loop(r.ctx, start.Failed, func(ctx context.Context) error {
+	err = attempts(r.ctx, start.Timeout, start.Failed, func(ctx context.Context) error {
 		var err error
 		out, err = fn(ctx)
 		return err
 	}, func(failed int, err error) (time.Duration, error) {
 		v, wait, ended, recErr := r.failEffect(r.ctx, key, retry, failed, fault.KindOf(err), err.Error())
-		if recErr != nil {
+		switch {
+		case recErr != nil:
 			return 0, recErr
+		case v == agenthost.VerdictRetry:
+			return wait, nil
+		case v == agenthost.VerdictStop:
+			return 0, err
 		}
-		return v.Then(wait, ended, err)
+		return 0, ended
 	})
 	if err != nil {
 		return "", err

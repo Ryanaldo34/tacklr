@@ -30,9 +30,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
-	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -84,12 +84,23 @@ func (e *RefusedError) Error() string {
 	return fmt.Sprintf("sandbox: the supervisor refused the worker: %d %s", e.StatusCode, e.Message)
 }
 
+// Credentials is the source of the users' credentials the workers'
+// folders get, by the id of a session tree's root. Get is the credential
+// name, fault.ErrAuthExpired when the user has none. Refresh is a new
+// credential for stale, which a source refused or which expires soon;
+// fault.ErrAuthExpired when the user must reconnect. Any other error is
+// transient.
+type Credentials interface {
+	Get(ctx context.Context, root, name string) (wire.Credential, error)
+	Refresh(ctx context.Context, root string, stale wire.Credential) (wire.Credential, error)
+}
+
 // Client starts workers on one supervisor, and answers their folders'
 // credential requests from creds.
 type Client struct {
 	url   *url.URL
 	http  *http.Client
-	creds credential.Credentials
+	creds Credentials
 }
 
 // NewClient returns a client for the supervisor at address (host:port).
@@ -98,7 +109,7 @@ type Client struct {
 // workers' folders get their credentials, for the root of the session's
 // tree: the supervisor holds none, and asks the client on the worker's
 // stream.
-func NewClient(address string, config *tls.Config, creds credential.Credentials) *Client {
+func NewClient(address string, config *tls.Config, creds Credentials) *Client {
 	clientTLS := config.Clone()
 	clientTLS.MinVersion = tls.VersionTLS13
 	protocols := new(http.Protocols)
@@ -161,7 +172,7 @@ func (c *Client) Start(ctx context.Context, session, root string) (*Worker, erro
 // at a time (running).
 type Worker struct {
 	root   string
-	creds  credential.Credentials
+	creds  Credentials
 	cancel context.CancelFunc
 	send   *io.PipeWriter
 	body   io.ReadCloser
@@ -177,7 +188,7 @@ type Worker struct {
 // write at a time. Runs on one worker go one at a time.
 //
 // Run returns an error if script and bindings are larger than a frame
-// (1 MiB); a *credential.Expired naming the credentials that lapsed during the
+// (1 MiB); a *fault.Expired naming the credentials that lapsed during the
 // run, the names of their folders, which the supervisor stopped at the
 // first; and a *RunError if the worker's runtime could not run the script
 // or the tree could not open with bindings. After these, the worker stays
@@ -199,7 +210,7 @@ func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Bindin
 	}
 	switch {
 	case len(done.Expired) > 0:
-		return -1, &credential.Expired{Credentials: done.Expired}
+		return -1, &fault.Expired{Credentials: done.Expired}
 	case done.Error != "":
 		return -1, &RunError{Message: done.Error}
 	}
@@ -253,16 +264,16 @@ func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.Clien
 // it when the user has none or must reconnect, or the error of one it
 // could not get.
 func (w *Worker) answer(ctx context.Context, m wire.ClientMessage) wire.ClientMessage {
-	var c credential.Credential
+	var c wire.Credential
 	var err error
 	if m.Type == wire.TypeCredentialsGet {
 		c, err = w.creds.Get(ctx, w.root, m.Name)
 	} else {
-		c, err = w.creds.Refresh(ctx, w.root, credential.Credential(m.Credential))
+		c, err = w.creds.Refresh(ctx, w.root, m.Credential)
 	}
-	a := wire.ClientMessage{Type: wire.TypeCredentials, Re: m.ID, Credential: wire.Credential(c)}
+	a := wire.ClientMessage{Type: wire.TypeCredentials, Re: m.ID, Credential: c}
 	switch {
-	case errors.Is(err, credential.ErrExpired):
+	case errors.Is(err, fault.ErrAuthExpired):
 		a.Expired = []string{m.Name}
 	case err != nil:
 		a.Error = err.Error()

@@ -74,26 +74,6 @@ type Link struct {
 	Remove    bool                `json:"remove,omitempty"`
 }
 
-// Narrowing is the namespace a knowledge request narrows the session's
-// scope with.
-func (b Search) Narrowing() knowledge.Namespace { return b.Namespace }
-
-// Narrowing is the namespace a knowledge request narrows the session's
-// scope with.
-func (b Ref) Narrowing() knowledge.Namespace { return b.Namespace }
-
-// Narrowing is the namespace a knowledge request narrows the session's
-// scope with.
-func (b Related) Narrowing() knowledge.Namespace { return b.Namespace }
-
-// Narrowing is the namespace a knowledge request narrows the session's
-// scope with.
-func (b Save) Narrowing() knowledge.Namespace { return b.Namespace }
-
-// Narrowing is the namespace a knowledge request narrows the session's
-// scope with.
-func (b Link) Narrowing() knowledge.Namespace { return b.Namespace }
-
 // Page is the result of knowledge.search and knowledge.related.
 type Page struct {
 	Page knowledge.Page `json:"page"`

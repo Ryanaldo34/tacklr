@@ -1,4 +1,4 @@
-package credential
+package vfs
 
 import (
 	"context"
@@ -6,6 +6,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 )
 
 // Holder is the live token of one credential of a session's user, which
@@ -15,11 +18,11 @@ import (
 // Token and Refresh fail: a host that binds a user's folder must give the
 // source of its token.
 type Holder struct {
-	Credentials   Credentials
+	Credentials   credential.Credentials
 	Session, Name string
 
 	mu       sync.Mutex
-	cred     Credential
+	cred     credential.Credential
 	inFlight chan struct{}
 	err      error
 }
@@ -30,7 +33,7 @@ const DefaultRefreshSkew = time.Minute
 // Token is the token to send: the credential Credentials gets the first
 // time, refreshed first when it expires within DefaultRefreshSkew. A zero
 // ExpiresAt never refreshes here, only after a 401 (Refresh). No
-// credential, or a failed refresh, is an *Expired naming Name; Get's
+// credential, or a failed refresh, is a *credential.Expired naming Name; Get's
 // other errors and an ended ctx are returned as they are. Callers that get
 // or refresh at once share one call to Credentials.
 func (h *Holder) Token(ctx context.Context) (string, error) {
@@ -49,8 +52,8 @@ func (h *Holder) Token(ctx context.Context) (string, error) {
 
 // Refresh gets a new credential from Credentials when stale is still the
 // current token; otherwise another caller already replaced it. A refresh
-// that is ErrExpired, or a new token that is empty or expired, is an
-// *Expired naming Name; Refresh's other errors and an ended ctx are
+// that is ErrExpired, or a new token that is empty or expired, is a
+// *credential.Expired naming Name; Refresh's other errors and an ended ctx are
 // returned as they are.
 func (h *Holder) Refresh(ctx context.Context, stale string) error {
 	_, err := h.replace(ctx, stale, true)
@@ -62,14 +65,14 @@ func (h *Holder) Refresh(ctx context.Context, stale string) error {
 // Get when there is none yet) and the others wait for it. A fetch that
 // ends because its caller's ctx ended fails only that caller: the others
 // fetch again.
-func (h *Holder) replace(ctx context.Context, stale string, refresh bool) (Credential, error) {
+func (h *Holder) replace(ctx context.Context, stale string, refresh bool) (credential.Credential, error) {
 	h.mu.Lock()
 	for h.inFlight != nil {
 		done := h.inFlight
 		h.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return Credential{}, ctx.Err()
+			return credential.Credential{}, ctx.Err()
 		case <-done:
 		}
 		h.mu.Lock()
@@ -85,13 +88,13 @@ func (h *Holder) replace(ctx context.Context, stale string, refresh bool) (Crede
 	}
 	if h.Credentials == nil {
 		h.mu.Unlock()
-		return Credential{}, fmt.Errorf("credential: %s has no source: the host gave no Credentials", h.Name)
+		return credential.Credential{}, fmt.Errorf("vfs: %s has no source: the host gave no Credentials", h.Name)
 	}
 	done, old := make(chan struct{}), h.cred
 	h.inFlight = done
 	h.mu.Unlock()
 
-	var cred Credential
+	var cred credential.Credential
 	var err error
 	if refresh {
 		cred, err = h.Credentials.Refresh(ctx, h.Session, old)
@@ -99,9 +102,9 @@ func (h *Holder) replace(ctx context.Context, stale string, refresh bool) (Crede
 		cred, err = h.Credentials.Get(ctx, h.Session, h.Name)
 	}
 	if err == nil && (strings.TrimSpace(cred.Token) == "" || (refresh && !cred.ExpiresAt.IsZero() && !cred.ExpiresAt.After(time.Now()))) {
-		err = ErrExpired
+		err = credential.ErrExpired
 	}
-	err = Named(h.Name, err)
+	err = fault.Named(h.Name, err)
 
 	h.mu.Lock()
 	defer h.mu.Unlock()

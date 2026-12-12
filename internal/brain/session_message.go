@@ -69,10 +69,8 @@ func (e *Engine) SaveSessionMessages(ctx context.Context, host knowledge.Namespa
 			}
 		}
 	}
-	if _, err := e.store.PutTree(ctx, scope, Indexed{Object: window}, parts); err != nil {
-		return err
-	}
-	return e.record(ctx, scope, AuditEvent{Op: AuditSessionSave, ObjectIDs: []uuid.UUID{window.ID}, Count: len(messages)})
+	_, err := e.store.PutTree(ctx, scope, Indexed{Object: window}, parts)
+	return err
 }
 
 // allowsSessionMessages reports whether a search with f also ranks the

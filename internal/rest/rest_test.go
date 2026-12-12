@@ -1,6 +1,7 @@
 package rest_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,17 +12,39 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/internal/rest"
 )
 
-// client is a client of base whose token store has creds, named api.
-func client(base string, store *credstest.Store) rest.Client {
+var errLapsed = errors.New("lapsed")
+
+// tokens is the bearer token of a client: the current one, the tokens a
+// refresh renews to in order, and the stale tokens it was asked to
+// refresh. With no current token, reading it fails.
+type tokens struct {
+	current   string
+	renews    []string
+	refreshed []string
+}
+
+// client is a client of base whose bearer token is t's.
+func client(base string, t *tokens) rest.Client {
 	return rest.Client{
-		Base:     base,
-		HTTP:     http.DefaultClient,
-		Token:    &credential.Holder{Credentials: store, Session: "s", Name: "api"},
+		Base: base,
+		HTTP: http.DefaultClient,
+		Token: func(context.Context) (string, error) {
+			if t.current == "" {
+				return "", errLapsed
+			}
+			return t.current, nil
+		},
+		Refresh: func(_ context.Context, stale string) error {
+			t.refreshed = append(t.refreshed, stale)
+			if len(t.renews) == 0 {
+				return errLapsed
+			}
+			t.current, t.renews = t.renews[0], t.renews[1:]
+			return nil
+		},
 		MapError: func(e *rest.Error) error { return e },
 	}
 }
@@ -45,13 +68,12 @@ func freshOnly(t *testing.T) *httptest.Server {
 // TestACallThatCannotBeSentFails: a link off Base (it would get the
 // bearer token) and a token that cannot be read fail the call.
 func TestACallThatCannotBeSentFails(t *testing.T) {
-	token := credential.Credential{Name: "api", Token: "t"}
 	cases := map[string]struct {
 		client rest.Client
 		path   string
 	}{
-		"a link to another host":      {client("http://127.0.0.1/", credstest.New(token)), "https://elsewhere.example/files"},
-		"a token that cannot be read": {client("http://127.0.0.1/", credstest.New()), "files"},
+		"a link to another host":      {client("http://127.0.0.1/", &tokens{current: "t"}), "https://elsewhere.example/files"},
+		"a token that cannot be read": {client("http://127.0.0.1/", &tokens{}), "files"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -77,25 +99,22 @@ func TestARefusedTokenRefreshesAndTheRequestGoesOnceMore(t *testing.T) {
 		want   error
 	}{
 		"a refreshed token goes again":       {renews: []string{"fresh"}},
-		"a failed refresh ends the call":     {want: &credential.Expired{Credentials: []string{"api"}}},
+		"a failed refresh ends the call":     {want: errLapsed},
 		"a token refused again is the reply": {renews: []string{"also-refused"}, want: refused},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			store := credstest.New(credential.Credential{Name: "api", Token: "stale"})
-			for _, token := range c.renews {
-				store.Renews(credential.Credential{Name: "api", Token: token})
-			}
+			token := &tokens{current: "stale", renews: c.renews}
 			var out result
 
-			err := client(freshOnly(t).URL+"/", store).Call(t.Context(), http.MethodPost, "files", nil, result{Sent: "x"}, &out)
+			err := client(freshOnly(t).URL+"/", token).Call(t.Context(), http.MethodPost, "files", nil, result{Sent: "x"}, &out)
 
 			require.Equal(t, c.want, err)
 			if c.want == nil {
 				require.Equal(t, "x", out.Sent)
 			}
-			require.Equal(t, []credstest.Call{{Op: "get", Session: "s", Name: "api"}, {Op: "refresh", Session: "s", Name: "api"}}, store.Calls())
+			require.Equal(t, []string{"stale"}, token.refreshed)
 		})
 	}
 }

@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/mcp"
@@ -20,15 +20,15 @@ import (
 
 // profile is a model a session runs on: its client, its context window in
 // tokens, and how a request, and a count of its tokens, runs again when it
-// fails (see fault.Retry). Zero Attempts is 3.
+// fails (see verdict). Zero Attempts is 3.
 type profile struct {
 	Model  model.Model
 	Window uint
-	Retry  fault.Retry
+	Retry  agenthost.Retry
 }
 
 // retry is Retry with its default Attempts.
-func (p profile) retry() fault.Retry {
+func (p profile) retry() agenthost.Retry {
 	r := p.Retry
 	r.Attempts = cmp.Or(r.Attempts, 3)
 	return r
@@ -51,7 +51,7 @@ type turn struct {
 	// Credentials is the engine's source of its users' credentials, the
 	// agent host's credentials hook (hostCredentials): an MCP server with
 	// a Credential connects with its own. Nil has none.
-	Credentials credential.Credentials
+	Credentials sandbox.Credentials
 }
 
 // registered is an agent host's registration with what the engine built
@@ -103,7 +103,11 @@ func (r *registered) harness(ctx context.Context, turn turn) (*harness, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := newHarness(turn, cmp.Or(turn.Specialist, agent.Name), slices.Concat(host.tools(spec), mcpTools), spec.Specialists, profile, agenthost.Join(spec.Prompt))
+	var prompt strings.Builder
+	for _, s := range spec.Prompt {
+		fmt.Fprintln(&prompt, s.Text)
+	}
+	h := newHarness(turn, cmp.Or(turn.Specialist, agent.Name), slices.Concat(host.tools(spec), mcpTools), spec.Specialists, profile, prompt.String())
 	h.planLock = turn.Specialist == "" && agent.PlanLock
 	h.mcpClose, h.sandbox = mcpClose, host.sandbox
 	return h, nil
@@ -116,7 +120,7 @@ func (r *registered) profile(name string) (profile, error) {
 	i := slices.IndexFunc(r.Manifest.Models, func(m agenthost.Model) bool { return m.Name == name })
 	m, p := r.Manifest.Models[i], profile{Model: r.Models[name], Window: uint(r.Manifest.Models[i].Window)}
 	if m.Retry != nil {
-		p.Retry = m.Retry.Fault()
+		p.Retry = *m.Retry
 	}
 	if p.Window == 0 {
 		window, err := p.Model.MaxContextWindow()
@@ -150,7 +154,7 @@ func checkMCP(servers []session.MCPServer) error {
 // token of its credential, which turn's Credentials give for the root
 // session (none: it expired). It fails with the error of a credential it
 // cannot read, an expiry naming it, or of the servers it cannot connect.
-func connectMCP(ctx context.Context, servers []session.MCPServer, retries map[string]fault.Retry, turn turn) ([]*tool, func(), error) {
+func connectMCP(ctx context.Context, servers []session.MCPServer, retries map[string]agenthost.Retry, turn turn) ([]*tool, func(), error) {
 	if len(servers) == 0 {
 		return nil, nil, nil
 	}
@@ -161,13 +165,13 @@ func connectMCP(ctx context.Context, servers []session.MCPServer, retries map[st
 		}
 		name := session.MCPCredential(srv.Name)
 		if turn.Credentials == nil {
-			return nil, nil, credential.Named(name, credential.ErrExpired)
+			return nil, nil, fault.Named(name, fault.ErrAuthExpired)
 		}
 		c, err := turn.Credentials.Get(ctx, turn.Root, name)
 		if err != nil {
-			return nil, nil, credential.Named(name, err)
+			return nil, nil, fault.Named(name, err)
 		}
-		servers[i] = srv.WithToken(c.Token)
+		servers[i] = withToken(srv, c.Token)
 	}
 	found, closeAll, err := mcp.Connect(ctx, servers)
 	if err != nil {
@@ -189,4 +193,14 @@ func connectMCP(ctx context.Context, servers []session.MCPServer, retries map[st
 		}
 	}
 	return tools, func() { _ = closeAll() }, nil
+}
+
+// withToken is srv with token in the header its Credential names, where
+// Authorization gets "Bearer <token>". srv is not modified.
+func withToken(srv session.MCPServer, token string) session.MCPServer {
+	if strings.EqualFold(srv.Credential, "Authorization") {
+		token = "Bearer " + token
+	}
+	srv.Headers = append(slices.Clone(srv.Headers), session.MCPHeader{Name: srv.Credential, Value: token})
+	return srv
 }

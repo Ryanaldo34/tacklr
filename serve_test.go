@@ -370,7 +370,10 @@ func TestManifestGivesEachSessionTheBuiltinsItsAgentHostConfiguresAndItDoesNotDi
 	require.Equal(t, []string{"ask_user", "list_children", "cancel_child", "read_skill", "web_search", "web_fetch"}, m.Agents[1].Tools)
 	require.True(t, m.Agents[0].PlanLock)
 	require.False(t, m.Agents[1].PlanLock)
-	prompt := agenthost.Join(m.Agents[0].Prompt)
+	var prompt string
+	for _, s := range m.Agents[0].Prompt {
+		prompt += s.Text + "\n"
+	}
 	require.Contains(t, prompt, "Be brief.")
 	require.Contains(t, prompt, " - auditor\n - researcher: Digs.\n")
 	require.Contains(t, prompt, "research: Research carefully")

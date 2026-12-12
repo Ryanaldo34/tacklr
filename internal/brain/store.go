@@ -126,9 +126,9 @@ type Store interface {
 	// SessionTailName attr) last updated before it, and returns how many it
 	// removed. Readers and sessions do not limit it.
 	PurgeDeleted(ctx context.Context, scope Scope, before time.Time) (int, error)
-	// Erase removes every object under scope and returns the ids of the
-	// records it removed. Readers and sessions do not limit it.
-	Erase(ctx context.Context, scope Scope) ([]uuid.UUID, error)
+	// Erase removes every object under scope. Readers and sessions do not
+	// limit it.
+	Erase(ctx context.Context, scope Scope) error
 
 	// Search ranks records and parts (a part's hit carries ParentID) best
 	// first, at most q.Limit, over the channels the store chooses. A hit

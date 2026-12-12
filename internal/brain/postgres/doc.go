@@ -7,9 +7,8 @@
 // A transaction-mode pooler must support prepared statements and forward
 // those startup parameters. Run Setup on each deploy: its schema script is
 // idempotent, and concurrent runs wait for each other on an advisory lock.
-// Tables live in Options.Schema (default "tacklr"): objects, objects_staging,
-// object_kinds, and audit_events.
-// Store.Record is a brain.AuditFunc over audit_events (brain.WithAudit(store.Record)).
+// Tables live in Options.Schema (default "tacklr"): objects, objects_staging
+// and object_kinds.
 //
 // Lexical search uses a stored tsvector, search_tsv, on objects. Title is weight
 // A, summary B, and body C. A partial GIN index covers live rows, records and

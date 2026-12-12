@@ -10,11 +10,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -77,10 +77,10 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 	if text(output) != "hello" || text(failed) != "boom: the search provider failed" || !strings.HasPrefix(text(missing), "ns__missing: not found. That is not a registered tool") {
 		t.Fatalf("results %q, %q and %q, want the output, and the failure and the unknown tool named by their tool", text(output), text(failed), text(missing))
 	}
-	if slowErr != nil || waitsErr != nil || text(slow) != "slow: timed out after 1m0s. Retry with a smaller request, fewer URLs, or a narrower search" || text(waits) != "waits: context canceled" {
+	if slowErr != nil || waitsErr != nil || text(slow) != "slow: timed out after 1m0s. Retry with a smaller request" || text(waits) != "waits: context canceled" {
 		t.Fatalf("results %q (%v) and %q (%v), want the timeout and the step's end named by their tool", text(slow), slowErr, text(waits), waitsErr)
 	}
-	if exp, ok := errors.AsType[*credential.Expired](expiredErr); !ok || !errors.Is(expiredErr, credential.ErrExpired) || exp.Credentials[0] != "drive" {
+	if exp, ok := errors.AsType[*fault.Expired](expiredErr); !ok || !errors.Is(expiredErr, fault.ErrAuthExpired) || exp.Credentials[0] != "drive" {
 		t.Fatalf("expired = %v, want the expired credentials", expiredErr)
 	}
 }
@@ -154,7 +154,7 @@ func TestPlanLock_writeToolsRunOnceThePlanExists(t *testing.T) {
 	unlocked := text(ran(t, r, state{Todos: []agenthost.Todo{{Title: "a", Status: agenthost.TodoInProgress}}}, tc("w1", "mutate", "{}")))
 
 	// Assert
-	if !strings.Contains(locked, "write tools are locked until create_plan") || unlocked != "mutated" {
+	if !strings.Contains(locked, "write tools wait until one is set") || unlocked != "mutated" {
 		t.Fatalf("before a plan %q, after %q; want the lock, then the tool run", locked, unlocked)
 	}
 }

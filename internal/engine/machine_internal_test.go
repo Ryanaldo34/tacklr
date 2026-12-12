@@ -9,12 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/model"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -143,7 +142,7 @@ func TestAdvance_anInterruptDoesWhatTheTurnsPhaseSays(t *testing.T) {
 			return asking().feed(reply("c1"), parked("c1")).post(w).feed(input{})
 		},
 		"waiting for credentials": func(w wake) *probe {
-			return asking().feed(reply("c1"), input{Err: &credential.Expired{Credentials: []string{"crm"}}}).post(w).feed(input{})
+			return asking().feed(reply("c1"), input{Err: &fault.Expired{Credentials: []string{"crm"}}}).post(w).feed(input{})
 		},
 		"interrupted": func(w wake) *probe {
 			return asking().post(park).feed(input{Err: errInterrupted}, input{}).post(w).feed(input{})
@@ -255,7 +254,7 @@ func TestAdvance_aCloseEndsTheRunningTurnAndTheSessionAtOnce(t *testing.T) {
 // even when it interrupts, renews them.
 func TestAdvance_aStepWhoseHarnessLapsedRunsAgainOnceRenewed(t *testing.T) {
 	t.Parallel()
-	lapsed := input{Err: &credential.Expired{Credentials: []string{"mcp:kb"}}}
+	lapsed := input{Err: &fault.Expired{Credentials: []string{"mcp:kb"}}}
 	renewed := wake{Kind: wakeRenewed, Renewed: []string{"mcp:kb"}}
 	steer := wake{Kind: wakePrompt, Prompt: session.Prompt{Text: "now", Interrupt: true}}
 	cases := map[string]struct {
@@ -335,7 +334,7 @@ func TestAdvance_aPromptRenewsTheCredentialsAJobWaitsFor(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	idle := newState("s", identity{}, nil)
-	idle.Jobs = []jobRef{{ID: "j1", Kind: jobQueued, Expired: &credential.Expired{Credentials: []string{"crm"}}}}
+	idle.Jobs = []jobRef{{ID: "j1", Kind: jobQueued, Expired: &fault.Expired{Credentials: []string{"crm"}}}}
 
 	// Act
 	p := drive(idle, said("go")).feed(input{})

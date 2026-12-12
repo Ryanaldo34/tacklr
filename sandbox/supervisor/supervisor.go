@@ -60,8 +60,8 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
-	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -429,7 +429,7 @@ func (b *broker) Get(ctx context.Context, _, name string) (credential.Credential
 
 // Refresh implements credential.Credentials.
 func (b *broker) Refresh(ctx context.Context, _ string, stale credential.Credential) (credential.Credential, error) {
-	return b.ask(ctx, wire.ClientMessage{Type: wire.TypeCredentialsRefresh, Name: stale.Name, Credential: wire.Credential(stale)})
+	return b.ask(ctx, wire.ClientMessage{Type: wire.TypeCredentialsRefresh, Name: stale.Name, Credential: stale})
 }
 
 // ask sends request to the client and is its answer: the credential, or
@@ -450,7 +450,7 @@ func (b *broker) ask(ctx context.Context, request wire.ClientMessage) (credentia
 			case m.Error != "":
 				return credential.Credential{}, errors.New(m.Error)
 			}
-			return credential.Credential(m.Credential), nil
+			return m.Credential, nil
 		case <-ctx.Done():
 			return credential.Credential{}, ctx.Err()
 		}

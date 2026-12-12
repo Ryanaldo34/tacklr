@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -68,12 +69,12 @@ type Settings struct {
 // kinds that run it again and FailOn the ones that fail a side effect's
 // call; absent is the default, and an empty list is none.
 type Retry struct {
-	Attempts     int      `json:"attempts,omitempty"`
-	BackoffMS    int      `json:"backoff_ms,omitempty"`
-	MaxBackoffMS int      `json:"max_backoff_ms,omitempty"`
-	TimeoutMS    int      `json:"timeout_ms,omitempty"`
-	RetryOn      []string `json:"retry_on,omitzero"`
-	FailOn       []string `json:"fail_on,omitzero"`
+	Attempts     int          `json:"attempts,omitempty"`
+	BackoffMS    int          `json:"backoff_ms,omitempty"`
+	MaxBackoffMS int          `json:"max_backoff_ms,omitempty"`
+	TimeoutMS    int          `json:"timeout_ms,omitempty"`
+	RetryOn      []fault.Kind `json:"retry_on,omitzero"`
+	FailOn       []fault.Kind `json:"fail_on,omitzero"`
 }
 
 // Tool is one tool the agent host serves. Title is the call's title for

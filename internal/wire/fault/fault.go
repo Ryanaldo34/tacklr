@@ -1,8 +1,8 @@
 // Package fault is the error vocabulary the engine and the agent host
 // share across their link: the kinds of errors, their sentinels, the
-// terminal error of a side effect, and how failed work runs again
-// (Retry). An error keeps its kind across the link, so errors.Is works on
-// both sides.
+// terminal error of a side effect, and the user credentials that lapsed
+// (Expired). An error keeps its kind across the link, so errors.Is works
+// on both sides.
 package fault
 
 import (
@@ -11,11 +11,9 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-
-	"github.com/ryanaldo34/tacklr/credential"
 )
 
-// Kind is the kind of an error, as a Retry names it: plain data, so a
+// Kind is the kind of an error, as a retry names it: plain data, so a
 // tool outside Go can name it too. A Go error has the kind of the first
 // sentinel of kinds it is (errors.Is): a Go caller gives an error its kind
 // by wrapping the sentinel (fmt.Errorf("charge: %w", ErrNetwork)).
@@ -26,22 +24,22 @@ const (
 	// KindCancelled is a cancelled context: it ends a retry, and nothing
 	// records it.
 	KindCancelled Kind = "cancelled"
-	// KindAuthExpired is credential.ErrExpired: the user's credentials
-	// expired. A side effect whose RetryOn has it refreshes the ones a
-	// *credential.Expired names, else the ones its attempt read, each at
-	// most once per attempt, and runs again at once with them, taking none
-	// of its Attempts. Credentials that cannot refresh, and an expiry its
-	// RetryOn does not refresh, end the side effect with a
-	// *credential.Expired naming them, which nothing records: the call has
-	// no result, and its session waits until the host renews them or a
-	// prompt or resume comes, then runs it again.
+	// KindAuthExpired is ErrAuthExpired: the user's credentials expired.
+	// A side effect whose retry_on has it refreshes the ones an *Expired
+	// names, else the ones its attempt read, each at most once per
+	// attempt, and runs again at once with them, taking none of its
+	// attempts. Credentials that cannot refresh, and an expiry its
+	// retry_on does not refresh, end the side effect with an *Expired
+	// naming them, which nothing records: the call has no result, and its
+	// session waits until the host renews them or a prompt or resume
+	// comes, then runs it again.
 	KindAuthExpired Kind = "auth_expired"
 	// KindCorrection is ErrCorrection: an error the model fixes.
 	KindCorrection Kind = "correction"
 	// KindFailed is ErrFailed.
 	KindFailed Kind = "failed"
 	// KindNetwork is ErrNetwork, and an attempt that ran out of its
-	// Retry.Timeout.
+	// retry's timeout.
 	KindNetwork Kind = "network"
 	// KindRefused is ErrRefused: a content filter often clears.
 	KindRefused Kind = "refused"
@@ -59,9 +57,9 @@ const (
 //
 // ErrCorrection is a model-facing tool failure: Error() is the correction
 // the model should follow. Construct with Correction. ErrFailed is a
-// service failure, which fails a side effect's whole call (Retry.FailOn).
+// service failure, which fails a side effect's whole call (fail_on).
 // ErrNetwork is a transport failure: the dial, the read, a timeout, or an
-// upstream 408, 429, or 5xx, which a Retry runs again; mark one with
+// upstream 408, 429, or 5xx, which a retry runs again; mark one with
 // Network. ErrRefused is a model's refusal.
 var (
 	ErrNotFound   = errors.New("not found")
@@ -72,6 +70,34 @@ var (
 	ErrRefused    = errors.New("model refused")
 )
 
+// ErrAuthExpired is a user's credential that expired, or that its source
+// refused and could not refresh. It is what an expiry Is; only an
+// *Expired, which names the credentials, makes a session wait for them.
+var ErrAuthExpired = errors.New("credential expired")
+
+// Expired is the user credentials that lapsed, by name. It is
+// ErrAuthExpired, and plain data a session's event and status carry.
+type Expired struct {
+	Credentials []string `json:"credentials,omitempty"`
+}
+
+// Error is ErrAuthExpired's text with the credentials' names.
+func (e *Expired) Error() string {
+	return fmt.Sprintf("%s: %v", ErrAuthExpired, e.Credentials)
+}
+
+// Is reports whether target is ErrAuthExpired.
+func (e *Expired) Is(target error) bool { return target == ErrAuthExpired }
+
+// Named is err, an error of credential name: any ErrAuthExpired as an
+// *Expired that names name, any other error as it is.
+func Named(name string, err error) error {
+	if errors.Is(err, ErrAuthExpired) {
+		return &Expired{Credentials: []string{name}}
+	}
+	return err
+}
+
 // sentinel is the error of a kind.
 type sentinel struct {
 	kind Kind
@@ -81,7 +107,7 @@ type sentinel struct {
 // kinds are the sentinels of the kinds, in the order KindOf tries them.
 var kinds = []sentinel{
 	{KindCancelled, context.Canceled},
-	{KindAuthExpired, credential.ErrExpired},
+	{KindAuthExpired, ErrAuthExpired},
 	{KindCorrection, ErrCorrection},
 	{KindFailed, ErrFailed},
 	{KindNetwork, ErrNetwork},

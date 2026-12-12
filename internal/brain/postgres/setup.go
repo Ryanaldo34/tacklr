@@ -182,19 +182,6 @@ CREATE UNLOGGED TABLE IF NOT EXISTS objects_staging (
 	PRIMARY KEY (run, id)
 );
 
-CREATE TABLE IF NOT EXISTS audit_events (
-	id         bigserial PRIMARY KEY,
-	at         timestamptz NOT NULL,
-	op         text NOT NULL,
-	namespace  jsonb NOT NULL,
-	principals text[] NOT NULL DEFAULT '{}',
-	session_id text,
-	object_ids uuid[] NOT NULL DEFAULT '{}',
-	count      integer NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_audit_events_namespace ON audit_events USING GIN (namespace jsonb_path_ops);
-CREATE INDEX IF NOT EXISTS idx_audit_events_at ON audit_events (at);
-
 -- websearch_to_tsquery ANDs plain words; match_all false ORs them. Empty and
 -- stopword-only input returns NULL.
 CREATE OR REPLACE FUNCTION tacklr_web_terms(q text, match_all boolean) RETURNS tsquery

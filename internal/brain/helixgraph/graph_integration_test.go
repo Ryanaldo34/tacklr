@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -114,7 +113,7 @@ func TestGraph_searchPastMaxOverfetchRanksOnlyReadableElements(t *testing.T) {
 
 // TestEngine_aGraphThatIsDownLeavesTheStoreTheSourceOfTruth: while Helix
 // fails every request, a graph write after the store commit is
-// ErrGraphPut and the row is kept and audited; a removal or an erase is
+// ErrGraphPut and the row is kept; a removal or an erase is
 // ErrGraphRemove and keeps the rows, and an erase again once Helix is back
 // finishes it; search and children fall back to the store, the graph's own
 // reads fail, and an engine without a graph cannot continue a walk.
@@ -127,16 +126,7 @@ func TestEngine_aGraphThatIsDownLeavesTheStoreTheSourceOfTruth(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := brain.NewMemoryStore()
-	var mu sync.Mutex
-	audited := map[uuid.UUID]bool{}
-	eng, err := brain.NewEngine(store, brain.WithGraph(graph), brain.WithAudit(func(_ context.Context, ev brain.AuditEvent) error {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, id := range ev.ObjectIDs {
-			audited[id] = audited[id] || ev.Op == brain.AuditPut
-		}
-		return nil
-	}))
+	eng, err := brain.NewEngine(store, brain.WithGraph(graph))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,8 +177,8 @@ func TestEngine_aGraphThatIsDownLeavesTheStoreTheSourceOfTruth(t *testing.T) {
 	if !errors.Is(saveErr, brain.ErrGraphPut) || !errors.Is(treeErr, brain.ErrGraphPut) {
 		t.Errorf("save and put tree on a graph that is down = %v and %v, want ErrGraphPut", saveErr, treeErr)
 	}
-	if foundErr != nil || len(found.Results) != 1 || found.Results[0].Object.Title != "written" || !audited[found.Results[0].Object.ID] {
-		t.Errorf("search on a graph that is down = %+v %v, want the store's audited written record", found.Results, foundErr)
+	if foundErr != nil || len(found.Results) != 1 || found.Results[0].Object.Title != "written" {
+		t.Errorf("search on a graph that is down = %+v %v, want the store's written record", found.Results, foundErr)
 	}
 	if !errors.Is(removeErr, brain.ErrGraphRemove) || otherErr != nil {
 		t.Errorf("soft delete on a graph that is down = %v, then open = %v, want ErrGraphRemove and the row kept", removeErr, otherErr)

@@ -2,6 +2,7 @@ package brain
 
 import (
 	"cmp"
+	"context"
 	"maps"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
@@ -79,12 +80,11 @@ func WithKinds(specs ...knowledge.KindSpec) EngineOption {
 // Engine is the boundary over a Store and an optional Graph. It validates
 // requests, shapes index text from the kind catalog, writes the store and
 // then the graph, fuses the backends' ranked lists, reads every result from
-// the store, pages, and audits. The backends own retrieval.
+// the store, and pages. The backends own retrieval.
 type Engine struct {
 	store     Store
 	graph     Graph // optional
 	relations []knowledge.RelationSpec
-	audit     AuditFunc
 	cfg       EngineConfig
 	specs     []knowledge.KindSpec
 	kinds     knowledge.KindCatalog
@@ -116,4 +116,12 @@ func (e *Engine) normalizeLimit(limit int) int {
 		return e.cfg.DefaultLimit
 	}
 	return min(limit, e.cfg.MaxLimit)
+}
+
+// checkScope fails when ctx is done or ns is invalid.
+func checkScope(ctx context.Context, ns knowledge.Namespace) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return ns.Validate()
 }

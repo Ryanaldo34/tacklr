@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -27,7 +27,7 @@ type Output struct {
 
 // Warm is a session's worker, kept while the session runs: its first run
 // starts it on a supervisor of client for the session and the root of its
-// tree, and later runs reuse it. A *RunError or a *credential.Expired
+// tree, and later runs reuse it. A *RunError or a *fault.Expired
 // keeps the worker; any other error of a run closes and drops it, so the
 // next run starts a new one. Close ends it.
 type Warm struct {
@@ -60,7 +60,7 @@ func (w *Warm) Run(ctx context.Context, script string, bindings []mount.Binding)
 	code, err := w.worker.Run(ctx, script, bindings, stdout, stderr)
 	if err != nil {
 		_, ran := errors.AsType[*RunError](err)
-		_, lapsed := errors.AsType[*credential.Expired](err)
+		_, lapsed := errors.AsType[*fault.Expired](err)
 		if !ran && !lapsed {
 			w.worker.Close()
 			w.worker = nil

@@ -1,5 +1,5 @@
-// Package export installs the OpenTelemetry SDK providers a Tacklr host process
-// sends its telemetry to: OTLP traces, metrics and logs (Init), or a
+// Package export installs the OpenTelemetry SDK providers the engine sends
+// its telemetry to: OTLP traces, metrics and logs (Init), or a
 // Prometheus scrape (PrometheusMeterProvider). The default target is the LGTM
 // stack through one OTLP endpoint (Grafana Alloy or the OpenTelemetry
 // Collector, then Tempo, Loki, Mimir and Grafana).
@@ -33,7 +33,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
-	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 )
 
 // Config is the host-facing OTLP setup. An empty OTLPEndpoint (and no

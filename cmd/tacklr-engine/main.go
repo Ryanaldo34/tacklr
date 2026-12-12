@@ -65,7 +65,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/engine/hostapi"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/ledger/postgres"
-	"github.com/ryanaldo34/tacklr/telemetry/export"
+	"github.com/ryanaldo34/tacklr/internal/telemetry/export"
 )
 
 // pingTimeout is how long an agent host's connection may go without a

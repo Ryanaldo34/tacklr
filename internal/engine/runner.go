@@ -9,12 +9,11 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -69,7 +68,7 @@ func (r *harness) failure(emit func(session.Event), tc message.ToolCall, err err
 // Commit applies the writes once the call is done. A call whose ctx the
 // user interrupted (errInterrupted) fails with it, without running when it
 // was interrupted before it ran. It fails, and the call has no outcome,
-// with credential.ErrExpired for a tool that ended with the user's
+// with fault.ErrAuthExpired for a tool that ended with the user's
 // credentials lapsed, and with registry.ErrLost for an agent host tool
 // whose agent host was lost: the call runs again on a new stream.
 func (r *harness) runCall(ctx context.Context, s *sess, stop context.CancelCauseFunc, st state, bindings []mount.Binding, in callIn, emit func(session.Event)) (callOut, *callStream, error) {
@@ -96,7 +95,7 @@ func (r *harness) runCall(ctx context.Context, s *sess, stop context.CancelCause
 		err = cmp.Or(interrupted(ctx), err)
 	}
 	if err != nil && errors.Is(context.Cause(callCtx), errTimedOut) {
-		err = fault.Correctionf(fault.ErrInvalid, "timed out after %s. Retry with a smaller request, fewer URLs, or a narrower search", tool.timeout)
+		err = fault.Correctionf(fault.ErrInvalid, "timed out after %s. Retry with a smaller request", tool.timeout)
 	}
 	out := cc.out
 	attrs := []attribute.KeyValue{attribute.Bool(telemetry.AttrToolRewritten, rewritten), attribute.String(telemetry.AttrToolInstruction, out.Instruction.Kind.String())}
@@ -104,7 +103,7 @@ func (r *harness) runCall(ctx context.Context, s *sess, stop context.CancelCause
 		telemetry.EmitEvent(ctx, telemetry.EventToolInstruction, attribute.String(telemetry.EventAttrReason, out.Instruction.Reason))
 	}
 	switch {
-	case errors.Is(err, credential.ErrExpired):
+	case errors.Is(err, fault.ErrAuthExpired):
 		span.End(telemetry.OutcomeExpired, err, attrs...)
 		return callOut{}, cc.host, err
 	case errors.Is(err, registry.ErrLost):
@@ -164,7 +163,7 @@ func (r *harness) replay(ctx context.Context, s *sess, stop context.CancelCauseF
 // runTool runs cc's call of tool once the harness's rules and the tool's
 // middleware let it, and is its output and whether an After rewrote it.
 // A call to no tool, and a write before the session has a plan (the
-// planning lock of an agent host's agent with create_plan), fail for the model to
+// planning lock of an agent host's agent), fail for the model to
 // correct. A call its user answered skips the Befores, and an
 // always-answer is remembered with the call's writes; any other call runs
 // each Before, and decide gives what the harness does with it. A call
@@ -178,7 +177,7 @@ func (r *harness) runTool(ctx context.Context, tool *tool, cc *callContext) (str
 	case tool == nil:
 		return "", false, errNoTool
 	case r.planLock && tool.writes && len(cc.st.Todos) == 0:
-		return "", false, fault.Correctionf(fault.ErrInvalid, "write tools are locked until create_plan establishes a todo list")
+		return "", false, fault.Correctionf(fault.ErrInvalid, "the plan has no todos yet; write tools wait until one is set")
 	}
 	name := tool.qualifiedName()
 	call := toolInvocation{Tool: name, ID: tc.ID, Arguments: tc.Arguments, State: cc.st, AutoApprove: cc.in.AutoApprove}

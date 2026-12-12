@@ -206,9 +206,9 @@ func (cc *callContext) spawn(s agenthost.Spawn) (Job, error) {
 	name, task := strings.TrimSpace(s.Specialist), strings.TrimSpace(s.Task)
 	switch {
 	case !slices.Contains(cc.specialists, name):
-		return Job{}, fault.Correctionf(fault.ErrNotFound, "%q is not a registered specialist. Pass a name from the available specialists", name)
+		return Job{}, fault.Correctionf(fault.ErrNotFound, "%q is not one of the agent's specialists", name)
 	case task == "":
-		return Job{}, fault.Correctionf(fault.ErrInvalid, "a task is required. Describe the specialist's goal and constraints")
+		return Job{}, fault.Correctionf(fault.ErrInvalid, "a task is required: the specialist's goal and constraints")
 	}
 	j := Job{ID: fmt.Sprintf("%s/j/%s/%s", cc.sessionID, name, uuid.NewString()), Name: name}
 	cc.mu.Lock()
@@ -226,7 +226,7 @@ func (cc *callContext) spawn(s agenthost.Spawn) (Job, error) {
 // model.
 func (cc *callContext) cancelChild(id string) error {
 	if !slices.ContainsFunc(cc.in.Running, func(j Job) bool { return j.ID == id }) {
-		return fault.Correctionf(fault.ErrNotFound, "%q is none of the session's jobs or specialists. Call list_children and pass an id from that list", id)
+		return fault.Correctionf(fault.ErrNotFound, "%q is none of the session's running jobs or specialists", id)
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()

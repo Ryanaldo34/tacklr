@@ -1,4 +1,4 @@
-package credential_test
+package vfs_test
 
 import (
 	"context"
@@ -12,14 +12,15 @@ import (
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/credstest"
+	"github.com/ryanaldo34/tacklr/vfs"
 )
 
 var errDown = errors.New("host down")
 
 var lapsed = &credential.Expired{Credentials: []string{"drive"}}
 
-func holder(store *credstest.Store) *credential.Holder {
-	return &credential.Holder{Credentials: store, Session: "s", Name: "drive"}
+func holder(store *credstest.Store) *vfs.Holder {
+	return &vfs.Holder{Credentials: store, Session: "s", Name: "drive"}
 }
 
 func drive(token string, expiresAt time.Time) credential.Credential {
@@ -177,7 +178,7 @@ func TestHolderRefreshInstallsAValidTokenOrIsExpired(t *testing.T) {
 }
 
 func TestHolderWithNoCredentialsFailsAsAConfigurationError(t *testing.T) {
-	h := &credential.Holder{Session: "s", Name: "drive"}
+	h := &vfs.Holder{Session: "s", Name: "drive"}
 
 	_, err := h.Token(t.Context())
 

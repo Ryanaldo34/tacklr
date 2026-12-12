@@ -9,7 +9,6 @@ import (
 	"maps"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
@@ -46,7 +45,7 @@ func (at Attempt) Credential(ctx context.Context, name string) (credential.Crede
 	}
 	c, err := r.creds.Get(ctx, r.session, name)
 	if err != nil {
-		return credential.Credential{}, credential.Named(name, err)
+		return credential.Credential{}, fault.Named(name, err)
 	}
 	r.mu.Lock()
 	r.read[name] = c
@@ -135,7 +134,7 @@ func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx conte
 	var v T
 	r := rc.run()
 	var start agenthost.EffectStart
-	err := r.hooks.request(r.ctx, r.job, agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: key, Retry: agenthost.RetryOf(fault.Retry(retry))}, &start)
+	err := r.hooks.request(r.ctx, r.job, agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: key, Retry: wireRetry(retry)}, &start)
 	switch {
 	case err != nil:
 		return v, err
@@ -148,36 +147,56 @@ func SideEffect[T any](rc RunContext, key string, retry Retry, fn func(ctx conte
 		return v, nil
 	}
 	run := &credentialRun{creds: r.creds, session: r.root, fresh: map[string]credential.Credential{}}
-	err = fault.Retry{Timeout: agenthost.Duration(start.Go.TimeoutMS)}.Loop(r.ctx, 0, func(ctx context.Context) error {
-		done := map[string]bool{}
-		for {
-			run.mu.Lock()
-			run.read = map[string]credential.Credential{}
-			run.mu.Unlock()
-			var err error
-			v, err = fn(ctx, Attempt{Key: start.Go.StableKey, run: run})
-			if err == nil || !start.Go.Refresh || KindOf(err) != KindAuthExpired {
-				return err
-			}
-			if err := run.refresh(ctx, err, done); err != nil {
-				return err
-			}
+	var zero T
+	for {
+		if v, err = attempt(r.ctx, run, start.Go, fn); err == nil {
+			break
 		}
-	}, func(_ int, err error) (time.Duration, error) {
 		w := agenthost.ErrorOf(err)
 		var got agenthost.Verdict
 		if reqErr := r.hooks.request(r.ctx, r.job, agenthost.TypeEffectFail, agenthost.EffectFail{Key: key, Kind: w.Kind, Text: w.Text, Expired: w.Expired}, &got); reqErr != nil {
-			return 0, reqErr
+			return zero, reqErr
 		}
-		return agenthost.VerdictOf(got.Verdict).Then(0, got.Error.Effect(), err)
-	})
-	if err != nil {
-		var zero T
-		return zero, err
+		switch got.Verdict {
+		case agenthost.VerdictRetry:
+			continue
+		case agenthost.VerdictStop:
+			return zero, err
+		}
+		return zero, got.Error.Effect()
 	}
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return v, r.fail(fmt.Errorf("side effect %q: its value cannot be logged: %w", key, err))
 	}
 	return v, r.hooks.request(r.ctx, r.job, agenthost.TypeEffectEnd, agenthost.EffectEnd{Key: key, Value: raw}, new(struct{}))
+}
+
+// attempt is one attempt of fn under start, bounded by its timeout in
+// ctx: an attempt that ran out of a deadline, its own or one of its
+// requests', failed on the network. An attempt whose credentials expired
+// refreshes them, when start says so, and runs fn again at once with
+// them, as KindAuthExpired says.
+func attempt[T any](ctx context.Context, run *credentialRun, start *agenthost.Go, fn func(ctx context.Context, at Attempt) (T, error)) (T, error) {
+	attemptCtx, cancel := ctx, context.CancelFunc(func() {})
+	if start.TimeoutMS > 0 {
+		attemptCtx, cancel = context.WithTimeout(ctx, agenthost.Duration(start.TimeoutMS))
+	}
+	defer cancel()
+	done := map[string]bool{}
+	for {
+		run.mu.Lock()
+		run.read = map[string]credential.Credential{}
+		run.mu.Unlock()
+		v, err := fn(attemptCtx, Attempt{Key: start.StableKey, run: run})
+		if err != nil && start.Refresh && KindOf(err) == KindAuthExpired {
+			if err = run.refresh(attemptCtx, err, done); err == nil {
+				continue
+			}
+		}
+		if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			err = fault.Network(err)
+		}
+		return v, err
+	}
 }

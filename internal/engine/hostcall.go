@@ -20,10 +20,10 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/sandbox"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // hosted is what the engine serves the runs of an agent host's tools with,
@@ -55,15 +55,15 @@ func (h *hosted) tools(spec agenthost.Specialist) []*tool {
 // hostedServers are the MCP servers of reg's agent host that agent lists,
 // with their static headers from its secrets, for the sessions of its
 // tree, and how each one's tools' calls run again, by the server's name.
-func hostedServers(reg *registry.Registration, agent agenthost.Agent) ([]session.MCPServer, map[string]fault.Retry) {
+func hostedServers(reg *registry.Registration, agent agenthost.Agent) ([]session.MCPServer, map[string]agenthost.Retry) {
 	var servers []session.MCPServer
-	retries := map[string]fault.Retry{}
+	retries := map[string]agenthost.Retry{}
 	for _, name := range agent.MCP {
 		i := slices.IndexFunc(reg.Manifest.MCP, func(m agenthost.MCP) bool { return m.Server.Name == name })
 		m := reg.Manifest.MCP[i]
 		servers = append(servers, m.Config(reg.Secrets.MCP[name]))
 		if m.Retry != nil {
-			retries[name] = m.Retry.Fault()
+			retries[name] = *m.Retry
 		}
 	}
 	return servers, retries
@@ -281,7 +281,7 @@ type route struct {
 // effectRun is a side effect a run began: how it runs again, and how many
 // of its attempts failed.
 type effectRun struct {
-	retry  fault.Retry
+	retry  agenthost.Retry
 	failed int
 }
 
@@ -573,8 +573,7 @@ func (l *callStream) hook(ctx context.Context, rc *runContext, cc *callContext, 
 		})
 	case agenthost.TypeEffectBegin:
 		return hookOf(e, func(b agenthost.EffectBegin) (any, error) {
-			retry := b.Retry.Fault()
-			start, err := rc.startEffect(b.Key, retry)
+			start, err := rc.startEffect(b.Key, b.Retry)
 			switch {
 			case err != nil:
 				return nil, err
@@ -582,7 +581,7 @@ func (l *callStream) hook(ctx context.Context, rc *runContext, cc *callContext, 
 				return agenthost.EffectStart{Record: &agenthost.Record{Value: start.Ended.Value, Error: agenthost.EffectErrorOf(start.Ended.Err)}}, nil
 			}
 			r.mu.Lock()
-			r.effects[b.Key] = effectRun{retry: retry, failed: start.Failed}
+			r.effects[b.Key] = effectRun{retry: b.Retry, failed: start.Failed}
 			r.mu.Unlock()
 			return agenthost.EffectStart{Go: &agenthost.Go{StableKey: start.Stable, TimeoutMS: int(start.Timeout / time.Millisecond), Refresh: start.Refresh}}, nil
 		})
@@ -606,13 +605,13 @@ func (l *callStream) hook(ctx context.Context, rc *runContext, cc *callContext, 
 			r.effects[b.Key] = run
 			r.mu.Unlock()
 			v, wait, ended, err := rc.failEffect(ctx, b.Key, run.retry, run.failed, fault.Kind(b.Kind), b.Text)
-			if err == nil && v == fault.VerdictRetry {
-				err = fault.Sleep(ctx, wait)
+			if err == nil && v == agenthost.VerdictRetry {
+				err = sleep(ctx, wait)
 			}
 			if err != nil {
 				return nil, err
 			}
-			return agenthost.Verdict{Verdict: agenthost.VerdictName(v), Error: agenthost.EffectErrorOf(ended)}, nil
+			return agenthost.Verdict{Verdict: v, Error: agenthost.EffectErrorOf(ended)}, nil
 		})
 	}
 	return hookOf(e, func(b agenthost.EffectEnd) (any, error) {
@@ -620,11 +619,29 @@ func (l *callStream) hook(ctx context.Context, rc *runContext, cc *callContext, 
 	})
 }
 
+// knowledgeRequest is the body of a knowledge hook.
+type knowledgeRequest interface {
+	agenthost.Search | agenthost.Ref | agenthost.Related | agenthost.Save | agenthost.Link
+}
+
 // scoped is fn's result on the knowledge request of e, a T, in the
-// session's scope that the request narrows.
-func scoped[T interface{ Narrowing() knowledge.Namespace }](l *callStream, e agenthost.Envelope, fn func(brain.Scope, T) (any, error)) (any, error) {
+// session's scope that the request's namespace narrows.
+func scoped[T knowledgeRequest](l *callStream, e agenthost.Envelope, fn func(brain.Scope, T) (any, error)) (any, error) {
 	return hookOf(e, func(b T) (any, error) {
-		scope, err := l.knowledge(b.Narrowing())
+		var narrowing knowledge.Namespace
+		switch b := any(b).(type) {
+		case agenthost.Search:
+			narrowing = b.Namespace
+		case agenthost.Ref:
+			narrowing = b.Namespace
+		case agenthost.Related:
+			narrowing = b.Namespace
+		case agenthost.Save:
+			narrowing = b.Namespace
+		case agenthost.Link:
+			narrowing = b.Namespace
+		}
+		scope, err := l.knowledge(narrowing)
 		if err != nil {
 			return nil, err
 		}

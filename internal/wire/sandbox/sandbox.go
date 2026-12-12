@@ -91,8 +91,8 @@ type ClientMessage struct {
 	Credential Credential        `json:"credential,omitzero"`
 }
 
-// Credential is a user's credential of a folder, which travels on the
-// client link only and never reaches the guest.
+// Credential is one access token of a user, as every link carries it: a
+// folder's travels on the client link only and never reaches the guest.
 type Credential struct {
 	Name      string    `json:"name"`
 	Provider  string    `json:"provider,omitempty"`

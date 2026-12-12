@@ -380,7 +380,7 @@ func TestHostedTools_aToolStartsListsAndCancelsChildren(t *testing.T) {
 	if len(spawned.Starts) != 1 || spawned.Starts[0].Name != "researcher" || spawned.Starts[0].Task != "dig deep" || spawned.Await != spawned.Starts[0].ID {
 		t.Fatalf("the spawn's outcome %+v; want the researcher started and awaited", spawned)
 	}
-	if !strings.Contains(unknown, `"auditor" is not a registered specialist`) || listed != "cancelled [researcher]" || !slices.Equal(cancelled.Cancels, []string{"s/j/researcher/1"}) {
+	if !strings.Contains(unknown, `"auditor" is not one of the agent's specialists`) || listed != "cancelled [researcher]" || !slices.Equal(cancelled.Cancels, []string{"s/j/researcher/1"}) {
 		t.Fatalf("an unknown specialist %q, then %q cancelling %v; want the auditor refused and the researcher cancelled", unknown, listed, cancelled.Cancels)
 	}
 }

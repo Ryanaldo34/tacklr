@@ -10,12 +10,12 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // queueActions are the commands a queue takes: a backend's, which change
@@ -41,7 +41,7 @@ func (s *Server) Consume(ctx context.Context) error {
 		case err != nil:
 			failed++
 			queueFailed(ctx, "receive", err)
-			wait, stop := context.WithTimeout(ctx, fault.Retry{Backoff: s.cfg.Backoff}.Wait(failed))
+			wait, stop := context.WithTimeout(ctx, engine.Backoff(s.cfg.Backoff, 0, failed))
 			<-wait.Done()
 			stop()
 			continue

@@ -18,10 +18,10 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/sandbox"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // harness is an agent as one session runs it: the turn it runs for (the
@@ -219,7 +219,7 @@ func (a *harness) commit(ctx context.Context, st state, in commitIn, emit func(s
 		}
 	}
 	for _, user := range in.Users {
-		mimes, err := user.MIMETypes()
+		mimes, err := model.MIMETypes(user)
 		if err != nil {
 			return st, nil, fmt.Errorf("%w: %w", fault.ErrInvalid, err)
 		}

@@ -142,14 +142,14 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 
 		_, getErr := s.Get(ctx, other, doc.ID)
 		hits, _ := s.Search(ctx, other, brain.RecordSearch{Query: "shared", Limit: 10})
-		erased, eraseErr := s.Erase(ctx, other)
+		eraseErr := s.Erase(ctx, other)
 		kept, keptErr := s.Get(ctx, brain.Scope{Namespace: teamNS}, doc.ID)
 
 		if !errors.Is(getErr, brain.ErrNotFound) || len(hits) != 0 {
 			t.Errorf("another tenant's get = %v, search = %v, want nothing", getErr, IDs(hits))
 		}
-		if eraseErr != nil || len(erased) != 0 || keptErr != nil || kept.ID != doc.ID {
-			t.Errorf("another tenant's erase = %v %v, then the owner's get = %v, want nothing erased", erased, eraseErr, keptErr)
+		if eraseErr != nil || keptErr != nil || kept.ID != doc.ID {
+			t.Errorf("another tenant's erase = %v, then the owner's get = %v, want nothing erased", eraseErr, keptErr)
 		}
 	})
 
@@ -456,15 +456,16 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		must(t, s.SoftDelete(ctx, f.scopeB, f.chunkB, time.Now().UTC()))
 
 		purgedB, purgeErr := s.PurgeDeleted(ctx, f.scopeB, time.Now().Add(time.Minute))
-		erased, eraseErr := s.Erase(ctx, f.scopeA)
+		eraseErr := s.Erase(ctx, f.scopeA)
 		_, goneErr := s.Get(ctx, f.scopeA, f.docA)
+		_, windowErr := s.Get(ctx, brain.Scope{Namespace: f.a.ForSession("s1"), SessionID: "s1"}, saved["a"])
 		keptB, keptErr := s.Get(ctx, f.scopeB, f.docB)
 
 		if purgeErr != nil || purgedB != 2 {
 			t.Errorf("purge deleted = %d %v, want B's deleted part and its saved window", purgedB, purgeErr)
 		}
-		if eraseErr != nil || !slices.Equal(sortedIDs(erased), sortedIDs([]uuid.UUID{f.docA, saved["a"]})) || !errors.Is(goneErr, brain.ErrNotFound) {
-			t.Errorf("erase = %v %v, then get %v, want A's record and saved window", erased, eraseErr, goneErr)
+		if eraseErr != nil || !errors.Is(goneErr, brain.ErrNotFound) || !errors.Is(windowErr, brain.ErrNotFound) {
+			t.Errorf("erase = %v, then get %v and %v, want A's record and saved window gone", eraseErr, goneErr, windowErr)
 		}
 		if keptErr != nil || keptB.ID != f.docB {
 			t.Errorf("tenant B after A's erase = %v %v", keptB.ID, keptErr)

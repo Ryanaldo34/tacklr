@@ -1,9 +1,6 @@
 package session
 
 import (
-	"slices"
-
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -96,26 +93,6 @@ type AuthContext struct {
 	Drop []string `json:"drop,omitempty"`
 }
 
-// Apply is mounts, a session's folders by alias, with a's drops, then its
-// bindings; mounts is not modified.
-func (a AuthContext) Apply(mounts []mount.Binding) []mount.Binding {
-	out := slices.DeleteFunc(slices.Clone(mounts), func(b mount.Binding) bool {
-		return slices.Contains(a.Drop, b.Alias()) || slices.Contains(a.Drop, b.Provider)
-	})
-	for _, b := range a.Bindings {
-		alias := b.Alias()
-		if alias == "" {
-			continue
-		}
-		if i := slices.IndexFunc(out, func(m mount.Binding) bool { return m.Alias() == alias }); i >= 0 {
-			out[i] = b
-		} else {
-			out = append(out, b)
-		}
-	}
-	return out
-}
-
 // Resume is the user's Answer to the ask of the call CallID, with mounts
 // and state. A Resume without a CallID only brings mounts and state.
 type Resume struct {
@@ -148,9 +125,9 @@ type Status struct {
 	// Asks are the asks of the turn's calls that wait on their user. A
 	// session whose turn asks stays running.
 	Asks []Ask `json:"asks,omitempty"`
-	// Expired is the user credentials the session waits for, when a step
-	// or a job ended with them lapsed. It stays running.
-	Expired *credential.Expired `json:"expired,omitempty"`
+	// Expired is the user credentials the session waits for, by name,
+	// when a step or a job ended with them lapsed. It stays running.
+	Expired []string `json:"expired,omitempty"`
 	// Interrupted says the user interrupted the turn: it waits for a
 	// prompt, which resumes it, or a cancel. It stays running.
 	Interrupted bool `json:"interrupted,omitempty"`

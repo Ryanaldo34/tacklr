@@ -244,26 +244,11 @@ func (s *Store) PurgeDeleted(ctx context.Context, scope brain.Scope, before time
 }
 
 // Erase implements brain.Store in one statement.
-func (s *Store) Erase(ctx context.Context, scope brain.Scope) ([]uuid.UUID, error) {
-	rows, _ := s.db.Query(ctx, `
-		WITH gone AS (DELETE FROM objects WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb RETURNING id, parent_id),
-		     staged AS (DELETE FROM objects_staging WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb)
-		SELECT id FROM gone WHERE parent_id IS NULL`, scope.Namespace)
-	parents, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
-	if err != nil {
-		return nil, fmt.Errorf("postgres: erase: %w", err)
-	}
-	return parents, nil
-}
-
-// Record is a brain.AuditFunc that appends ev to audit_events.
-func (s *Store) Record(ctx context.Context, ev brain.AuditEvent) error {
+func (s *Store) Erase(ctx context.Context, scope brain.Scope) error {
 	if _, err := s.db.Exec(ctx, `
-		INSERT INTO audit_events (at, op, namespace, principals, session_id, object_ids, count)
-		VALUES ($1, $2, $3::jsonb, COALESCE($4::text[], '{}'), NULLIF($5, ''), COALESCE($6::uuid[], '{}'), $7)`,
-		ev.Time, string(ev.Op), ev.Namespace, ev.Principals, ev.SessionID, ev.ObjectIDs, ev.Count,
-	); err != nil {
-		return fmt.Errorf("postgres: audit: %w", err)
+		WITH staged AS (DELETE FROM objects_staging WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb)
+		DELETE FROM objects WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb`, scope.Namespace); err != nil {
+		return fmt.Errorf("postgres: erase: %w", err)
 	}
 	return nil
 }

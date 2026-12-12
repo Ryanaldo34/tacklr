@@ -20,8 +20,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
-	"github.com/ryanaldo34/tacklr/telemetry"
-	"github.com/ryanaldo34/tacklr/telemetry/export"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/telemetry/export"
 )
 
 // receiver is an OTLP endpoint: it keeps the path or the gRPC method of

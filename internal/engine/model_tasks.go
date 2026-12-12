@@ -12,9 +12,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/internal/model"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // The phases of a model request (tacklr.model.phase): a turn's reply, a
@@ -49,7 +49,7 @@ func (a *harness) call(ctx context.Context, phase string, req model.Request, emi
 	req.ToolChoiceNone = phase != phaseTurn
 	var reply model.Reply
 	id := a.profile.Model.Identity()
-	err := a.profile.retry().Run(ctx, func(ctx context.Context) error {
+	err := retried(ctx, a.profile.retry(), func(ctx context.Context) error {
 		ctx, span := model.StartSpan(ctx, model.Call{Provider: id.Provider, Model: id.Model, Phase: phase, Session: a.turn.ID, Agent: a.label})
 		telemetry.EmitEvent(ctx, "gen_ai.request",
 			attribute.Int("context.messages", len(msgs)),

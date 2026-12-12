@@ -20,8 +20,7 @@ import (
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 )
 
 // Client calls one API. Base is the API root and ends in "/"; relative
@@ -31,11 +30,13 @@ type Client struct {
 	HTTP *http.Client
 	// Header is sent with every request, such as an API key.
 	Header http.Header
-	// Token holds the bearer token a request sends; nil sends none. An
-	// error getting it ends the call before anything is sent. A token the
-	// API refuses with 401 is refreshed, and the request goes once more
-	// with the new one; an error refreshing it ends the call.
-	Token *credential.Holder
+	// Token is the bearer token a request sends; nil sends none. An error
+	// getting it ends the call before anything is sent. A token the API
+	// refuses with 401 goes to Refresh, required with Token, and the
+	// request goes once more with the new one; an error refreshing it ends
+	// the call.
+	Token   func(ctx context.Context) (string, error)
+	Refresh func(ctx context.Context, stale string) error
 	// MapError is the error a call returns for a non-2xx reply.
 	MapError func(*Error) error
 }
@@ -138,7 +139,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 	for sent := false; ; sent = true {
 		token := ""
 		if c.Token != nil {
-			if token, err = c.Token.Token(ctx); err != nil {
+			if token, err = c.Token(ctx); err != nil {
 				return nil, err
 			}
 			req.Header.Set("Authorization", "Bearer "+token)
@@ -152,7 +153,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 			break
 		}
 		_ = res.Body.Close()
-		if err := c.Token.Refresh(ctx, token); err != nil {
+		if err := c.Refresh(ctx, token); err != nil {
 			return nil, err
 		}
 		if req.GetBody != nil {

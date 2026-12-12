@@ -4,36 +4,36 @@ import (
 	"context"
 	"slices"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 )
 
 // hostCredentials is the engine's source of its users' credentials: the
 // credentials host hook of the active registration's agent host, which it
 // waits for. Each Get and Refresh is one host stream, and it keeps
 // nothing; the token lives only in what reads it (a connection, a
-// folder's credential.Holder). An agent host with no credentials hook has
-// none: every read is credential.ErrExpired. A user the agent host has no
-// credential for, or who must reconnect, is credential.ErrExpired; any
+// folder's token holder on a supervisor). An agent host with no credentials hook has
+// none: every read is fault.ErrAuthExpired. A user the agent host has no
+// credential for, or who must reconnect, is fault.ErrAuthExpired; any
 // other error is transient, registry.ErrLost among them.
 type hostCredentials struct {
 	Registry *registry.Server
 }
 
-// Get implements credential.Credentials.
-func (c hostCredentials) Get(ctx context.Context, root, name string) (credential.Credential, error) {
+// Get implements sandbox.Credentials.
+func (c hostCredentials) Get(ctx context.Context, root, name string) (agenthost.Credential, error) {
 	var got agenthost.Credential
 	err := c.ask(ctx, agenthost.TypeCredentialsGet, agenthost.CredentialsGet{Root: root, Name: name}, &got)
-	return credential.Credential(got), err
+	return got, err
 }
 
-// Refresh implements credential.Credentials.
-func (c hostCredentials) Refresh(ctx context.Context, root string, stale credential.Credential) (credential.Credential, error) {
+// Refresh implements sandbox.Credentials.
+func (c hostCredentials) Refresh(ctx context.Context, root string, stale agenthost.Credential) (agenthost.Credential, error) {
 	var got agenthost.Credential
-	err := c.ask(ctx, agenthost.TypeCredentialsRefresh, agenthost.CredentialsRefresh{Root: root, Stale: agenthost.Credential(stale)}, &got)
-	return credential.Credential(got), err
+	err := c.ask(ctx, agenthost.TypeCredentialsRefresh, agenthost.CredentialsRefresh{Root: root, Stale: stale}, &got)
+	return got, err
 }
 
 // ask asks the active registration's agent host the credentials hook typ
@@ -48,10 +48,10 @@ func (c hostCredentials) ask(ctx context.Context, typ string, body, out any) err
 
 // credentialHook asks reg's agent host the credentials hook typ with
 // body, and decodes its credential into out. An agent host with no
-// credentials hook has none: every read is credential.ErrExpired.
+// credentials hook has none: every read is fault.ErrAuthExpired.
 func credentialHook(ctx context.Context, reg *registry.Registration, typ string, body, out any) error {
 	if !reg.Manifest.HostHooks.Credentials {
-		return credential.ErrExpired
+		return fault.ErrAuthExpired
 	}
 	return hostHook(ctx, reg, typ, body, out)
 }

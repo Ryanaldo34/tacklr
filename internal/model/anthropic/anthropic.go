@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/model"
-	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 )
 
 const (

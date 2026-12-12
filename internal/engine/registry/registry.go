@@ -29,9 +29,9 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // ErrLost is a unit of work the agent host did not take or did not finish: it

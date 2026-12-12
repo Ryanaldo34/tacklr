@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
@@ -124,7 +123,7 @@ func linked(t *testing.T, a agent, tn turn) *harness {
 	if a.profile.Window > 0 {
 		m.Models[0].Window = int(a.profile.Window)
 	}
-	retry := agenthost.RetryOf(a.profile.Retry)
+	retry := a.profile.Retry
 	m.Models[0].Retry = &retry
 	if a.secrets.Providers == nil {
 		a.secrets.Providers = registrytest.Secrets("").Providers
@@ -152,7 +151,7 @@ func linked(t *testing.T, a agent, tn turn) *harness {
 type modelSpec struct {
 	Model  model.Model
 	Window uint
-	Retry  fault.Retry
+	Retry  agenthost.Retry
 }
 
 // commit commits in to st, and is the next state and the brain writes it
@@ -227,12 +226,12 @@ func TestInfer_aModelRequestRunsAgainAsModelRetrySays(t *testing.T) {
 	t.Parallel()
 	refused := openaitest.Fail(http.StatusBadRequest, `{"error":{"code":"content_filter"}}`)
 	for name, tc := range map[string]struct {
-		retry    fault.Retry
+		retry    agenthost.Retry
 		want     error
 		requests int
 	}{
-		"by default": {retry: fault.Retry{Backoff: time.Millisecond}, requests: 2},
-		"once":       {retry: fault.Retry{Attempts: 1}, want: model.ErrModelRefused, requests: 1},
+		"by default": {retry: agenthost.Retry{BackoffMS: 1}, requests: 2},
+		"once":       {retry: agenthost.Retry{Attempts: 1}, want: model.ErrModelRefused, requests: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -14,7 +14,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 )
 
@@ -59,7 +58,7 @@ func TestCommit_failsARoundTooLargeWithNoResultToCut(t *testing.T) {
 func overPressure(t *testing.T, count func([]*message.Message) (int, error), reply ...[]openaitest.Chunk) (*harness, state) {
 	t.Helper()
 	model, _ := counted(t, count, reply...)
-	opts := agent{profile: modelSpec{Model: model, Window: 1000, Retry: fault.Retry{Attempts: 1}}}
+	opts := agent{profile: modelSpec{Model: model, Window: 1000, Retry: agenthost.Retry{Attempts: 1}}}
 	h, st := planned(t, "collapse", opts, state{Scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}, agenthost.Todo{Title: "t", Status: agenthost.TodoInProgress})
 	st = prompt(t, h, st, strings.Repeat("a", 350))
 	return h, prompt(t, h, st, strings.Repeat("b", 350)+" "+collapsedToken)
@@ -86,7 +85,7 @@ func TestCommit_collapsesAWindowOverPressureIntoASavedSummary(t *testing.T) {
 	st, keeps, err := h.commit(t.Context(), st, commitIn{Users: []*message.Message{userMsg(strings.Repeat("f", 100))}}, newStream(t).out)
 
 	window := st.Window
-	if err != nil || len(window) != 4 || !isPlan(window[1]) || !strings.Contains(window[2].Content, "Use the search tool") || window[3].Content != strings.Repeat("f", 100) {
+	if err != nil || len(window) != 4 || !isPlan(window[1]) || !strings.Contains(window[2].Content, "saved in the session's knowledge") || window[3].Content != strings.Repeat("f", 100) {
 		t.Fatalf("window = %q %v, want the goal, the plan, a summary that points at search, and the round", contents(window), err)
 	}
 	if !archives(keeps, "collapse", collapsedToken) {
@@ -234,7 +233,7 @@ func TestInfer_aRequestOverTheWindowCollapsesItAndAsksOnceMore(t *testing.T) {
 			t.Parallel()
 			// Arrange
 			model, _ := scripted(t, tc.replies...)
-			h := linked(t, agent{profile: modelSpec{Model: model, Window: 100_000, Retry: fault.Retry{Attempts: 1}}}, turn{ID: "refit"})
+			h := linked(t, agent{profile: modelSpec{Model: model, Window: 100_000, Retry: agenthost.Retry{Attempts: 1}}}, turn{ID: "refit"})
 			st := prompt(t, h, state{}, "go")
 			out := newStream(t).out
 			if tc.answer {

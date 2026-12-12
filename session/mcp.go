@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"slices"
 	"strings"
 )
 
@@ -58,16 +57,6 @@ type MCPServer struct {
 // MCPCredential is the name of the credential of MCP server server in the
 // agent host's Credentials (tacklr.AgentHost.Credentials): mcp:<server>.
 func MCPCredential(server string) string { return "mcp:" + server }
-
-// WithToken is c with token in the header its Credential names, where
-// Authorization gets "Bearer <token>". c is not modified.
-func (c MCPServer) WithToken(token string) MCPServer {
-	if strings.EqualFold(c.Credential, "Authorization") {
-		token = "Bearer " + token
-	}
-	c.Headers = append(slices.Clone(c.Headers), MCPHeader{Name: c.Credential, Value: token})
-	return c
-}
 
 // Validate rejects a server without a name or an http(s) URL, an unknown
 // transport and unsafe header or credential names, naming the field to

@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -178,7 +178,7 @@ func TestEngine_aCallThatLapsesNamingNoCredentialFailsTheTurn(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	open := func(c registrytest.Call) {
-		_, _ = c.End(agenthost.End{Error: agenthost.ErrorOf(credential.ErrExpired)})
+		_, _ = c.End(agenthost.End{Error: agenthost.ErrorOf(fault.ErrAuthExpired)})
 	}
 	e := engineOf(t, openaitest.ScriptedURL(t, openaitest.CallThenAnswer("open", `{}`)), map[string]func(registrytest.Call){"open": open})
 	id := create(t, e, session.Create{})
@@ -187,7 +187,7 @@ func TestEngine_aCallThatLapsesNamingNoCredentialFailsTheTurn(t *testing.T) {
 	end := last(prompt(t, e, id, "go"))
 
 	// Assert
-	if end.Type != session.EventError || end.Content != credential.ErrExpired.Error() {
+	if end.Type != session.EventError || end.Content != fault.ErrAuthExpired.Error() {
 		t.Fatalf("the turn ended %+v; want it failed with the unnamed expiry", end)
 	}
 }

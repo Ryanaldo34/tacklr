@@ -27,8 +27,14 @@ func effectEngine(start agenthost.EffectStart, fails *[]agenthost.EffectFail) fu
 			return start, nil
 		case e.Type == agenthost.TypeEffectFail && e.Decode(&fail) == nil:
 			*fails = append(*fails, fail)
-			v, _ := fault.Retry{Attempts: 1}.Next(1, fault.Kind(fail.Kind))
-			return agenthost.Verdict{Verdict: agenthost.VerdictName(v), Error: &agenthost.Error{Kind: fail.Kind, Text: fail.Text}}, nil
+			verdict := agenthost.VerdictTerminal
+			switch fault.Kind(fail.Kind) {
+			case fault.KindCancelled, fault.KindAuthExpired:
+				verdict = agenthost.VerdictStop
+			case fault.KindFailed:
+				verdict = agenthost.VerdictFatal
+			}
+			return agenthost.Verdict{Verdict: verdict, Error: &agenthost.Error{Kind: fail.Kind, Text: fail.Text}}, nil
 		}
 		return struct{}{}, nil
 	}
@@ -87,6 +93,66 @@ func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 
 			if end.Error == nil || !strings.Contains(end.Error.Text, tc.want) {
 				t.Fatalf("the call ended %+v %+v; want it failed with %q", end, end.Error, tc.want)
+			}
+		})
+	}
+}
+
+// TestSideEffect_aFailedAttemptGoesOnAsTheEngineSays: an attempt that
+// ran out of the timeout the engine gave it failed on the network; the
+// engine's retry runs it again, and that run's value is the side
+// effect's. An engine that refuses to hear of the failed attempt ends the
+// side effect with its refusal.
+func TestSideEffect_aFailedAttemptGoesOnAsTheEngineSays(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		answer     func() (any, *agenthost.Error)
+		wantOutput string
+		wantError  string
+		wantRuns   int
+	}{
+		"a retry runs it again": {answer: func() (any, *agenthost.Error) { return agenthost.Verdict{Verdict: agenthost.VerdictRetry}, nil },
+			wantOutput: "2", wantRuns: 2},
+		"a refusal ends it": {answer: func() (any, *agenthost.Error) {
+			return nil, &agenthost.Error{Kind: "invalid", Text: "no such side effect"}
+		},
+			wantError: "no such side effect", wantRuns: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// Arrange
+			runs := 0
+			tool := effectTool(func(ctx context.Context, _ Attempt) (int, error) {
+				runs++
+				if runs == 1 {
+					<-ctx.Done()
+					return 0, ctx.Err()
+				}
+				return 2, nil
+			})
+			var fails []agenthost.EffectFail
+			engine := func(e agenthost.Envelope) (any, *agenthost.Error) {
+				var fail agenthost.EffectFail
+				switch {
+				case e.Type == agenthost.TypeEffectBegin:
+					return agenthost.EffectStart{Go: &agenthost.Go{StableKey: "s/c1/sync", TimeoutMS: 1}}, nil
+				case e.Type == agenthost.TypeEffectFail && e.Decode(&fail) == nil:
+					fails = append(fails, fail)
+					return tc.answer()
+				}
+				return struct{}{}, nil
+			}
+
+			// Act
+			end := endOf(t, tool, "{}", nil, engine)
+
+			// Assert
+			gotError := ""
+			if end.Error != nil {
+				gotError = end.Error.Text
+			}
+			if gotError != tc.wantError || (tc.wantOutput != "" && end.Output != tc.wantOutput) || runs != tc.wantRuns || len(fails) != 1 || fails[0].Kind != string(fault.KindNetwork) {
+				t.Fatalf("the call ended %+v %q after %d runs and failed attempts %+v; want %q %q after %d runs and one network failure", end, gotError, runs, fails, tc.wantOutput, tc.wantError, tc.wantRuns)
 			}
 		})
 	}

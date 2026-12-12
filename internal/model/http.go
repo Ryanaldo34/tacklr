@@ -11,8 +11,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 var (

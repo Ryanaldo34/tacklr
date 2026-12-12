@@ -37,9 +37,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // nodeLabel is the Helix node label for knowledge objects.

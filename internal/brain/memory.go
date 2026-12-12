@@ -175,21 +175,16 @@ func (s *MemoryStore) PurgeDeleted(_ context.Context, scope Scope, before time.T
 }
 
 // Erase implements Store.
-func (s *MemoryStore) Erase(_ context.Context, scope Scope) ([]uuid.UUID, error) {
+func (s *MemoryStore) Erase(_ context.Context, scope Scope) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var parents []uuid.UUID
 	for id, obj := range s.objects {
-		if !scope.Namespace.Covers(obj.Namespace) {
-			continue
+		if scope.Namespace.Covers(obj.Namespace) {
+			delete(s.objects, id)
+			delete(s.treeRevs, id)
 		}
-		if obj.ParentID == nil {
-			parents = append(parents, id)
-		}
-		delete(s.objects, id)
-		delete(s.treeRevs, id)
 	}
-	return parents, nil
+	return nil
 }
 
 // PutKind implements Store.

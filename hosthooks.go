@@ -11,8 +11,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // ScopeRequest is the session whose knowledge scope the engine asks an
@@ -71,13 +71,13 @@ func (b AgentHost) hostHooks(creds credential.Credentials) map[string]hookFunc {
 		hooks[agenthost.TypeCredentialsGet] = func(ctx context.Context, e agenthost.Envelope) (any, error) {
 			return hookOf(e, func(r agenthost.CredentialsGet) (any, error) {
 				c, err := creds.Get(ctx, r.Root, r.Name)
-				return agenthost.Credential(c), err
+				return c, err
 			})
 		}
 		hooks[agenthost.TypeCredentialsRefresh] = func(ctx context.Context, e agenthost.Envelope) (any, error) {
 			return hookOf(e, func(r agenthost.CredentialsRefresh) (any, error) {
-				c, err := creds.Refresh(ctx, r.Root, credential.Credential(r.Stale))
-				return agenthost.Credential(c), err
+				c, err := creds.Refresh(ctx, r.Root, r.Stale)
+				return c, err
 			})
 		}
 	}

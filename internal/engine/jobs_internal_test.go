@@ -53,7 +53,7 @@ func TestChildren_theHooksStartListAndCancelTheSessionsChildren(t *testing.T) {
 	if len(spawned.Starts) != 1 || !strings.HasPrefix(spawned.Starts[0].ID, "jobs/j/researcher/") || spawned.Starts[0].Name != "researcher" || spawned.Starts[0].Task != "look" || !spawned.Starts[0].Fork || spawned.Await != "" {
 		t.Fatalf("spawn = %+v, want a started forked specialist", spawned)
 	}
-	if !strings.Contains(listed, `"id":"jobs/c1/compile"`) || !strings.Contains(taskless, "a task is required") || !strings.Contains(unknown, `"job-1" is none of the session's jobs`) {
+	if !strings.Contains(listed, `"id":"jobs/c1/compile"`) || !strings.Contains(taskless, "a task is required") || !strings.Contains(unknown, `"job-1" is none of the session's running jobs`) {
 		t.Fatalf("list %q, spawn with no task %q, cancel %q; want the running job, then both corrected", listed, taskless, unknown)
 	}
 }
@@ -90,7 +90,7 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 	// Arrange
 	keys := make(chan string, 2)
 	build := func(c registrytest.Call) {
-		start, err := effectBegin(c, "", "make", fault.Retry{})
+		start, err := effectBegin(c, "", "make", agenthost.Retry{})
 		if err != nil {
 			_, _ = c.End(agenthost.End{Error: agenthost.ErrorOf(err)})
 			return
@@ -105,7 +105,7 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 		if err != nil || !slices.Contains(logged.Start, "compile") {
 			return
 		}
-		job, _ := effectBegin(c, "compile", "make", fault.Retry{})
+		job, _ := effectBegin(c, "compile", "make", agenthost.Retry{})
 		keys <- job.Go.StableKey
 		_ = effectEnded(c, "compile", "make", "built")
 		_ = c.EndJob("compile", agenthost.End{Output: "built"})
@@ -116,7 +116,7 @@ func TestQueue_aJobIsASideEffectOfItsCall(t *testing.T) {
 		if logged, err := c.End(agenthost.End{Output: "queued"}); err != nil || len(logged.Start) == 0 {
 			return
 		}
-		_, _ = effectBegin(c, "charge", "card", fault.Retry{})
+		_, _ = effectBegin(c, "charge", "card", agenthost.Retry{})
 		_, _ = effectFailed(c, "charge", "card", fault.KindFailed, "card: failed")
 		_ = c.EndJob("charge", agenthost.End{Output: "charged"})
 	}

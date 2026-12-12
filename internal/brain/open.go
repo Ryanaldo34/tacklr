@@ -52,13 +52,6 @@ func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (knowledge
 			out.Children = append(out.Children, k.Rich(false))
 		}
 	}
-	ids := []uuid.UUID{id}
-	for _, c := range out.Children {
-		ids = append(ids, c.ID)
-	}
-	if err := e.recordRead(ctx, scope, ids); err != nil {
-		return knowledge.Opened{}, err
-	}
 	return out, nil
 }
 
@@ -68,9 +61,5 @@ func (e *Engine) Get(ctx context.Context, scope Scope, id uuid.UUID) (Object, er
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return Object{}, err
 	}
-	obj, err := e.store.Get(ctx, scope, id)
-	if err != nil {
-		return Object{}, err
-	}
-	return obj, e.recordRead(ctx, scope, []uuid.UUID{id})
+	return e.store.Get(ctx, scope, id)
 }

@@ -15,7 +15,6 @@ import (
 	helix "github.com/helixdb/helix-db/sdks/go"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/brain/helixgraph"
 	"github.com/ryanaldo34/tacklr/internal/brain/postgres"
@@ -37,7 +36,7 @@ import (
 // byte-equal.
 type live struct {
 	registry *registry.Server
-	creds    credential.Credentials
+	creds    sandbox.Credentials
 
 	mu   sync.Mutex
 	res  map[string]*resource
@@ -54,7 +53,7 @@ type resource struct {
 
 // newLive is the live resources of r's registrations, whose sandbox
 // clients answer their folders' credential requests from creds.
-func newLive(r *registry.Server, creds credential.Credentials) *live {
+func newLive(r *registry.Server, creds sandbox.Credentials) *live {
 	return &live{registry: r, creds: creds, res: map[string]*resource{}, held: map[*registry.Registration]map[string]bool{}}
 }
 
@@ -295,7 +294,7 @@ func relationNames(rels []knowledge.RelationSpec) []string {
 // client certificate, verifying it with s's CA and server name (empty:
 // its address's host), and whose workers' folders get their credentials
 // from creds.
-func sandboxOf(s agenthost.Supervisor, creds credential.Credentials) *sandbox.Client {
+func sandboxOf(s agenthost.Supervisor, creds sandbox.Credentials) *sandbox.Client {
 	cert, _ := tls.X509KeyPair([]byte(s.Cert), []byte(s.Key))
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM([]byte(s.CA))

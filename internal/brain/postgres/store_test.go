@@ -177,36 +177,6 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 	}
 }
 
-// TestStore_auditEventsArePersisted: Record writes each audit event as a row
-// with its op, principals, session and object ids.
-func TestStore_auditEventsArePersisted(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	store, pool := testDB(t)
-	eng, err := brain.NewEngine(store, brain.WithAudit(store.Record))
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a"), Principals: []string{"user:ann"}, SessionID: "s1"}
-
-	obj, err := eng.Save(ctx, scope, brain.Object{Kind: "Note", Title: "n"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var (
-		op         string
-		principals []string
-		session    string
-		ids        []uuid.UUID
-	)
-	err = pool.QueryRow(ctx, `SELECT op, principals, session_id, object_ids FROM audit_events WHERE namespace @> '[{"name":"org","value":"a"}]'`).
-		Scan(&op, &principals, &session, &ids)
-
-	if err != nil || brain.AuditOp(op) != brain.AuditPut || principals[0] != "user:ann" || session != "s1" || len(ids) != 1 || ids[0] != obj.ID {
-		t.Fatalf("audit row = %s %v %s %v err=%v", op, principals, session, ids, err)
-	}
-}
-
 // TestStore_aClosedPoolFailsEveryCall: after the pool closes, every store
 // call, and every engine call that reads or writes the store, returns the
 // driver's error.
@@ -246,7 +216,6 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	errs := map[string]error{
 		"soft delete":         store.SoftDelete(ctx, scope, id, time.Now()),
 		"persist kinds":       brain.PersistKinds(ctx, store, knowledge.KindSpec{Kind: "Document"}),
-		"record":              store.Record(ctx, brain.AuditEvent{Op: brain.AuditRead, Namespace: ns}),
 		"setup":               store.Setup(ctx),
 		"engine erase":        fresh.Erase(ctx, scope),
 		"engine save session": eng.SaveSessionMessages(ctx, ns, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
@@ -257,7 +226,7 @@ func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	_, errs["get many"] = store.GetMany(ctx, session, []uuid.UUID{id})
 	_, errs["get tree"] = store.GetTree(ctx, scope, id, brain.PartQuery{})
 	_, errs["purge deleted"] = store.PurgeDeleted(ctx, scope, time.Now())
-	_, errs["erase"] = store.Erase(ctx, scope)
+	errs["erase"] = store.Erase(ctx, scope)
 	_, errs["list kinds"] = store.ListKinds(ctx)
 	_, errs["get by path"] = store.GetByPath(ctx, scope, "/a")
 	_, errs["search"] = store.Search(ctx, scope, brain.RecordSearch{Query: "q", Limit: 5})

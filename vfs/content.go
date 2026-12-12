@@ -9,8 +9,6 @@ import (
 	"path"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/ryanaldo34/tacklr/message"
 )
 
 // Codec decodes the files of its media types to the text the shell
@@ -71,7 +69,10 @@ const octetStream = "application/octet-stream"
 // the type sniffed from sample's bytes (nil: none to sniff), else
 // octet-stream. Every FileInfo.MediaType is this.
 func mediaTypeOf(declared, name string, sample func() []byte) string {
-	t := message.NormalizeMIME(declared)
+	t := strings.TrimSpace(strings.ToLower(declared))
+	if before, _, ok := strings.Cut(t, ";"); ok {
+		t = strings.TrimSpace(before)
+	}
 	if t != "" && t != octetStream && t != "binary/octet-stream" {
 		return t
 	}

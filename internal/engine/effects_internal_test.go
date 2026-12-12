@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
@@ -19,7 +18,7 @@ import (
 
 // sideEffectOf runs fn as the side effect "call" of a run of call c1 of
 // s, under retry.
-func sideEffectOf(t *testing.T, s *sess, retry fault.Retry, fn func(context.Context) (string, error)) (string, error) {
+func sideEffectOf(t *testing.T, s *sess, retry agenthost.Retry, fn func(context.Context) (string, error)) (string, error) {
 	t.Helper()
 	r := &runContext{ctx: t.Context(), callID: "c1", scope: "s/c1", emit: func(session.Event) {}, s: s, sc: effectScope{Call: "c1"}, stop: func(error) {}}
 	return r.sideEffect("call", retry, fn)
@@ -30,11 +29,12 @@ func sideEffectOf(t *testing.T, s *sess, retry fault.Retry, fn func(context.Cont
 // again, and one that fails with any other kind ends with its error; a
 // rerun of the call gets the value or the error logged, without calling
 // the server, a record that is no string fails the run, and an attempt
-// the ledger cannot log ends the side effect with the ledger's error.
+// the ledger cannot log ends the side effect with the ledger's error. An
+// attempt whose credentials lapsed ends it with the lapse, unlogged.
 func TestSideEffect_anMCPCallRunsAgainAsItsRetrySaysAndARerunGetsItsRecord(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	retry := fault.Retry{Attempts: 2, Backoff: time.Millisecond}
+	retry := agenthost.Retry{Attempts: 2, BackoffMS: 1}
 	var calls int
 	flaky := func(context.Context) (string, error) {
 		if calls++; calls == 1 {
@@ -53,6 +53,8 @@ func TestSideEffect_anMCPCallRunsAgainAsItsRetrySaysAndARerunGetsItsRecord(t *te
 	stop()
 	unlogged.e.ctx = stopped
 	reset := func(context.Context) (string, error) { return "", fault.Network(errors.New("reset")) }
+	lapsed := func(context.Context) (string, error) { return "", fault.Named("mcp:kb", fault.ErrAuthExpired) }
+	expiring := recording(t)
 
 	// Act
 	first, firstErr := sideEffectOf(t, found, retry, flaky)
@@ -61,6 +63,7 @@ func TestSideEffect_anMCPCallRunsAgainAsItsRetrySaysAndARerunGetsItsRecord(t *te
 	_, rerunErr := sideEffectOf(t, refused, retry, invalid)
 	_, corruptErr := sideEffectOf(t, corrupt, retry, flaky)
 	_, unloggedErr := sideEffectOf(t, unlogged, retry, reset)
+	_, lapsedErr := sideEffectOf(t, expiring, retry, lapsed)
 
 	// Assert
 	if first != "found" || again != "found" || errors.Join(firstErr, againErr) != nil {
@@ -72,6 +75,9 @@ func TestSideEffect_anMCPCallRunsAgainAsItsRetrySaysAndARerunGetsItsRecord(t *te
 	}
 	if corruptErr == nil || !errors.Is(unloggedErr, errStopped) {
 		t.Fatalf("a record that is no string %v, an attempt not logged %v; want both failed", corruptErr, unloggedErr)
+	}
+	if exp, ok := errors.AsType[*fault.Expired](lapsedErr); !ok || !slices.Equal(exp.Credentials, []string{"mcp:kb"}) || len(expiring.records) != 0 {
+		t.Fatalf("a lapsed attempt %v with records %+v; want mcp:kb expired, nothing logged", lapsedErr, expiring.records)
 	}
 }
 
@@ -98,9 +104,9 @@ func recorded(t *testing.T, recs ...effect) *sess {
 
 // effectBegin is effect.begin of the side effect key of the job (empty: the
 // call) under retry, and the engine's start.
-func effectBegin(c registrytest.Call, job, key string, retry fault.Retry) (agenthost.EffectStart, error) {
+func effectBegin(c registrytest.Call, job, key string, retry agenthost.Retry) (agenthost.EffectStart, error) {
 	var start agenthost.EffectStart
-	_, err := c.Ask(job, agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: key, Retry: agenthost.RetryOf(retry)}, &start)
+	_, err := c.Ask(job, agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: key, Retry: retry}, &start)
 	return start, err
 }
 
@@ -130,7 +136,7 @@ func TestSideEffect_aCallThatRunsAgainGetsItsLoggedOutcomes(t *testing.T) {
 	var runs atomic.Int32
 	pay := func(c registrytest.Call) {
 		receipt := ""
-		charge, _ := effectBegin(c, "", "charge", fault.Retry{})
+		charge, _ := effectBegin(c, "", "charge", agenthost.Retry{})
 		if charge.Go != nil {
 			runs.Add(1)
 			receipt = "receipt for " + charge.Go.StableKey
@@ -138,7 +144,7 @@ func TestSideEffect_aCallThatRunsAgainGetsItsLoggedOutcomes(t *testing.T) {
 		} else {
 			_ = json.Unmarshal(charge.Record.Value, &receipt)
 		}
-		mail, _ := effectBegin(c, "", "mail", fault.Retry{})
+		mail, _ := effectBegin(c, "", "mail", agenthost.Retry{})
 		var mailErr *agenthost.Error
 		if mail.Record != nil {
 			mailErr = mail.Record.Error
@@ -173,7 +179,7 @@ func TestSideEffect_runsAgainOnTheKindsItRetriesUntilItsAttemptsRanOut(t *testin
 	var attempts atomic.Int32
 	var timeouts []int
 	send := func(c registrytest.Call) {
-		start, _ := effectBegin(c, "", "send", fault.Retry{Attempts: 3, Backoff: time.Millisecond, Timeout: 20 * time.Second})
+		start, _ := effectBegin(c, "", "send", agenthost.Retry{Attempts: 3, BackoffMS: 1, TimeoutMS: 20_000})
 		timeouts = append(timeouts, start.Go.TimeoutMS)
 		for {
 			attempts.Add(1)
@@ -210,16 +216,16 @@ func TestSideEffect_failsItsCallWhateverTheToolReturns(t *testing.T) {
 		want string
 	}{
 		"a fatal error": {recording(t), func(c registrytest.Call) {
-			_, _ = effectBegin(c, "", "charge", fault.Retry{})
+			_, _ = effectBegin(c, "", "charge", agenthost.Retry{})
 			_, _ = effectFailed(c, "", "charge", fault.KindFailed, "card: failed")
 		}, "card: failed"},
 		"a fatal error in the log": {recorded(t, effect{Key: "charge", Err: &fault.EffectError{Text: "card declined", Kind: fault.KindFailed, Fatal: true}}), func(c registrytest.Call) {
-			_, _ = effectBegin(c, "", "charge", fault.Retry{})
+			_, _ = effectBegin(c, "", "charge", agenthost.Retry{})
 		}, "card declined"},
 		"a key used twice": {recording(t), func(c registrytest.Call) {
-			_, _ = effectBegin(c, "", "charge", fault.Retry{})
+			_, _ = effectBegin(c, "", "charge", agenthost.Retry{})
 			_ = effectEnded(c, "", "charge", 1)
-			_, _ = effectBegin(c, "", "charge", fault.Retry{})
+			_, _ = effectBegin(c, "", "charge", agenthost.Retry{})
 		}, `side effect "charge" ran twice`},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -311,7 +317,7 @@ func TestSideEffect_anUnloggedEndRunsAgainOnTheCallsNextRun(t *testing.T) {
 			if v.Verdict == agenthost.VerdictStop {
 				_, _ = c.End(agenthost.End{Error: &agenthost.Error{Kind: string(fault.KindAuthExpired), Text: "crm expired", Expired: []string{"crm"}}})
 			}
-		}, callErr: credential.ErrExpired},
+		}, callErr: fault.ErrAuthExpired},
 		"a refused value": {end: func(c registrytest.Call) { _ = effectEnded(c, "", "push", "pushed") }, refused: true, want: context.Canceled.Error()},
 		"a refused error": {end: func(c registrytest.Call) { _, _ = effectFailed(c, "", "push", fault.KindNetwork, "reset") }, refused: true, want: context.Canceled.Error()},
 	} {
@@ -320,7 +326,7 @@ func TestSideEffect_anUnloggedEndRunsAgainOnTheCallsNextRun(t *testing.T) {
 			// Arrange
 			var runs atomic.Int32
 			push := func(c registrytest.Call) {
-				start, _ := effectBegin(c, "", "push", fault.Retry{})
+				start, _ := effectBegin(c, "", "push", agenthost.Retry{})
 				if start.Go == nil {
 					return
 				}
@@ -362,7 +368,7 @@ func TestSideEffect_anExpiryRefreshesUnlessItsRetryDoesNotRunIt(t *testing.T) {
 	// Arrange
 	var refresh []bool
 	syncs := func(c registrytest.Call) {
-		for _, retry := range []fault.Retry{{}, {RetryOn: []fault.Kind{}}} {
+		for _, retry := range []agenthost.Retry{{}, {RetryOn: []fault.Kind{}}} {
 			start, _ := effectBegin(c, "", fmt.Sprint(len(refresh)), retry)
 			refresh = append(refresh, start.Go.Refresh)
 		}

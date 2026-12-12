@@ -140,6 +140,13 @@ func Open(t testing.TB, fx *FX) vfs.Open {
 	return vfs.Drive(srv.URL+"/", srv.Client())
 }
 
+// Workspace is a session tree for a supervisor whose one member, drive,
+// is the Drive of fx: a binding named drive mounts one of its folders.
+func Workspace(t testing.TB, fx *FX) vfs.OpenVFS {
+	t.Helper()
+	return vfs.Tree(vfs.At("drive", Open(t, fx)))
+}
+
 // ServeHTTP answers the Drive v3, Docs v1 and Sheets v4 calls of the vfs
 // clients.
 func (d *FX) ServeHTTP(w http.ResponseWriter, r *http.Request) {

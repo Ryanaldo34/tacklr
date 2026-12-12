@@ -3,8 +3,8 @@ package mcp
 import (
 	"net/http"
 
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // headerTransport sets the server's headers on each request.

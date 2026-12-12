@@ -12,8 +12,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )

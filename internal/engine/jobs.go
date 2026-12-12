@@ -12,13 +12,12 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // Attributes of a job's span.
@@ -128,7 +127,7 @@ func (s *sess) startJob(ref jobRef, l *callStream, why error) {
 // runJob is one run of job ref on l (callStream.job), whose side effects
 // the session logs and keeps, which ends the job: its end (endJob); a job
 // with why ends with it. A cancel ends it with nothing logged. A job whose
-// credentials lapsed (a *credential.Expired naming them) logs its lapse
+// credentials lapsed (a *fault.Expired naming them) logs its lapse
 // to the session, and waits for them: the session runs it again once they
 // are renewed. A job whose agent host stream was lost runs in no
 // goroutine: the session runs it again (resume). It fails with the
@@ -143,7 +142,7 @@ func (s *sess) runJob(ctx context.Context, ref jobRef, l *callStream, why error)
 			return cause
 		}
 		outcome := telemetry.OutcomeOK
-		exp, lapsed := errors.AsType[*credential.Expired](err)
+		exp, lapsed := errors.AsType[*fault.Expired](err)
 		switch {
 		case lapsed:
 			trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeExpired))

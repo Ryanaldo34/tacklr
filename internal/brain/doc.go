@@ -18,8 +18,7 @@
 // The engine brokers between the store and the graph. A missing graph is a
 // missing source, not an error: Search and Related return the store's
 // results, and only Link needs a graph (ErrUnsupported). Every committed
-// write of a record goes to the store, then the graph, then the audit
-// record.
+// write of a record goes to the store, then the graph.
 //
 // A store implements Store and passes storetest.Run; a graph implements
 // Graph and passes storetest.RunGraph. The backend owns its retrieval: its own
@@ -28,7 +27,7 @@
 // catalog and the text that represents an object (Indexed), content-derived
 // part ids, the write order, fusing the sources by reciprocal rank, reading
 // every result from the store (the source of truth), promoting parts to
-// their records, paging and audit. Backend authors can reuse
+// their records, and paging. Backend authors can reuse
 // Embedding (batched, bounded embedding with EmbedBatches for tree writes),
 // Ranking (RRF fusion with recency decay) and the FilterPlan Engine passes
 // (filter evaluation and translation).
@@ -93,8 +92,7 @@
 // through it. PurgeDeleted and Erase hard-delete for retention and erasure;
 // PurgeDeleted also removes session windows last saved before its cutoff.
 // Erase erases the graph by scope first, so a
-// retry finishes an erase that failed part way. WithAudit records every
-// served read and write.
+// retry finishes an erase that failed part way.
 //
 // Index text: parents are represented by EntityIndexText, parts by IndexText
 // with the parent title prefix. Each backend embeds it with its own

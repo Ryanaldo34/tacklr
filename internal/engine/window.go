@@ -11,9 +11,9 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/model"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // pressureRatio is the fraction of the window's size a commit may fill
@@ -142,7 +142,7 @@ func (a *harness) bound(count tokenCount, msgs, round []*message.Message) int {
 func (a *harness) measure(ctx context.Context, count tokenCount, msgs, round []*message.Message, prefix int) (int, error) {
 	if !a.cannotCount.Load() {
 		var n int
-		err := a.profile.retry().Run(ctx, func(ctx context.Context) error {
+		err := retried(ctx, a.profile.retry(), func(ctx context.Context) error {
 			var err error
 			n, err = a.profile.Model.CountTokens(ctx, a.request(slices.Concat(msgs, round), prefix))
 			return err
@@ -226,7 +226,7 @@ const contextSummaryPrefix = "CONVERSATION SUMMARY\n─────────�
 
 // searchableHistoryNote ends a summary when the collapsed messages are
 // kept.
-const searchableHistoryNote = "The full earlier conversation is saved. Use the search tool to find its exact messages, and open to read one."
+const searchableHistoryNote = "The full earlier conversation is saved in the session's knowledge, where its exact messages can be found and read."
 
 // continuePlanNudge ends a handoff while todos are open, so the next turn
 // keeps calling tools instead of ending.

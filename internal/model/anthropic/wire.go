@@ -230,7 +230,7 @@ func userBlocks(m *message.Message) []json.RawMessage {
 func mediaPart(p message.ContentPart) (mediaBlock, bool) {
 	switch p.Type {
 	case message.ContentTypeInputImage:
-		mime, data, _ := message.ParseDataURL(p.ImageURL.URL)
+		mime, data, _ := model.ParseDataURL(p.ImageURL.URL)
 		if data == "" {
 			return mediaBlock{Type: "image", Source: source{Type: "url", URL: p.ImageURL.URL}}, true
 		}
@@ -239,7 +239,7 @@ func mediaPart(p message.ContentPart) (mediaBlock, bool) {
 		if fd := p.FileData; fd.FileID != "" {
 			return mediaBlock{Type: "document", Source: source{Type: "file", FileID: fd.FileID}}, true
 		}
-		return mediaBlock{Type: "document", Source: source{Type: "base64", MediaType: message.NormalizeMIME(p.FileData.MIMEType), Data: p.FileData.Data}}, true
+		return mediaBlock{Type: "document", Source: source{Type: "base64", MediaType: model.NormalizeMIME(p.FileData.MIMEType), Data: p.FileData.Data}}, true
 	}
 	return mediaBlock{}, false
 }

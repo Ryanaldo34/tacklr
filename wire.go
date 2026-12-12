@@ -75,3 +75,12 @@ func wireTool(t *Tool) agenthost.Tool {
 		Parallel: !t.alone, Strict: t.strict, Schema: t.parameters, Middleware: wireMiddleware(t.middleware), Sandbox: t.sandbox,
 	}
 }
+
+// wireRetry is r as the agent host link carries it.
+func wireRetry(r Retry) agenthost.Retry {
+	ms := func(d time.Duration) int { return int(d / time.Millisecond) }
+	return agenthost.Retry{
+		Attempts: r.Attempts, BackoffMS: ms(r.Backoff), MaxBackoffMS: ms(r.MaxBackoff), TimeoutMS: ms(r.Timeout),
+		RetryOn: r.RetryOn, FailOn: r.FailOn,
+	}
+}

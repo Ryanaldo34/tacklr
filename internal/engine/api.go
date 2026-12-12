@@ -1,9 +1,9 @@
 package engine
 
 import (
-	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -32,14 +32,14 @@ const (
 // context of the request that sent it (the client's span), so the turn it
 // starts or resumes is part of that request's trace.
 type wake struct {
-	Kind      wakeKind            `json:"kind"`
-	Prompt    session.Prompt      `json:"prompt,omitzero"`
-	Resume    session.Resume      `json:"resume,omitzero"`
-	Interrupt session.Interrupt   `json:"interrupt,omitzero"`
-	Job       jobEnd              `json:"job,omitzero"`
-	Renewed   []string            `json:"renewed,omitempty"`
-	Expired   *credential.Expired `json:"expired,omitempty"`
-	Trace     telemetry.Carrier   `json:"trace,omitempty"`
+	Kind      wakeKind          `json:"kind"`
+	Prompt    session.Prompt    `json:"prompt,omitzero"`
+	Resume    session.Resume    `json:"resume,omitzero"`
+	Interrupt session.Interrupt `json:"interrupt,omitzero"`
+	Job       jobEnd            `json:"job,omitzero"`
+	Renewed   []string          `json:"renewed,omitempty"`
+	Expired   *fault.Expired    `json:"expired,omitempty"`
+	Trace     telemetry.Carrier `json:"trace,omitempty"`
 }
 
 // interrupts reports whether w interrupts the running turn: the step that

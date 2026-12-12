@@ -22,11 +22,10 @@ import (
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/builtins"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // ErrReplaced is the error an agent host's serve loop ends with once a newer
@@ -282,7 +281,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 			MaxTokens: p.MaxTokens, Effort: p.Effort, ReasoningLevel: p.ReasoningLevel, ReasoningSummary: p.ReasoningSummary, ProviderOnly: p.ProviderOnly,
 		}}
 		if p.Retry != nil {
-			retry := agenthost.RetryOf(fault.Retry(*p.Retry))
+			retry := wireRetry(*p.Retry)
 			model.Retry = &retry
 		}
 		m.Models = append(m.Models, model)
@@ -333,7 +332,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		srv := server.Server
 		entry := agenthost.MCP{Server: agenthost.MCPServer{Name: srv.Name, Type: srv.Type, URL: srv.URL, Credential: srv.Credential}}
 		if server.Retry != nil {
-			retry := agenthost.RetryOf(fault.Retry(*server.Retry))
+			retry := wireRetry(*server.Retry)
 			entry.Retry = &retry
 		}
 		m.MCP = append(m.MCP, entry)

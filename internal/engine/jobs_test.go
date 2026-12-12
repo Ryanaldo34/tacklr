@@ -7,14 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
@@ -597,8 +595,7 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	specialist, specialistErr := e.Status(ctx, child)
 
 	// Assert
-	lapsed := &credential.Expired{Credentials: crm}
-	if waitingErr != nil || lookingErr != nil || waiting.State != session.Running || !reflect.DeepEqual(waiting.Expired, lapsed) || !reflect.DeepEqual(looking.Expired, lapsed) {
+	if waitingErr != nil || lookingErr != nil || waiting.State != session.Running || !slices.Equal(waiting.Expired, crm) || !slices.Equal(looking.Expired, crm) {
 		t.Fatalf("the waiting root %+v %v, specialist %+v %v; want both running, waiting for crm", waiting, waitingErr, looking, lookingErr)
 	}
 	if renewErr != nil || end.Type != session.EventComplete || rootErr != nil || specialistErr != nil || root.State != session.Complete || specialist.State != session.Complete {

@@ -47,17 +47,17 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ryanaldo34/tacklr/internal/sandbox"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
 // Config is what every session of the process runs with. It is
@@ -130,7 +130,7 @@ type Engine struct {
 	live *live
 	// creds is the users' credentials the engine connects with: its
 	// agent host's credentials hook.
-	creds credential.Credentials
+	creds sandbox.Credentials
 	ctx   context.Context
 	stop  context.CancelFunc
 	wg    sync.WaitGroup
@@ -398,7 +398,7 @@ func (e *Engine) CreateSession(ctx context.Context, req session.Create) (session
 		parent.evict()
 		parent.mu.Unlock()
 	}
-	ident := identity{Agent: agent.Name, Specialist: req.Specialist, Parent: req.Parent, Mounts: session.AuthContext{Bindings: req.Mounts}.Apply(nil)}
+	ident := identity{Agent: agent.Name, Specialist: req.Specialist, Parent: req.Parent, Mounts: applyAuth(session.AuthContext{Bindings: req.Mounts}, nil)}
 	st := newState(id, ident, req.State)
 	st.AutoApprove, st.MCP = req.AutoApprove, req.MCPServers
 	req.ID = id
@@ -508,7 +508,7 @@ func (e *Engine) Status(ctx context.Context, id session.ID) (session.Status, err
 }
 
 // Jobs is the session's running jobs and specialists, in start order:
-// the ones its tools list (list_children). A specialist waiting on its
+// the ones it may cancel. A specialist waiting on its
 // user still runs; read its status with Status. A child a host created
 // with a Parent is not one of them. It fails as Status does.
 func (e *Engine) Jobs(ctx context.Context, id session.ID) ([]Job, error) {

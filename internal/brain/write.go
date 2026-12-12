@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -25,8 +24,8 @@ import (
 // The store indexes the object's text (and embeds it when it has an
 // Embedder); an embedding failure fails the Save. A record then goes to the
 // graph, which upserts its node and keeps its edges. If the graph write
-// fails after the store write, the store row remains (source of truth) and
-// the write is still audited; Save again after fixing the graph.
+// fails after the store write, the store row remains (source of truth);
+// Save again after fixing the graph.
 func (e *Engine) Save(ctx context.Context, scope Scope, obj Object) (Object, error) {
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return Object{}, err
@@ -39,16 +38,10 @@ func (e *Engine) Save(ctx context.Context, scope Scope, obj Object) (Object, err
 	if err != nil {
 		return Object{}, err
 	}
-	if err := e.committed(ctx, scope, AuditEvent{Op: AuditPut, ObjectIDs: []uuid.UUID{stored.ID}}, e.putGraph(ctx, stored, in.Text)); err != nil {
+	if err := e.putGraph(ctx, stored, in.Text); err != nil {
 		return Object{}, err
 	}
 	return stored, nil
-}
-
-// committed audits a write the store has committed, whatever graphErr, the
-// result of its graph write, is, and returns both errors.
-func (e *Engine) committed(ctx context.Context, scope Scope, ev AuditEvent, graphErr error) error {
-	return errors.Join(graphErr, e.record(ctx, scope, ev))
 }
 
 // SoftDelete marks an object and its parts deleted. A record leaves the
@@ -67,10 +60,7 @@ func (e *Engine) SoftDelete(ctx context.Context, scope Scope, id uuid.UUID) erro
 			return fmt.Errorf("%w: %w", ErrGraphRemove, err)
 		}
 	}
-	if err := e.store.SoftDelete(ctx, scope, id, time.Now().UTC()); err != nil {
-		return err
-	}
-	return e.record(ctx, scope, AuditEvent{Op: AuditDelete, ObjectIDs: []uuid.UUID{id}})
+	return e.store.SoftDelete(ctx, scope, id, time.Now().UTC())
 }
 
 // PurgeDeleted hard-deletes objects under scope that were soft-deleted
@@ -79,11 +69,7 @@ func (e *Engine) PurgeDeleted(ctx context.Context, scope Scope, before time.Time
 	if err := checkScope(ctx, scope.Namespace); err != nil {
 		return 0, err
 	}
-	n, err := e.store.PurgeDeleted(ctx, scope, before)
-	if err != nil {
-		return 0, err
-	}
-	return n, e.record(ctx, scope, AuditEvent{Op: AuditPurge, Count: n})
+	return e.store.PurgeDeleted(ctx, scope, before)
 }
 
 // Erase hard-deletes everything under scope (erasure requests, tenant
@@ -100,11 +86,7 @@ func (e *Engine) Erase(ctx context.Context, scope Scope) error {
 			return fmt.Errorf("%w: %w", ErrGraphRemove, err)
 		}
 	}
-	ids, err := e.store.Erase(ctx, scope)
-	if err != nil {
-		return err
-	}
-	return e.record(ctx, scope, AuditEvent{Op: AuditErase, ObjectIDs: ids, Count: len(ids)})
+	return e.store.Erase(ctx, scope)
 }
 
 // putGraph puts a record in the graph (parts are not graph nodes).
@@ -165,7 +147,7 @@ func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 		if err := e.graph.Unlink(ctx, req.From, req.To, rel); err != nil {
 			return fmt.Errorf("brain: unlink: %w", err)
 		}
-		return e.record(ctx, scope, AuditEvent{Op: AuditUnlink, ObjectIDs: []uuid.UUID{req.From, req.To}})
+		return nil
 	}
 	if err := e.checkRelation(rel, ends[0].Kind, ends[1].Kind); err != nil {
 		return err
@@ -176,7 +158,7 @@ func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
 	if err := e.graph.Link(ctx, GraphEdge{Namespace: ends[0].Namespace, From: req.From, To: req.To, RelationType: rel, Meta: meta}); err != nil {
 		return fmt.Errorf("brain: link: %w", err)
 	}
-	return e.record(ctx, scope, AuditEvent{Op: AuditLink, ObjectIDs: []uuid.UUID{req.From, req.To}})
+	return nil
 }
 
 // preparePut fills defaults, validates obj against scope and the catalog,

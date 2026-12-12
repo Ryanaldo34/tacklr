@@ -8,7 +8,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 )
 
 // readAhead is the least ReadAt fetches per range request, so sequential

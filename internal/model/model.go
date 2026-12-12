@@ -7,6 +7,9 @@ package model
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
@@ -28,7 +31,7 @@ type Model interface {
 	// MaxContextWindow is the model's context window in tokens.
 	MaxContextWindow() (int, error)
 	// SupportsMIME reports whether the model accepts a binary MIME type,
-	// as message.Message.MIMETypes gives it, as user input.
+	// as MIMETypes gives it, as user input.
 	SupportsMIME(mimeType string) bool
 	// Identity names the provider and the model, for the spans of its
 	// requests.
@@ -141,4 +144,56 @@ func StopClass(err error) string {
 		return s.class
 	}
 	return ""
+}
+
+// MIMETypes are the binary MIME types of m's image and file parts, each
+// once, in first-seen order: a file's own, an image's from its data URL.
+// Text files and https images have none. It fails on a part a model
+// cannot read: an image without a URL or with a data URL that is not
+// base64, and a file with neither its data and MIME type nor an id.
+func MIMETypes(m *message.Message) ([]string, error) {
+	var out []string
+	for i, p := range m.ContentParts {
+		var mime string
+		switch p.Type {
+		case message.ContentTypeInputImage:
+			if p.ImageURL == nil || p.ImageURL.URL == "" {
+				return nil, fmt.Errorf("content part %d: an image needs a URL", i)
+			}
+			var isBase64 bool
+			if mime, _, isBase64 = ParseDataURL(p.ImageURL.URL); mime != "" && !isBase64 {
+				return nil, fmt.Errorf("content part %d: an image's data URL must be base64", i)
+			}
+		case message.ContentTypeInputFile:
+			if fd := p.FileData; fd == nil || fd.FileID == "" && (fd.Data == "" || fd.MIMEType == "") {
+				return nil, fmt.Errorf("content part %d: a file needs its data and MIME type, or a file id", i)
+			}
+			mime = NormalizeMIME(p.FileData.MIMEType)
+		}
+		if mime != "" && !strings.HasPrefix(mime, "text/") && !slices.Contains(out, mime) {
+			out = append(out, mime)
+		}
+	}
+	return out, nil
+}
+
+// NormalizeMIME lowercases a MIME type and strips parameters (after ';').
+func NormalizeMIME(mime string) string {
+	mime = strings.TrimSpace(strings.ToLower(mime))
+	if before, _, ok := strings.Cut(mime, ";"); ok {
+		mime = strings.TrimSpace(before)
+	}
+	return mime
+}
+
+// ParseDataURL is the MIME type (NormalizeMIME) and the data of a data:
+// URL, and whether the data is base64. Any other URL has none.
+func ParseDataURL(u string) (mime, data string, isBase64 bool) {
+	rest, ok := strings.CutPrefix(u, "data:")
+	if !ok {
+		return "", "", false
+	}
+	meta, data, _ := strings.Cut(rest, ",")
+	meta, isBase64 = strings.CutSuffix(meta, ";base64")
+	return NormalizeMIME(meta), data, isBase64
 }

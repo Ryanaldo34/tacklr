@@ -8,13 +8,13 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/model"
+	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/telemetry"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // phase is where a session is between its wakes.
@@ -152,7 +152,7 @@ type sessionState struct {
 	Finished bool `json:"finished,omitempty"`
 	// Expired is the user credentials the turn waits for in
 	// phaseExpired.
-	Expired *credential.Expired `json:"expired,omitempty"`
+	Expired *fault.Expired `json:"expired,omitempty"`
 	// Redo is the commit or model step whose harness lapsed, which the
 	// turn runs again once its credentials are renewed.
 	Redo *request `json:"redo,omitempty"`
@@ -257,11 +257,11 @@ const (
 // restart (harness.replay); its Name is its key. Expired is the
 // credentials a job waits for once they lapsed in it.
 type jobRef struct {
-	ID      session.ID          `json:"id"`
-	Name    string              `json:"name"`
-	Kind    jobKind             `json:"kind"`
-	Call    *message.ToolCall   `json:"call,omitempty"`
-	Expired *credential.Expired `json:"expired,omitempty"`
+	ID      session.ID        `json:"id"`
+	Name    string            `json:"name"`
+	Kind    jobKind           `json:"kind"`
+	Call    *message.ToolCall `json:"call,omitempty"`
+	Expired *fault.Expired    `json:"expired,omitempty"`
 }
 
 // status is the session's status as the state holds it.
@@ -285,26 +285,18 @@ func (t *sessionState) status() session.Status {
 
 // expired is the credentials the session waits for: its turn's, and its
 // jobs', each once; nil when it waits for none.
-func (t *sessionState) expired() *credential.Expired {
-	var all []*credential.Expired
+func (t *sessionState) expired() []string {
+	var out []string
 	if t.Phase == phaseExpired {
-		all = append(all, t.Expired)
+		out = append(out, t.Expired.Credentials...)
 	}
 	for _, j := range t.Jobs {
 		if j.Expired != nil {
-			all = append(all, j.Expired)
+			out = append(out, j.Expired.Credentials...)
 		}
 	}
-	if len(all) == 0 {
-		return nil
-	}
-	out := &credential.Expired{}
-	for _, e := range all {
-		out.Credentials = append(out.Credentials, e.Credentials...)
-	}
-	slices.Sort(out.Credentials)
-	out.Credentials = slices.Compact(out.Credentials)
-	return out
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // outcome is how the last turn ended, for its span: parked, waiting for
@@ -359,7 +351,7 @@ func (t *stepper) step(in input) request {
 	if t.Next.Kind == reqTools {
 		t.record(in.Calls)
 	}
-	exp, lapsed := errors.AsType[*credential.Expired](in.Err)
+	exp, lapsed := errors.AsType[*fault.Expired](in.Err)
 	switch {
 	case lapsed && t.Next.Kind != reqTools:
 		redo := t.Next
@@ -489,7 +481,7 @@ func (t *stepper) apply(w wake) request {
 	case wakeLapsed:
 		if i := slices.IndexFunc(t.Jobs, func(j jobRef) bool { return string(j.ID) == w.Job.ID }); i >= 0 {
 			t.Jobs[i].Expired = w.Expired
-			t.emit(session.Event{Type: session.EventExpired, Expired: w.Expired})
+			t.emit(session.Event{Type: session.EventExpired, Expired: w.Expired.Credentials})
 		}
 	case wakePrompt:
 		p := w.Prompt
@@ -514,7 +506,7 @@ func (t *stepper) apply(w wake) request {
 		if err := t.Round.answer(r.CallID, r.Answer); err == nil && (t.Phase == phaseParked || t.Phase == phaseInterrupted) {
 			return t.begin(starting{Kind: wakeResume, Auth: r.Auth, State: r.State, Link: w.Trace})
 		}
-		t.Mounts = r.Auth.Apply(t.Mounts)
+		t.Mounts = applyAuth(r.Auth, t.Mounts)
 		t.queueState(r.State)
 	case wakeClose:
 		running := t.Phase == phaseRunning
@@ -552,9 +544,9 @@ func (t *stepper) renewTree(w wake, names []string) {
 // a call: the call has no result, so it runs again once they are renewed.
 // The turn's span ends, and the subscribers get what expired. An expiry
 // that names no credential is no wait: it fails the step (failed).
-func (t *stepper) lapse(exp *credential.Expired) request {
+func (t *stepper) lapse(exp *fault.Expired) request {
 	t.Expired, t.Phase = exp, phaseExpired
-	t.emit(session.Event{Type: session.EventExpired, Expired: exp})
+	t.emit(session.Event{Type: session.EventExpired, Expired: exp.Credentials})
 	return t.endTurn()
 }
 
@@ -577,7 +569,7 @@ func (t *stepper) renew(w wake) request {
 
 // renews reports whether w ends a wait for exp: any prompt or resume, and
 // the host's renewal of one of exp's credentials.
-func renews(w wake, exp *credential.Expired) bool {
+func renews(w wake, exp *fault.Expired) bool {
 	return w.Kind == wakePrompt || w.Kind == wakeResume ||
 		w.Kind == wakeRenewed && slices.ContainsFunc(w.Renewed, func(name string) bool { return slices.Contains(exp.Credentials, name) })
 }
@@ -589,7 +581,7 @@ func (t *stepper) begin(s starting) request {
 	t.outs = append(t.outs, output{Begin: &s})
 	t.AskScope = true
 	t.queueState(s.State)
-	t.Mounts = s.Auth.Apply(t.Mounts)
+	t.Mounts = applyAuth(s.Auth, t.Mounts)
 	t.Terminal, t.Err, t.Result, t.Finished = "", nil, "", false
 	t.Phase = phaseRunning
 	var first commitIn
@@ -778,7 +770,7 @@ func (t *stepper) cancelJobs() {
 // steer queues a prompt onto the turn, with its mounts and state.
 func (t *stepper) steer(p session.Prompt) {
 	t.Inbox = append(t.Inbox, userMessage(p))
-	t.Mounts = p.Auth.Apply(t.Mounts)
+	t.Mounts = applyAuth(p.Auth, t.Mounts)
 	t.queueState(p.State)
 }
 
@@ -800,4 +792,25 @@ func userMessage(p session.Prompt) *message.Message {
 		return p.UserMessage
 	}
 	return &message.Message{Role: message.RoleUser, Content: p.Text}
+}
+
+// applyAuth is mounts, a session's folders by alias, with a's drops, then
+// its bindings; mounts is not modified. A binding with no alias is
+// ignored.
+func applyAuth(a session.AuthContext, mounts []mount.Binding) []mount.Binding {
+	out := slices.DeleteFunc(slices.Clone(mounts), func(b mount.Binding) bool {
+		return slices.Contains(a.Drop, b.Alias()) || slices.Contains(a.Drop, b.Provider)
+	})
+	for _, b := range a.Bindings {
+		alias := b.Alias()
+		if alias == "" {
+			continue
+		}
+		if i := slices.IndexFunc(out, func(m mount.Binding) bool { return m.Alias() == alias }); i >= 0 {
+			out[i] = b
+		} else {
+			out = append(out, b)
+		}
+	}
+	return out
 }

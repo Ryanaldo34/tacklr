@@ -127,16 +127,6 @@ func (e *Engine) page(ctx context.Context, scope Scope, rest Rest, limit int) (k
 		}
 		results = append(results, got...)
 	}
-	var ids []uuid.UUID
-	for o := range results.Objects() {
-		ids = append(ids, o.ID)
-	}
-	for l := range results.Links() {
-		ids = append(ids, l.From.ID, l.To.ID)
-	}
-	if err := e.recordRead(ctx, scope, uniqueUUIDs(ids)); err != nil {
-		return knowledge.Page{}, Rest{}, err
-	}
 	if results == nil {
 		results = knowledge.Results{}
 	}

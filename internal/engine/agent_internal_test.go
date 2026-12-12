@@ -12,11 +12,11 @@ import (
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai"
+	"github.com/ryanaldo34/tacklr/internal/sandbox"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
@@ -147,11 +147,11 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	t.Cleanup(hs.Close)
 	model, _ := scripted(t)
 	r := registration(model, 8192, "", session.MCPServer{Name: "kb", Type: session.MCPHTTP, URL: hs.URL, Credential: "Authorization"})
-	build := func(creds credential.Credentials) (*harness, error) {
+	build := func(creds sandbox.Credentials) (*harness, error) {
 		return r.harness(t.Context(), turn{ID: "s", Credentials: creds})
 	}
 
-	h, err := build(credstest.New(credential.Credential{Name: session.MCPCredential("kb"), Token: "kb-secret"}))
+	h, err := build(credstest.New(agenthost.Credential{Name: session.MCPCredential("kb"), Token: "kb-secret"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,9 +159,9 @@ func TestHarness_anMCPServerConnectsWithItsCredential(t *testing.T) {
 	found := text(ran(t, h, state{}, callIn{Tool: message.ToolCall{ID: "k1", Name: "search", Namespace: "kb", Arguments: "{}"}}))
 	_, missing := build(credstest.New())
 	_, none := build(nil)
-	_, refused := build(credstest.New(credential.Credential{Name: session.MCPCredential("kb"), Token: "wrong"}))
+	_, refused := build(credstest.New(agenthost.Credential{Name: session.MCPCredential("kb"), Token: "wrong"}))
 
-	expired := &credential.Expired{Credentials: []string{"mcp:kb"}}
+	expired := &fault.Expired{Credentials: []string{"mcp:kb"}}
 	if found != "found" || !reflect.DeepEqual(missing, expired) || !reflect.DeepEqual(none, expired) || refused == nil {
 		t.Fatalf("found %q, without the credential %v, without credentials %v, refused %v; want found, then mcp:kb expired twice, then the server's refusal", found, missing, none, refused)
 	}
@@ -201,5 +201,26 @@ func TestRegistered_aHostedMCPServerConnectsWithItsSecretHeaders(t *testing.T) {
 	// Assert
 	if err != nil || text(out) != "found" {
 		t.Fatalf("search %q %v; want what the server found", text(out), err)
+	}
+}
+
+// TestWithToken_putsTheTokenWhereItsCredentialSays: a server
+// gets the token in the header its credential names, as a bearer token in
+// Authorization; the server it came from is kept.
+func TestWithToken_putsTheTokenWhereItsCredentialSays(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	bearer := session.MCPServer{Name: "kb", Type: session.MCPHTTP, URL: "https://kb.test", Headers: []session.MCPHeader{{Name: "X-Mode", Value: "x"}}, Credential: "authorization"}
+	keyed := session.MCPServer{Name: "kb", Type: session.MCPSSE, URL: "https://kb.test", Credential: "X-Api-Key"}
+
+	// Act
+	gotBearer, gotKeyed := withToken(bearer, "t"), withToken(keyed, "t")
+
+	// Assert
+	if !slices.Equal(gotBearer.Headers, []session.MCPHeader{{Name: "X-Mode", Value: "x"}, {Name: "authorization", Value: "Bearer t"}}) || len(bearer.Headers) != 1 {
+		t.Errorf("bearer headers = %+v, the original's %+v; want the token added to a copy", gotBearer.Headers, bearer.Headers)
+	}
+	if !slices.Equal(gotKeyed.Headers, []session.MCPHeader{{Name: "X-Api-Key", Value: "t"}}) {
+		t.Errorf("keyed headers = %+v", gotKeyed.Headers)
 	}
 }
