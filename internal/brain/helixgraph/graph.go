@@ -37,7 +37,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
-	"github.com/ryanaldo34/tacklr/internal/httpstatus"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
@@ -184,7 +184,7 @@ func poll(ctx context.Context, try func() (again bool, err error)) error {
 }
 
 // transient reports a failure that clears on its own: Helix not listening
-// yet, a reset connection, or a retryable status (httpstatus.Retryable).
+// yet, a reset connection, or a retryable status (fault.RetryableStatus).
 func transient(err error) bool {
 	helixErr, ok := errors.AsType[*helix.HelixError](err)
 	if !ok {
@@ -194,7 +194,7 @@ func transient(err error) bool {
 	case helix.ErrorNetwork:
 		return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET)
 	case helix.ErrorRemote:
-		return httpstatus.Retryable(helixErr.StatusCode)
+		return fault.RetryableStatus(helixErr.StatusCode)
 	}
 	return false
 }

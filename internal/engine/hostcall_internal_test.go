@@ -192,7 +192,7 @@ func TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall(t *testing
 		"an id that is no UUID":           {true, agenthost.TypeKnowledgeSave, `{"object":{"kind":"note","title":"t","id":"x"}}`, "id must be a UUID"},
 		"an unknown from":                 {true, agenthost.TypeKnowledgeLink, `{"from":"nope","to":"KNOWN","relation":"about"}`, "from: "},
 		"an unknown to":                   {true, agenthost.TypeKnowledgeLink, `{"from":"KNOWN","to":"nope","relation":"about"}`, "to: "},
-		"a link in a brain with no graph": {false, agenthost.TypeKnowledgeLink, `{"from":"KNOWN","to":"KNOWN","relation":"about"}`, "the engine's brain has no graph to link in"},
+		"a link in a brain with no graph": {false, agenthost.TypeKnowledgeLink, `{"from":"KNOWN","to":"KNOWN","relation":"about"}`, "links need a graph"},
 	}
 	for name, c := range cases {
 		// Arrange

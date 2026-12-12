@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
+	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 )
 
@@ -209,7 +209,7 @@ func TestACallRunsAHandlerOfEachShape(t *testing.T) {
 func TestACallsSideEffectsReadTheCredentialsOfItsSessionsRoot(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	creds := testcreds.New(credential.Credential{Name: "crm", Token: "tok"})
+	creds := credstest.New(credential.Credential{Name: "crm", Token: "tok"})
 	whoami := NewTool(ToolConfig{Name: "whoami", Handler: func(_ context.Context, cc *CallContext) (string, error) {
 		return SideEffect(cc, "whoami", Retry{}, func(ctx context.Context, at Attempt) (string, error) {
 			c, err := at.Credential(ctx, "crm")
@@ -233,7 +233,7 @@ func TestACallsSideEffectsReadTheCredentialsOfItsSessionsRoot(t *testing.T) {
 	_ = answer(agenthost.Logged{}).Decode(&end)
 
 	// Assert
-	if end.Output != "tok" || !slices.Equal(creds.Calls(), []testcreds.Call{{Op: "get", Session: "root", Name: "crm"}}) {
+	if end.Output != "tok" || !slices.Equal(creds.Calls(), []credstest.Call{{Op: "get", Session: "root", Name: "crm"}}) {
 		t.Fatalf("the call ended %+v after the credential calls %+v; want the root's crm read", end, creds.Calls())
 	}
 }

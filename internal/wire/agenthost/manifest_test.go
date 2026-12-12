@@ -6,7 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
@@ -14,7 +14,7 @@ import (
 // secrets.
 func full(t *testing.T) (Manifest, Secrets) {
 	t.Helper()
-	ca := testtls.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	cert, key := ca.ClientPEM(t)
 	schema := map[string]any{"type": "object"}
 	return Manifest{

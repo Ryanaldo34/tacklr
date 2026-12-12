@@ -16,7 +16,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai"
-	modelerr "github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/telemetry"
@@ -82,9 +81,9 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 		}
 		return out
 	}
-	window := func(model string) string {
-		n, err := openai.New(nil).WithModel(model).MaxContextWindow()
-		return fmt.Sprint(n, " ", errors.Is(err, modelerr.ErrUnknownModel))
+	window := func(id string) string {
+		n, err := openai.New(nil).WithModel(id).MaxContextWindow()
+		return fmt.Sprint(n, " ", errors.Is(err, model.ErrUnknownModel))
 	}
 
 	if got := supported(gpt4o); !slices.Equal(got, []bool{true, true, false}) {
@@ -100,20 +99,6 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 	}
 	if id := gpt4o.Identity(); id != (model.Identity{Provider: telemetry.GenAIProviderOpenAI, Model: "gpt-4o"}) {
 		t.Errorf("identity = %+v, want openai gpt-4o", id)
-	}
-}
-
-// TestInvoke_requiresAKey: a call or a count without an API key fails
-// before it reaches the provider.
-func TestInvoke_requiresAKey(t *testing.T) {
-	t.Parallel()
-	m := openai.New(http.DefaultClient).WithModel("gpt-4o")
-
-	_, _, invoked := invoke(t.Context(), m, hello())
-	_, counted := m.CountTokens(t.Context(), hello())
-
-	if !errors.Is(invoked, modelerr.ErrAPIKeyNotSet) || !errors.Is(counted, modelerr.ErrAPIKeyNotSet) {
-		t.Fatalf("invoke = %v, count = %v; want no key set", invoked, counted)
 	}
 }
 

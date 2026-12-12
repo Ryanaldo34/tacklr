@@ -169,3 +169,15 @@ func TestLocal_noPathOrSymlinkReachesOutsideItsRoot(t *testing.T) {
 		}
 	}
 }
+
+// TestLocal_contract: a local directory meets the backend contract.
+func TestLocal_contract(t *testing.T) {
+	t.Parallel()
+	runContract(t, func(t *testing.T) contractBackend {
+		ms, err := vfs.Tree(vfs.At("data", vfs.Local(t.TempDir())))(t.Context(), "sess-local", vfs.Request{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return contractBackend{Session: ms, Root: "/workspace/data"}
+	})
+}

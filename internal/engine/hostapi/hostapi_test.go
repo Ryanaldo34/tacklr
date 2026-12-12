@@ -28,7 +28,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
@@ -63,7 +63,7 @@ func serve(t *testing.T, m agenthost.Manifest, s agenthost.Secrets, host registr
 // caller named by the attributes subject and claims.
 func serveQueue(t *testing.T, m agenthost.Manifest, secrets agenthost.Secrets, host registrytest.Tools, events bus.Publisher, q bus.Queue) api {
 	t.Helper()
-	ca := testtls.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	reg := registry.New(registry.Config{})
 	if _, err := registrytest.Register(t, reg, m, secrets, host.Serve); err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func serveQueue(t *testing.T, m agenthost.Manifest, secrets agenthost.Secrets, h
 			t.Errorf("serve ended with %v; want its context's end", err)
 		}
 	})
-	return api{engine: e, ledger: L, reg: reg, server: s, url: "https://" + ln.Addr().String(), gateway: testtls.NamedClientConfig(t, ca, ca, "gateway"), app: testtls.NamedClientConfig(t, ca, ca, "app")}
+	return api{engine: e, ledger: L, reg: reg, server: s, url: "https://" + ln.Addr().String(), gateway: tlstest.NamedClientConfig(t, ca, ca, "gateway"), app: tlstest.NamedClientConfig(t, ca, ca, "app")}
 }
 
 // do sends app's request method at the path of pattern for session id,

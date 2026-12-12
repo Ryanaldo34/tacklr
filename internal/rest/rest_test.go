@@ -12,12 +12,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/internal/rest"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
 )
 
 // client is a client of base whose token store has creds, named api.
-func client(base string, store *testcreds.Store) rest.Client {
+func client(base string, store *credstest.Store) rest.Client {
 	return rest.Client{
 		Base:     base,
 		HTTP:     http.DefaultClient,
@@ -50,8 +50,8 @@ func TestACallThatCannotBeSentFails(t *testing.T) {
 		client rest.Client
 		path   string
 	}{
-		"a link to another host":      {client("http://127.0.0.1/", testcreds.New(token)), "https://elsewhere.example/files"},
-		"a token that cannot be read": {client("http://127.0.0.1/", testcreds.New()), "files"},
+		"a link to another host":      {client("http://127.0.0.1/", credstest.New(token)), "https://elsewhere.example/files"},
+		"a token that cannot be read": {client("http://127.0.0.1/", credstest.New()), "files"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -83,7 +83,7 @@ func TestARefusedTokenRefreshesAndTheRequestGoesOnceMore(t *testing.T) {
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			store := testcreds.New(credential.Credential{Name: "api", Token: "stale"})
+			store := credstest.New(credential.Credential{Name: "api", Token: "stale"})
 			for _, token := range c.renews {
 				store.Renews(credential.Credential{Name: "api", Token: token})
 			}
@@ -95,7 +95,7 @@ func TestARefusedTokenRefreshesAndTheRequestGoesOnceMore(t *testing.T) {
 			if c.want == nil {
 				require.Equal(t, "x", out.Sent)
 			}
-			require.Equal(t, []testcreds.Call{{Op: "get", Session: "s", Name: "api"}, {Op: "refresh", Session: "s", Name: "api"}}, store.Calls())
+			require.Equal(t, []credstest.Call{{Op: "get", Session: "s", Name: "api"}, {Op: "refresh", Session: "s", Name: "api"}}, store.Calls())
 		})
 	}
 }

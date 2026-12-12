@@ -16,13 +16,13 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/credential"
+	"github.com/ryanaldo34/tacklr/internal/credstest"
+	"github.com/ryanaldo34/tacklr/internal/drivetest"
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/internal/testdrive"
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
@@ -101,7 +101,7 @@ func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *t
 		defer mu.Unlock()
 		auths = append(auths, r.Header.Get("Authorization"))
 	})
-	creds := testcreds.New(credential.Credential{Name: "mcp:kb", Token: secret})
+	creds := credstest.New(credential.Credential{Name: "mcp:kb", Token: secret})
 	creds.Fail(credential.ErrExpired)
 	L := memory.New()
 	e, _ := hostedWith(t, engine.Config{Ledger: L}, searchesKB(t), withCredentials(), registrytest.Tools{Hooks: credentialsOf(creds, nil)})
@@ -129,7 +129,7 @@ func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *t
 	mu.Lock()
 	defer mu.Unlock()
 	bearer := "Bearer " + secret
-	if len(auths) == 0 || slices.ContainsFunc(auths, func(a string) bool { return a != bearer }) || !slices.Equal(creds.Calls(), []testcreds.Call{{Op: "get", Session: string(id), Name: "mcp:kb"}}) {
+	if len(auths) == 0 || slices.ContainsFunc(auths, func(a string) bool { return a != bearer }) || !slices.Equal(creds.Calls(), []credstest.Call{{Op: "get", Session: string(id), Name: "mcp:kb"}}) {
 		t.Fatalf("the server got %q, the agent host's credentials %+v; want the host's token on each request, read once for the root", auths, creds.Calls())
 	}
 	if where := holding(t, L, id, secret); where != "" {
@@ -196,14 +196,14 @@ func TestHostHooks_aHostHookThatFailsRunsItsStepAgain(t *testing.T) {
 		}
 		return agenthost.ScopeOf{Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}}, nil
 	}
-	creds := &flaky{Credentials: testcreds.New(credential.Credential{Name: "mcp:kb", Token: "kb-token"})}
+	creds := &flaky{Credentials: credstest.New(credential.Credential{Name: "mcp:kb", Token: "kb-token"})}
 	servers := kb(mcpServer(t, func(*http.Request, []byte) {}))
 	m := withCredentials()
 	m.HostHooks.Scope = true
 	m.Knowledge = &agenthost.Knowledge{Store: agenthost.Backend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}}
 	s := registrytest.Secrets(searchesKB(t))
 	s.Brain = &agenthost.BrainSecrets{}
-	e := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: credentialsOf(creds, scope)})
+	e, _ := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: credentialsOf(creds, scope)})
 	id := create(t, e, session.Create{})
 
 	// Act
@@ -230,7 +230,7 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	// Arrange
 	var mu sync.Mutex
 	var auths []string
-	fx := testdrive.Tree()
+	fx := drivetest.Tree()
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		auths = append(auths, r.Header.Get("Authorization"))
@@ -242,7 +242,7 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 		fx.ServeHTTP(w, r)
 	}))
 	t.Cleanup(api.Close)
-	ca := testtls.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	cert, key := ca.ClientPEM(t)
 	workspace := vfs.Tree(vfs.At("drive", vfs.Drive(api.URL+"/", api.Client())))
 	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
@@ -251,13 +251,13 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 		}
 		return openaitest.Text("done")
 	})
-	creds := testcreds.New(credential.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "stale"})
+	creds := credstest.New(credential.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "stale"})
 	m := withCredentials()
 	m.Tools, m.Agents[0].Tools = []agenthost.Tool{registrytest.Tool("run_command")}, []string{"run_command"}
 	m.Tools[0].Sandbox, m.Sandbox = true, true
 	s := registrytest.Secrets(model)
 	s.Sandbox = &agenthost.SandboxSecrets{Supervisors: []agenthost.Supervisor{{Address: sandboxtest.Start(t, ca, supervisor.Config{Workspace: workspace}), CA: ca.PEM(), Cert: cert, Key: key}}}
-	e := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: credentialsOf(creds, nil), Tools: map[string]func(registrytest.Call){
+	e, _ := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: credentialsOf(creds, nil), Tools: map[string]func(registrytest.Call){
 		"run_command": asks(agenthost.TypeSandboxRun, decoded[agenthost.Script], func(r agenthost.Ran) any { return r }),
 	}})
 	ctx := t.Context()
@@ -284,8 +284,8 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	get, refresh := testcreds.Call{Op: "get", Session: string(id), Name: "drive"}, testcreds.Call{Op: "refresh", Session: string(id), Name: "drive"}
-	if auths[len(auths)-1] != "Bearer fresh" || !slices.Equal(creds.Calls(), []testcreds.Call{get, refresh, get, refresh}) {
+	get, refresh := credstest.Call{Op: "get", Session: string(id), Name: "drive"}, credstest.Call{Op: "refresh", Session: string(id), Name: "drive"}
+	if auths[len(auths)-1] != "Bearer fresh" || !slices.Equal(creds.Calls(), []credstest.Call{get, refresh, get, refresh}) {
 		t.Fatalf("Drive got %q, the agent host's credentials %+v; want the renewed token last, each run's get and refresh for the root", auths, creds.Calls())
 	}
 }

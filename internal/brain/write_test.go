@@ -175,3 +175,63 @@ func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 		t.Errorf("soft delete from another tenant = %v, want ErrNotFound", err)
 	}
 }
+
+// save saves obj through eng and returns it.
+func save(t testing.TB, eng *brain.Engine, scope brain.Scope, obj brain.Object) brain.Object {
+	t.Helper()
+	saved, err := eng.Save(t.Context(), scope, obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return saved
+}
+
+// link links from→to through eng.
+func link(t testing.TB, eng *brain.Engine, scope brain.Scope, from, to uuid.UUID, rel, note string) {
+	t.Helper()
+	if err := eng.Link(t.Context(), scope, brain.LinkRequest{From: from, To: to, Relation: rel, Meta: knowledge.EdgeMeta{Note: note}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestEngine_putKeepsObjectsInsideTheCallersScope: a write outside the
+// caller's scope, a part under a part, a tree rooted at a part, or a part
+// under another tenant's record fails; a narrower namespace is saved.
+func TestEngine_putKeepsObjectsInsideTheCallersScope(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := brain.Scope{Namespace: storetest.Namespace(t, "org", "a")}
+	b := brain.Scope{Namespace: storetest.Namespace(t, "org", "b")}
+	parentA, err := eng.Save(ctx, a, brain.Object{Kind: "Document", Title: "A's doc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chunk, err := eng.Save(ctx, a, brain.Object{Kind: "Chunk", ParentID: &parentA.ID, Content: "body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, outsideErr := eng.Save(ctx, a, brain.Object{Kind: "Note", Namespace: b.Namespace})
+	_, nestedErr := eng.Save(ctx, a, brain.Object{Kind: "Chunk", ParentID: &chunk.ID, Content: "nested"})
+	_, partErr := eng.Save(ctx, b, brain.Object{Kind: "Chunk", ParentID: &parentA.ID, Content: "planted"})
+	_, treeErr := eng.PutTree(ctx, a, chunk, nil)
+	narrowed, narrowErr := eng.Save(ctx, a, brain.Object{Kind: "Note", Namespace: storetest.Namespace(t, "org", "a", "team", "x")})
+
+	if !errors.Is(outsideErr, brain.ErrInvalid) {
+		t.Errorf("object namespace outside scope = %v, want ErrInvalid", outsideErr)
+	}
+	if !errors.Is(nestedErr, brain.ErrInvalid) || !errors.Is(treeErr, brain.ErrInvalid) {
+		t.Errorf("part under a part = %v, tree rooted at a part = %v, want ErrInvalid", nestedErr, treeErr)
+	}
+	if !errors.Is(partErr, brain.ErrNotFound) {
+		t.Errorf("part under another tenant's parent = %v, want ErrNotFound", partErr)
+	}
+	if narrowErr != nil || !narrowed.Namespace.Equal(storetest.Namespace(t, "org", "a", "team", "x")) {
+		t.Errorf("narrower namespace = %+v %v", narrowed.Namespace, narrowErr)
+	}
+}

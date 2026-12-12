@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -134,11 +133,8 @@ func (l *callStream) save(ctx context.Context, scope brain.Scope, b agenthost.Sa
 	return agenthost.Saved{Object: saved.Rich(true)}, err
 }
 
-// link is knowledge.link: only with a graph.
+// link is knowledge.link. A brain with no graph refuses it.
 func (l *callStream) link(ctx context.Context, scope brain.Scope, b agenthost.Link) (agenthost.Linked, error) {
-	if !l.brain.HasGraph() {
-		return agenthost.Linked{}, errors.New("the engine's brain has no graph to link in")
-	}
 	from, err := l.ref(ctx, scope, b.From, "from")
 	if err != nil {
 		return agenthost.Linked{}, err

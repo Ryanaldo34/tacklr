@@ -14,7 +14,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
@@ -26,14 +26,14 @@ import (
 // handle.
 func engineAt(t *testing.T, handle http.HandlerFunc) Link {
 	t.Helper()
-	ca := testtls.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	srv := httptest.NewUnstartedServer(handle)
 	srv.EnableHTTP2 = true
 	srv.TLS = ca.ServerConfig(t)
 	srv.TLS.ClientAuth = tls.RequireAndVerifyClientCert
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
-	return Link{URL: srv.URL, TLS: testtls.ClientConfig(t, ca, ca), Backoff: time.Nanosecond}
+	return Link{URL: srv.URL, TLS: tlstest.ClientConfig(t, ca, ca), Backoff: time.Nanosecond}
 }
 
 // answer starts the engine's answer to a stream and sends e on it.
@@ -332,7 +332,7 @@ func TestManifestGivesTheSandboxToEachToolThatUsesIt(t *testing.T) {
 // sandboxOf is a sandbox supervisor with a CA and a client certificate.
 func sandboxOf(t *testing.T) *Sandbox {
 	t.Helper()
-	ca := testtls.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	cert, key := ca.ClientPEM(t)
 	return &Sandbox{Address: "supervisor:7443", CA: ca.PEM(), Cert: cert, Key: key}
 }

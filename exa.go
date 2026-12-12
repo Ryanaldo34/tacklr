@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryanaldo34/tacklr/internal/httpstatus"
 	"github.com/ryanaldo34/tacklr/internal/rest"
+	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 )
 
 const (
@@ -52,7 +52,7 @@ func (c *Exa) contents(ctx context.Context, req exaContentsRequest) (*exaContent
 
 // post sends req to op and decodes the answer into out. A 4xx answer
 // other than a refused key is a Correction the model can fix; a
-// network failure and a retryable status (httpstatus.Retryable) are
+// network failure and a retryable status (fault.RetryableStatus) are
 // ErrNetwork; any other failure, such as a refused API key or an
 // answer that does not decode, is ErrFailed.
 func (c *Exa) post(ctx context.Context, op string, req, out any) error {
@@ -63,7 +63,7 @@ func (c *Exa) post(ctx context.Context, op string, req, out any) error {
 		MapError: func(e *rest.Error) error {
 			failed := fmt.Errorf("exa %s: %w: %s", op, e, cmp.Or(strings.TrimSpace(string(e.Body)), http.StatusText(e.Code)))
 			switch {
-			case httpstatus.Retryable(e.Code):
+			case fault.RetryableStatus(e.Code):
 				return Network(fmt.Errorf("the search provider failed: %w", failed))
 			case e.Code/100 == 4 && e.Code != http.StatusUnauthorized && e.Code != http.StatusForbidden:
 				return Correction(failed, "the search provider rejected that request. Simplify the query or drop include_domains and retry")

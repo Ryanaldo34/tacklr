@@ -106,10 +106,6 @@ func NewEngine(store Store, opts ...EngineOption) (*Engine, error) {
 	return e, nil
 }
 
-// HasGraph reports whether the engine has a graph, so the harness registers
-// the link tool.
-func (e *Engine) HasGraph() bool { return e.graph != nil }
-
 // Kinds returns a copy of the engine's kind catalog; empty is open mode.
 func (e *Engine) Kinds() knowledge.KindCatalog {
 	return maps.Clone(e.kinds)

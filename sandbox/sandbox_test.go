@@ -12,9 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
-	"github.com/ryanaldo34/tacklr/internal/testdrive"
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/credstest"
+	"github.com/ryanaldo34/tacklr/internal/drivetest"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/sandbox/internal/wire"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
@@ -28,8 +28,8 @@ func TestMain(m *testing.M) { sandboxtest.Main(m) }
 // get their credentials from creds.
 func newClient(t *testing.T, config supervisor.Config, creds credential.Credentials) *Client {
 	t.Helper()
-	ca := testtls.NewAuthority(t)
-	return NewClient(sandboxtest.Start(t, ca, config), testtls.ClientConfig(t, ca, ca), creds)
+	ca := tlstest.NewAuthority(t)
+	return NewClient(sandboxtest.Start(t, ca, config), tlstest.ClientConfig(t, ca, ca), creds)
 }
 
 // start starts a worker on a supervisor of config.
@@ -71,9 +71,9 @@ func TestRunEndsWithItsContext(t *testing.T) {
 }
 
 func TestWarmKeepsItsWorkerUntilItEnds(t *testing.T) {
-	api := testdrive.Tree()
-	api.Fail(testdrive.Fault{Call: "files.list", Status: http.StatusUnauthorized})
-	tree := vfs.Tree(vfs.At("drive", testdrive.Open(t, api)))
+	api := drivetest.Tree()
+	api.Fail(drivetest.Fault{Call: "files.list", Status: http.StatusUnauthorized})
+	tree := vfs.Tree(vfs.At("drive", drivetest.Open(t, api)))
 	warm := NewWarm(newClient(t, supervisor.Config{
 		Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
 			if len(req.Bindings) > 0 && req.Bindings[0].Provider == "broken" {
@@ -81,7 +81,7 @@ func TestWarmKeepsItsWorkerUntilItEnds(t *testing.T) {
 			}
 			return tree(ctx, session, req)
 		},
-	}, testcreds.New(credential.Credential{Name: "drive", Token: "t"})), "s", "root")
+	}, credstest.New(credential.Credential{Name: "drive", Token: "t"})), "s", "root")
 	defer warm.Close()
 	broken := []mount.Binding{{Provider: "broken"}}
 	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}
@@ -131,9 +131,9 @@ func TestWarmOutputIsTheExitAndTheValidOutputWithinTheCap(t *testing.T) {
 }
 
 func TestAFolderWhoseCredentialTheClientCannotGetDoesNotOpen(t *testing.T) {
-	creds := testcreds.New()
+	creds := credstest.New()
 	creds.Fail(errors.New("the vault is down"))
-	worker, err := newClient(t, supervisor.Config{Workspace: vfs.Tree(vfs.At("drive", testdrive.Open(t, testdrive.Tree())))}, creds).Start(t.Context(), "s", "root")
+	worker, err := newClient(t, supervisor.Config{Workspace: vfs.Tree(vfs.At("drive", drivetest.Open(t, drivetest.Tree())))}, creds).Start(t.Context(), "s", "root")
 	require.NoError(t, err)
 	t.Cleanup(worker.Close)
 	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}

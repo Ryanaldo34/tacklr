@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
+
+	"github.com/ryanaldo34/tacklr/internal/rest"
 )
 
 // Embedder turns text into vectors for a backend's semantic channel. Each
@@ -190,4 +194,68 @@ func (e Embedding) embedBatch(ctx context.Context, batch []TreePart, texts []str
 		batch[i].Object.Embedding, batch[i].Object.EmbeddingModel = vecs[j], e.Embedder.Model()
 	}
 	return nil
+}
+
+// APIEmbedder is the Embedder of one model of an OpenAI-compatible
+// embeddings API (POST {endpoint}/embeddings), the one an engine builds
+// from an agent host's registration. It links no vendor SDK.
+type APIEmbedder struct {
+	api        rest.Client
+	model      string
+	dimensions int
+}
+
+// NewAPIEmbedder is the embedder of the embeddings API at endpoint (its
+// base URL, such as https://api.openai.com/v1) with apiKey (empty: none),
+// whose vectors from model have dimensions values (zero: the model's own
+// size, and the request names none). A nil client is http.DefaultClient's settings.
+func NewAPIEmbedder(client *http.Client, endpoint, apiKey, model string, dimensions int) *APIEmbedder {
+	header := http.Header{"Accept": {"application/json"}}
+	if apiKey != "" {
+		header.Set("Authorization", "Bearer "+apiKey)
+	}
+	return &APIEmbedder{
+		api: rest.Client{
+			Base:   strings.TrimRight(endpoint, "/") + "/",
+			HTTP:   cmp.Or(client, http.DefaultClient),
+			Header: header,
+			MapError: func(e *rest.Error) error {
+				return fmt.Errorf("embeddings: %w: %s", e, strings.TrimSpace(string(e.Body)))
+			},
+		},
+		model:      model,
+		dimensions: dimensions,
+	}
+}
+
+// Model is the embedding model's name.
+func (c *APIEmbedder) Model() string { return c.model }
+
+// embedRequest is the body of an embeddings embedRequest.
+type embedRequest struct {
+	Model      string   `json:"model"`
+	Input      []string `json:"input"`
+	Dimensions int      `json:"dimensions,omitempty"`
+}
+
+// embedResponse is the part of an embeddings answer the client reads: the
+// vectors, in the order of the texts.
+type embedResponse struct {
+	Data []struct {
+		Embedding []float32 `json:"embedding"`
+	} `json:"data"`
+}
+
+// Embed returns the API's vectors of texts, in order. It fails with the
+// API's error.
+func (c *APIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	var out embedResponse
+	if err := c.api.Call(ctx, http.MethodPost, "embeddings", nil, embedRequest{Model: c.model, Input: texts, Dimensions: c.dimensions}, &out); err != nil {
+		return nil, err
+	}
+	vecs := make([][]float32, len(out.Data))
+	for i, d := range out.Data {
+		vecs[i] = d.Embedding
+	}
+	return vecs, nil
 }

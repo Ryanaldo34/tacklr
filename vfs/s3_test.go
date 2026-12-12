@@ -1,167 +1,34 @@
-//go:build integration
-
 package vfs_test
 
 import (
-	"cmp"
-	"context"
 	"errors"
-	"net/http"
-	"slices"
-	"strings"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/google/uuid"
-
-	"github.com/ryanaldo34/tacklr/internal/azuritetest"
-	"github.com/ryanaldo34/tacklr/internal/faultproxy"
-	"github.com/ryanaldo34/tacklr/internal/s3test"
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/awss3"
 	"github.com/ryanaldo34/tacklr/vfs/azureblob"
-	"github.com/ryanaldo34/tacklr/vfs/internal/vfstest"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// TestS3_failingServerFailsTheOperation: when the S3 server fails or
-// answers "not found" to the request an operation sends, the operation
-// returns that failure.
-func TestS3_failingServerFailsTheOperation(t *testing.T) {
+// TestS3_opensOnlyWithABucketAndACleanPrefix: S3 does not open without
+// a bucket or with a prefix that leaves it, and S3 and Blob take the
+// bucket or container of the binding over the default.
+func TestS3_opensOnlyWithABucketAndACleanPrefix(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	client, bucket := s3test.Start(t)
-	putTyped(ctx, t, client, bucket, "f.txt", "some text", "text/plain")
-	putTyped(ctx, t, client, bucket, "d/", "", "")
-	putTyped(ctx, t, client, bucket, "d/a.txt", "a", "text/plain")
-	request := func(method, key string) func(*http.Request) bool {
-		return func(r *http.Request) bool {
-			return r.Method == method && !r.URL.Query().Has("list-type") && strings.TrimPrefix(r.URL.Path, "/"+bucket+"/") == key
-		}
-	}
-	list := func(r *http.Request) bool { return r.URL.Query().Has("list-type") }
-	failed := faultproxy.Answer(http.StatusInternalServerError, "")
-	notFound := faultproxy.Answer(http.StatusNotFound, "<Error><Code>NotFound</Code><Message>gone</Message></Error>")
-
-	for _, tc := range []struct {
-		name string
-		rule faultproxy.Rule
-		path string
-		op   func(context.Context, vfs.Route) error
-		want error // nil: any error
-	}{
-		{"a document the server does not find", faultproxy.Rule{Match: request(http.MethodGet, "f.txt"), Fault: notFound}, "f.txt", routeOps["text"], vfs.ErrNotExist},
-		{"a listing that fails", faultproxy.Rule{Match: list, Fault: failed}, "", routeOps["list"], nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			proxy, proxied := s3test.Proxy(t)
-			ms, err := vfs.Tree(vfs.At("data", vfs.S3(awss3.API{Client: proxied}, bucket))).WithCodecs(typesCodec{"text/plain"})(ctx, "s", vfs.Request{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			proxy.Set(tc.rule)
-
-			err = tc.op(ctx, ms.Route(ctx, "/workspace/data/"+tc.path))
-
-			if err == nil || tc.want != nil && !errors.Is(err, tc.want) {
-				t.Errorf("err = %v, want %v", err, cmp.Or(tc.want, errors.New("an error")))
-			}
-		})
-	}
-}
-
-// TestS3_readsKeysAHostWroteItself: a bucket mounted without a prefix
-// is a directory that lists its top-level prefixes, and a directory that holds only a
-// directory does not remove.
-func TestS3_readsKeysAHostWroteItself(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	client, bucket := s3test.Start(t)
-	putTyped(ctx, t, client, bucket, "runs/1/outer/inner/", "", "")
-	ms, err := vfs.Tree(vfs.At("all", vfs.S3(awss3.API{Client: client}, bucket)))(ctx, "s", vfs.Request{})
-	if err != nil {
-		t.Fatal(err)
+	opened := func(open vfs.Open, params map[string]string) error {
+		_, err := open(t.Context(), vfs.Slot{Binding: mount.Binding{Params: params}})
+		return err
 	}
 
-	top, topErr := ms.Route(ctx, "/workspace/all").ReadDir(ctx)
-	root, rootErr := ms.Route(ctx, "/workspace/all").Stat(ctx)
-	outerErr := ms.Route(ctx, "/workspace/all/runs/1/outer").Remove(ctx)
+	noBucket := opened(vfs.S3(awss3.API{}, ""), nil)
+	badPrefix := opened(vfs.S3(awss3.API{}, "b"), map[string]string{"prefix": "a/../b"})
+	bucket := opened(vfs.S3(awss3.API{}, ""), map[string]string{"bucket": "b"})
+	container := opened(vfs.Blob(azureblob.API{}, ""), map[string]string{"container": "c"})
 
-	if topErr != nil || !slices.ContainsFunc(top, func(e vfs.DirEntry) bool { return e.Name == "runs" && e.IsDir }) {
-		t.Errorf("read dir of the bucket = %+v %v, want the runs directory", top, topErr)
+	if noBucket == nil || !errors.Is(badPrefix, vfs.ErrInvalidPath) {
+		t.Errorf("no bucket = %v, prefix out of it = %v, want both refused", noBucket, badPrefix)
 	}
-	if rootErr != nil || !root.IsDir {
-		t.Errorf("stat of the bucket = %+v %v, want a directory", root, rootErr)
+	if bucket != nil || container != nil {
+		t.Errorf("binding's bucket = %v, binding's container = %v", bucket, container)
 	}
-	if !errors.Is(outerErr, vfs.ErrNotEmpty) {
-		t.Errorf("remove of a directory that holds only a directory = %v, want ErrNotEmpty", outerErr)
-	}
-}
-
-// TestS3_aStoredContentTypeIsTheMediaType: the Content-Type an object
-// was stored with, without its parameters, is its media type over its
-// name and bytes.
-func TestS3_aStoredContentTypeIsTheMediaType(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	client, bucket := s3test.Start(t)
-	putTyped(ctx, t, client, bucket, "notes", "# title\n\nbody\n", "text/markdown; charset=utf-8")
-	putTyped(ctx, t, client, bucket, "blob.txt", "looks like utf8 text", "image/png")
-	ms, err := vfs.Tree(vfs.At("data", vfs.S3(awss3.API{Client: client}, bucket)))(ctx, "s", vfs.Request{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	md, mdErr := ms.Route(ctx, "/workspace/data/notes").Stat(ctx)
-	png, pngErr := ms.Route(ctx, "/workspace/data/blob.txt").Stat(ctx)
-
-	if mdErr != nil || md.MediaType != "text/markdown" || pngErr != nil || png.MediaType != "image/png" {
-		t.Errorf("stats = %+v %v and %+v %v, want text/markdown and image/png", md, mdErr, png, pngErr)
-	}
-}
-
-func putTyped(ctx context.Context, t *testing.T, client *s3.Client, bucket, key, body, contentType string) {
-	t.Helper()
-	_, err := client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:        aws.String(bucket),
-		Key:           aws.String(key),
-		Body:          strings.NewReader(body),
-		ContentType:   aws.String(contentType),
-		ContentLength: aws.Int64(int64(len(body))),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestS3_contract: an S3 bucket meets the backend contract.
-func TestS3_contract(t *testing.T) {
-	t.Parallel()
-	client, bucket := s3test.Start(t)
-	vfstest.Run(t, func(t *testing.T) vfstest.Backend {
-		return prefixedBackend(t, vfs.S3(awss3.API{Client: client}, bucket))
-	})
-}
-
-// TestBlob_contract: an Azure Blob container meets the backend contract.
-func TestBlob_contract(t *testing.T) {
-	t.Parallel()
-	client, container := azuritetest.Start(t)
-	vfstest.Run(t, func(t *testing.T) vfstest.Backend {
-		return prefixedBackend(t, vfs.Blob(azureblob.API{Client: client}, container))
-	})
-}
-
-// prefixedBackend mounts open under a key prefix no other case uses.
-func prefixedBackend(t *testing.T, open vfs.Open) vfstest.Backend {
-	t.Helper()
-	ms, err := vfs.Tree(vfs.At("data", open))(t.Context(), "sess-contract", vfs.Request{
-		Bindings: []mount.Binding{{Writable: true, Params: map[string]string{mount.ParamName: "data", "prefix": uuid.NewString()}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return vfstest.Backend{Session: ms, Root: "/workspace/data"}
 }

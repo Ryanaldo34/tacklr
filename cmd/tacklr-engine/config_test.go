@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/internal/engine/bus/aws"
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 )
 
 // pemFiles are a CA bundle, and a certificate and its key, in files.
@@ -23,7 +23,7 @@ type pemFiles struct {
 // test's.
 func writePEM(t *testing.T) pemFiles {
 	t.Helper()
-	ca := testtls.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	cert, key := ca.ClientPEM(t)
 	dir := t.TempDir()
 	f := pemFiles{ca: filepath.Join(dir, "ca.pem"), cert: filepath.Join(dir, "cert.pem"), key: filepath.Join(dir, "key.pem")}

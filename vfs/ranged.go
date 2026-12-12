@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"sync"
 
@@ -16,6 +17,20 @@ const readAhead = 1 << 20
 
 // fetchRange opens n bytes (n > 0) of a remote object from off.
 type fetchRange func(ctx context.Context, off, n int64) (io.ReadCloser, error)
+
+// rangeHeader is the HTTP Range value for n bytes from off.
+func rangeHeader(off, n int64) string {
+	return fmt.Sprintf("bytes=%d-%d", off, off+n-1)
+}
+
+// rangeBody returns resp's body, which must be the range asked for.
+func rangeBody(resp *http.Response, off, n int64) (io.ReadCloser, error) {
+	if resp.StatusCode != http.StatusPartialContent {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("vfs: range %s answered with HTTP %d", rangeHeader(off, n), resp.StatusCode)
+	}
+	return resp.Body, nil
+}
 
 // remoteFile is a read handle on a remote object. ReadAt serves offset
 // reads from a read-ahead window filled by range requests, each in a

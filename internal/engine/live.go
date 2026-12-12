@@ -17,7 +17,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/brain"
-	"github.com/ryanaldo34/tacklr/internal/brain/embedder"
 	"github.com/ryanaldo34/tacklr/internal/brain/helixgraph"
 	"github.com/ryanaldo34/tacklr/internal/brain/postgres"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
@@ -216,7 +215,7 @@ func brainOf(ctx context.Context, k agenthost.Knowledge, s agenthost.BrainSecret
 	var embedding brain.Embedding
 	dims := 0
 	if e := k.Embedder; e != nil {
-		embedding.Embedder = embedder.New(nil, s.Embedder.Endpoint, s.Embedder.APIKey, e.Model, e.Dimensions)
+		embedding.Embedder = brain.NewAPIEmbedder(nil, s.Embedder.Endpoint, s.Embedder.APIKey, e.Model, e.Dimensions)
 		dims = e.Dimensions
 	}
 	var specs []knowledge.KindSpec

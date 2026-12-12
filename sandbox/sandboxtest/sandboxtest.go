@@ -18,7 +18,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 )
 
@@ -59,7 +59,7 @@ func BuildImage(t *testing.T) Image {
 // guest's behavior (KernelNeverConnects, KernelHangsUp,
 // KernelBreaksProtocol). A test that boots real VMs sets the paths of
 // BuildImage. The VMs' log is in the test's output when the test fails.
-func Start(t *testing.T, ca *testtls.Authority, config supervisor.Config) string {
+func Start(t *testing.T, ca *tlstest.Authority, config supervisor.Config) string {
 	t.Helper()
 	if config.Firecracker == "" {
 		executable, err := os.Executable()

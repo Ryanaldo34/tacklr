@@ -69,7 +69,7 @@ func TestEngine_whatAStepKeepsIsSavedOnceItIsLogged(t *testing.T) {
 	m, host := handingOff(token, &agenthost.Knowledge{Store: agenthost.Backend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}})
 	s := registrytest.Secrets(model)
 	s.Brain = &agenthost.BrainSecrets{}
-	e := registered(t, engine.Config{}, m, s, host)
+	e, _ := registered(t, engine.Config{}, m, s, host)
 	id := create(t, e, session.Create{})
 
 	// Act
@@ -111,7 +111,7 @@ func TestEngine_aCloseForgetsWhatTheSessionKeptBeforeItIsTold(t *testing.T) {
 	m, host := handingOff("looked up", k)
 	s := registrytest.Secrets(model)
 	s.Brain = brain
-	e := registered(t, engine.Config{}, m, s, host)
+	e, _ := registered(t, engine.Config{}, m, s, host)
 	ctx := t.Context()
 	recalled := func(id session.ID) string {
 		if err := e.Delete(ctx, id); err != nil {

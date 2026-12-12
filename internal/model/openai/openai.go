@@ -13,7 +13,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/internal/wire"
-	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -56,7 +55,7 @@ func (s *Model) promptCache(key string) promptCache {
 // context (W3C traceparent), so a gateway before the provider continues
 // the turn's trace. A nil client is http.DefaultClient's settings.
 func New(client *http.Client) *Model {
-	return &Model{httpClient: provider.NewClient(client), baseURL: "https://api.openai.com/v1"}
+	return &Model{httpClient: model.HTTPClient(client), baseURL: "https://api.openai.com/v1"}
 }
 
 func (s *Model) WithAPIKey(key string) *Model {
@@ -117,25 +116,19 @@ func (s *Model) MaxContextWindow() (int, error) {
 			return w.tokens, nil
 		}
 	}
-	return 0, provider.UnknownModel(s.model)
+	return 0, model.UnknownModel(s.model)
 }
 
 // CountTokens counts req's input tokens with /responses/input_tokens. A
 // provider without the endpoint (Azure OpenAI, local servers) fails with
 // model.ErrCannotCount.
 func (s *Model) CountTokens(ctx context.Context, req model.Request) (int, error) {
-	if err := provider.Ready(s.apiKey, s.model); err != nil {
-		return 0, err
-	}
 	cache := s.promptCache(req.CacheKey)
-	return provider.Count(ctx, s.post("/responses/input_tokens", wire.CountRequest{Model: s.model, Input: inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints), Tools: functionTools(req.Tools)}))
+	return model.Count(ctx, s.post("/responses/input_tokens", wire.CountRequest{Model: s.model, Input: inputItems(req.Messages, req.CachePrefix, req.SystemPrompt, cache.breakpoints), Tools: functionTools(req.Tools)}))
 }
 
 // Invoke streams one response to req.
 func (s *Model) Invoke(ctx context.Context, req model.Request, emit func(model.Delta)) (model.Reply, error) {
-	if err := provider.Ready(s.apiKey, s.model); err != nil {
-		return model.Reply{}, err
-	}
 	cache := s.promptCache(req.CacheKey)
 	body := wire.Request{
 		Model:          s.model,
@@ -162,14 +155,14 @@ func (s *Model) Invoke(ctx context.Context, req model.Request, emit func(model.D
 	if cache.grokHeader && cache.key != "" {
 		post.Header.Set("x-grok-conv-id", cache.key)
 	}
-	err := provider.Stream(ctx, post, r.handle)
+	err := model.Stream(ctx, post, r.handle)
 	return r.reply, err
 }
 
 // post is body sent to path of the provider, authorized with the API key.
-func (s *Model) post(path string, body any) provider.Request {
+func (s *Model) post(path string, body any) model.Post {
 	raw, _ := json.Marshal(body)
-	return provider.Request{
+	return model.Post{
 		Client:   s.httpClient,
 		URL:      strings.TrimRight(s.baseURL, "/") + path,
 		Header:   http.Header{"Authorization": {"Bearer " + s.apiKey}},
@@ -240,7 +233,7 @@ func terminalError(ev wire.Event) error {
 		return classifyIncompleteReason(reason)
 	}
 	e := ev.Response.Error
-	failed := &provider.APIStatusError{Status: http.StatusOK, Body: cmp.Or(e.Message, ev.Message), Code: cmp.Or(e.Code, ev.Code)}
+	failed := &model.APIStatusError{Status: http.StatusOK, Body: cmp.Or(e.Message, ev.Message), Code: cmp.Or(e.Code, ev.Code)}
 	if failed.Body == "" {
 		failed.Body = fmt.Sprintf("stream ended without a usable response; status=%s; event=%s", ev.Response.Status, ev.Type)
 	}

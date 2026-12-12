@@ -65,9 +65,3 @@ func (p propagating) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	return p.base.RoundTrip(req)
 }
-
-// FromHeaders is ctx with the trace context of an incoming request's
-// headers, for a server that continues the trace of its caller.
-func FromHeaders(ctx context.Context, h http.Header) context.Context {
-	return otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(h))
-}

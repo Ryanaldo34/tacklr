@@ -2,6 +2,7 @@ package brain_test
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -93,5 +94,72 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 	}
 	if rawErr != nil || raw.Properties[brain.PropVFSPath] != "/workspace/doc.md" {
 		t.Errorf("get = %+v %v, want the stored object", raw, rawErr)
+	}
+}
+
+// tenant is a namespace no other test uses.
+func tenant(t testing.TB) knowledge.Namespace { return storetest.Namespace(t, "org", uuid.NewString()) }
+
+// TestEngine_searchAndRelatedAreSafeToRunConcurrently: many searches and
+// related reads of one engine at the same time all succeed (run with -race).
+func TestEngine_searchAndRelatedAreSafeToRunConcurrently(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := brain.Scope{Namespace: tenant(t)}
+	doc := docWithParts(t, eng, scope, "Doc", nil, "concurrent retrieval token", "concurrent retrieval token", "concurrent retrieval token")
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for range 16 {
+		wg.Go(func() {
+			if _, _, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "concurrent retrieval"}); err != nil {
+				errs <- err
+			}
+			if _, _, err := eng.Related(ctx, scope, brain.RelatedRequest{ID: doc.ID}); err != nil {
+				errs <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+// TestEngine_everyEntryPointRejectsAnEmptyScope: every engine call with an
+// empty scope is ErrInvalid.
+func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	eng, err := brain.NewEngine(brain.NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var none brain.Scope
+	id := uuid.New()
+	errs := map[string]error{
+		"soft delete":  eng.SoftDelete(ctx, none, id),
+		"link":         eng.Link(ctx, none, brain.LinkRequest{From: id, To: id, Relation: "rel"}),
+		"erase":        eng.Erase(ctx, none),
+		"save session": eng.SaveSessionMessages(ctx, nil, "s", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
+	}
+	_, errs["save"] = eng.Save(ctx, none, brain.Object{Kind: "Note"})
+	_, errs["put tree"] = eng.PutTree(ctx, none, brain.Object{Kind: "Note"}, nil)
+	_, errs["purge deleted"] = eng.PurgeDeleted(ctx, none, time.Now())
+	_, errs["get"] = eng.Get(ctx, none, id)
+	_, errs["open"] = eng.Open(ctx, none, id)
+	_, errs["resolve"] = eng.Resolve(ctx, none, "/x")
+	_, _, errs["search"] = eng.Search(ctx, none, brain.SearchRequest{Query: "q"})
+	_, _, errs["next"] = eng.Next(ctx, none, brain.Rest{}, 1)
+	_, _, errs["related"] = eng.Related(ctx, none, brain.RelatedRequest{ID: id})
+
+	for name, err := range errs {
+		if !errors.Is(err, brain.ErrInvalid) {
+			t.Errorf("%s with empty scope = %v, want ErrInvalid", name, err)
+		}
 	}
 }

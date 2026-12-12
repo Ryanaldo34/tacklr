@@ -1,15 +1,19 @@
-// Package builtins is the built-in tools' shared definitions, loaded from
-// protocol/builtins.json: the groups an SDK turns on, each tool's model
-// definition, and the system prompt sections.
+// Package builtins is the built-in tools' shared definitions, the
+// language-neutral data of every SDK, loaded from builtins.json: the
+// groups an SDK turns on, each tool's model definition, and the system
+// prompt sections.
 package builtins
 
 import (
+	_ "embed"
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
-	"github.com/ryanaldo34/tacklr/protocol"
 )
+
+//go:embed builtins.json
+var builtinsJSON []byte
 
 // Data is builtins.json. Order is the order of a system prompt's sections.
 type Data struct {
@@ -60,7 +64,7 @@ type Section struct {
 // panics with its error.
 func Load() Data {
 	var d Data
-	if err := frame.Decode(protocol.Builtins, &d); err != nil {
+	if err := frame.Decode(builtinsJSON, &d); err != nil {
 		panic(err)
 	}
 	return d

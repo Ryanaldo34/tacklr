@@ -2,12 +2,18 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
+	"github.com/ryanaldo34/tacklr/internal/ledger"
+	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
@@ -76,5 +82,155 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 	}
 	if exp, ok := errors.AsType[*credential.Expired](expiredErr); !ok || !errors.Is(expiredErr, credential.ErrExpired) || exp.Credentials[0] != "drive" {
 		t.Fatalf("expired = %v, want the expired credentials", expiredErr)
+	}
+}
+
+// runner is the harness of session "s" whose agent host runs tools, by
+// name, and which runs no step.
+func runner(t *testing.T, tools map[string]func(registrytest.Call)) *harness {
+	t.Helper()
+	return linked(t, agent{host: registrytest.Tools{Tools: tools}}, turn{ID: "s"})
+}
+
+// recording is session s, on a memory ledger, which logs and keeps the
+// records of its calls' and jobs' side effects.
+func recording(t *testing.T) *sess {
+	t.Helper()
+	L := memory.New()
+	if _, err := L.Append(t.Context(), ledger.Write{ID: "s", Create: &ledger.Session{Root: "s"}}); err != nil {
+		t.Fatal(err)
+	}
+	return &sess{e: &Engine{cfg: Config{Ledger: L}, ctx: t.Context()}, id: "s", records: effectRecords{}}
+}
+
+// ranOn runs the call in on h with st, in ctx, on session s, which keeps
+// the records of its side effects, and is its outcome and its agent host
+// stream.
+func ranOn(ctx context.Context, h *harness, s *sess, st state, in callIn, emit func(session.Event)) (callOut, *callStream, error) {
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	return h.runCall(ctx, s, stop, st, nil, in, emit)
+}
+
+// ran runs the call in on h with st, no bindings and a session of its
+// own, and is its outcome.
+func ran(t *testing.T, h *harness, st state, in callIn) callOut {
+	t.Helper()
+	out, _, err := ranOn(t.Context(), h, recording(t), st, in, func(session.Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// result is the result text of one run of tc by h on st.
+func result(t *testing.T, h *harness, st state, tc message.ToolCall) string {
+	t.Helper()
+	return text(ran(t, h, st, callIn{Tool: tc}))
+}
+
+// text is the result text of a done call, else empty.
+func text(out callOut) string {
+	if out.Result == nil {
+		return ""
+	}
+	return out.Result.Content
+}
+
+// TestPlanLock_writeToolsRunOnceThePlanExists: before the agent's plan,
+// a tool with write access is locked; once a plan is committed it runs.
+func TestPlanLock_writeToolsRunOnceThePlanExists(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	m := registrytest.Manifest("mutate")
+	m.Tools[0].Access = []string{agenthost.AccessWrite}
+	m.Agents[0].PlanLock = true
+	r := linked(t, agent{manifest: m, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
+		"mutate": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "mutated"}) },
+	}}}, turn{ID: "s"})
+
+	// Act
+	locked := text(ran(t, r, state{}, tc("w0", "mutate", "{}")))
+	unlocked := text(ran(t, r, state{Todos: []agenthost.Todo{{Title: "a", Status: agenthost.TodoInProgress}}}, tc("w1", "mutate", "{}")))
+
+	// Assert
+	if !strings.Contains(locked, "write tools are locked until create_plan") || unlocked != "mutated" {
+		t.Fatalf("before a plan %q, after %q; want the lock, then the tool run", locked, unlocked)
+	}
+}
+
+// TestRunCall_callsOfOneReplyRunAtOnceOnOneRunner: two calls of one
+// reply run at the same time on one runner, and each sees only its own
+// state writes.
+func TestRunCall_callsOfOneReplyRunAtOnceOnOneRunner(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	var both sync.WaitGroup
+	both.Add(2)
+	r := runner(t, map[string]func(registrytest.Call){"set": func(c registrytest.Call) {
+		var args struct {
+			Value string `json:"value"`
+		}
+		_ = json.Unmarshal([]byte(c.Call.Arguments), &args)
+		raw, _ := json.Marshal(args.Value)
+		_ = asks(c, hookReq{agenthost.TypeStateSet, agenthost.StateSet{Key: "k", Value: raw}})
+		both.Done()
+		both.Wait()
+		var seen agenthost.Value
+		_, _ = c.Ask("", agenthost.TypeStateGet, agenthost.Key{Key: "k"}, &seen)
+		var v string
+		_ = json.Unmarshal(seen.Value, &v)
+		_, _ = c.End(agenthost.End{Output: v})
+	}})
+	calls := []message.ToolCall{call("a", "set", `{"value":"a"}`), call("b", "set", `{"value":"b"}`)}
+
+	// Act
+	got := make([]string, len(calls))
+	var runs sync.WaitGroup
+	for i, tc := range calls {
+		runs.Go(func() { got[i] = text(ran(t, r, state{}, callIn{Tool: tc})) })
+	}
+	runs.Wait()
+
+	// Assert
+	if !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("results %q, want each call to see only its own write", got)
+	}
+}
+
+// TestRunCall_aCallTheUserInterruptedFailsInterruptedAndKeepsNoWrites: a
+// call whose context the user interrupts as it runs, or before it ran,
+// fails with the interrupted result the model sees, its state writes
+// dropped; one interrupted before it ran does not run.
+func TestRunCall_aCallTheUserInterruptedFailsInterruptedAndKeepsNoWrites(t *testing.T) {
+	t.Parallel()
+	for name, before := range map[string]bool{"as it runs": false, "before it ran": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// Arrange
+			ctx, interrupt := context.WithCancelCause(t.Context())
+			var runs atomic.Int32
+			r := runner(t, map[string]func(registrytest.Call){"set": func(c registrytest.Call) {
+				runs.Add(1)
+				_ = asks(c, hookReq{agenthost.TypeStateSet, agenthost.StateSet{Key: "k", Value: json.RawMessage(`"v"`)}})
+				interrupt(errInterrupted)
+				for {
+					if _, err := c.Recv(); err != nil {
+						return
+					}
+				}
+			}})
+			if before {
+				interrupt(errInterrupted)
+			}
+
+			// Act
+			out, _, err := ranOn(ctx, r, recording(t), state{}, callIn{Tool: call("s1", "set", "{}")}, func(session.Event) {})
+
+			// Assert
+			if err != nil || text(out) != "set: interrupted by the user" || len(out.Writes.State) != 0 || runs.Load() != map[bool]int32{false: 1, true: 0}[before] {
+				t.Fatalf("outcome %+v %v after %d runs; want the call interrupted with no writes", out, err, runs.Load())
+			}
+		})
 	}
 }

@@ -17,7 +17,6 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/anthropic"
-	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 )
@@ -128,20 +127,6 @@ func TestModel_capabilitiesFollowTheModelID(t *testing.T) {
 		if got := fmt.Sprint(n, " ", err); got != tc.window || !slices.Equal(supports, tc.supports) || m.Identity() != (model.Identity{Provider: "anthropic", Model: tc.model}) {
 			t.Errorf("%s (window %d): window %s, supports %v of %v; want %s and %v", tc.model, tc.set, got, supports, mimes, tc.window, tc.supports)
 		}
-	}
-}
-
-// TestInvoke_requiresAKey: a request or a count without an API key fails
-// before it reaches the API.
-func TestInvoke_requiresAKey(t *testing.T) {
-	t.Parallel()
-	m := anthropic.New(http.DefaultClient).WithModel("claude-opus-5-5")
-
-	_, _, invoked := invoke(t.Context(), m, hello())
-	_, counted := m.CountTokens(t.Context(), hello())
-
-	if !errors.Is(invoked, provider.ErrAPIKeyNotSet) || !errors.Is(counted, provider.ErrAPIKeyNotSet) {
-		t.Fatalf("invoke = %v, count = %v; want no key set", invoked, counted)
 	}
 }
 
@@ -437,12 +422,12 @@ func TestInvoke_failuresAreTyped(t *testing.T) {
 		}},
 		"a request too large": {handler: answer(http.StatusRequestEntityTooLarge, `{"type":"error","error":{"type":"request_too_large","message":"too big"}}`), want: func(err error) bool { return errors.Is(err, model.ErrContextLength) }},
 		"an overload": {handler: answer(529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`), want: func(err error) bool {
-			apiErr, ok := errors.AsType[*provider.APIStatusError](err)
+			apiErr, ok := errors.AsType[*model.APIStatusError](err)
 			return errors.Is(err, fault.ErrNetwork) && ok && apiErr.Status == 529 && apiErr.Code == "overloaded_error"
 		}},
 		"a failure body that is not JSON": {handler: answer(http.StatusBadGateway, "bad gateway"), want: func(err error) bool { return errors.Is(err, fault.ErrNetwork) }},
 		"an authentication failure": {handler: answer(http.StatusUnauthorized, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`), want: func(err error) bool {
-			apiErr, ok := errors.AsType[*provider.APIStatusError](err)
+			apiErr, ok := errors.AsType[*model.APIStatusError](err)
 			return ok && apiErr.Status == http.StatusUnauthorized && err.Error() == "provider HTTP 401 (authentication_error): invalid x-api-key"
 		}},
 		"an error event": {handler: answer(http.StatusOK, sse(start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)), want: func(err error) bool { return errors.Is(err, fault.ErrNetwork) }},

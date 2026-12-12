@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
@@ -54,7 +54,7 @@ func TestPlanChanges_refuseWhatTheyCannotApply(t *testing.T) {
 // without a title fail the call naming what is wrong.
 func TestBuiltins_aCallTheyCannotServeIsTheModelsToCorrect(t *testing.T) {
 	t.Parallel()
-	ca := testtls.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	cert, key := ca.ClientPEM(t)
 	k := &Knowledge{Store: KnowledgeBackend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}, Kinds: knowledge.KindCatalog{"note": {Kind: "note"}}, WriteKinds: []string{"note"}}
 	for want, tc := range map[string]struct {

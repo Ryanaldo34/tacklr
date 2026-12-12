@@ -21,7 +21,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/httpstatus"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -43,7 +42,7 @@ type Client struct {
 
 // Error is a non-2xx reply: the HTTP status, the API's error message
 // (Google and Graph both send {"error": {"message": "..."}}), and the
-// reply's body as far as it was read, up to httpstatus.MaxErrorBody.
+// reply's body as far as it was read, up to maxErrorBody.
 type Error struct {
 	Code    int
 	Message string
@@ -83,6 +82,9 @@ func (c Client) Send(ctx context.Context, method, path string, q url.Values, con
 func (c Client) Media(ctx context.Context, path string, q url.Values, header http.Header) (*http.Response, error) {
 	return c.send(ctx, http.MethodGet, path, q, nil, "", header)
 }
+
+// maxErrorBody is the most of an error reply's body a call reads.
+const maxErrorBody = 64 << 10
 
 // The span of a call, its attributes, and the event of a call that
 // failed, with its path and error.
@@ -166,7 +168,7 @@ func (c Client) send(ctx context.Context, method, path string, q url.Values, bod
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	b, _ := io.ReadAll(io.LimitReader(res.Body, httpstatus.MaxErrorBody))
+	b, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody))
 	_ = json.Unmarshal(b, &reply)
 	return nil, c.MapError(&Error{Code: res.StatusCode, Message: reply.Error.Message, Body: b})
 }

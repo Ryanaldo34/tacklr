@@ -12,7 +12,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/model"
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
@@ -54,7 +54,7 @@ func TestNeeds_aRegistrationSharesTheBrainOfAnEqualConfigAndNotOfAChangedOne(t *
 // the setting that is wrong, never a secret's value.
 func TestRegistered_whatARegistrationCannotBuildNamesItsSettingAndNoSecret(t *testing.T) {
 	t.Parallel()
-	ca := testtls.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	cert, key := ca.ClientPEM(t)
 	sandboxed := func(sup agenthost.Supervisor) *registry.Registration {
 		return &registry.Registration{Manifest: agenthost.Manifest{Sandbox: true}, Secrets: agenthost.Secrets{Sandbox: &agenthost.SandboxSecrets{Supervisors: []agenthost.Supervisor{sup}}}}

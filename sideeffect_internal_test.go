@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
+	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 )
@@ -109,7 +109,7 @@ func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			// Arrange
-			creds := testcreds.New(credential.Credential{Name: "crm", Token: "old"}, credential.Credential{Name: "mail", Token: "old"})
+			creds := credstest.New(credential.Credential{Name: "crm", Token: "old"}, credential.Credential{Name: "mail", Token: "old"})
 			creds.Renews(credential.Credential{Name: tc.want, Token: "new"})
 			tool := effectTool(func(ctx context.Context, at Attempt) (string, error) {
 				c, err := at.Credential(ctx, tc.want)
@@ -127,7 +127,7 @@ func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T)
 			if end.Output != `"synced with new"` || len(fails) != 0 {
 				t.Fatalf("the call ended %+v after failed attempts %+v; want the new token's run", end, fails)
 			}
-			if want := []testcreds.Call{{Op: "get", Name: tc.want}, {Op: "refresh", Name: tc.want}}; !slices.Equal(creds.Calls(), want) {
+			if want := []credstest.Call{{Op: "get", Name: tc.want}, {Op: "refresh", Name: tc.want}}; !slices.Equal(creds.Calls(), want) {
 				t.Fatalf("calls %+v; want %+v", creds.Calls(), want)
 			}
 		})
@@ -140,7 +140,7 @@ func TestSideEffect_anExpiredCredentialRefreshesAndRunsAgainAtOnce(t *testing.T)
 // does an expiry the engine says not to refresh.
 func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 	t.Parallel()
-	refusedAgain := testcreds.New(credential.Credential{Name: "crm", Token: "old"})
+	refusedAgain := credstest.New(credential.Credential{Name: "crm", Token: "old"})
 	refusedAgain.Renews(credential.Credential{Name: "crm", Token: "new"})
 	noRefresh := agenthost.EffectStart{Go: &agenthost.Go{StableKey: "s/c1/sync"}}
 	for name, tc := range map[string]struct {
@@ -148,11 +148,11 @@ func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 		start     agenthost.EffectStart
 		refreshes int
 	}{
-		"a refresh the host refuses":      {creds: testcreds.New(credential.Credential{Name: "crm", Token: "old"}), start: running, refreshes: 1},
+		"a refresh the host refuses":      {creds: credstest.New(credential.Credential{Name: "crm", Token: "old"}), start: running, refreshes: 1},
 		"a refreshed token refused again": {creds: refusedAgain, start: running, refreshes: 1},
-		"a credential the user never had": {creds: testcreds.New(), start: running, refreshes: 1},
+		"a credential the user never had": {creds: credstest.New(), start: running, refreshes: 1},
 		"no credentials":                  {start: running},
-		"an expiry not to refresh":        {creds: testcreds.New(credential.Credential{Name: "crm", Token: "old"}), start: noRefresh},
+		"an expiry not to refresh":        {creds: credstest.New(credential.Credential{Name: "crm", Token: "old"}), start: noRefresh},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -172,7 +172,7 @@ func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 			if end.Error == nil || !slices.Equal(end.Error.Expired, []string{"crm"}) || len(fails) != 1 || fails[0].Kind != string(fault.KindAuthExpired) {
 				t.Fatalf("the call ended %+v after failed attempts %+v; want crm lapsed", end.Error, fails)
 			}
-			if store, ok := tc.creds.(*testcreds.Store); ok && countOp(store.Calls(), "refresh") != tc.refreshes {
+			if store, ok := tc.creds.(*credstest.Store); ok && countOp(store.Calls(), "refresh") != tc.refreshes {
 				t.Fatalf("calls %+v; want %d refreshes", store.Calls(), tc.refreshes)
 			}
 		})
@@ -181,7 +181,7 @@ func TestSideEffect_credentialsThatCannotRefreshLapse(t *testing.T) {
 
 // unreachable is a host's Credentials whose refresh fails with err.
 type unreachable struct {
-	*testcreds.Store
+	*credstest.Store
 	err error
 }
 
@@ -196,7 +196,7 @@ func (u unreachable) Refresh(context.Context, string, credential.Credential) (cr
 func TestSideEffect_aRefreshThatFailsIsTheAttemptsError(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	creds := unreachable{Store: testcreds.New(credential.Credential{Name: "crm", Token: "old"}), err: errors.New("the token store is down")}
+	creds := unreachable{Store: credstest.New(credential.Credential{Name: "crm", Token: "old"}), err: errors.New("the token store is down")}
 	tool := effectTool(func(ctx context.Context, at Attempt) (string, error) {
 		if _, err := at.Credential(ctx, "crm"); err != nil {
 			return "", err
@@ -215,7 +215,7 @@ func TestSideEffect_aRefreshThatFailsIsTheAttemptsError(t *testing.T) {
 }
 
 // countOp is how many of calls are op.
-func countOp(calls []testcreds.Call, op string) int {
+func countOp(calls []credstest.Call, op string) int {
 	n := 0
 	for _, c := range calls {
 		if c.Op == op {

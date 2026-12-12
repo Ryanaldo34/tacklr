@@ -8,24 +8,23 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/internal/wire"
-	"github.com/ryanaldo34/tacklr/internal/provider"
 )
 
 // classifyProviderFailure is the error of an HTTP error answer: its
 // error object's message, code and type, or the body when it has none.
 // High-confidence refusal and limit signals wrap the session stop-reason
-// sentinels; everything else is *provider.APIStatusError.
+// sentinels; everything else is *model.APIStatusError.
 func classifyProviderFailure(status int, body []byte) error {
 	var answer struct {
 		Error wire.APIError `json:"error"`
 	}
 	_ = json.Unmarshal(body, &answer)
 	e := answer.Error
-	return classifyAPIStatus(&provider.APIStatusError{Status: status, Body: cmp.Or(e.Message, string(body)), Code: e.Code}, e.Type)
+	return classifyAPIStatus(&model.APIStatusError{Status: status, Body: cmp.Or(e.Message, string(body)), Code: e.Code}, e.Type)
 }
 
 // classifyAPIStatus applies refusal/max-token signals to a structured provider error.
-func classifyAPIStatus(apiErr *provider.APIStatusError, errType string) error {
+func classifyAPIStatus(apiErr *model.APIStatusError, errType string) error {
 	lower := strings.ToLower(apiErr.Body + " " + apiErr.Code + " " + errType)
 	if isRefusalSignal(lower) {
 		return fmt.Errorf("%w: %w", model.ErrModelRefused, apiErr)

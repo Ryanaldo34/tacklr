@@ -11,14 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ryanaldo34/tacklr/credential"
-	"github.com/ryanaldo34/tacklr/internal/testcreds"
+	"github.com/ryanaldo34/tacklr/internal/credstest"
 )
 
 var errDown = errors.New("host down")
 
 var lapsed = &credential.Expired{Credentials: []string{"drive"}}
 
-func holder(store *testcreds.Store) *credential.Holder {
+func holder(store *credstest.Store) *credential.Holder {
 	return &credential.Holder{Credentials: store, Session: "s", Name: "drive"}
 }
 
@@ -28,7 +28,7 @@ func drive(token string, expiresAt time.Time) credential.Credential {
 
 func TestHolderCallersAtOnceShareOneGetAndOneRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		store := testcreds.New(drive("expiring", time.Now().Add(10*time.Second)))
+		store := credstest.New(drive("expiring", time.Now().Add(10*time.Second)))
 		store.Renews(drive("fresh", time.Now().Add(time.Hour)))
 		h := holder(store)
 		release := store.Hold()
@@ -53,14 +53,14 @@ func TestHolderCallersAtOnceShareOneGetAndOneRefresh(t *testing.T) {
 		for token := range tokens {
 			require.Equal(t, "fresh", token)
 		}
-		require.Equal(t, []testcreds.Call{{Op: "get", Session: "s", Name: "drive"}, {Op: "refresh", Session: "s", Name: "drive"}}, store.Calls())
+		require.Equal(t, []credstest.Call{{Op: "get", Session: "s", Name: "drive"}, {Op: "refresh", Session: "s", Name: "drive"}}, store.Calls())
 	})
 }
 
 func TestHolderAFetchItsCallerCancelsLeavesTheWaitersToFetchAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h := holder(testcreds.New(drive("t", time.Time{})))
-		release := h.Credentials.(*testcreds.Store).Hold()
+		h := holder(credstest.New(drive("t", time.Time{})))
+		release := h.Credentials.(*credstest.Store).Hold()
 		first, cancel := context.WithCancel(t.Context())
 		firstErr, waited := make(chan error, 1), make(chan string, 1)
 		go func() {
@@ -85,7 +85,7 @@ func TestHolderAFetchItsCallerCancelsLeavesTheWaitersToFetchAgain(t *testing.T) 
 
 func TestHolderCallersWaitingForAFailedGetGetItsError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		store := testcreds.New()
+		store := credstest.New()
 		store.Fail(errDown)
 		h := holder(store)
 		release := store.Hold()
@@ -121,9 +121,9 @@ func TestHolderRefreshesATokenNearExpiryBeforeItIsSent(t *testing.T) {
 		"a credential the user lacks is expired":  {wantErr: lapsed},
 	} {
 		t.Run(name, func(t *testing.T) {
-			store := testcreds.New()
+			store := credstest.New()
 			if c.cred != nil {
-				store = testcreds.New(*c.cred)
+				store = credstest.New(*c.cred)
 			}
 			for _, r := range c.renews {
 				store.Renews(r)
@@ -156,7 +156,7 @@ func TestHolderRefreshInstallsAValidTokenOrIsExpired(t *testing.T) {
 		"an expired new token is expired": {stale: "old", renews: []credential.Credential{drive("new", time.Now().Add(-time.Second))}, want: "old", wantErr: lapsed},
 	} {
 		t.Run(name, func(t *testing.T) {
-			store := testcreds.New(drive("old", time.Time{}))
+			store := credstest.New(drive("old", time.Time{}))
 			for _, r := range c.renews {
 				store.Renews(r)
 			}

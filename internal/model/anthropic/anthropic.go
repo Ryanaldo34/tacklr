@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/ryanaldo34/tacklr/internal/model"
-	"github.com/ryanaldo34/tacklr/internal/provider"
 	"github.com/ryanaldo34/tacklr/telemetry"
 )
 
@@ -39,7 +38,7 @@ type Model struct {
 // New is a client over client, whose requests carry their trace context
 // (W3C traceparent). A nil client is http.DefaultClient's settings.
 func New(client *http.Client) *Model {
-	return &Model{httpClient: provider.NewClient(client), baseURL: defaultBaseURL}
+	return &Model{httpClient: model.HTTPClient(client), baseURL: defaultBaseURL}
 }
 
 // WithAPIKey sets the API key, sent as x-api-key.
@@ -97,7 +96,7 @@ func (m *Model) MaxContextWindow() (int, error) {
 		return m.contextWindow, nil
 	}
 	if !isClaude(m.model) {
-		return 0, provider.UnknownModel(m.model)
+		return 0, model.UnknownModel(m.model)
 	}
 	if hasPrefix(m.model, smallWindowModels) {
 		return 200_000, nil
@@ -119,25 +118,19 @@ func (m *Model) SupportsMIME(mimeType string) bool {
 // CountTokens counts req's input tokens with the count endpoint. A gateway
 // without the endpoint fails with model.ErrCannotCount.
 func (m *Model) CountTokens(ctx context.Context, req model.Request) (int, error) {
-	if err := provider.Ready(m.apiKey, m.model); err != nil {
-		return 0, err
-	}
-	return provider.Count(ctx, m.post("/messages/count_tokens", m.request(req).counted()))
+	return model.Count(ctx, m.post("/messages/count_tokens", m.request(req).counted()))
 }
 
 // Invoke streams one response to req.
 func (m *Model) Invoke(ctx context.Context, req model.Request, emit func(model.Delta)) (model.Reply, error) {
-	if err := provider.Ready(m.apiKey, m.model); err != nil {
-		return model.Reply{}, err
-	}
 	s := &stream{emit: emit, blocks: map[int]*block{}}
-	err := provider.Stream(ctx, m.post("/messages", m.request(req)), s.handle)
+	err := model.Stream(ctx, m.post("/messages", m.request(req)), s.handle)
 	return s.reply, err
 }
 
 // post is body sent to path of the API.
-func (m *Model) post(path string, body any) provider.Request {
-	return provider.Request{
+func (m *Model) post(path string, body any) model.Post {
+	return model.Post{
 		Client:   m.httpClient,
 		URL:      strings.TrimRight(m.baseURL, "/") + path,
 		Header:   http.Header{"X-Api-Key": {m.apiKey}, "Anthropic-Version": {apiVersion}},

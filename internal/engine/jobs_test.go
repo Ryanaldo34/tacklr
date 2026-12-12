@@ -1,9 +1,12 @@
 package engine_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -608,5 +611,274 @@ func renewTree(t *testing.T, renew func(*engine.Engine, context.Context, session
 	}
 	if visits.Load() != 1 {
 		t.Fatalf("the specialist's call visited %d times; want once", visits.Load())
+	}
+}
+
+// untilReset reads c's stream until the engine ends it.
+func untilReset(c registrytest.Call) {
+	for {
+		if _, err := c.Recv(); err != nil {
+			return
+		}
+	}
+}
+
+// effect runs the side effect key of the job (empty: the call) on c: it
+// begins it and, unless the engine answers with its record, ends it with
+// run's value. It is the value.
+func effect[T any](c registrytest.Call, job, key string, run func() T) (T, error) {
+	var start agenthost.EffectStart
+	var v T
+	if _, err := c.Ask(job, agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: key}, &start); err != nil {
+		return v, err
+	}
+	if start.Record != nil {
+		err := json.Unmarshal(start.Record.Value, &v)
+		return v, err
+	}
+	v = run()
+	raw, _ := json.Marshal(v)
+	_, err := c.Ask(job, agenthost.TypeEffectEnd, agenthost.EffectEnd{Key: key, Value: raw}, new(struct{}))
+	return v, err
+}
+
+// building is an agent host tool, build, that prepares in a side effect
+// and queues the job ci, which makes in a side effect and ends with
+// "built"; it counts each run. Its first run, with stalled set, sends its
+// call on stalled once it prepared, and runs until its stream ends. The
+// job's first run, with making set, sends its call on making once it
+// made, and runs until its stream ends; its second, with again set,
+// closes again and ends once resume closes.
+type building struct {
+	prepared, made, builds, jobs atomic.Int32
+	stalled, making              chan registrytest.Call
+	again, resume                chan struct{}
+}
+
+func (b *building) tools() registrytest.Tools {
+	return registrytest.Tools{Tools: map[string]func(registrytest.Call){"build": func(c registrytest.Call) {
+		n := b.builds.Add(1)
+		if _, err := effect(c, "", "prepare", func() int32 { return b.prepared.Add(1) }); err != nil {
+			return
+		}
+		if n == 1 && b.stalled != nil {
+			b.stalled <- c
+			untilReset(c)
+			return
+		}
+		queue("ci", func(c registrytest.Call) agenthost.End {
+			if _, err := effect(c, "ci", "make", func() int32 { return b.made.Add(1) }); err != nil {
+				return agenthost.End{Error: agenthost.ErrorOf(err)}
+			}
+			switch n := b.jobs.Add(1); {
+			case n == 1 && b.making != nil:
+				b.making <- c
+				untilReset(c)
+			case n == 2 && b.again != nil:
+				close(b.again)
+				<-b.resume
+			}
+			return agenthost.End{Output: "built"}
+		})(c)
+	}}}
+}
+
+// waitsForTheJob is a model that calls build on "go", and answers once
+// the job's end arrived.
+func waitsForTheJob(t *testing.T) string {
+	return openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
+		switch content := openaitest.LastMessage(msgs).Content; {
+		case content == "go":
+			return openaitest.Calls(openaitest.Call("b1", "build", `{}`))
+		case strings.HasPrefix(content, "Job "):
+			return openaitest.Text("done")
+		}
+		return openaitest.Text("waiting")
+	})
+}
+
+// TestAgentHost_aCallOrJobWhoseStreamIsLostRunsAgainWithItsRecords: a
+// call whose stream is lost after its side effect ended runs again on a
+// new stream, and so does, from its call, a job whose stream is lost;
+// there the call's and the job's side effects return their records.
+func TestAgentHost_aCallOrJobWhoseStreamIsLostRunsAgainWithItsRecords(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	b := &building{stalled: make(chan registrytest.Call, 1), making: make(chan registrytest.Call, 1)}
+	e, _ := hosted(t, waitsForTheJob(t), registrytest.Manifest("build"), b.tools())
+	id := create(t, e, session.Create{})
+	sub := subscribe(t, e, id)
+	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	(<-b.stalled).Reset()
+	(<-b.making).Reset()
+	evs := untilEnd(t, sub)
+
+	// Assert
+	answered := slices.ContainsFunc(evs, func(ev session.Event) bool {
+		return ev.Type == session.EventMessage && !ev.Delta && ev.Content == "done"
+	})
+	if !answered || b.builds.Load() != 3 || b.jobs.Load() != 2 || b.prepared.Load() != 1 || b.made.Load() != 1 {
+		t.Fatalf("answered %v after %d builds, %d job runs, %d prepares, %d makes; want the job run again with its records", answered, b.builds.Load(), b.jobs.Load(), b.prepared.Load(), b.made.Load())
+	}
+}
+
+// TestAgentHost_stoppingTheJobsCancelsEachJobInTheAgentHost: an interrupt
+// that stops the session's jobs cancels each job that runs in the agent
+// host: on its stream, or with the stream's reset for the last.
+func TestAgentHost_stoppingTheJobsCancelsEachJobInTheAgentHost(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	running, stopped := make(chan struct{}), make(chan []string, 1)
+	build := func(c registrytest.Call) {
+		for _, key := range []string{"ci", "lint"} {
+			_, _ = c.Ask("", agenthost.TypeJobQueue, agenthost.Key{Key: key}, new(agenthost.Queued))
+		}
+		logged, _ := c.End(agenthost.End{Output: "queued"})
+		close(running)
+		var got []string
+		for {
+			e, err := c.Recv()
+			if err != nil {
+				break
+			}
+			if e.Type == agenthost.TypeJobCancel {
+				got = append(got, e.Job)
+				logged.Start = slices.DeleteFunc(logged.Start, func(k string) bool { return k == e.Job })
+			}
+		}
+		stopped <- append(got, logged.Start...)
+	}
+	e, _ := hosted(t, waitsForTheJob(t), registrytest.Manifest("build"), registrytest.Tools{Tools: map[string]func(registrytest.Call){"build": build}})
+	ctx := t.Context()
+	id := create(t, e, session.Create{})
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	<-running
+
+	// Act
+	err := e.Interrupt(ctx, id, session.Interrupt{StopJobs: true})
+	got := <-stopped
+
+	// Assert
+	slices.Sort(got)
+	if err != nil || !slices.Equal(got, []string{"ci", "lint"}) {
+		t.Fatalf("interrupt %v, stopped %q; want both jobs cancelled", err, got)
+	}
+}
+
+// TestAgentHost_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords: a job
+// whose end the ledger refused runs again from its call, with the call's
+// and the job's side effects returning their records, until its end is
+// logged.
+func TestAgentHost_aJobWhoseEndTheLedgerRefusedRunsAgainWithItsRecords(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	var down atomic.Bool
+	down.Store(true)
+	store := refusing(func(_ session.ID, e ledger.Entry) bool {
+		return down.Load() && e.Kind == "wake" && bytes.Contains(e.Value, []byte("built"))
+	})
+	b := &building{again: make(chan struct{}), resume: make(chan struct{})}
+	e, _ := hostedWith(t, engine.Config{Ledger: store}, waitsForTheJob(t), registrytest.Manifest("build"), b.tools())
+	id := create(t, e, session.Create{})
+	sub := subscribe(t, e, id)
+	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	<-b.again
+
+	// Act
+	down.Store(false)
+	close(b.resume)
+	evs := untilEnd(t, sub)
+
+	// Assert
+	answered := slices.ContainsFunc(evs, func(ev session.Event) bool {
+		return ev.Type == session.EventMessage && !ev.Delta && ev.Content == "done"
+	})
+	if !answered || b.jobs.Load() != 2 || b.prepared.Load() != 1 || b.made.Load() != 1 {
+		t.Fatalf("answered %v after %d job runs, %d prepares, %d makes; want the job run again with its records", answered, b.jobs.Load(), b.prepared.Load(), b.made.Load())
+	}
+}
+
+// TestEngine_closingASessionStopsItsJobs: a session closed while a job of
+// its runs stops the job and is not found; a specialist whose task ended
+// takes no prompt.
+func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	buildStarted, buildStopped := make(chan struct{}), make(chan struct{})
+	tools := map[string]func(registrytest.Call){
+		"start": queue("build", func(c registrytest.Call) agenthost.End {
+			close(buildStarted)
+			for {
+				if e, err := c.Recv(); err != nil || e.Type == agenthost.TypeJobCancel {
+					break
+				}
+			}
+			close(buildStopped)
+			return agenthost.End{}
+		}),
+		"spawn_specialist": func(c registrytest.Call) {
+			var child agenthost.Child
+			_, err := c.Ask("", agenthost.TypeChildrenSpawn, agenthost.Spawn{Specialist: "quick", Task: "quick"}, &child)
+			_, _ = c.End(agenthost.End{Output: fmt.Sprintf("Specialist %s started", child.ID), Error: errorOf(err)})
+		},
+	}
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
+		switch openaitest.LastMessage(msgs).Content {
+		case "quick":
+			return openaitest.Text("quick-done")
+		case "go":
+			return openaitest.Calls(
+				openaitest.Call("sp1", "spawn_specialist", `{}`),
+				openaitest.Call("c1", "start", `{}`))
+		}
+		return openaitest.Fail(http.StatusBadRequest, "model down")
+	})
+	m := registrytest.Manifest("spawn_specialist", "start")
+	m.Agents[0].Specialists = []string{"quick"}
+	m.Specialists = []agenthost.Specialist{{Name: "quick", Model: "main"}}
+	e, _ := hosted(t, model, m, registrytest.Tools{Tools: tools})
+	ctx := t.Context()
+	id, err := e.CreateSession(ctx, session.Create{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := e.Subscribe(ctx, id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	results := map[string]string{}
+	failed := until(t, sub, func(ev session.Event) bool {
+		if ev.Type == session.EventToolResult {
+			results[ev.MessageID] = ev.Content
+		}
+		return ev.Type == session.EventError
+	})
+	quickID, _, _ := strings.Cut(strings.TrimPrefix(results["sp1"], "Specialist "), " ")
+	<-buildStarted
+	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventDelivered && ev.Job == quickID })
+	promptEnded := e.Prompt(ctx, session.ID(quickID), session.Prompt{Text: "more"})
+
+	// Act
+	closeErr := e.Close(ctx, id)
+	<-buildStopped
+	_, gone := e.Status(ctx, id)
+
+	// Assert
+	if !strings.Contains(failed.Content, "model down") || !errors.Is(promptEnded, ledger.ErrNotFound) {
+		t.Fatalf("turn %+v, a prompt to the ended specialist %v; want the turn failed with its jobs running, and not found", failed, promptEnded)
+	}
+	if closeErr != nil || !errors.Is(gone, ledger.ErrNotFound) {
+		t.Fatalf("close %v, the session %v; want it closed", closeErr, gone)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 
 	"github.com/ryanaldo34/tacklr/credential"
@@ -150,4 +151,11 @@ func (e *EffectError) Error() string { return e.Text }
 func (e *EffectError) Is(target error) bool {
 	i := slices.IndexFunc(kinds, func(k sentinel) bool { return k.kind == e.Kind })
 	return i >= 0 && kinds[i].err == target
+}
+
+// RetryableStatus reports an HTTP status that clears on its own, so the
+// same request may succeed later: a timeout, a rate limit, or a server or
+// gateway failure. A client gives such a failure the kind ErrNetwork.
+func RetryableStatus(status int) bool {
+	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
 }

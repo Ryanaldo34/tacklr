@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
-	"github.com/ryanaldo34/tacklr/internal/testtls"
+	"github.com/ryanaldo34/tacklr/internal/tlstest"
 )
 
 // op is one protocol operation a client sent: its name, its arguments
@@ -308,7 +308,7 @@ func TestQueue_aServerThatDoesNotAnswerIsDialedAgain(t *testing.T) {
 func TestDial_connectsOverTLSWithItsCredentials(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	ca := testtls.NewAuthority(t)
+	ca := tlstest.NewAuthority(t)
 	connects := make(chan string, 1)
 	url, _ := scripted(t, `{"tls_required":true}`, ca.ServerConfig(t), func(_ int, o op) string {
 		if o.name == "CONNECT" {
@@ -316,7 +316,7 @@ func TestDial_connectsOverTLSWithItsCredentials(t *testing.T) {
 		}
 		return ""
 	})
-	q := NewQueue(Config{URL: url, User: "engine", Password: "pw", TLS: testtls.ClientConfig(t, ca, ca)})
+	q := NewQueue(Config{URL: url, User: "engine", Password: "pw", TLS: tlstest.ClientConfig(t, ca, ca)})
 
 	// Act
 	err := q.Ack(t.Context(), nil)
