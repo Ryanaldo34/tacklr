@@ -55,7 +55,7 @@ func TestEngine_everySubscriberReadsEveryEventHoweverLateItJoins(t *testing.T) {
 	}
 
 	// Act
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	followed := results(early)

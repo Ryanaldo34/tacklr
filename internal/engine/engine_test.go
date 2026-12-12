@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -83,7 +84,8 @@ func caller(t *testing.T, tool string, requests *atomic.Int32) string {
 // model request and the calls that ended are not run again, the call that
 // did not end runs again from the top, its side effect returning its
 // logged value, the job runs again from its call, and the turn ends with
-// the results and the job's output.
+// the results and the job's output. A redelivery of the prompt's command
+// is taken once: the log holds it once.
 func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -137,7 +139,7 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	ctx := t.Context()
 	id := create(t, first, session.Create{})
 	sub := subscribe(t, first, id)
-	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := first.Prompt(ctx, id, "c1", session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-paying
@@ -153,8 +155,13 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	recoverErr := second.Recover(ctx)
 	end := last(untilEnd(t, resumed))
 	st, stErr := second.Status(ctx, id)
+	again := second.Prompt(ctx, id, "c1", session.Prompt{Text: "go"})
+	wakes, readErr := L.Read(ctx, id, 0, math.MaxInt64, "wake")
 
 	// Assert
+	if took := slices.DeleteFunc(wakes, func(en ledger.Entry) bool { return !strings.Contains(string(en.Value), `"command":"c1"`) }); again != nil || readErr != nil || len(took) != 1 {
+		t.Fatalf("the redelivery %v; the log holds command c1 %d times (%v); want it once", again, len(took), readErr)
+	}
 	want := fmt.Sprintf("Job %s/s1/ship (ship) completed:\nshipped", id)
 	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != want {
 		t.Fatalf("recover %v, end %+v, status %+v %v; want the turn ended with %q", recoverErr, end, st, stErr, want)
@@ -234,7 +241,7 @@ func turn(t *testing.T, e *engine.Engine, id session.ID, wake func() error) []se
 // prompt is a turn of the prompt text.
 func prompt(t *testing.T, e *engine.Engine, id session.ID, text string) []session.Event {
 	t.Helper()
-	return turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{Text: text}) })
+	return turn(t, e, id, func() error { return e.Prompt(t.Context(), id, "", session.Prompt{Text: text}) })
 }
 
 // untilEnd reads sub until the turn completes, parks or fails, and returns
@@ -291,10 +298,10 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 	_, nobody := e.CreateSession(ctx, session.Create{Specialist: "nobody"})
 	_, billing := e.CreateSession(ctx, session.Create{Agent: "billing"})
 	invalid := map[string]error{
-		"a prompt's MCP servers":       e.Prompt(ctx, id, session.Prompt{Text: "x", MCPServers: []session.MCPServer{server, server}}),
-		"a prompt's state with no key": e.Prompt(ctx, id, session.Prompt{Text: "x", State: map[string]any{"": 1}}),
-		"a resume's bad state":         e.Resume(ctx, id, session.Resume{State: map[string]any{"f": func() {}}}),
-		"an answer to no ask":          e.Resume(ctx, id, session.Resume{CallID: "nope", Answer: session.Answer{Text: "x"}}),
+		"a prompt's MCP servers":       e.Prompt(ctx, id, "", session.Prompt{Text: "x", MCPServers: []session.MCPServer{server, server}}),
+		"a prompt's state with no key": e.Prompt(ctx, id, "", session.Prompt{Text: "x", State: map[string]any{"": 1}}),
+		"a resume's bad state":         e.Resume(ctx, id, "", session.Resume{State: map[string]any{"f": func() {}}}),
+		"an answer to no ask":          e.Resume(ctx, id, "", session.Resume{CallID: "nope", Answer: session.Answer{Text: "x"}}),
 		"a renewal naming nothing":     e.Renewed(ctx, id),
 	}
 
@@ -329,8 +336,8 @@ func hostedWith(t *testing.T, cfg engine.Config, provider string, m agenthost.Ma
 // created under it. A closed session is not found, by its engine and by
 // another one that reads its log, takes no prompt, and closes again
 // without an error. Deleting its tree erases it and the sessions created
-// under it, and ends their subscribers. An unknown session, or parent, is
-// not found.
+// under it, and ends their subscribers, and is safe to repeat; a delete
+// names the tree by its root, and is the owner's. An unknown session, or parent, is not found.
 func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -352,14 +359,16 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
 	until(t, childSub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
 	_, closed := e.Status(ctx, root)
-	promptErr := e.Prompt(ctx, root, session.Prompt{Text: "more"})
+	promptErr := e.Prompt(ctx, root, "", session.Prompt{Text: "more"})
 	again := e.Close(ctx, root)
 	cfg.Addr, cfg.Registry = "proc-b", reg
 	other := start(t, cfg)
 	_, read := other.Status(ctx, root)
 
 	// Act
+	childDelete, otherDelete := e.Delete(ctx, child), other.Delete(ctx, root)
 	deleteErr := e.Delete(ctx, root)
+	deletedAgain := e.Delete(ctx, root)
 	for range sub.Events() {
 	}
 	for range childSub.Events() {
@@ -370,7 +379,7 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	_, jobs := e.Jobs(ctx, "nope")
 	_, status := e.Status(ctx, "nope")
 	unknown := map[string]error{
-		"a close": e.Close(ctx, "nope"), "a renewal": e.Renewed(ctx, "nope", "crm"), "a prompt": e.Prompt(ctx, "nope", session.Prompt{Text: "hi"}),
+		"a close": e.Close(ctx, "nope"), "a renewal": e.Renewed(ctx, "nope", "crm"), "a prompt": e.Prompt(ctx, "nope", "", session.Prompt{Text: "hi"}),
 		"a status": status, "a subscribe": subscribe, "its jobs": jobs, "a child of it": orphan,
 	}
 
@@ -378,8 +387,11 @@ func TestEngine_deleteErasesAClosedTree(t *testing.T) {
 	if !errors.Is(closed, ledger.ErrNotFound) || !errors.Is(read, ledger.ErrNotFound) || !errors.Is(promptErr, ledger.ErrNotFound) || again != nil {
 		t.Fatalf("the closed session %v, read by another engine %v, a prompt %v, a second close %v; want not found thrice, and the close safe to repeat", closed, read, promptErr, again)
 	}
-	if deleteErr != nil || !errors.Is(sub.Err(), ledger.ErrNotFound) || !errors.Is(childSub.Err(), ledger.ErrNotFound) || !errors.Is(childErr, ledger.ErrNotFound) {
-		t.Fatalf("delete %v, its subscribers %v and %v, then its child %v; want the tree gone, and its subscribers ended", deleteErr, sub.Err(), childSub.Err(), childErr)
+	if owned, ok := errors.AsType[*engine.OwnerError](otherDelete); !errors.Is(childDelete, fault.ErrInvalid) || !ok || owned.Owner != "proc-a" {
+		t.Fatalf("a delete of the child %v, by another engine %v; want it invalid, and the other engine naming proc-a", childDelete, otherDelete)
+	}
+	if deleteErr != nil || deletedAgain != nil || !errors.Is(sub.Err(), ledger.ErrNotFound) || !errors.Is(childSub.Err(), ledger.ErrNotFound) || !errors.Is(childErr, ledger.ErrNotFound) {
+		t.Fatalf("delete %v, again %v, its subscribers %v and %v, then its child %v; want the tree gone, the delete safe to repeat, and its subscribers ended", deleteErr, deletedAgain, sub.Err(), childSub.Err(), childErr)
 	}
 	for name, err := range unknown {
 		if !errors.Is(err, ledger.ErrNotFound) {
@@ -411,7 +423,7 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsContextEnds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-started
@@ -421,7 +433,7 @@ func TestEngine_shutdownWaitsForItsSessionsUntilItsContextEnds(t *testing.T) {
 	// Act
 	err = e.Shutdown(ended)
 	close(hold)
-	promptErr := e.Prompt(ctx, id, session.Prompt{Text: "more"})
+	promptErr := e.Prompt(ctx, id, "", session.Prompt{Text: "more"})
 
 	// Assert
 	if !errors.Is(err, context.Canceled) || promptErr == nil || !strings.Contains(promptErr.Error(), "shut down") {
@@ -450,7 +462,7 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 	st, statusErr := second.Status(ctx, id)
 	_, headErr := second.Head(ctx, id)
 	_, child := second.CreateSession(ctx, session.Create{Parent: id})
-	driven := map[string]error{"a prompt": second.Prompt(ctx, id, session.Prompt{Text: "hi"}), "a child": child}
+	driven := map[string]error{"a prompt": second.Prompt(ctx, id, "", session.Prompt{Text: "hi"}), "a child": child}
 
 	// Assert
 	if statusErr != nil || headErr != nil || st.State != session.Running {
@@ -469,7 +481,7 @@ func TestEngine_aSessionAnotherProcessOwnsIsReadButNotDriven(t *testing.T) {
 // engine opens with host, and its registry.
 func registered(t *testing.T, cfg engine.Config, m agenthost.Manifest, s agenthost.Secrets, host registrytest.Tools) (*engine.Engine, *registry.Server) {
 	t.Helper()
-	reg := registry.New(registry.Config{})
+	reg := registry.New(registry.Config{AgentHosts: []string{registrytest.ID}})
 	if _, err := registrytest.Register(t, reg, m, s, host.Serve); err != nil {
 		t.Fatal(err)
 	}

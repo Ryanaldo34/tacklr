@@ -1,16 +1,20 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
@@ -45,6 +49,47 @@ func TestNeeds_aRegistrationSharesTheBrainOfAnEqualConfigAndNotOfAChangedOne(t *
 	// Assert
 	if first != again || first == changed {
 		t.Fatalf("keys %q, %q, %q; want the equal config shared and the changed one apart", first, again, changed)
+	}
+}
+
+// TestGet_aBuildHoldsUpOnlyTheCallersOfItsKey: a key's build runs once,
+// with the live resources unlocked: a caller of another key gets its
+// value meanwhile, and one of the same key waits for it until its
+// context ends.
+func TestGet_aBuildHoldsUpOnlyTheCallersOfItsKey(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	srv := registry.New(registry.Config{AgentHosts: []string{registrytest.ID}})
+	if _, err := registrytest.Register(t, srv, registrytest.Manifest(), registrytest.Secrets(""), registrytest.Tools{}.Serve); err != nil {
+		t.Fatal(err)
+	}
+	reg, l := srv.Active(), newLive(srv, nil)
+	var builds atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	slow := func(context.Context) (any, func(), error) {
+		if builds.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return "slow", func() {}, nil
+	}
+	built := make(chan any, 1)
+	go func() {
+		v, _ := l.get(t.Context(), reg, "slow", slow)
+		built <- v
+	}()
+	<-started
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	// Act
+	fast, fastErr := l.get(t.Context(), reg, "fast", func(context.Context) (any, func(), error) { return "fast", func() {}, nil })
+	_, waitErr := l.get(ended, reg, "slow", slow)
+	close(release)
+
+	// Assert
+	if slowValue := <-built; fast != "fast" || fastErr != nil || !errors.Is(waitErr, context.Canceled) || slowValue != "slow" || builds.Load() != 1 {
+		t.Fatalf("fast %v %v, a waiter %v, slow %v built %d times; want fast at once, the waiter's context's end, and slow built once", fast, fastErr, waitErr, slowValue, builds.Load())
 	}
 }
 

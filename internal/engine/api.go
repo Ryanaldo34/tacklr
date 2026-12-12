@@ -26,13 +26,16 @@ const (
 	wakeLapsed wakeKind = "lapsed"
 )
 
-// wake is one mailbox event. Interrupt is set when Kind is wakeInterrupt;
-// Job is set when it is wakeJob, and names the job when it is wakeLapsed,
-// with Expired; Renewed is set when it is wakeRenewed. Trace is the trace
-// context of the request that sent it (the client's span), so the turn it
-// starts or resumes is part of that request's trace.
+// wake is one mailbox event. Command names a prompt, resume or interrupt
+// a host sent for good (Engine.Prompt). Interrupt is set when Kind is
+// wakeInterrupt; Job is set when it is wakeJob, and names the job when it
+// is wakeLapsed, with Expired; Renewed is set when it is wakeRenewed.
+// Trace is the trace context of the request that sent it (the client's
+// span), so the turn it starts or resumes is part of that request's
+// trace.
 type wake struct {
 	Kind      wakeKind          `json:"kind"`
+	Command   string            `json:"command,omitempty"`
 	Prompt    session.Prompt    `json:"prompt,omitzero"`
 	Resume    session.Resume    `json:"resume,omitzero"`
 	Interrupt session.Interrupt `json:"interrupt,omitzero"`

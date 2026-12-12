@@ -95,7 +95,7 @@ func linked(t *testing.T, a agent, tn turn) *harness {
 	if a.secrets.Providers == nil {
 		a.secrets.Providers = registrytest.Secrets("").Providers
 	}
-	reg := registry.New(registry.Config{})
+	reg := registry.New(registry.Config{AgentHosts: []string{registrytest.ID}})
 	if _, err := registrytest.Register(t, reg, m, a.secrets, a.host.Serve); err != nil {
 		t.Fatal(err)
 	}

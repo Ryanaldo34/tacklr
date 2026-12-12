@@ -62,7 +62,8 @@ func start() error {
 
 // linkOf is the link to the engine the environment getenv reads names:
 // its URL, the CA bundle that verifies it and the agent host's client
-// certificate.
+// certificate, which each handshake reads again, so a rotated certificate
+// takes effect at the next connection.
 func linkOf(getenv func(string) string) (tacklr.Link, error) {
 	roots := x509.NewCertPool()
 	ca, err := os.ReadFile(getenv("ENGINE_CA"))
@@ -72,13 +73,16 @@ func linkOf(getenv func(string) string) (tacklr.Link, error) {
 	if err != nil {
 		return tacklr.Link{}, fmt.Errorf("ENGINE_CA: %w", err)
 	}
-	cert, err := tls.LoadX509KeyPair(getenv("AGENT_HOST_CERT"), getenv("AGENT_HOST_KEY"))
-	if err != nil {
+	certPath, keyPath := getenv("AGENT_HOST_CERT"), getenv("AGENT_HOST_KEY")
+	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
 		return tacklr.Link{}, fmt.Errorf("AGENT_HOST_CERT and AGENT_HOST_KEY: %w", err)
 	}
 	return tacklr.Link{
 		URL: cmp.Or(getenv("ENGINE_URL"), "https://engine:7443"),
-		TLS: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13},
+		TLS: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+			return &cert, err
+		}},
 	}, nil
 }
 

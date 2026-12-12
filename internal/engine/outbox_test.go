@@ -72,7 +72,7 @@ func TestOutbox_aBusThatFailsIsPublishedToAgainOnceItTakesThem(t *testing.T) {
 	b.Fails, b.Hold = 3, make(chan struct{})
 	e, _ := hostedWith(t, engine.Config{Bus: b}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, e, session.Create{})
-	turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{Text: "hi"}) })
+	turn(t, e, id, func() error { return e.Prompt(t.Context(), id, "", session.Prompt{Text: "hi"}) })
 
 	// Act
 	close(b.Hold)
@@ -95,7 +95,7 @@ func TestOutbox_aRestartedEnginePublishesFromWhereTheLedgerSaysTheBusHasEvents(t
 	first := bustest.New()
 	before, _ := hostedWith(t, engine.Config{Ledger: L, Bus: first}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, before, session.Create{})
-	if err := before.Prompt(t.Context(), id, session.Prompt{Text: "hi"}); err != nil {
+	if err := before.Prompt(t.Context(), id, "", session.Prompt{Text: "hi"}); err != nil {
 		t.Fatal(err)
 	}
 	_, published := first.Until(t, completes(1))
@@ -120,7 +120,8 @@ func TestOutbox_aRestartedEnginePublishesFromWhereTheLedgerSaysTheBusHasEvents(t
 
 // TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead: a session
 // whose read fails in the ledger is left for its next wake, and a recover
-// takes back the others, publishing the events the bus did not take.
+// takes back the others, publishing the events the bus did not take; a
+// delete of it fails with the ledger's error.
 func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -148,10 +149,11 @@ func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
 	// Act
 	err := after.Recover(t.Context())
 	_, published := b.Until(t, completes(1))
+	deleteErr := after.Delete(t.Context(), "unreadable")
 
 	// Assert
-	if want := loggedSeqs(t, after, id); err != nil || !slices.Equal(seqs(published, id), want) {
-		t.Fatalf("recover %v; the bus has seqs %v, want the log's %v", err, seqs(published, id), want)
+	if want := loggedSeqs(t, after, id); err != nil || !slices.Equal(seqs(published, id), want) || !errors.Is(deleteErr, errRefused) {
+		t.Fatalf("recover %v; the bus has seqs %v, want the log's %v; delete %v, want the ledger's error", err, seqs(published, id), want, deleteErr)
 	}
 }
 
@@ -204,7 +206,7 @@ func TestOutbox_aLedgerThatCannotRecordWhatTheBusHasHasItsEventsPublishedAgain(t
 	id := create(t, e, session.Create{})
 
 	// Act
-	err := e.Prompt(t.Context(), id, session.Prompt{Text: "hi"})
+	err := e.Prompt(t.Context(), id, "", session.Prompt{Text: "hi"})
 	_, got := b.Until(t, completes(2))
 	failing.Store("")
 	want := loggedSeqs(t, e, id)

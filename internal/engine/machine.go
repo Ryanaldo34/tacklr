@@ -207,19 +207,20 @@ func (t *sessionState) closed() bool {
 	return t.Phase == phaseClosed || slices.ContainsFunc(t.Mail, func(q queued) bool { return q.Wake.Kind == wakeClose })
 }
 
-// admit reports whether the session, which took prompts prompts, takes
-// w into its mailbox. A wake of a command the session took (wake.command)
-// is that command delivered again, and it does not take it: a prompt
-// whose Number it took, an interrupt of an earlier prompt's turn, a
-// resume of a call already answered, and any wake once the session was
-// delivered a close. A wake to a session that ended is not found, except
-// a close; a prompt past the next is a *PromptError; a resume's answer
-// must answer an ask the session's turn waits on (round.asked): it
-// fails with fault.ErrInvalid.
-func (t *sessionState) admit(prompts int, w wake) (bool, error) {
+// admit reports whether the session, which took prompts prompts and the
+// commands took, takes w into its mailbox. A wake of a command the
+// session took is that command delivered again, and it does not take it:
+// a wake of a Command it took, a prompt whose Number it took, an
+// interrupt of an earlier prompt's turn, a resume of a call already
+// answered, and any wake once the session was delivered a close. A wake
+// to a session that ended is not found, except a close; a prompt past the
+// next is a *PromptError; a resume's answer must answer an ask the
+// session's turn waits on (round.asked): it fails with fault.ErrInvalid.
+func (t *sessionState) admit(prompts int, took map[string]bool, w wake) (bool, error) {
 	n, prompt := w.Prompt.Number, w.Kind == wakePrompt
 	switch {
 	case t.closed(),
+		took[w.Command],
 		prompt && n != 0 && n <= prompts,
 		w.Kind == wakeInterrupt && w.Interrupt.Prompt != 0 && w.Interrupt.Prompt < prompts,
 		w.Kind == wakeResume && t.Round.answered(w.Resume.CallID):

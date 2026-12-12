@@ -128,8 +128,9 @@ func (s *Server) do(ctx context.Context, caller agenthost.Caller, c wire.Command
 }
 
 // run runs c on the engine, once authorized, and is its result, with the
-// engine's errors as they are. A command of no action the host API has is
-// invalid.
+// engine's errors as they are: c's ID, when set, names its prompt, resume
+// or interrupt for good, which the session takes once. A command of no
+// action the host API has is invalid.
 func (s *Server) run(ctx context.Context, c wire.Command) (any, error) {
 	e := s.cfg.Engine
 	switch c.Action {
@@ -150,11 +151,11 @@ func (s *Server) run(ctx context.Context, c wire.Command) (any, error) {
 		}
 		return wire.Created{ID: c.Session}, nil
 	case wire.ActionPrompt:
-		return struct{}{}, e.Prompt(ctx, c.Session, c.Prompt)
+		return struct{}{}, e.Prompt(ctx, c.Session, c.ID, c.Prompt)
 	case wire.ActionResume:
-		return struct{}{}, e.Resume(ctx, c.Session, c.Resume)
+		return struct{}{}, e.Resume(ctx, c.Session, c.ID, c.Resume)
 	case wire.ActionInterrupt:
-		return struct{}{}, e.Interrupt(ctx, c.Session, c.Interrupt)
+		return struct{}{}, e.Interrupt(ctx, c.Session, c.ID, c.Interrupt)
 	case wire.ActionClose:
 		return struct{}{}, e.Close(ctx, c.Session)
 	case wire.ActionDelete:
@@ -318,9 +319,9 @@ var socketActions = []string{wire.ActionPrompt, wire.ActionResume, wire.ActionIn
 // c.After, logged and live, until the caller or the engine closes it or
 // the session is gone, which it sends as a rejection with no command
 // before it closes; and each command of socketActions the caller sends
-// for the session (do), which it answers with done or its rejection: any
-// other is invalid. It fails, before the
-// socket opens, as do does.
+// for the session (do), which it answers with done or its rejection, by
+// the command's ID, which names its answer alone: any other is invalid. It
+// fails, before the socket opens, as do does.
 func (s *Server) subscribe(w http.ResponseWriter, r *http.Request, caller agenthost.Caller, c wire.Command) error {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -332,7 +333,7 @@ func (s *Server) subscribe(w http.ResponseWriter, r *http.Request, caller agenth
 		return err
 	}
 	defer sub.Close()
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return nil
 	}
@@ -345,8 +346,8 @@ func (s *Server) subscribe(w http.ResponseWriter, r *http.Request, caller agenth
 			if wsjson.Read(ctx, conn, &in) != nil {
 				return
 			}
-			in.Session = c.Session
 			reply := wire.Message{Type: wire.MessageDone, ID: in.ID}
+			in.Session, in.ID = c.Session, ""
 			var err error = &session.Rejection{Kind: session.RejectInvalid, Text: fmt.Sprintf("a socket takes no %s; it takes %v", in.Action, socketActions)}
 			if slices.Contains(socketActions, in.Action) {
 				_, err = s.do(ctx, caller, in)

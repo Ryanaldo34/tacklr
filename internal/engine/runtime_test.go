@@ -25,8 +25,9 @@ import (
 )
 
 // mcpServer is an MCP server over HTTP with one tool, search, which
-// answers found; seen gets each request it serves, with its body.
-func mcpServer(t *testing.T, seen func(r *http.Request, body []byte)) string {
+// answers found; seen gets each request, with its body, and the server
+// serves it when seen reports true, else refuses it as down.
+func mcpServer(t *testing.T, seen func(r *http.Request, body []byte) bool) string {
 	t.Helper()
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "kb", Version: "v0.0.1"}, nil)
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{Name: "search", Description: "Searches the knowledge base."},
@@ -36,7 +37,10 @@ func mcpServer(t *testing.T, seen func(r *http.Request, body []byte)) string {
 	handler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return srv }, nil)
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		seen(r, body)
+		if !seen(r, body) {
+			http.Error(w, "the server is down", http.StatusServiceUnavailable)
+			return
+		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		handler.ServeHTTP(w, r)
 	}))
@@ -55,10 +59,11 @@ func TestEngine_aSessionKeepsItsMCPConnectionUntilItsServersChange(t *testing.T)
 	t.Parallel()
 	// Arrange
 	var connects atomic.Int32
-	url := mcpServer(t, func(_ *http.Request, body []byte) {
+	url := mcpServer(t, func(_ *http.Request, body []byte) bool {
 		if bytes.Contains(body, []byte(`"method":"initialize"`)) {
 			connects.Add(1)
 		}
+		return true
 	})
 	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		if last := openaitest.LastMessage(msgs); last.Role == message.RoleTool {
@@ -73,7 +78,7 @@ func TestEngine_aSessionKeepsItsMCPConnectionUntilItsServersChange(t *testing.T)
 	moved.Headers = []session.MCPHeader{{Name: "X-Tenant", Value: "b"}}
 	promptWith := func(text string, servers []session.MCPServer) []session.Event {
 		return turn(t, e, id, func() error {
-			return e.Prompt(t.Context(), id, session.Prompt{Text: text, MCPServers: servers})
+			return e.Prompt(t.Context(), id, "", session.Prompt{Text: text, MCPServers: servers})
 		})
 	}
 

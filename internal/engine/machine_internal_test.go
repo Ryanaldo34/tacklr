@@ -247,9 +247,10 @@ func TestAdvance_aStepWhoseHarnessLapsedRunsAgainOnceRenewed(t *testing.T) {
 	}
 }
 
-// TestAdmit_aSessionTakesEachCommandOnce: a prompt whose Number the
-// session took, an interrupt of an earlier prompt's turn and any wake
-// after a close are commands delivered again, which it does not take; a
+// TestAdmit_aSessionTakesEachCommandOnce: a wake of a command the session
+// took, a prompt whose Number it took, an interrupt of an earlier
+// prompt's turn and any wake after a close are commands delivered again,
+// which it does not take; a
 // prompt past the next is a *PromptError naming how many it took; a wake
 // to an ended session is not found, but a close; a resume must answer
 // the ask its turn waits on.
@@ -269,6 +270,7 @@ func TestAdmit_aSessionTakesEachCommandOnce(t *testing.T) {
 	}{
 		"the next prompt":                  {open, numbered(3), true, ""},
 		"a prompt with no number":          {open, said("hi"), true, ""},
+		"a prompt of a command it took":    {open, wake{Kind: wakePrompt, Command: "c1", Prompt: session.Prompt{Text: "hi"}}, false, ""},
 		"a prompt it took":                 {open, numbered(2), false, ""},
 		"a prompt past the next":           {open, numbered(5), false, "engine: prompt 5 of session s is not its next: it took 2"},
 		"an interrupt of an earlier turn":  {open, wake{Kind: wakeInterrupt, Interrupt: session.Interrupt{Prompt: 1}}, false, ""},
@@ -281,14 +283,14 @@ func TestAdmit_aSessionTakesEachCommandOnce(t *testing.T) {
 	}
 	for name, c := range cases {
 		// Act
-		take, err := c.st.admit(2, c.w)
+		take, err := c.st.admit(2, map[string]bool{"c1": true}, c.w)
 
 		// Assert
 		if take != c.take || (c.err == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), c.err) {
 			t.Errorf("%s: take %v, %v; want %v, %q", name, take, err, c.take, c.err)
 		}
 	}
-	if _, err := open.admit(2, numbered(5)); !errors.As(err, new(*PromptError)) {
+	if _, err := open.admit(2, nil, numbered(5)); !errors.As(err, new(*PromptError)) {
 		t.Errorf("a prompt past the next %v; want a *PromptError", err)
 	}
 }

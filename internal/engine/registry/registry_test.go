@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"testing"
 
@@ -41,20 +42,24 @@ func TestCheckRefusesWhatTheEngineCannotRun(t *testing.T) {
 	}
 	unnamed := valid
 	unnamed.AgentHost.Name = ""
+	stranger := &x509.Certificate{DNSNames: []string{"intruder.acme.test"}, URIs: []*url.URL{{Scheme: "spiffe", Host: "acme.test", Path: "/intruder"}}}
 	cases := []struct {
 		name string
+		cert *x509.Certificate
 		req  agenthost.Register
 		err  string
 	}{
-		{"another protocol and a manifest that does not decode", agenthost.Register{Protocol: 2, Manifest: json.RawMessage(`{"extra":1}`)},
+		{"another protocol and a manifest that does not decode", registrytest.Certificate, agenthost.Register{Protocol: 2, Manifest: json.RawMessage(`{"extra":1}`)},
 			"protocol 2 is not the engine's 1\nmanifest: frame: body: json: unknown field \"extra\""},
-		{"another protocol and a manifest its secrets do not fit", register(2, unnamed),
+		{"another protocol and a manifest its secrets do not fit", registrytest.Certificate, register(2, unnamed),
 			"protocol 2 is not the engine's 1\nthe agent host has no name: give it one"},
+		{"a client certificate that is no agent host's", stranger, register(agenthost.Protocol, valid),
+			"the client certificate's SANs [\"intruder.acme.test\" \"spiffe://acme.test/intruder\"] name no agent host: add one to the engine's agent hosts"},
 	}
-	s := New(Config{})
+	s := New(Config{AgentHosts: []string{registrytest.ID}})
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := s.check(c.req)
+			_, err := s.check(c.cert, c.req)
 
 			require.EqualError(t, err, c.err)
 		})
@@ -109,8 +114,10 @@ func TestTheEngineAnswersRegisterByItsRequestID(t *testing.T) {
 			req.ID = 3
 			require.NoError(t, agenthost.Write(&body, req))
 			rec := httptest.NewRecorder()
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, agenthost.PathRegister, &body)
+			r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{registrytest.Certificate}}
 
-			New(Config{}).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, agenthost.PathRegister, &body))
+			New(Config{AgentHosts: []string{registrytest.ID}}).ServeHTTP(rec, r)
 			answer, err := agenthost.Read(rec.Body)
 
 			require.NoError(t, err)
@@ -292,7 +299,7 @@ func echoed(t *testing.T, s *Stream, e agenthost.Envelope) agenthost.Envelope {
 }
 
 func TestALaterRegistrationReplacesTheActiveOneWhichDrains(t *testing.T) {
-	s := New(Config{})
+	s := New(Config{AgentHosts: []string{registrytest.ID}})
 	first, second := registrytest.Manifest("lookup"), registrytest.Manifest()
 	secrets := registrytest.Secrets("")
 	raw, err := json.Marshal(first)
@@ -324,7 +331,7 @@ func TestALaterRegistrationReplacesTheActiveOneWhichDrains(t *testing.T) {
 }
 
 func TestAHungUpRegistrationIsRemovedAndItsStreamsReset(t *testing.T) {
-	s := New(Config{})
+	s := New(Config{AgentHosts: []string{registrytest.ID}})
 	host, err := registrytest.Register(t, s, registrytest.Manifest(), registrytest.Secrets(""), echo)
 	require.NoError(t, err)
 	old := s.Active()

@@ -65,7 +65,7 @@ func serve(t *testing.T, m agenthost.Manifest, s agenthost.Secrets, host registr
 func serveQueue(t *testing.T, m agenthost.Manifest, secrets agenthost.Secrets, host registrytest.Tools, events bus.Publisher, q bus.Queue) api {
 	t.Helper()
 	ca := tlstest.NewAuthority(t)
-	reg := registry.New(registry.Config{})
+	reg := registry.New(registry.Config{AgentHosts: []string{registrytest.ID}})
 	if _, err := registrytest.Register(t, reg, m, secrets, host.Serve); err != nil {
 		t.Fatal(err)
 	}

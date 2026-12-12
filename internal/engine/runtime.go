@@ -326,8 +326,8 @@ func (r *run) registered(ctx context.Context) (*registered, error) {
 	return out, err
 }
 
-// errUnbuilt is a step that stopped because what its registration
-// configures could not be built.
+// errUnbuilt is a step that stopped because what its registration or its
+// session configures could not be built.
 var errUnbuilt = errors.New("engine: the agent host's registration could not be built")
 
 // errHook is a step that stopped because its agent host's host hook
@@ -365,10 +365,12 @@ func failed(ctx context.Context, id session.ID, reason string, err error) {
 // engine's credentials, of the active registration, which it waits for,
 // and the turn's mounts. The session keeps its harness while it is in
 // memory: it is built again only once its MCP servers or the active
-// registration changed. It fails with the harness's error, which fails
-// the step, or lapses it for an expiry, and stops with registered's, and
-// with an agent host that failed to give a credential, which run it
-// again.
+// registration changed. It fails with the harness's error when what the
+// session runs is not found or not valid, which fails the step, or with
+// the *fault.Expired credentials it lapsed for, which lapses it. It stops
+// with registered's error, an agent host that failed to give a
+// credential, and any other error of the build, such as an MCP server it
+// could not connect, which run it again.
 func (r *run) harness(ctx context.Context) (h *harness, bindings []mount.Binding, err, stop error) {
 	s := r.s
 	s.mu.Lock()
@@ -383,11 +385,16 @@ func (r *run) harness(ctx context.Context) (h *harness, bindings []mount.Binding
 		h, err := registered.harness(ctx, turn{ID: string(s.id), Root: string(s.rec.Root), Parent: string(parent), Agent: ident.Agent, Specialist: ident.Specialist, MCP: servers})
 		_, host := errors.AsType[*fault.EffectError](err)
 		switch {
+		case err == nil:
 		case host || errors.Is(err, registry.ErrLost):
 			failed(ctx, s.id, "credentials", err)
 			return nil, nil, nil, fmt.Errorf("%w: %w", errHook, err)
-		case err != nil:
+		case errors.Is(err, fault.ErrAuthExpired), errors.Is(err, fault.ErrNotFound), errors.Is(err, fault.ErrInvalid):
 			return nil, nil, err, nil
+		default:
+			err = fmt.Errorf("%w: %w", errUnbuilt, err)
+			failed(ctx, s.id, "build", err)
+			return nil, nil, nil, err
 		}
 		s.h, s.mcp, s.reg = h, servers, registered.Registration
 	}

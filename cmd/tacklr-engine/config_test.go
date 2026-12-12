@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,36 +16,61 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
 )
 
-// pemFiles are a CA bundle, and a certificate and its key, in files.
-type pemFiles struct {
-	ca, cert, key string
+// secret is a CA bundle, and the engine's certificate and its key, in the
+// volume of a Kubernetes secret: each file links to its namesake in
+// ..data, a link to the directory of the secret's current version.
+type secret struct {
+	dir, ca, cert, key string
 }
 
-// writePEM writes the PEM files of a test authority to a directory of the
+// mountSecret mounts a secret of a's material in a directory of the
 // test's.
-func writePEM(t *testing.T) pemFiles {
+func mountSecret(t *testing.T, a *tlstest.Authority) secret {
 	t.Helper()
-	ca := tlstest.NewAuthority(t)
-	cert, key := ca.ClientPEM(t)
 	dir := t.TempDir()
-	f := pemFiles{ca: filepath.Join(dir, "ca.pem"), cert: filepath.Join(dir, "cert.pem"), key: filepath.Join(dir, "key.pem")}
-	for path, content := range map[string]string{f.ca: ca.PEM(), f.cert: cert, f.key: key} {
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+	s := secret{dir: dir, ca: filepath.Join(dir, "ca.pem"), cert: filepath.Join(dir, "cert.pem"), key: filepath.Join(dir, "key.pem")}
+	for _, path := range []string{s.ca, s.cert, s.key} {
+		if err := os.Symlink(filepath.Join("..data", filepath.Base(path)), path); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return f
+	cert, key := a.ServerPEM(t)
+	s.update(t, a.PEM(), cert, key)
+	return s
+}
+
+// update writes a version of the secret of ca, cert and key, and swaps
+// ..data to it, as the kubelet does.
+func (s secret) update(t *testing.T, ca, cert, key string) {
+	t.Helper()
+	version, err := os.MkdirTemp(s.dir, "..version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"ca.pem": ca, "cert.pem": cert, "key.pem": key} {
+		if err := os.WriteFile(filepath.Join(version, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := filepath.Join(s.dir, "..data_tmp")
+	if err := os.Symlink(filepath.Base(version), next); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, filepath.Join(s.dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // minimal is the environment of every required variable, with the files
 // of f, and extra.
-func minimal(f pemFiles, extra map[string]string) func(string) string {
+func minimal(f secret, extra map[string]string) func(string) string {
 	env := map[string]string{
 		"TACKLR_ADDR":                "engine-0:8443",
 		"TACKLR_LEDGER_DSN":          "postgres://tacklr:tacklr@db:5432/tacklr",
 		"TACKLR_TLS_CERT":            f.cert,
 		"TACKLR_TLS_KEY":             f.key,
 		"TACKLR_AGENTHOST_CLIENT_CA": f.ca,
+		"TACKLR_AGENTHOST_IDS":       "spiffe://acme.org/ns/agents/sa/support-bot, agents.acme.org",
 		"TACKLR_HOSTAPI_CLIENT_CA":   f.ca,
 	}
 	maps.Copy(env, extra)
@@ -51,14 +78,15 @@ func minimal(f pemFiles, extra map[string]string) func(string) string {
 }
 
 // TestParseConfig_theRequiredVariablesAloneTakeTheDefaults: an environment
-// of the required variables is the engine's address, its ledger, and both
-// listeners on their default ports with the engine's certificate, each
+// of the required variables is the engine's address, its ledger, its
+// agent hosts, and both listeners on their default ports with the
+// engine's certificate, each
 // requiring TLS 1.3 and a client certificate its CA bundle verifies; no
 // bus, and the default headers and attributes callers are named in.
 func TestParseConfig_theRequiredVariablesAloneTakeTheDefaults(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	f := writePEM(t)
+	f := mountSecret(t, tlstest.NewAuthority(t))
 
 	// Act
 	c, err := parseConfig(minimal(f, nil))
@@ -70,15 +98,16 @@ func TestParseConfig_theRequiredVariablesAloneTakeTheDefaults(t *testing.T) {
 	if c.addr != "engine-0:8443" || c.ledger.ConnConfig.Host != "db" || c.schema != "tacklr" || c.backoff != 0 || c.attach != 0 {
 		t.Fatalf("addr %q, ledger host %q, schema %q, backoff %v, attach %v; want the address, the ledger at db in tacklr and the engine's own waits", c.addr, c.ledger.ConnConfig.Host, c.schema, c.backoff, c.attach)
 	}
-	if c.agentHostAddr != ":7443" || c.hostAPIAddr != ":8443" || c.bus != "none" || c.gateways != nil {
-		t.Fatalf("agent hosts on %q, host API on %q, bus %q, gateways %v; want :7443, :8443, none and none", c.agentHostAddr, c.hostAPIAddr, c.bus, c.gateways)
+	if c.agentHostAddr != ":7443" || c.hostAPIAddr != ":8443" || c.bus != "none" || c.gateways != nil || !slices.Equal(c.agentHosts, []string{"spiffe://acme.org/ns/agents/sa/support-bot", "agents.acme.org"}) {
+		t.Fatalf("agent hosts %v on %q, host API on %q, bus %q, gateways %v; want the SPIFFE ID and the DNS name on :7443, :8443, none and none", c.agentHosts, c.agentHostAddr, c.hostAPIAddr, c.bus, c.gateways)
 	}
 	if c.subjectHeader != "X-Tacklr-Subject" || c.claimsHeader != "X-Tacklr-Claims" || c.subjectAttribute != "subject" || c.claimsAttribute != "claims" {
 		t.Fatalf("headers %q %q, attributes %q %q; want the defaults", c.subjectHeader, c.claimsHeader, c.subjectAttribute, c.claimsAttribute)
 	}
 	for name, cfg := range map[string]*tls.Config{"agent host": c.agentHostTLS, "host API": c.hostAPITLS} {
-		if len(cfg.Certificates) != 1 || cfg.ClientCAs == nil || cfg.ClientAuth != tls.RequireAndVerifyClientCert || cfg.MinVersion != tls.VersionTLS13 {
-			t.Fatalf("the %s listener's TLS %+v; want the engine's certificate, verified client certificates and TLS 1.3", name, cfg)
+		handshake, err := cfg.GetConfigForClient(&tls.ClientHelloInfo{})
+		if err != nil || len(handshake.Certificates) != 1 || handshake.ClientCAs == nil || handshake.ClientAuth != tls.RequireAndVerifyClientCert || handshake.MinVersion != tls.VersionTLS13 {
+			t.Fatalf("the %s listener's TLS %+v %v; want the engine's certificate, verified client certificates and TLS 1.3", name, handshake, err)
 		}
 	}
 }
@@ -91,7 +120,7 @@ func TestParseConfig_theRequiredVariablesAloneTakeTheDefaults(t *testing.T) {
 func TestParseConfig_everyOptionalVariableConfiguresItsSetting(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	f := writePEM(t)
+	f := mountSecret(t, tlstest.NewAuthority(t))
 	common := map[string]string{
 		"TACKLR_LEDGER_SCHEMA":            "ledger",
 		"TACKLR_BACKOFF":                  "2s",
@@ -139,8 +168,11 @@ func TestParseConfig_everyOptionalVariableConfiguresItsSetting(t *testing.T) {
 	if viaNATS.bus != "nats" || n.URL != "tls://nats:4222" || n.Subject != "tacklr.events" || n.Stream != "COMMANDS" || n.Consumer != "engine" || n.User != "engine" || n.Password != "secret" {
 		t.Fatalf("bus %q %+v; want nats with its variables'", viaNATS.bus, n)
 	}
-	if n.TLS == nil || n.TLS.RootCAs == nil || len(n.TLS.Certificates) != 1 {
+	if n.TLS == nil || n.TLS.RootCAs == nil || n.TLS.GetClientCertificate == nil {
 		t.Fatalf("nats TLS %+v; want NATS_CA's roots and NATS_CERT's client certificate", n.TLS)
+	}
+	if cert, err := n.TLS.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil || len(cert.Certificate) != 1 {
+		t.Fatalf("nats client certificate %v %v; want NATS_CERT's", cert, err)
 	}
 }
 
@@ -149,7 +181,7 @@ func TestParseConfig_everyOptionalVariableConfiguresItsSetting(t *testing.T) {
 // names each variable at fault.
 func TestParseConfig_oneErrorNamesEveryVariableThatIsMissingOrNotValid(t *testing.T) {
 	t.Parallel()
-	f := writePEM(t)
+	f := mountSecret(t, tlstest.NewAuthority(t))
 	notPEM := filepath.Join(t.TempDir(), "empty.pem")
 	if err := os.WriteFile(notPEM, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -162,7 +194,7 @@ func TestParseConfig_oneErrorNamesEveryVariableThatIsMissingOrNotValid(t *testin
 		{
 			name: "an empty environment names every required variable",
 			env:  func(string) string { return "" },
-			want: []string{"TACKLR_ADDR is required", "TACKLR_LEDGER_DSN is required", "TACKLR_TLS_CERT is required", "TACKLR_TLS_KEY is required", "TACKLR_AGENTHOST_CLIENT_CA is required", "TACKLR_HOSTAPI_CLIENT_CA is required"},
+			want: []string{"TACKLR_ADDR is required", "TACKLR_LEDGER_DSN is required", "TACKLR_TLS_CERT is required", "TACKLR_TLS_KEY is required", "TACKLR_AGENTHOST_CLIENT_CA is required", "TACKLR_HOSTAPI_CLIENT_CA is required", "TACKLR_AGENTHOST_IDS is required"},
 		},
 		{
 			name: "values that are not valid name their variables",
@@ -171,17 +203,17 @@ func TestParseConfig_oneErrorNamesEveryVariableThatIsMissingOrNotValid(t *testin
 				"TACKLR_TLS_KEY": f.ca, "TACKLR_AGENTHOST_CLIENT_CA": notPEM, "TACKLR_HOSTAPI_CLIENT_CA": filepath.Join(t.TempDir(), "missing.pem"),
 				"TACKLR_HOSTAPI_GATEWAYS": "CN=gateway", "TACKLR_BUS": "kafka",
 			}),
-			want: []string{"TACKLR_LEDGER_DSN is not", "TACKLR_BACKOFF", "TACKLR_AGENTHOST_ATTACH_TIMEOUT", "TACKLR_TLS_CERT and TACKLR_TLS_KEY", "TACKLR_AGENTHOST_CLIENT_CA: the file holds no PEM", "TACKLR_HOSTAPI_CLIENT_CA: open", "TACKLR_HOSTAPI_GATEWAYS", "TACKLR_BUS"},
+			want: []string{"TACKLR_LEDGER_DSN is not", "TACKLR_BACKOFF", "TACKLR_AGENTHOST_ATTACH_TIMEOUT", "TACKLR_TLS_CERT and TACKLR_TLS_KEY", "TACKLR_AGENTHOST_CLIENT_CA: the file holds no PEM", "TACKLR_HOSTAPI_CLIENT_CA: stat", "TACKLR_HOSTAPI_GATEWAYS", "TACKLR_BUS"},
 		},
 		{
-			name: "aws needs a region and a topic or a queue",
-			env:  minimal(f, map[string]string{"TACKLR_BUS": "aws"}),
-			want: []string{"AWS_REGION is required", "TACKLR_AWS_TOPIC_ARN, TACKLR_AWS_QUEUE_URL or both"},
+			name: "aws needs a region and a topic, even with a queue",
+			env:  minimal(f, map[string]string{"TACKLR_BUS": "aws", "TACKLR_AWS_QUEUE_URL": "http://localstack:4566/1/commands.fifo"}),
+			want: []string{"AWS_REGION is required", "TACKLR_AWS_TOPIC_ARN is required"},
 		},
 		{
-			name: "nats needs a server and a subject or a whole queue, and a whole client certificate",
+			name: "nats needs a server, a subject even with a queue, a whole queue and a whole client certificate",
 			env:  minimal(f, map[string]string{"TACKLR_BUS": "nats", "TACKLR_NATS_CONSUMER": "engine", "NATS_CERT": f.cert}),
-			want: []string{"TACKLR_NATS_URL is required", "TACKLR_NATS_STREAM and TACKLR_NATS_CONSUMER go together", "TACKLR_NATS_SUBJECT, TACKLR_NATS_STREAM", "NATS_CERT and NATS_KEY go together"},
+			want: []string{"TACKLR_NATS_URL is required", "TACKLR_NATS_STREAM and TACKLR_NATS_CONSUMER go together", "TACKLR_NATS_SUBJECT is required", "NATS_CERT and NATS_KEY go together"},
 		},
 	}
 	for _, tt := range tests {
@@ -203,5 +235,55 @@ func TestParseConfig_oneErrorNamesEveryVariableThatIsMissingOrNotValid(t *testin
 				}
 			}
 		})
+	}
+}
+
+// TestParseConfig_theListenersTakeRotatedFilesAtTheNextHandshake: once a
+// Kubernetes secret of the engine's certificate and a listener's client
+// CA bundle swaps to a new version, the next handshake serves the new
+// certificate and verifies clients with the new bundle; a version whose
+// certificate does not load leaves the last good material in place.
+func TestParseConfig_theListenersTakeRotatedFilesAtTheNextHandshake(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	first, second := tlstest.NewAuthority(t), tlstest.NewAuthority(t)
+	f := mountSecret(t, first)
+	c, err := parseConfig(minimal(f, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	handshake := func(a *tlstest.Authority) error {
+		served := make(chan error, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err == nil {
+				defer conn.Close()
+				err = tls.Server(conn, c.agentHostTLS).HandshakeContext(t.Context())
+			}
+			served <- err
+		}()
+		conn, err := tls.Dial("tcp", ln.Addr().String(), tlstest.ClientConfig(t, a, a))
+		if err == nil {
+			defer conn.Close()
+		}
+		return errors.Join(err, <-served)
+	}
+	cert, key := second.ServerPEM(t)
+
+	// Act
+	before := handshake(first)
+	f.update(t, second.PEM(), cert, key)
+	rotated := handshake(second)
+	f.update(t, second.PEM(), "not PEM", key)
+	kept := handshake(second)
+
+	// Assert
+	if before != nil || rotated != nil || kept != nil {
+		t.Fatalf("before %v, rotated %v, after a bad version %v; want each handshake with the then current material", before, rotated, kept)
 	}
 }

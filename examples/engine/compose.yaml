@@ -23,8 +23,9 @@ services:
       TACKLR_LEDGER_DSN: postgres://tacklr:tacklr@postgres:5432/tacklr?sslmode=disable
       TACKLR_TLS_CERT: /certs/engine.pem
       TACKLR_TLS_KEY: /certs/engine-key.pem
-      TACKLR_AGENTHOST_CLIENT_CA: /certs/ca.pem
-      TACKLR_HOSTAPI_CLIENT_CA: /certs/ca.pem
+      TACKLR_AGENTHOST_CLIENT_CA: /certs/agenthost-ca.pem
+      TACKLR_AGENTHOST_IDS: spiffe://tacklr.example/agenthost
+      TACKLR_HOSTAPI_CLIENT_CA: /certs/app-ca.pem
     volumes:
       - ./certs:/certs:ro
     ports:

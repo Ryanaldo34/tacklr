@@ -39,22 +39,22 @@ func TestEngine_anInterruptStopsAHangingToolAndAHangingModelRequest(t *testing.T
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-blocking
 
 	// Act
-	parkErr := e.Interrupt(ctx, id, session.Interrupt{})
+	parkErr := e.Interrupt(ctx, id, "", session.Interrupt{})
 	var parkedEvents []session.Event
 	until(t, sub, func(ev session.Event) bool {
 		parkedEvents = append(parkedEvents, ev)
 		return ev.Type == session.EventInterrupted
 	})
 	parked, statusErr := e.Status(ctx, id)
-	resumeErr := e.Prompt(ctx, id, session.Prompt{Text: "think"})
+	resumeErr := e.Prompt(ctx, id, "", session.Prompt{Text: "think"})
 	<-thinking
-	cancelErr := e.Interrupt(ctx, id, session.Interrupt{Cancel: true})
+	cancelErr := e.Interrupt(ctx, id, "", session.Interrupt{Cancel: true})
 	end := last(untilEnd(t, sub))
 
 	// Assert
@@ -90,7 +90,7 @@ func TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff(t *testing.T) {
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	auto := func(on *bool) []session.Event {
-		return turn(t, e, id, func() error { return e.Prompt(ctx, id, session.Prompt{Text: "ship", AutoApprove: on}) })
+		return turn(t, e, id, func() error { return e.Prompt(ctx, id, "", session.Prompt{Text: "ship", AutoApprove: on}) })
 	}
 
 	// Act
@@ -101,7 +101,7 @@ func TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff(t *testing.T) {
 	var resumed []session.Event
 	if ask := last(off).Ask; ask != nil {
 		resumed = turn(t, e, id, func() error {
-			return e.Resume(ctx, id, session.Resume{CallID: ask.CallID, Answer: session.Answer{Option: session.AllowOnce}})
+			return e.Resume(ctx, id, "", session.Resume{CallID: ask.CallID, Answer: session.Answer{Option: session.AllowOnce}})
 		})
 	}
 
@@ -150,7 +150,7 @@ func TestEngine_aPromptTheModelCannotReadFailsItsTurn(t *testing.T) {
 	id := create(t, e, session.Create{})
 
 	// Act
-	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{UserMessage: image}) }))
+	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, "", session.Prompt{UserMessage: image}) }))
 
 	// Assert
 	if end.Type != session.EventError || !strings.Contains(end.Content, "an image needs a URL") {

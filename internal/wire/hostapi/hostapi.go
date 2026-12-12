@@ -36,7 +36,8 @@ const (
 
 // Command is one command or read of the host API: its action, the session
 // it names, and its input, by its action. ID names a socket's command in
-// the Message that answers it.
+// the Message that answers it, and a queued command for good: the session
+// takes a queued prompt, resume or interrupt of an ID once.
 type Command struct {
 	ID        string            `json:"id,omitempty"`
 	Action    string            `json:"action"`

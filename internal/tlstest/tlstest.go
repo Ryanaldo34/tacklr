@@ -102,7 +102,18 @@ func (a *Authority) PEM() string {
 // ClientPEM is a client certificate from a and its key, in PEM.
 func (a *Authority) ClientPEM(t *testing.T) (cert, key string) {
 	t.Helper()
-	certificate := ClientConfig(t, a, a).Certificates[0]
+	return encode(t, ClientConfig(t, a, a).Certificates[0])
+}
+
+// ServerPEM is a server certificate for 127.0.0.1 from a and its key, in
+// PEM.
+func (a *Authority) ServerPEM(t *testing.T) (cert, key string) {
+	t.Helper()
+	return encode(t, a.ServerConfig(t).Certificates[0])
+}
+
+func encode(t *testing.T, certificate tls.Certificate) (cert, key string) {
+	t.Helper()
 	der, err := x509.MarshalPKCS8PrivateKey(certificate.PrivateKey)
 	require.NoError(t, err)
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),

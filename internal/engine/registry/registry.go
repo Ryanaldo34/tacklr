@@ -16,11 +16,13 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -58,12 +60,19 @@ type Config struct {
 	// AttachTimeout is how long Open waits for the agent host to attach to a
 	// stream once it sent the work notification. Zero is 10 seconds.
 	AttachTimeout time.Duration
+	// AgentHosts are the identities of the agent hosts that may register:
+	// URI SANs, such as spiffe://acme.org/ns/agents/sa/support-bot, or
+	// DNS names. A registration whose client certificate carries none of
+	// them as a URI or DNS SAN is refused. Every stream an agent host attaches must
+	// have the certificate it registered with.
+	AgentHosts []string
 }
 
 // Server serves the agent host link's registration and attach endpoints.
 type Server struct {
-	attach time.Duration
-	mux    *http.ServeMux
+	attach     time.Duration
+	agentHosts []string
+	mux        *http.ServeMux
 
 	mu sync.Mutex
 	// active is the registration that takes new work, if any; ready is
@@ -77,10 +86,11 @@ type Server struct {
 // New returns a server of config.
 func New(config Config) *Server {
 	s := &Server{
-		attach:  cmp.Or(config.AttachTimeout, 10*time.Second),
-		mux:     http.NewServeMux(),
-		ready:   make(chan struct{}),
-		tickets: map[string]*pending{},
+		attach:     cmp.Or(config.AttachTimeout, 10*time.Second),
+		agentHosts: config.AgentHosts,
+		mux:        http.NewServeMux(),
+		ready:      make(chan struct{}),
+		tickets:    map[string]*pending{},
 	}
 	s.mux.HandleFunc("POST "+agenthost.PathRegister, s.register)
 	for _, e := range []agenthost.Endpoint{agenthost.EndpointCall, agenthost.EndpointMiddleware, agenthost.EndpointHost} {
@@ -262,7 +272,8 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanRegister, trace.WithSpanKind(trace.SpanKindServer))
 	registrations, _ := telemetry.Meter().Int64Counter(telemetry.MetricAgentHostRegistrations, metric.WithDescription("Agent host registrations by outcome"))
 	registered, _ := telemetry.Meter().Int64Gauge(telemetry.MetricAgentHostRegistered, metric.WithDescription("1 while an agent host is registered"))
-	manifest, err := s.check(req)
+	cert := r.TLS.PeerCertificates[0]
+	manifest, err := s.check(cert, req)
 	span.SetAttributes(attribute.String(telemetry.AttrAgentHostName, manifest.AgentHost.Name))
 	if err != nil {
 		span.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeRefused))
@@ -279,7 +290,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	regCtx, cancel := context.WithCancelCause(context.WithoutCancel(r.Context()))
 	reg := &Registration{
 		Digest: agenthost.Digest(req.Manifest), Manifest: manifest, Secrets: req.Secrets,
-		server: s, peer: peer(r), outbox: make(chan agenthost.Envelope), done: make(chan struct{}), ctx: regCtx, cancel: cancel,
+		server: s, peer: cert.Raw, outbox: make(chan agenthost.Envelope), done: make(chan struct{}), ctx: regCtx, cancel: cancel,
 	}
 	s.install(reg)
 	w.WriteHeader(http.StatusOK)
@@ -321,12 +332,20 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// check decodes req's manifest and checks it against req's secrets
-// (agenthost.Validate) and the engine's protocol. It returns every
-// failure, joined.
-func (s *Server) check(req agenthost.Register) (agenthost.Manifest, error) {
+// check checks that cert, the client certificate of the agent host that
+// sent req, carries one of the agent hosts' identities, decodes req's manifest and
+// checks it against req's secrets (agenthost.Validate) and the engine's
+// protocol. It returns every failure, joined.
+func (s *Server) check(cert *x509.Certificate, req agenthost.Register) (agenthost.Manifest, error) {
 	var m agenthost.Manifest
 	var errs []error
+	ids := slices.Clone(cert.DNSNames)
+	for _, u := range cert.URIs {
+		ids = append(ids, u.String())
+	}
+	if !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(s.agentHosts, id) }) {
+		errs = append(errs, fmt.Errorf("the client certificate's SANs %q name no agent host: add one to the engine's agent hosts", ids))
+	}
 	if req.Protocol != agenthost.Protocol {
 		errs = append(errs, fmt.Errorf("protocol %d is not the engine's %d", req.Protocol, agenthost.Protocol))
 	}
@@ -382,7 +401,7 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint a
 	}
 	s.mu.Lock()
 	p, ok := s.tickets[attach.Ticket]
-	ok = ok && p.endpoint == endpoint && bytes.Equal(p.reg.peer, peer(r))
+	ok = ok && p.endpoint == endpoint && bytes.Equal(p.reg.peer, r.TLS.PeerCertificates[0].Raw)
 	if ok {
 		delete(s.tickets, attach.Ticket)
 	}
@@ -417,12 +436,4 @@ func (s *Server) attachStream(w http.ResponseWriter, r *http.Request, endpoint a
 func violation(ctx context.Context, w http.ResponseWriter, text string) {
 	w.WriteHeader(http.StatusOK)
 	_ = agenthost.Write(w, agenthost.New(agenthost.TypeViolation, telemetry.Inject(ctx), agenthost.Violation{Text: text}))
-}
-
-// peer is the client certificate of r's connection.
-func peer(r *http.Request) []byte {
-	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		return nil
-	}
-	return r.TLS.PeerCertificates[0].Raw
 }

@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -131,7 +132,7 @@ func TestEngine_aQueuedJobRunsWhileTheModelGoesOnAndItsOutputArrivesAsAMessage(t
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	<-running
@@ -200,7 +201,7 @@ func TestEngine_aJobThatEndsWithAnErrorFailsToTheModelOrWaitsForItsCredentials(t
 			sub := subscribe(t, e, id)
 
 			// Act
-			if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+			if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go"}); err != nil {
 				t.Fatal(err)
 			}
 			until(t, sub, func(ev session.Event) bool { return ev.Type == tc.until })
@@ -217,11 +218,16 @@ func TestEngine_aJobThatEndsWithAnErrorFailsToTheModelOrWaitsForItsCredentials(t
 // TestEngine_aJobItsToolNoLongerQueuesEndsFailedAfterARestart: a job that
 // ran when its engine stopped runs again on the engine that recovers its
 // session only when its call's tool queues it again; else it ends failed,
-// naming why, and the model is told.
+// naming why, and the model is told. An MCP server of the session that is
+// down as the engine recovers it delays the job's run, and fails it not.
 func TestEngine_aJobItsToolNoLongerQueuesEndsFailedAfterARestart(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	running := make(chan struct{})
+	var down atomic.Bool
+	url := mcpServer(t, func(_ *http.Request, body []byte) bool {
+		return !bytes.Contains(body, []byte(`"method":"initialize"`)) || !down.CompareAndSwap(true, false)
+	})
 	L := memory.New()
 	compiles := queue("compile", func(c registrytest.Call) agenthost.End {
 		close(running)
@@ -232,7 +238,7 @@ func TestEngine_aJobItsToolNoLongerQueuesEndsFailedAfterARestart(t *testing.T) {
 	ctx := t.Context()
 	id := create(t, first, session.Create{})
 	sub := subscribe(t, first, id)
-	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := first.Prompt(ctx, id, "", session.Prompt{Text: "go", MCPServers: []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: url}}}); err != nil {
 		t.Fatal(err)
 	}
 	<-running
@@ -242,6 +248,7 @@ func TestEngine_aJobItsToolNoLongerQueuesEndsFailedAfterARestart(t *testing.T) {
 	if err := first.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
+	down.Store(true)
 	queuesNone := func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "built"}) }
 	second, _ := hostedWith(t, engine.Config{Ledger: L}, echoesJobs(t), registrytest.Manifest("build"), registrytest.Tools{Tools: map[string]func(registrytest.Call){"build": queuesNone}})
 	again := subscribe(t, second, id)
@@ -411,7 +418,7 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	results := map[string]string{}
@@ -424,7 +431,7 @@ func TestEngine_closingASessionStopsItsJobs(t *testing.T) {
 	quickID, _, _ := strings.Cut(strings.TrimPrefix(results["sp1"], "Specialist "), " ")
 	<-buildStarted
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventDelivered && ev.Job == quickID })
-	promptEnded := e.Prompt(ctx, session.ID(quickID), session.Prompt{Text: "more"})
+	promptEnded := e.Prompt(ctx, session.ID(quickID), "", session.Prompt{Text: "more"})
 
 	// Act
 	closeErr := e.Close(ctx, id)

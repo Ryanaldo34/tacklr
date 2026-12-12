@@ -67,10 +67,11 @@ func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *t
 	secret := "kb-" + rand.Text()
 	var mu sync.Mutex
 	var auths []string
-	url := mcpServer(t, func(r *http.Request, _ []byte) {
+	url := mcpServer(t, func(r *http.Request, _ []byte) bool {
 		mu.Lock()
 		defer mu.Unlock()
 		auths = append(auths, r.Header.Get("Authorization"))
+		return true
 	})
 	creds := credstest.New(agenthost.Credential{Name: "mcp:kb", Token: secret})
 	creds.Fail(fault.ErrAuthExpired)
@@ -79,7 +80,7 @@ func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *t
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go", MCPServers: kb(url)}); err != nil {
+	if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go", MCPServers: kb(url)}); err != nil {
 		t.Fatal(err)
 	}
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
@@ -155,7 +156,7 @@ func TestHostHooks_aHostHookThatFailsRunsItsStepAgain(t *testing.T) {
 		return agenthost.ScopeOf{Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}}, nil
 	}
 	creds := &flaky{Credentials: credstest.New(agenthost.Credential{Name: "mcp:kb", Token: "kb-token"})}
-	servers := kb(mcpServer(t, func(*http.Request, []byte) {}))
+	servers := kb(mcpServer(t, func(*http.Request, []byte) bool { return true }))
 	m := withCredentials()
 	m.HostHooks.Scope = true
 	m.Knowledge = &agenthost.Knowledge{Store: agenthost.Backend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}}
@@ -166,7 +167,7 @@ func TestHostHooks_aHostHookThatFailsRunsItsStepAgain(t *testing.T) {
 
 	// Act
 	evs := turn(t, e, id, func() error {
-		return e.Prompt(t.Context(), id, session.Prompt{Text: "go", MCPServers: servers})
+		return e.Prompt(t.Context(), id, "", session.Prompt{Text: "go", MCPServers: servers})
 	})
 
 	// Assert
@@ -210,7 +211,7 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
 	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}}
-	if err := e.Prompt(ctx, id, session.Prompt{Text: "go", Auth: auth}); err != nil {
+	if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go", Auth: auth}); err != nil {
 		t.Fatal(err)
 	}
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })

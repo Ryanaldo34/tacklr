@@ -46,7 +46,7 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMounts(t *testing.T) {
 	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
 
 	// Act
-	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{Text: "go", Auth: auth}) }))
+	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, "", session.Prompt{Text: "go", Auth: auth}) }))
 	children, err := L.Children(t.Context(), id)
 
 	// Assert

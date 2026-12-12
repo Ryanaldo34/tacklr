@@ -2,13 +2,19 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"slices"
+	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -31,10 +37,12 @@ type config struct {
 	// failed before it runs again.
 	backoff time.Duration
 	// agentHostAddr is where agent hosts register, over agentHostTLS;
-	// attach is how long the engine waits for an agent host to attach a
-	// stream it asked for.
+	// agentHosts are the URI or DNS SANs of the client certificates of
+	// the agent hosts that may register; attach is how long the engine waits for an
+	// agent host to attach a stream it asked for.
 	agentHostAddr string
 	agentHostTLS  *tls.Config
+	agentHosts    []string
 	attach        time.Duration
 	// hostAPIAddr is where applications drive sessions, over hostAPITLS.
 	// gateways are the subjects of the client certificates of gateways,
@@ -44,8 +52,10 @@ type config struct {
 	gateways                    []string
 	subjectHeader, claimsHeader string
 	// bus is the vendor of the event bus and the command queue: none,
-	// aws or nats, configured by aws or nats. A queue message names its
-	// caller in its attributes subjectAttribute and claimsAttribute.
+	// aws or nats, configured by aws or nats. A vendor's bus always has
+	// the event bus, which a queue's rejections are published on. A queue
+	// message names its caller in its attributes subjectAttribute and
+	// claimsAttribute.
 	bus                               string
 	aws                               aws.Config
 	nats                              nats.Config
@@ -54,7 +64,8 @@ type config struct {
 
 // parseConfig is the configuration in the environment getenv reads. TLS
 // certificates, keys and CA bundles are paths of PEM files, which it
-// reads. It fails with one error that names every variable that is
+// reads, and which the listeners and the NATS client certificate read
+// again once they changed (pemFiles). It fails with one error that names every variable that is
 // missing or not valid.
 func parseConfig(getenv func(string) string) (config, error) {
 	var errs []error
@@ -76,32 +87,36 @@ func parseConfig(getenv func(string) string) (config, error) {
 		}
 		return d
 	}
-	pool := func(name string) *x509.CertPool {
+	pool := func(name string) *pemFiles[*x509.CertPool] {
 		path := getenv(name)
 		if path == "" {
 			return nil
 		}
-		raw, err := os.ReadFile(path)
-		p := x509.NewCertPool()
-		if err == nil && !p.AppendCertsFromPEM(raw) {
-			err = errors.New("the file holds no PEM certificate")
-		}
+		p, err := loadPEM(func(raw [][]byte) (*x509.CertPool, error) {
+			p := x509.NewCertPool()
+			if !p.AppendCertsFromPEM(raw[0]) {
+				return nil, errors.New("the file holds no PEM certificate")
+			}
+			return p, nil
+		}, path)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		}
 		return p
 	}
-	pair := func(certName, keyName string) []tls.Certificate {
+	pair := func(certName, keyName string) *pemFiles[*tls.Certificate] {
 		certPath, keyPath := getenv(certName), getenv(keyName)
 		if certPath == "" || keyPath == "" {
 			return nil
 		}
-		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+		p, err := loadPEM(func(raw [][]byte) (*tls.Certificate, error) {
+			cert, err := tls.X509KeyPair(raw[0], raw[1])
+			return &cert, err
+		}, certPath, keyPath)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s and %s: %w", certName, keyName, err))
-			return nil
 		}
-		return []tls.Certificate{cert}
+		return p
 	}
 
 	c := config{
@@ -130,8 +145,11 @@ func parseConfig(getenv func(string) string) (config, error) {
 	required("TACKLR_AGENTHOST_CLIENT_CA")
 	required("TACKLR_HOSTAPI_CLIENT_CA")
 	server := pair("TACKLR_TLS_CERT", "TACKLR_TLS_KEY")
-	c.agentHostTLS = &tls.Config{Certificates: server, ClientCAs: pool("TACKLR_AGENTHOST_CLIENT_CA"), ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}
-	c.hostAPITLS = &tls.Config{Certificates: server, ClientCAs: pool("TACKLR_HOSTAPI_CLIENT_CA"), ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}
+	c.agentHostTLS = listenerTLS(server, pool("TACKLR_AGENTHOST_CLIENT_CA"), "h2")
+	c.hostAPITLS = listenerTLS(server, pool("TACKLR_HOSTAPI_CLIENT_CA"), "h2", "http/1.1")
+	if ids := required("TACKLR_AGENTHOST_IDS"); ids != "" {
+		c.agentHosts = strings.FieldsFunc(ids, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+	}
 	if gateways := getenv("TACKLR_HOSTAPI_GATEWAYS"); gateways != "" {
 		if err := json.Unmarshal([]byte(gateways), &c.gateways); err != nil {
 			errs = append(errs, errors.New(`TACKLR_HOSTAPI_GATEWAYS is a JSON array of certificate subjects, such as ["CN=gateway,O=Acme"]`))
@@ -150,8 +168,8 @@ func parseConfig(getenv func(string) string) (config, error) {
 		if c.aws.Region == "" {
 			errs = append(errs, errors.New("AWS_REGION is required with TACKLR_BUS=aws"))
 		}
-		if c.aws.TopicARN == "" && c.aws.QueueURL == "" {
-			errs = append(errs, errors.New("TACKLR_AWS_TOPIC_ARN, TACKLR_AWS_QUEUE_URL or both are required with TACKLR_BUS=aws"))
+		if c.aws.TopicARN == "" {
+			errs = append(errs, errors.New("TACKLR_AWS_TOPIC_ARN is required with TACKLR_BUS=aws: the events, and the queue's rejections, are published on it"))
 		}
 	case "nats":
 		c.nats = nats.Config{
@@ -163,8 +181,17 @@ func parseConfig(getenv func(string) string) (config, error) {
 			Stream:   getenv("TACKLR_NATS_STREAM"),
 			Consumer: getenv("TACKLR_NATS_CONSUMER"),
 		}
-		if roots, certs := pool("NATS_CA"), pair("NATS_CERT", "NATS_KEY"); roots != nil || certs != nil {
-			c.nats.TLS = &tls.Config{RootCAs: roots, Certificates: certs, MinVersion: tls.VersionTLS12}
+		roots, cert := pool("NATS_CA"), pair("NATS_CERT", "NATS_KEY")
+		if roots != nil || cert != nil {
+			c.nats.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		if roots != nil {
+			c.nats.TLS.RootCAs = roots.value
+		}
+		if cert != nil {
+			c.nats.TLS.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return cert.current(info.Context()), nil
+			}
 		}
 		if (getenv("NATS_CERT") == "") != (getenv("NATS_KEY") == "") {
 			errs = append(errs, errors.New("NATS_CERT and NATS_KEY go together"))
@@ -175,11 +202,98 @@ func parseConfig(getenv func(string) string) (config, error) {
 		if (c.nats.Stream == "") != (c.nats.Consumer == "") {
 			errs = append(errs, errors.New("TACKLR_NATS_STREAM and TACKLR_NATS_CONSUMER go together"))
 		}
-		if c.nats.Subject == "" && c.nats.Stream == "" {
-			errs = append(errs, errors.New("TACKLR_NATS_SUBJECT, TACKLR_NATS_STREAM with TACKLR_NATS_CONSUMER, or both are required with TACKLR_BUS=nats"))
+		if c.nats.Subject == "" {
+			errs = append(errs, errors.New("TACKLR_NATS_SUBJECT is required with TACKLR_BUS=nats: the events, and the queue's rejections, are published on it"))
 		}
 	default:
 		errs = append(errs, fmt.Errorf("TACKLR_BUS: %q is none, aws or nats", c.bus))
 	}
 	return c, errors.Join(errs...)
+}
+
+// listenerTLS is the TLS of a listener that serves server's certificate
+// over TLS 1.3, with the ALPN protocols protos, to clients whose
+// certificate clientCAs verifies. Each handshake takes the files' current
+// material.
+func listenerTLS(server *pemFiles[*tls.Certificate], clientCAs *pemFiles[*x509.CertPool], protos ...string) *tls.Config {
+	return &tls.Config{
+		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13, NextProtos: protos,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			return &tls.Config{
+				Certificates: []tls.Certificate{*server.current(hello.Context())}, ClientCAs: clientCAs.current(hello.Context()),
+				ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13, NextProtos: protos,
+			}, nil
+		},
+	}
+}
+
+// pemFiles is what parse made of the PEM files at paths, which current
+// makes again once any of them changed: its path resolves to another file,
+// as a rename over it or the swap of a Kubernetes secret's ..data link
+// does, or the file's size or modification time changed. Checking at each
+// use, rather than on a timer, takes rotated files at the next handshake
+// with no goroutine to stop, for a few stat calls a handshake.
+type pemFiles[T any] struct {
+	paths []string
+	parse func(raw [][]byte) (T, error)
+
+	mu    sync.Mutex
+	seen  []os.FileInfo
+	value T
+}
+
+// loadPEM is the pemFiles of paths, parsed by parse. It fails when a file
+// cannot be read or parse fails.
+func loadPEM[T any](parse func(raw [][]byte) (T, error), paths ...string) (*pemFiles[T], error) {
+	raw, seen, err := readPEM(paths)
+	if err != nil {
+		return nil, err
+	}
+	value, err := parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &pemFiles[T]{paths: paths, parse: parse, seen: seen, value: value}, nil
+}
+
+// current is what parse makes of the files now. Files that changed but do
+// not read or parse, such as half-written ones, leave the last good value
+// in place with a warning, and are read again once they change again.
+func (f *pemFiles[T]) current(ctx context.Context) T {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if slices.EqualFunc(f.paths, f.seen, func(path string, seen os.FileInfo) bool {
+		now, err := os.Stat(path)
+		return err == nil && os.SameFile(now, seen) && now.Size() == seen.Size() && now.ModTime().Equal(seen.ModTime())
+	}) {
+		return f.value
+	}
+	raw, seen, err := readPEM(f.paths)
+	var value T
+	if err == nil {
+		f.seen = seen
+		value, err = f.parse(raw)
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "the engine keeps its last good TLS material: the files changed but do not load", "files", f.paths, "error", err)
+		return f.value
+	}
+	f.value = value
+	return value
+}
+
+// readPEM is the content of each file at paths, and its file info.
+func readPEM(paths []string) ([][]byte, []os.FileInfo, error) {
+	raw, seen := make([][]byte, len(paths)), make([]os.FileInfo, len(paths))
+	for i, path := range paths {
+		info, err := os.Stat(path)
+		if err == nil {
+			raw[i], err = os.ReadFile(path)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		seen[i] = info
+	}
+	return raw, seen, nil
 }

@@ -210,8 +210,22 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 // Delete erases every session of root's tree: their logs and States. Its
 // sessions in memory stop their jobs, their subscriptions end with
 // ledger.ErrNotFound, and they are forgotten; one that runs stops at its
-// next append. Close a session before you delete it.
+// next append. Close a session before you delete it. Deleting a tree that
+// is gone is not an error. It fails with fault.ErrInvalid for a session
+// that is not its tree's root, and with an *OwnerError for a tree another
+// process owns.
 func (e *Engine) Delete(ctx context.Context, root session.ID) error {
+	rec, err := e.cfg.Ledger.Session(ctx, root)
+	switch {
+	case errors.Is(err, ledger.ErrNotFound):
+		return nil
+	case err != nil:
+		return err
+	case rec.Root != root:
+		return fmt.Errorf("%w: session %s is not the root of its tree: delete its root %s", fault.ErrInvalid, root, rec.Root)
+	case rec.Owner != e.cfg.Addr:
+		return &OwnerError{ID: root, Owner: rec.Owner}
+	}
 	if err := e.cfg.Ledger.Delete(ctx, root); err != nil {
 		return err
 	}
@@ -416,24 +430,26 @@ func (e *Engine) CreateSession(ctx context.Context, req session.Create) (session
 // its next model request and a waiting turn waits on; with
 // Prompt.Interrupt, at once (Interrupt). Its MCP servers apply from the
 // session's next step. A session that waits for credentials and takes it
-// queued runs the step that lapsed again.
-func (e *Engine) Prompt(ctx context.Context, id session.ID, p session.Prompt) error {
+// queued runs the step that lapsed again. A command, when set, names the
+// prompt for good: the session takes a prompt, resume or interrupt of a
+// command it took as delivered again, and does nothing.
+func (e *Engine) Prompt(ctx context.Context, id session.ID, command string, p session.Prompt) error {
 	if err := check(p.MCPServers, p.State); err != nil {
 		return err
 	}
-	return e.send(ctx, id, wake{Kind: wakePrompt, Prompt: p})
+	return e.send(ctx, id, wake{Kind: wakePrompt, Command: command, Prompt: p})
 }
 
 // Resume gives the session the user's answer to the ask of a call of its
 // turn, its mounts and state. A session that waits for credentials runs
 // the step that lapsed again. It fails with fault.ErrInvalid for an
 // answer to no call that waits on its user, or one that does not answer
-// its ask (round.asked).
-func (e *Engine) Resume(ctx context.Context, id session.ID, r session.Resume) error {
+// its ask (round.asked). A command names it as it does a prompt.
+func (e *Engine) Resume(ctx context.Context, id session.ID, command string, r session.Resume) error {
 	if err := check(nil, r.State); err != nil {
 		return err
 	}
-	return e.send(ctx, id, wake{Kind: wakeResume, Resume: r})
+	return e.send(ctx, id, wake{Kind: wakeResume, Command: command, Resume: r})
 }
 
 // Renewed tells the tree of session id that the host's Credentials hold
@@ -462,10 +478,10 @@ func (e *Engine) Renewed(ctx context.Context, id session.ID, names ...string) er
 // that ended keep their records). With i.Cancel the turn ends as
 // cancelled, in any phase; else a running turn parks as interrupted
 // (Status.Interrupted), and the next Prompt resumes it. i.StopJobs stops
-// the session's jobs and specialists. The session stays open. It fails as
-// Prompt does.
-func (e *Engine) Interrupt(ctx context.Context, id session.ID, i session.Interrupt) error {
-	return e.send(ctx, id, wake{Kind: wakeInterrupt, Interrupt: i})
+// the session's jobs and specialists. The session stays open. A command
+// names it as it does a prompt. It fails as Prompt does.
+func (e *Engine) Interrupt(ctx context.Context, id session.ID, command string, i session.Interrupt) error {
+	return e.send(ctx, id, wake{Kind: wakeInterrupt, Command: command, Interrupt: i})
 }
 
 // send delivers w, in the trace of ctx, to session id. It fails with

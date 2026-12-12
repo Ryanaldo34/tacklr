@@ -49,6 +49,9 @@ const (
 	// rowPrompts is how many prompts the session took: the Number of its
 	// latest (session.Prompt.Number).
 	rowPrompts = "prompts"
+	// rowCommand is a command the session took (wake.Command), keyed by
+	// its ID, with its kind.
+	rowCommand = "command"
 )
 
 // effectScope is whose side effects records are: a call's, or with Job

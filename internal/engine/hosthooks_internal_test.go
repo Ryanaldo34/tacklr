@@ -14,7 +14,7 @@ import (
 func TestHostCredentials_anAgentHostWithoutTheHookHasEveryCredentialExpired(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	reg := registry.New(registry.Config{})
+	reg := registry.New(registry.Config{AgentHosts: []string{registrytest.ID}})
 	if _, err := registrytest.Register(t, reg, registrytest.Manifest(), registrytest.Secrets(""), registrytest.Tools{}.Serve); err != nil {
 		t.Fatal(err)
 	}

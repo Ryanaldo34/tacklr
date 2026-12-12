@@ -2,8 +2,14 @@
 // Postgres ledger, takes the registration of the agent host whose agents
 // and tools the sessions run, and serves the host API applications drive
 // sessions with. Both listeners take only mTLS clients: agent hosts whose
-// certificates TACKLR_AGENTHOST_CLIENT_CA verifies, and applications or
-// gateways whose certificates TACKLR_HOSTAPI_CLIENT_CA verifies.
+// certificates TACKLR_AGENTHOST_CLIENT_CA verifies and carry a URI or DNS
+// SAN TACKLR_AGENTHOST_IDS lists, and applications or gateways whose
+// certificates TACKLR_HOSTAPI_CLIENT_CA verifies. Give each its own CA.
+// The engine reads its certificate and the client CA bundles again at the
+// first handshake after their files changed, and the NATS client
+// certificate at its next connection, so rotated files take effect
+// without a restart; files that change but do not load leave the last
+// good ones in place, with a warning.
 //
 // Its configuration is the environment, and infrastructure only:
 //
@@ -14,6 +20,7 @@
 //	TACKLR_TLS_CERT, TACKLR_TLS_KEY  required: the engine's server certificate and key
 //	TACKLR_AGENTHOST_ADDR            the agent host listener (:7443)
 //	TACKLR_AGENTHOST_CLIENT_CA       required: the CA bundle of agent hosts
+//	TACKLR_AGENTHOST_IDS             required: the comma-separated URI or DNS SANs of agent host certificates
 //	TACKLR_AGENTHOST_ATTACH_TIMEOUT  how long an agent host has to attach a stream (10s)
 //	TACKLR_HOSTAPI_ADDR              the host API listener (:8443)
 //	TACKLR_HOSTAPI_CLIENT_CA         required: the CA bundle of host API callers
@@ -24,10 +31,10 @@
 //	TACKLR_QUEUE_SUBJECT_ATTRIBUTE   the attribute a queue message names its caller in (subject)
 //	TACKLR_QUEUE_CLAIMS_ATTRIBUTE    the attribute of the caller's claims (claims)
 //	AWS_REGION, AWS_ENDPOINT_URL     with aws: the region, and an endpoint of every service
-//	TACKLR_AWS_TOPIC_ARN             with aws: the SNS FIFO topic of events
+//	TACKLR_AWS_TOPIC_ARN             with aws, required: the SNS FIFO topic of events and rejections
 //	TACKLR_AWS_QUEUE_URL             with aws: the SQS FIFO queue of commands
 //	TACKLR_NATS_URL                  with nats: the server
-//	TACKLR_NATS_SUBJECT              with nats: the subject prefix of events
+//	TACKLR_NATS_SUBJECT              with nats, required: the subject prefix of events and rejections
 //	TACKLR_NATS_STREAM, _CONSUMER    with nats: the stream of commands and its pull consumer
 //	NATS_USER, NATS_PASSWORD         with nats: the user, or NATS_TOKEN
 //	NATS_CA, NATS_CERT, NATS_KEY     with nats: the server's CA bundle, and a client certificate
@@ -122,18 +129,14 @@ func run(ctx context.Context, cfg config) error {
 	var queue bus.Queue
 	switch cfg.bus {
 	case "aws":
-		if cfg.aws.TopicARN != "" {
-			events = aws.NewTopic(cfg.aws, nil)
-		}
+		events = aws.NewTopic(cfg.aws, nil)
 		if cfg.aws.QueueURL != "" {
 			queue = aws.NewQueue(cfg.aws, nil)
 		}
 	case "nats":
-		if cfg.nats.Subject != "" {
-			topic := nats.NewTopic(cfg.nats)
-			defer func() { _ = topic.Close() }()
-			events = topic
-		}
+		topic := nats.NewTopic(cfg.nats)
+		defer func() { _ = topic.Close() }()
+		events = topic
 		if cfg.nats.Stream != "" {
 			q := nats.NewQueue(cfg.nats)
 			defer func() { _ = q.Close() }()
@@ -141,7 +144,7 @@ func run(ctx context.Context, cfg config) error {
 		}
 	}
 
-	reg := registry.New(registry.Config{AttachTimeout: cfg.attach})
+	reg := registry.New(registry.Config{AttachTimeout: cfg.attach, AgentHosts: cfg.agentHosts})
 	e := engine.New(engine.Config{Ledger: ledger, Registry: reg, Addr: cfg.addr, Backoff: cfg.backoff, Bus: events})
 	api := hostapi.New(hostapi.Config{
 		Engine: e, TLS: cfg.hostAPITLS, Gateways: cfg.gateways, SubjectHeader: cfg.subjectHeader, ClaimsHeader: cfg.claimsHeader,

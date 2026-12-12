@@ -47,11 +47,12 @@ func (s *sess) lost() []jobRef {
 // resume runs again the jobs a restart or a lost agent host stream stopped
 // (lost): the tool of each one's call runs again (harness.replay) and
 // gives back the agent host stream the job runs on, where it starts. A job
-// the tool did not queue again, and each one when the session's harness
-// cannot be built, runs to fail with why. It fails with registry.ErrLost
-// when a replay's agent host was lost, and with why the harness's
-// registration could not be had, which stops the run: the next one
-// resumes them.
+// the tool did not queue again runs to fail with why; when the session's
+// harness is not found or not valid, each one fails with its error, and
+// when its credentials lapsed, each one waits for them (runJob). It fails
+// with registry.ErrLost when a replay's agent host was lost, and with why
+// the harness could not be had otherwise (run.harness), which stops the
+// run: the next one resumes them.
 func (r *run) resume() error {
 	s := r.s
 	s.mu.Lock()

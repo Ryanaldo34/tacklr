@@ -74,7 +74,7 @@ func TestEngine_aSessionWhoseLogCannotBeReadAgainEndsItsSubscribers(t *testing.T
 	failing.Store(true)
 
 	// Act
-	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "go"}); err != nil {
+	if err := e.Prompt(t.Context(), id, "", session.Prompt{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
 	for range sub.Events() {

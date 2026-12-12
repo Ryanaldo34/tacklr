@@ -169,7 +169,7 @@ func consuming(t *testing.T, events bus.Publisher, q bus.Queue) {
 // TestConsume_aRejectedCommandIsPublishedThenAcked: a message that is no
 // command, a command the queue does not take and one the engine refuses
 // are published as rejections, keyed by their session (none for a
-// message that names none), then acked.
+// message that names none) and each named apart, then acked.
 func TestConsume_aRejectedCommandIsPublishedThenAcked(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -177,9 +177,11 @@ func TestConsume_aRejectedCommandIsPublishedThenAcked(t *testing.T) {
 	consuming(t, events, q)
 
 	// Act
+	unnamed := queued(wire.Command{Action: wire.ActionStatus, Session: "s1"})
+	unnamed.Receipt = "r2"
 	q.batches <- []bus.Delivery{
 		{Body: []byte("not json"), Receipt: "r1"},
-		queued(wire.Command{ID: "c2", Action: wire.ActionStatus, Session: "s1"}),
+		unnamed,
 		queued(wire.Command{ID: "c3", Action: wire.ActionPrompt, Session: "nope", Prompt: session.Prompt{Text: "hi"}}),
 	}
 	acked := q.acked(t)
@@ -192,14 +194,16 @@ func TestConsume_aRejectedCommandIsPublishedThenAcked(t *testing.T) {
 		kind    session.RejectionKind
 	}
 	var published []rejected
+	names := map[string]bool{}
 	for i, p := range got {
+		names[msgs[i].ID] = true
 		if msgs[i].Key == bus.Token(string(p.Root)) {
 			published = append(published, rejected{p.Command, p.Root, p.Rejection.Kind})
 		}
 	}
-	want := []rejected{{"", "", session.RejectInvalid}, {"c2", "s1", session.RejectInvalid}, {"c3", "nope", session.RejectNotFound}}
-	if !slices.Equal(published, want) || !slices.Equal(acked, []string{"r1", "c2", "c3"}) {
-		t.Fatalf("published %+v, acked %v; want %+v, keyed by their sessions, and every message acked", published, acked, want)
+	want := []rejected{{"", "", session.RejectInvalid}, {"", "s1", session.RejectInvalid}, {"c3", "nope", session.RejectNotFound}}
+	if !slices.Equal(published, want) || len(names) != len(want) || !slices.Equal(acked, []string{"r1", "r2", "c3"}) {
+		t.Fatalf("published %+v under %d names, acked %v; want %+v, keyed by their sessions and each named apart, and every message acked", published, len(names), acked, want)
 	}
 }
 

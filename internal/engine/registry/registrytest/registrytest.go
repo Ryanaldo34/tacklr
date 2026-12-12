@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,9 +25,13 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 )
 
-// Peer is the client certificate every stream of the test's agent host
-// carries.
-var Peer = []byte("agent host")
+// Certificate is the client certificate every stream of the test's agent
+// host carries, and ID its URI SAN, which the registry's
+// Config.AgentHosts must list.
+var (
+	Certificate = &x509.Certificate{Raw: []byte("agent host"), URIs: []*url.URL{{Scheme: "spiffe", Host: "tacklr.test", Path: "/agenthost"}}}
+	ID          = Certificate.URIs[0].String()
+)
 
 // ErrReset is what a stream's reader and writer fail with once either
 // side reset it.
@@ -108,7 +113,7 @@ func open(h http.Handler, path string) *Stream {
 	in, w := io.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	r := httptest.NewRequestWithContext(ctx, http.MethodPost, path, body)
-	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Raw: Peer}}}
+	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{Certificate}}
 	s := &Stream{in: in, out: out, cancel: cancel, served: make(chan struct{})}
 	go func() {
 		defer close(s.served)

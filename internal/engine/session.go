@@ -88,8 +88,10 @@ type sess struct {
 	loggedThrough session.Seq
 	published     session.Seq
 	publishing    bool
-	// prompts is how many prompts the session took (rowPrompts).
-	prompts int
+	// prompts is how many prompts the session took (rowPrompts), and
+	// commands the commands it took (rowCommand).
+	prompts  int
+	commands map[string]bool
 }
 
 // errStopped is a run that stopped because the engine shut down.
@@ -114,6 +116,7 @@ func (s *sess) load(ctx context.Context) error {
 	var span telemetry.Carrier
 	var own []ledger.Row
 	var prompts int
+	commands := map[string]bool{}
 	pending := map[string]roundCall{}
 	records := effectRecords{}
 	for _, row := range rows {
@@ -133,6 +136,8 @@ func (s *sess) load(ctx context.Context) error {
 			records.keep(e.effectScope, e.Effect)
 		case rowPrompts:
 			err = decode(s.id, what, row.Value, &prompts)
+		case rowCommand:
+			commands[row.Key] = true
 		case rowCreate:
 		default:
 			own = append(own, row)
@@ -149,7 +154,7 @@ func (s *sess) load(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("session %s: %w", s.id, err)
 	}
-	s.rec, s.tail, s.state, s.span, s.st, s.pending, s.records, s.prompts = rec, rec.Tail, state, span, st, pending, records, prompts
+	s.rec, s.tail, s.state, s.span, s.st, s.pending, s.records, s.prompts, s.commands = rec, rec.Tail, state, span, st, pending, records, prompts, commands
 	s.stream.Lock()
 	s.recent, s.recentFrom, s.loggedThrough = nil, rec.Tail+1, rec.Tail
 	s.published = max(s.published, rec.Published)
@@ -285,22 +290,28 @@ func (s *sess) commit(ctx context.Context, w ledger.Write, creates []ledger.Writ
 }
 
 // deliver logs w in the session's mailbox, in the trace of ctx, and
-// queues it, once the session admits it (sessionState.admit). Call it
-// with s.mu held.
+// queues it, once the session admits it (sessionState.admit), with the
+// count of its prompts and its command. Call it with s.mu held.
 func (s *sess) deliver(ctx context.Context, w wake) error {
 	prompt := w.Kind == wakePrompt
-	if take, err := s.state.admit(s.prompts, w); !take || err != nil {
+	if take, err := s.state.admit(s.prompts, s.commands, w); !take || err != nil {
 		return err
 	}
 	entry := wakeEntry(w)
 	if prompt {
-		entry.Changes = []ledger.RowChange{{Row: ledger.Row{Kind: rowPrompts, Value: encode(s.prompts + 1)}}}
+		entry.Changes = append(entry.Changes, ledger.RowChange{Row: ledger.Row{Kind: rowPrompts, Value: encode(s.prompts + 1)}})
+	}
+	if w.Command != "" {
+		entry.Changes = append(entry.Changes, ledger.RowChange{Row: ledger.Row{Kind: rowCommand, Key: w.Command, Value: encode(w.Kind)}})
 	}
 	if _, err := s.append(ctx, ledger.Write{Entries: []ledger.Entry{entry}}); err != nil {
 		return err
 	}
 	if prompt {
 		s.prompts++
+	}
+	if w.Command != "" {
+		s.commands[w.Command] = true
 	}
 	s.queue(s.tail, w)
 	return nil

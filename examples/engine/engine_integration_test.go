@@ -3,10 +3,7 @@
 package engine_test
 
 import (
-	"bytes"
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"net/url"
 	"strconv"
 	"strings"
@@ -73,12 +70,8 @@ func hostPort(t *testing.T, raw string) (*url.URL, int) {
 func TestEngine_theImageRunsATurnWhoseToolRunsInTheAgentHostAndStopsOnSIGTERM(t *testing.T) {
 	// Arrange
 	ctx := t.Context()
-	ca := tlstest.NewAuthority(t)
-	server := ca.ServerConfig(t).Certificates[0]
-	key, err := x509.MarshalPKCS8PrivateKey(server.PrivateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ca, agentHosts, apps := tlstest.NewAuthority(t), tlstest.NewAuthority(t), tlstest.NewAuthority(t)
+	cert, key := ca.ServerPEM(t)
 	var runs atomic.Int32
 	lookup := tacklr.NewTool(tacklr.ToolConfig{Name: "lookup_order", Handler: func(args struct {
 		ID string `json:"id"`
@@ -94,9 +87,10 @@ func TestEngine_theImageRunsATurnWhoseToolRunsInTheAgentHostAndStopsOnSIGTERM(t 
 		testcontainers.WithDockerfile(testcontainers.FromDockerfile{Context: "../..", Dockerfile: "cmd/tacklr-engine/Dockerfile", Repo: "tacklr-engine", Tag: "e2e", KeepImage: true}),
 		testcontainers.WithHostPortAccess(modelPort, pgPort),
 		testcontainers.WithFiles(
-			testcontainers.ContainerFile{Reader: strings.NewReader(ca.PEM()), ContainerFilePath: "/certs/ca.pem", FileMode: 0o444},
-			testcontainers.ContainerFile{Reader: bytes.NewReader(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate[0]})), ContainerFilePath: "/certs/engine.pem", FileMode: 0o444},
-			testcontainers.ContainerFile{Reader: bytes.NewReader(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})), ContainerFilePath: "/certs/engine-key.pem", FileMode: 0o444},
+			testcontainers.ContainerFile{Reader: strings.NewReader(agentHosts.PEM()), ContainerFilePath: "/certs/agenthost-ca.pem", FileMode: 0o444},
+			testcontainers.ContainerFile{Reader: strings.NewReader(apps.PEM()), ContainerFilePath: "/certs/app-ca.pem", FileMode: 0o444},
+			testcontainers.ContainerFile{Reader: strings.NewReader(cert), ContainerFilePath: "/certs/engine.pem", FileMode: 0o444},
+			testcontainers.ContainerFile{Reader: strings.NewReader(key), ContainerFilePath: "/certs/engine-key.pem", FileMode: 0o444},
 		),
 		testcontainers.WithEnv(map[string]string{
 			"TACKLR_ADDR":                "engine-e2e",
@@ -104,8 +98,9 @@ func TestEngine_theImageRunsATurnWhoseToolRunsInTheAgentHostAndStopsOnSIGTERM(t 
 			"TACKLR_LEDGER_SCHEMA":       pgtest.Schema(t),
 			"TACKLR_TLS_CERT":            "/certs/engine.pem",
 			"TACKLR_TLS_KEY":             "/certs/engine-key.pem",
-			"TACKLR_AGENTHOST_CLIENT_CA": "/certs/ca.pem",
-			"TACKLR_HOSTAPI_CLIENT_CA":   "/certs/ca.pem",
+			"TACKLR_AGENTHOST_CLIENT_CA": "/certs/agenthost-ca.pem",
+			"TACKLR_AGENTHOST_IDS":       "spiffe://tacklr.test/runtime",
+			"TACKLR_HOSTAPI_CLIENT_CA":   "/certs/app-ca.pem",
 		}),
 		testcontainers.WithExposedPorts("7443/tcp", "8443/tcp"),
 		testcontainers.WithLogConsumers(out),
@@ -126,7 +121,7 @@ func TestEngine_theImageRunsATurnWhoseToolRunsInTheAgentHostAndStopsOnSIGTERM(t 
 	hostCtx, hangUp := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() {
-		served <- tacklr.Serve(hostCtx, tacklr.Link{URL: "https://127.0.0.1:" + linkPort.Port(), TLS: tlstest.ClientConfig(t, ca, ca)}, tacklr.AgentHost{
+		served <- tacklr.Serve(hostCtx, tacklr.Link{URL: "https://127.0.0.1:" + linkPort.Port(), TLS: tlstest.NamedClientConfig(t, ca, agentHosts, "agenthost")}, tacklr.AgentHost{
 			Name:   "e2e",
 			Models: []tacklr.ModelProfile{{Name: "main", Kind: "openai", Endpoint: "http://" + testcontainers.HostInternal + ":" + strconv.Itoa(modelPort), APIKey: "sk-test", Model: "gpt-4o", Window: 8192}},
 			Tools:  []*tacklr.Tool{lookup},
@@ -142,7 +137,7 @@ func TestEngine_theImageRunsATurnWhoseToolRunsInTheAgentHostAndStopsOnSIGTERM(t 
 	case err := <-served:
 		t.Fatalf("the agent host ended with %v\n%s", err, out)
 	}
-	client := tacklr.NewClient("https://127.0.0.1:"+apiPort.Port(), tlstest.NamedClientConfig(t, ca, ca, "app"))
+	client := tacklr.NewClient("https://127.0.0.1:"+apiPort.Port(), tlstest.NamedClientConfig(t, ca, apps, "app"))
 	id, err := client.Create(ctx, session.Create{ID: "e2e"})
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)

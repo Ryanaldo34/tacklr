@@ -42,11 +42,15 @@ type live struct {
 }
 
 // resource is one live client, how many registrations hold it, and how it
-// closes.
+// closes. built closes once its build ended: ok says it succeeded, and
+// err is why it failed, when it did.
 type resource struct {
 	users int
 	value any
 	close func()
+	built chan struct{}
+	ok    bool
+	err   error
 }
 
 // newLive is the live resources of r's registrations, whose sandbox
@@ -109,31 +113,57 @@ func (l *live) needs(reg *registry.Registration, out *registered) []need {
 }
 
 // get is the live value of key, which reg then holds: the one live, else
-// the one build makes, which ends with ctx or once reg stops taking work.
-// It fails with build's error.
+// the one build makes (build), which every caller of key waits for, l
+// unlocked, until ctx ends. It fails with build's error, or ctx's.
 func (l *live) get(ctx context.Context, reg *registry.Registration, key string, build func(context.Context) (any, func(), error)) (any, error) {
+	for {
+		l.mu.Lock()
+		r := l.res[key]
+		switch {
+		case r == nil:
+			r = &resource{built: make(chan struct{})}
+			l.res[key] = r
+			l.mu.Unlock()
+			l.build(ctx, reg, key, r, build)
+		case r.ok:
+			l.hold(reg, key, r)
+			l.mu.Unlock()
+			return r.value, nil
+		default:
+			l.mu.Unlock()
+		}
+		select {
+		case <-r.built:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if r.err != nil {
+			return nil, r.err
+		}
+	}
+}
+
+// build builds r, the resource of key, with build, which ends with ctx or
+// once reg stops taking work, and ends r's build: r is live once it
+// succeeded, and gone once it failed, so the next get builds it again.
+func (l *live) build(ctx context.Context, reg *registry.Registration, key string, r *resource, build func(context.Context) (any, func(), error)) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-reg.Done():
+		case <-ctx.Done():
+		}
+		cancel()
+	}()
+	value, closer, err := build(ctx)
+	cancel()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	r, ok := l.res[key]
-	if !ok {
-		ctx, cancel := context.WithCancel(ctx)
-		go func() {
-			select {
-			case <-reg.Done():
-			case <-ctx.Done():
-			}
-			cancel()
-		}()
-		value, closer, err := build(ctx)
-		cancel()
-		if err != nil {
-			return nil, err
-		}
-		r = &resource{value: value, close: closer}
-		l.res[key] = r
+	r.value, r.close, r.ok, r.err = value, closer, err == nil, err
+	if err != nil {
+		delete(l.res, key)
 	}
-	l.hold(reg, key, r)
-	return r.value, nil
+	close(r.built)
 }
 
 // hold makes reg hold r, the resource of key, until it hangs up. Call it

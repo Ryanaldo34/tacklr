@@ -95,7 +95,7 @@ func TestEngine_aStepWaitsForAnAgentHost(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	provider := openaitest.ScriptedURL(t, nil)
-	reg := registry.New(registry.Config{})
+	reg := registry.New(registry.Config{AgentHosts: []string{registrytest.ID}})
 	register := func() *registrytest.Host {
 		host, err := registrytest.Register(t, reg, registrytest.Manifest(), registrytest.Secrets(provider), registrytest.Tools{}.Serve)
 		if err != nil {
@@ -112,7 +112,7 @@ func TestEngine_aStepWaitsForAnAgentHost(t *testing.T) {
 	<-active.Done()
 	_, unavailable := e.CreateSession(t.Context(), session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "again"}); err != nil {
+	if err := e.Prompt(t.Context(), id, "", session.Prompt{Text: "again"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -149,7 +149,7 @@ func TestEngine_aBuildThatHangsEndsOnceANewerRegistrationReplacesIts(t *testing.
 	hanging, hangingBrain := notes(url)
 	hanging.Graph = &agenthost.Backend{Kind: "helixgraph"}
 	hangingBrain.Graph = &agenthost.DSN{DSN: graph.URL}
-	reg := registry.New(registry.Config{})
+	reg := registry.New(registry.Config{AgentHosts: []string{registrytest.ID}})
 	m, s := librarians(provider, hanging, hangingBrain)
 	if _, err := registrytest.Register(t, reg, m, s, host.Serve); err != nil {
 		t.Fatal(err)
@@ -157,7 +157,7 @@ func TestEngine_aBuildThatHangsEndsOnceANewerRegistrationReplacesIts(t *testing.
 	e := start(t, engine.Config{Ledger: memory.New(), Registry: reg, Addr: "proc"})
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
-	if err := e.Prompt(t.Context(), id, session.Prompt{Text: "save alpha"}); err != nil {
+	if err := e.Prompt(t.Context(), id, "", session.Prompt{Text: "save alpha"}); err != nil {
 		t.Fatal(err)
 	}
 	<-asked

@@ -159,9 +159,11 @@ func (s *sess) eventEntries(ctx context.Context, after, to session.Seq) ([]ledge
 // Reject publishes r, the rejection of the queue command cmd for session
 // id, on the engine's bus, keyed by the root of id's tree (id itself when
 // the ledger does not have it), until the bus has it: a publish that
-// fails runs again after a backoff. Without a bus it does nothing. It
-// fails with ctx's error once ctx ends first.
-func (e *Engine) Reject(ctx context.Context, cmd string, id session.ID, r *session.Rejection) error {
+// fails runs again after a backoff. Its message is named by delivery, the
+// queue's delivery of the command (bus.Delivery.Receipt), so the bus
+// dedupes only the same rejection published again. Without a bus it does
+// nothing. It fails with ctx's error once ctx ends first.
+func (e *Engine) Reject(ctx context.Context, delivery, cmd string, id session.ID, r *session.Rejection) error {
 	if e.cfg.Bus == nil {
 		return nil
 	}
@@ -169,7 +171,7 @@ func (e *Engine) Reject(ctx context.Context, cmd string, id session.ID, r *sessi
 	if err != nil {
 		root = id
 	}
-	msg := bus.Message{Key: bus.Token(string(root)), ID: bus.Token("rejection", cmd), Body: encode(session.Published{Session: id, Root: root, Command: cmd, Rejection: r})}
+	msg := bus.Message{Key: bus.Token(string(root)), ID: bus.Token("rejection", delivery), Body: encode(session.Published{Session: id, Root: root, Command: cmd, Rejection: r})}
 	return retry(ctx, e.cfg.Backoff, func() error {
 		_, err := e.cfg.Bus.Publish(ctx, []bus.Message{msg})
 		busFailed(ctx, id, "rejection", err)

@@ -29,7 +29,8 @@ type Message struct {
 	// session's tree.
 	Key string
 	// ID names the message for the vendor's dedupe of a message published
-	// again: the Token of its session and seq, or of its command.
+	// again: the Token of its session and seq, or of the queue delivery
+	// it rejects.
 	ID   string
 	Body []byte
 }
