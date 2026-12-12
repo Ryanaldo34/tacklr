@@ -16,9 +16,6 @@ const openChildren = 10
 // Resolve returns the id ref names under scope: ref is a UUID, or the
 // virtual path of an indexed file (its PropVFSPath property).
 func (e *Engine) Resolve(ctx context.Context, scope Scope, ref string) (uuid.UUID, error) {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return uuid.Nil, err
-	}
 	if id, err := uuid.Parse(ref); err == nil {
 		return id, nil
 	}
@@ -35,9 +32,6 @@ func (e *Engine) Resolve(ctx context.Context, scope Scope, ref string) (uuid.UUI
 // Open reads the object id names in full under scope, with its first
 // children, in one store read, with its kind when the kind is registered.
 func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (knowledge.Opened, error) {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return knowledge.Opened{}, err
-	}
 	tree, err := e.store.GetTree(ctx, scope, id, PartQuery{Limit: openChildren + 1})
 	if err != nil {
 		return knowledge.Opened{}, err
@@ -58,8 +52,5 @@ func (e *Engine) Open(ctx context.Context, scope Scope, id uuid.UUID) (knowledge
 // Get returns the stored object id names under scope, as the store holds it
 // (with Readers and properties), for hosts. The agent tools use Open.
 func (e *Engine) Get(ctx context.Context, scope Scope, id uuid.UUID) (Object, error) {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return Object{}, err
-	}
 	return e.store.Get(ctx, scope, id)
 }

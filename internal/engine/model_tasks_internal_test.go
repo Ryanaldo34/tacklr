@@ -16,7 +16,7 @@ func TestHandoff_fallsBackToThePlanWhenTheModelGivesNoHandoff(t *testing.T) {
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Fail(http.StatusBadGateway, "handoff stream failed")})
 	first := agenthost.Todo{Title: "First", Status: agenthost.TodoInProgress}
 	ship := agenthost.Todo{Title: "Ship", Description: "finish", Status: agenthost.TodoPending}
-	h, st := planned(t, "fallback", agent{profile: modelSpec{Model: model, Retry: agenthost.Retry{Attempts: 1}}}, state{}, first, ship)
+	h, st := planned(t, "fallback", agent{profile: profile{Model: model, Retry: agenthost.Retry{Attempts: 1}}}, state{}, first, ship)
 	first.Status, ship.Status = agenthost.TodoCompleted, agenthost.TodoInProgress
 	r := roundOf(t, h, st, planning("c1", agenthost.EffectHandoff, "ship", first, ship))
 

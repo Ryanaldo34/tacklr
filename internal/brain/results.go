@@ -84,9 +84,6 @@ func (r *Rest) UnmarshalJSON(b []byte) error {
 
 // Next returns the next page of rest, at most limit results.
 func (e *Engine) Next(ctx context.Context, scope Scope, rest Rest, limit int) (knowledge.Page, Rest, error) {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return knowledge.Page{}, Rest{}, err
-	}
 	return e.page(ctx, scope, rest, e.normalizeLimit(limit))
 }
 

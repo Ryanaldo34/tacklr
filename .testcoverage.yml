@@ -27,6 +27,7 @@ exclude:
     - ledger/ledgertest
     - internal/pgtest
     - internal/proxytest
+    - engine/bus/bustest
     - internal/tlstest
     # The sandbox supervisor and worker for tests.
     - sandbox/sandboxtest

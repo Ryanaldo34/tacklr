@@ -88,7 +88,7 @@ func (g *MemoryGraph) Erase(_ context.Context, scope Scope) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for id, n := range g.nodes {
-		if scope.Namespace.Covers(n.obj.Namespace) {
+		if scope.namespace.Covers(n.obj.Namespace) {
 			g.removeLocked(id)
 		}
 	}
@@ -161,7 +161,7 @@ func (g *MemoryGraph) FindLinks(ctx context.Context, scope Scope, q LinkSearch) 
 	byID := map[uuid.UUID]memoryEdge{}
 	var docs []Object
 	for _, e := range g.edges {
-		if slices.Contains(g.opts.EdgeRelations, e.RelationType) && slices.Contains(rels, e.RelationType) && scope.Namespace.Covers(e.ns) &&
+		if slices.Contains(g.opts.EdgeRelations, e.RelationType) && slices.Contains(rels, e.RelationType) && scope.namespace.Covers(e.ns) &&
 			scope.CanRead(g.nodes[e.key.from].obj) && scope.CanRead(g.nodes[e.key.to].obj) {
 			byID[e.id] = e
 			docs = append(docs, Object{ID: e.id, Content: e.Meta.Note, Embedding: e.vec, EmbeddingModel: g.opts.Embedding.Model()})

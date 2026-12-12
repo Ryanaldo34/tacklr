@@ -80,10 +80,10 @@
 //
 // # Isolation
 //
-// Every Engine and store call takes a Scope with a non-empty Namespace; an
-// empty one fails with ErrInvalid. The namespace's first attr is the tenant:
-// a scope reaches only rows with the same tenant, and stores match it by
-// equality before anything else. Writes are guarded: an object must lie
+// Every Engine and store call takes a Scope that NewScope built, which
+// refuses an invalid namespace with ErrInvalid. The namespace's first attr
+// is the tenant: a scope reaches only rows with the same tenant, and stores
+// match it by equality before anything else. Writes are guarded: an object must lie
 // inside the scope, and an id already held outside the scope returns
 // ErrNotFound, so a tenant cannot overwrite another tenant's row. Objects with
 // Readers (source ACLs) are visible only to scopes holding one of those

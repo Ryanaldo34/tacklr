@@ -46,7 +46,7 @@ func readable(alias string, n int) string {
 
 // scopeArgs are the args of readable.
 func scopeArgs(scope brain.Scope) []any {
-	return []any{scope.Namespace, scope.Principals, scope.SessionID}
+	return []any{scope.Namespace(), scope.Principals, scope.SessionID}
 }
 
 // Get implements brain.Store.
@@ -235,21 +235,16 @@ func (s *Store) PurgeDeleted(ctx context.Context, scope brain.Scope, before time
 	tag, err := s.db.Exec(ctx, fmt.Sprintf(`
 		WITH staged AS (DELETE FROM objects_staging WHERE staged_at < $1 AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb)
 		DELETE FROM objects WHERE (deleted_at < $1 OR (namespace @> '[{"name": %q}]' AND updated_at < $1))
-		  AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb`, knowledge.SessionTailName), before, scope.Namespace)
-	if err != nil {
-		return 0, fmt.Errorf("postgres: purge deleted: %w", err)
-	}
-	return int(tag.RowsAffected()), nil
+		  AND tenant = ($2::jsonb)->0 AND namespace @> $2::jsonb`, knowledge.SessionTailName), before, scope.Namespace())
+	return int(tag.RowsAffected()), err
 }
 
 // Erase implements brain.Store in one statement.
 func (s *Store) Erase(ctx context.Context, scope brain.Scope) error {
-	if _, err := s.db.Exec(ctx, `
+	_, err := s.db.Exec(ctx, `
 		WITH staged AS (DELETE FROM objects_staging WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb)
-		DELETE FROM objects WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb`, scope.Namespace); err != nil {
-		return fmt.Errorf("postgres: erase: %w", err)
-	}
-	return nil
+		DELETE FROM objects WHERE tenant = ($1::jsonb)->0 AND namespace @> $1::jsonb`, scope.Namespace())
+	return err
 }
 
 // PutKind implements brain.Store.
@@ -262,20 +257,14 @@ func (s *Store) PutKind(ctx context.Context, k knowledge.KindSpec) error {
 			is_parent = EXCLUDED.is_parent,
 			is_part = EXCLUDED.is_part,
 			fields = EXCLUDED.fields`
-	if _, err := s.db.Exec(ctx, q, k.Kind, k.Description, k.IsParent, k.IsPart, k.Fields); err != nil {
-		return fmt.Errorf("postgres: put kind: %w", err)
-	}
-	return nil
+	_, err := s.db.Exec(ctx, q, k.Kind, k.Description, k.IsParent, k.IsPart, k.Fields)
+	return err
 }
 
 // ListKinds implements brain.Store.
 func (s *Store) ListKinds(ctx context.Context) ([]knowledge.KindSpec, error) {
 	rows, _ := s.db.Query(ctx, `SELECT kind, description, is_parent, is_part, fields FROM object_kinds ORDER BY kind`)
-	kinds, err := pgx.CollectRows(rows, pgx.RowToStructByPos[knowledge.KindSpec])
-	if err != nil {
-		return nil, fmt.Errorf("postgres: list kinds: %w", err)
-	}
-	return kinds, nil
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[knowledge.KindSpec])
 }
 
 // GetByPath implements brain.Store over idx_objects_vfs_path.

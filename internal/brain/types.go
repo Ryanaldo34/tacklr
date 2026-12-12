@@ -1,6 +1,7 @@
 package brain
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -28,11 +29,12 @@ var (
 	ErrGraphRemove = errors.New("brain: graph remove")
 )
 
-// Scope is the isolation every Engine and store call runs under. Namespace is
-// required: a call with an empty namespace fails, so no code path reads or
-// writes across tenants by default. A scope sees an object when every scope
-// attr is on the object (Namespace.Covers), so a broader scope sees objects
-// with extra attrs.
+// Scope is the isolation every Engine and store call runs under. Only
+// NewScope sets its namespace, which it validates, so no code path reads or
+// writes across tenants by default. A Scope that NewScope did not build has
+// none: it is no scope, and Engine and store calls need a built one. A scope sees an object when every
+// scope attr is on the object (Namespace.Covers), so a broader scope sees
+// objects with extra attrs.
 //
 // Principals are the caller's identities (user and group ids from the host's
 // identity provider). An object with Readers is visible only to a scope that
@@ -42,9 +44,58 @@ var (
 // SessionID is harness-owned and names the session whose saved windows
 // (Engine.SaveSessionMessages) the scope reads. The model cannot set it.
 type Scope struct {
-	Namespace  knowledge.Namespace
+	namespace  knowledge.Namespace
 	Principals []string
 	SessionID  string
+}
+
+// NewScope is the scope of namespace for principals, reading the saved
+// windows of the session sessionID names (none for ""). It fails with
+// ErrInvalid for an invalid namespace (knowledge.Namespace.Validate).
+func NewScope(namespace knowledge.Namespace, principals []string, sessionID string) (Scope, error) {
+	if err := namespace.Validate(); err != nil {
+		return Scope{}, err
+	}
+	return Scope{namespace: namespace, Principals: principals, SessionID: sessionID}, nil
+}
+
+// Namespace is the namespace s reaches; empty for no scope.
+func (s Scope) Namespace() knowledge.Namespace { return s.namespace }
+
+// Session is s narrowed to the windows saved under the session id names:
+// its namespace with the session attr (Namespace.ForSession), reading them.
+func (s Scope) Session(id string) Scope {
+	return Scope{namespace: s.namespace.ForSession(id), Principals: s.Principals, SessionID: id}
+}
+
+// scopeJSON is the JSON of a Scope.
+type scopeJSON struct {
+	Namespace  knowledge.Namespace `json:"namespace"`
+	Principals []string            `json:"principals,omitempty"`
+	SessionID  string              `json:"sessionId,omitempty"`
+}
+
+// MarshalJSON encodes s; no scope is null.
+func (s Scope) MarshalJSON() ([]byte, error) {
+	if s.namespace.Empty() {
+		return []byte("null"), nil
+	}
+	return json.Marshal(scopeJSON{Namespace: s.namespace, Principals: s.Principals, SessionID: s.SessionID})
+}
+
+// UnmarshalJSON decodes a Scope that MarshalJSON encoded; null leaves s
+// unchanged. It fails as NewScope does.
+func (s *Scope) UnmarshalJSON(b []byte) error {
+	var in *scopeJSON
+	if err := json.Unmarshal(b, &in); err != nil || in == nil {
+		return err
+	}
+	scope, err := NewScope(in.Namespace, in.Principals, in.SessionID)
+	if err != nil {
+		return err
+	}
+	*s = scope
+	return nil
 }
 
 // CanRead reports whether obj is visible under s: s covers its namespace,
@@ -52,7 +103,7 @@ type Scope struct {
 // a session (a namespace with the SessionTailName attr) only when
 // s.SessionID names that session.
 func (s Scope) CanRead(obj Object) bool {
-	if !s.Namespace.Covers(obj.Namespace) {
+	if !s.namespace.Covers(obj.Namespace) {
 		return false
 	}
 	if sid, ok := obj.Namespace.Session(); ok && sid != s.SessionID {

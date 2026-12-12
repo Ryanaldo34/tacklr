@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-
-	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 )
 
 const (
@@ -31,7 +29,7 @@ type SessionMessage struct {
 }
 
 // SaveSessionMessages saves one context window of sessionID under
-// host.ForSession(sessionID): a KindSessionWindow record with id, with one
+// host.Session(sessionID): a KindSessionWindow record with id, with one
 // KindSessionMessage part per message with its ID, in order. A
 // part's title is its role, its summary the SearchText, and its content the
 // exact Body. Only scopes whose
@@ -41,21 +39,18 @@ type SessionMessage struct {
 // Saving an id again saves the same window. sessionID and id are required
 // (ErrInvalid otherwise); each message has its own ID and a JSON Body. An
 // embedding failure fails the save.
-func (e *Engine) SaveSessionMessages(ctx context.Context, host knowledge.Namespace, sessionID string, id uuid.UUID, messages []SessionMessage) error {
-	if err := checkScope(ctx, host); err != nil {
-		return err
-	}
+func (e *Engine) SaveSessionMessages(ctx context.Context, host Scope, sessionID string, id uuid.UUID, messages []SessionMessage) error {
 	switch {
 	case sessionID == "":
 		return fmt.Errorf("%w: session id is required", ErrInvalid)
 	case id == uuid.Nil:
 		return fmt.Errorf("%w: window id is required", ErrInvalid)
 	}
-	scope := Scope{Namespace: host.ForSession(sessionID), SessionID: sessionID}
+	scope := host.Session(sessionID)
 	now := time.Now().UTC()
 	window := Object{
 		ID: id, Kind: KindSessionWindow,
-		Namespace: scope.Namespace, CreatedAt: now, UpdatedAt: now,
+		Namespace: scope.namespace, CreatedAt: now, UpdatedAt: now,
 	}
 	parts := func(yield func(Indexed, error) bool) {
 		for i, msg := range messages {

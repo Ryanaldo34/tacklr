@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
@@ -82,6 +83,40 @@ func TestRunCall_aToolsOutcomeIsItsCallsResult(t *testing.T) {
 	}
 	if exp, ok := errors.AsType[*fault.Expired](expiredErr); !ok || !errors.Is(expiredErr, fault.ErrAuthExpired) || exp.Credentials[0] != "drive" {
 		t.Fatalf("expired = %v, want the expired credentials", expiredErr)
+	}
+}
+
+// TestRunCall_aCallWhoseStreamIsResetRunsAgainWithItsRecords: a call
+// whose agent host stream is reset fails lost, with no outcome; its next
+// run, on a new stream, gets the record of the side effect it ran.
+func TestRunCall_aCallWhoseStreamIsResetRunsAgainWithItsRecords(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	var runs, prepared atomic.Int32
+	r := runner(t, map[string]func(registrytest.Call){"build": func(c registrytest.Call) {
+		if start, _ := effectBegin(c, "", "prepare", agenthost.Retry{}); start.Go != nil {
+			prepared.Add(1)
+			_ = effectEnded(c, "", "prepare", "prepared")
+		}
+		if runs.Add(1) == 1 {
+			c.Reset()
+			return
+		}
+		_, _ = c.End(agenthost.End{Output: "built"})
+	}})
+	s := recording(t)
+	in := callIn{Tool: call("b1", "build", "{}")}
+
+	// Act
+	lost, _, lostErr := ranOn(t.Context(), r, s, state{}, in, func(session.Event) {})
+	again, _, err := ranOn(t.Context(), r, s, state{}, in, func(session.Event) {})
+
+	// Assert
+	if !errors.Is(lostErr, registry.ErrLost) || lost.Result != nil {
+		t.Fatalf("the reset call %+v %v; want it lost, with no outcome", lost, lostErr)
+	}
+	if err != nil || text(again) != "built" || prepared.Load() != 1 {
+		t.Fatalf("again %q %v after %d prepares; want it built from the side effect's record", text(again), err, prepared.Load())
 	}
 }
 

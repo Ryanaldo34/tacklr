@@ -12,6 +12,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
@@ -24,6 +25,7 @@ type probe struct {
 	events  []session.Event
 	cancels []session.ID
 	closes  int
+	up      []wake
 }
 
 // drive posts mail to st, which waits on the step it asks for.
@@ -51,6 +53,8 @@ func (p *probe) feed(ins ...input) *probe {
 				p.cancels = append(p.cancels, out.Cancel.ID)
 			case out.Children != nil && out.Children.Kind == wakeClose:
 				p.closes++
+			case out.Root != nil:
+				p.up = append(p.up, *out.Root)
 			}
 		}
 	}
@@ -124,74 +128,36 @@ func TestAdvance_aResumeWithoutAnAnswerBringsItsMountsAndState(t *testing.T) {
 }
 
 // TestAdvance_anInterruptDoesWhatTheTurnsPhaseSays: a steer (a prompt
-// that interrupts), a plain interrupt and a cancel, taken by a turn that
-// runs (its step interrupted), one parked on an ask, one waiting for
-// credentials, one the user interrupted, and a session between turns.
-// A steer runs the turn on with its prompt, a plain interrupt parks only
-// a running turn, and a cancel ends any turn.
+// that interrupts) runs the turn on with its prompt, from any phase; a
+// plain interrupt parks only a running turn; a cancel ends any turn, and
+// does nothing between turns.
 func TestAdvance_anInterruptDoesWhatTheTurnsPhaseSays(t *testing.T) {
 	t.Parallel()
 	steer := wake{Kind: wakePrompt, Prompt: session.Prompt{Text: "now", Interrupt: true}}
 	park := wake{Kind: wakeInterrupt}
 	cancel := wake{Kind: wakeInterrupt, Interrupt: session.Interrupt{Cancel: true}}
-	phases := map[string](func(wake) *probe){
-		"running": func(w wake) *probe {
-			return asking().post(w).feed(input{Err: errInterrupted}, input{})
-		},
-		"parked": func(w wake) *probe {
-			return asking().feed(reply("c1"), parked("c1")).post(w).feed(input{})
-		},
-		"waiting for credentials": func(w wake) *probe {
-			return asking().feed(reply("c1"), input{Err: &fault.Expired{Credentials: []string{"crm"}}}).post(w).feed(input{})
-		},
-		"interrupted": func(w wake) *probe {
-			return asking().post(park).feed(input{Err: errInterrupted}, input{}).post(w).feed(input{})
-		},
-		"idle": func(w wake) *probe {
-			return drive(newState("s", identity{}, nil), w).feed(input{})
-		},
-	}
+	running := func(w wake) *probe { return asking().post(w).feed(input{Err: errInterrupted}, input{}) }
+	parkedOn := func(w wake) *probe { return asking().feed(reply("c1"), parked("c1")).post(w).feed(input{}) }
+	idle := func(w wake) *probe { return drive(newState("s", identity{}, nil), w).feed(input{}) }
 	type want struct {
 		phase     phase
 		next      requestKind
 		cancelled bool
 	}
-	cases := map[string]struct {
-		w     wake
-		wants map[string]want
+	for name, tc := range map[string]struct {
+		p    *probe
+		want want
 	}{
-		"steer": {steer, map[string]want{
-			"running":                 {phaseRunning, reqCommit, false},
-			"parked":                  {phaseRunning, reqCommit, false},
-			"waiting for credentials": {phaseRunning, reqCommit, false},
-			"interrupted":             {phaseRunning, reqCommit, false},
-			"idle":                    {phaseRunning, reqCommit, false},
-		}},
-		"park": {park, map[string]want{
-			"running":                 {phaseInterrupted, reqTake, false},
-			"parked":                  {phaseParked, reqTake, false},
-			"waiting for credentials": {phaseExpired, reqTake, false},
-			"interrupted":             {phaseInterrupted, reqTake, false},
-			"idle":                    {phaseIdle, reqTake, false},
-		}},
-		"cancel": {cancel, map[string]want{
-			"running":                 {phaseIdle, reqTake, true},
-			"parked":                  {phaseIdle, reqTake, true},
-			"waiting for credentials": {phaseIdle, reqTake, true},
-			"interrupted":             {phaseIdle, reqTake, true},
-			"idle":                    {phaseIdle, reqTake, false},
-		}},
-	}
-	for name, c := range cases {
-		for phaseName, w := range c.wants {
-			// Act
-			p := phases[phaseName](c.w)
-
-			// Assert
-			cancelled := p.st.Err != nil && p.st.Err.Kind == session.FailCancelled
-			if got := (want{p.st.Phase, p.st.Next.Kind, cancelled}); got != w {
-				t.Errorf("%s while %s: %+v; want %+v", name, phaseName, got, w)
-			}
+		"a steer between turns":     {idle(steer), want{phaseRunning, reqCommit, false}},
+		"a steer of a parked turn":  {parkedOn(steer), want{phaseRunning, reqCommit, false}},
+		"an interrupt of a running": {running(park), want{phaseInterrupted, reqTake, false}},
+		"an interrupt of a parked":  {parkedOn(park), want{phaseParked, reqTake, false}},
+		"a cancel of a parked turn": {parkedOn(cancel), want{phaseIdle, reqTake, true}},
+		"a cancel between turns":    {idle(cancel), want{phaseIdle, reqTake, false}},
+	} {
+		cancelled := tc.p.st.Err != nil && tc.p.st.Err.Kind == session.FailCancelled
+		if got := (want{tc.p.st.Phase, tc.p.st.Next.Kind, cancelled}); got != tc.want {
+			t.Errorf("%s: %+v; want %+v", name, got, tc.want)
 		}
 	}
 }
@@ -343,6 +309,90 @@ func TestAdvance_aPromptRenewsTheCredentialsAJobWaitsFor(t *testing.T) {
 	renewed := slices.ContainsFunc(p.events, func(ev session.Event) bool { return ev.Type == session.EventRenewed })
 	if p.st.Jobs[0].Expired != nil || !renewed {
 		t.Fatalf("the job waits for %+v, renewed told %v; want it waiting no more, and told", p.st.Jobs[0].Expired, renewed)
+	}
+}
+
+// TestAdvance_aJobWaitsForTheCredentialsThatLapsedInIt: a job whose
+// credentials lapsed makes the session wait for them, as its status says,
+// and tells its subscribers.
+func TestAdvance_aJobWaitsForTheCredentialsThatLapsedInIt(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	idle := newState("s", identity{}, nil)
+	idle.Jobs = []jobRef{{ID: "s/c1/sync", Name: "sync", Kind: jobQueued}}
+	lapsed := wake{Kind: wakeLapsed, Job: jobEnd{Job: hostapi.Job{ID: "s/c1/sync"}}, Expired: &fault.Expired{Credentials: []string{"crm"}}}
+
+	// Act
+	p := drive(idle, lapsed).settle()
+
+	// Assert
+	told := slices.ContainsFunc(p.events, func(ev session.Event) bool { return ev.Type == session.EventExpired })
+	if got := p.st.status().Expired; !slices.Equal(got, []string{"crm"}) || !told {
+		t.Fatalf("the session waits for %q, told %v; want crm, and its subscribers told", got, told)
+	}
+}
+
+// TestAdvance_aSpecialistRenewedByAPromptRenewsItsWholeTree: a prompt to
+// a specialist whose turn waits for credentials renews them, and sends
+// the renewal to the root of its tree, which sends it down.
+func TestAdvance_aSpecialistRenewedByAPromptRenewsItsWholeTree(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	expired := input{Err: &fault.Expired{Credentials: []string{"crm"}}}
+	waiting := drive(newState("c", identity{Parent: "p"}, nil), said("go")).to(reqInfer).feed(reply("c1"), expired)
+
+	// Act
+	p := waiting.post(said("again")).feed(input{})
+
+	// Assert
+	if len(p.up) != 1 || p.up[0].Kind != wakeRenewed || !slices.Equal(p.up[0].Renewed, []string{"crm"}) {
+		t.Fatalf("sent to the root %+v; want crm renewed", p.up)
+	}
+}
+
+// TestAdvance_aCallsCancelStopsItsChildAndDropsItsLaterEnd: a call that
+// cancels a running specialist stops it, and the specialist's end, which
+// comes later, is dropped.
+func TestAdvance_aCallsCancelStopsItsChildAndDropsItsLaterEnd(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	p := asking()
+	p.st.Jobs = []jobRef{{ID: "s/j/researcher/1", Name: "researcher", Kind: jobSpecialist}}
+	cancelled := roundCall{In: callIn{Tool: message.ToolCall{ID: "x1", Name: "x1"}}, Out: callOut{Result: &message.Message{Role: message.RoleTool, Content: "cancelled"}, Cancels: []string{"s/j/researcher/1"}}}
+	ended := wake{Kind: wakeJob, Job: jobEnd{Job: hostapi.Job{ID: "s/j/researcher/1", Name: "researcher"}, Output: "late"}}
+
+	// Act
+	p.feed(reply("x1"), input{Calls: []roundCall{cancelled}}).post(ended).settle()
+
+	// Assert
+	delivered := slices.ContainsFunc(p.events, func(ev session.Event) bool { return ev.Type == session.EventDelivered })
+	if !slices.Equal(p.cancels, []session.ID{"s/j/researcher/1"}) || len(p.st.Jobs) != 0 || delivered {
+		t.Fatalf("cancelled %v, jobs %+v, delivered %v; want the specialist stopped and its end dropped", p.cancels, p.st.Jobs, delivered)
+	}
+}
+
+// TestAdvance_aFinishedTurnWaitsForItsJobsAndTellsTheModelHowEachEnded:
+// a turn the model finished while a job runs waits for the job, whatever
+// else it takes, and the job's failure goes to the model.
+func TestAdvance_aFinishedTurnWaitsForItsJobsAndTellsTheModelHowEachEnded(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	p := asking()
+	p.st.Jobs = []jobRef{{ID: "s/c1/sync", Name: "sync", Kind: jobQueued}}
+	p.feed(input{Round: &round{Result: "done"}}, input{})
+	lapsed := wake{Kind: wakeLapsed, Job: jobEnd{Job: hostapi.Job{ID: "s/c1/sync"}}, Expired: &fault.Expired{Credentials: []string{"crm"}}}
+	failed := wake{Kind: wakeJob, Job: jobEnd{Job: hostapi.Job{ID: "s/c1/sync", Name: "sync"}, Output: "broke", Failed: true}}
+
+	// Act
+	waiting := p.post(lapsed).feed(input{}).st.Next
+	p.post(failed).feed(input{})
+
+	// Assert
+	if waiting.Kind != reqTake || !waiting.Block {
+		t.Fatalf("the finished turn asked for %+v; want it waiting on its job", waiting)
+	}
+	if users := p.st.Next.Commit.Users; p.st.Next.Kind != reqCommit || len(users) != 1 || users[0].Content != "Job s/c1/sync (sync) failed:\nbroke" {
+		t.Fatalf("then %+v; want the job's failure committed for the model", p.st.Next)
 	}
 }
 

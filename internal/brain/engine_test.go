@@ -24,7 +24,7 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 	ctx := t.Context()
 	store := brain.NewMemoryStore()
 	ns := tenant(t)
-	scope := brain.Scope{Namespace: ns}
+	scope := storetest.Scope(t, ns)
 	parent := brain.Object{ID: uuid.New(), Kind: "Document", Title: "Parent", Content: "the body", Namespace: ns,
 		Properties: map[string]any{brain.PropVFSPath: "/workspace/doc.md"}}
 	if err := storetest.Put(ctx, store, parent); err != nil {
@@ -54,14 +54,14 @@ func TestEngine_openReadsTheObjectItsKindAndItsFirstChildren(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	east := brain.Scope{Namespace: append(ns.Clone(), knowledge.Attr{Name: "workspace", Value: "east"})}
+	east := storetest.Scope(t, append(ns.Clone(), knowledge.Attr{Name: "workspace", Value: "east"}))
 
 	opened, openErr := eng.Open(ctx, scope, parent.ID)
 	part, partErr := eng.Open(ctx, scope, firstPart)
 	fromOrg, nestedErr := eng.Open(ctx, scope, nested.ID)
 	_, eastErr := eng.Open(ctx, east, nested.ID)
 	_, goneErr := eng.Open(ctx, scope, gone.ID)
-	_, otherErr := eng.Open(ctx, brain.Scope{Namespace: tenant(t)}, parent.ID)
+	_, otherErr := eng.Open(ctx, storetest.Scope(t, tenant(t)), parent.ID)
 	byPath, pathErr := eng.Resolve(ctx, scope, "/workspace/./doc.md")
 	byID, idErr := eng.Resolve(ctx, scope, nested.ID.String())
 	_, unindexedErr := eng.Resolve(ctx, scope, "/workspace/other.md")
@@ -109,7 +109,7 @@ func TestEngine_searchAndRelatedAreSafeToRunConcurrently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	doc := docWithParts(t, eng, scope, "Doc", nil, "concurrent retrieval token", "concurrent retrieval token", "concurrent retrieval token")
 	var wg sync.WaitGroup
 	errs := make(chan error, 32)
@@ -127,39 +127,5 @@ func TestEngine_searchAndRelatedAreSafeToRunConcurrently(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Error(err)
-	}
-}
-
-// TestEngine_everyEntryPointRejectsAnEmptyScope: every engine call with an
-// empty scope is ErrInvalid.
-func TestEngine_everyEntryPointRejectsAnEmptyScope(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var none brain.Scope
-	id := uuid.New()
-	errs := map[string]error{
-		"soft delete":  eng.SoftDelete(ctx, none, id),
-		"link":         eng.Link(ctx, none, brain.LinkRequest{From: id, To: id, Relation: "rel"}),
-		"erase":        eng.Erase(ctx, none),
-		"save session": eng.SaveSessionMessages(ctx, nil, "s", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
-	}
-	_, errs["save"] = eng.Save(ctx, none, brain.Object{Kind: "Note"})
-	_, errs["put tree"] = eng.PutTree(ctx, none, brain.Object{Kind: "Note"}, nil)
-	_, errs["purge deleted"] = eng.PurgeDeleted(ctx, none, time.Now())
-	_, errs["get"] = eng.Get(ctx, none, id)
-	_, errs["open"] = eng.Open(ctx, none, id)
-	_, errs["resolve"] = eng.Resolve(ctx, none, "/x")
-	_, _, errs["search"] = eng.Search(ctx, none, brain.SearchRequest{Query: "q"})
-	_, _, errs["next"] = eng.Next(ctx, none, brain.Rest{}, 1)
-	_, _, errs["related"] = eng.Related(ctx, none, brain.RelatedRequest{ID: id})
-
-	for name, err := range errs {
-		if !errors.Is(err, brain.ErrInvalid) {
-			t.Errorf("%s with empty scope = %v, want ErrInvalid", name, err)
-		}
 	}
 }

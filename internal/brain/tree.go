@@ -26,9 +26,6 @@ import (
 // between this one's read and commit, PutTree returns ErrConflict and
 // changes nothing.
 func (e *Engine) PutTree(ctx context.Context, scope Scope, parent Object, parts iter.Seq2[Object, error]) (Object, error) {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return Object{}, err
-	}
 	if parent.ParentID != nil {
 		return Object{}, fmt.Errorf("%w: parent must be a first-class object", ErrInvalid)
 	}

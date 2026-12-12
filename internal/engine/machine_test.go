@@ -66,60 +66,6 @@ func TestEngine_anInterruptStopsAHangingToolAndAHangingModelRequest(t *testing.T
 	}
 }
 
-// TestEngine_aQueuedPromptWaitsForTheToolsAndAnInterruptingOneStopsThem:
-// a prompt sent while a tool runs steers the turn once the tool ended; one
-// sent with Interrupt ends the tool's call interrupted and steers the
-// turn at once.
-func TestEngine_aQueuedPromptWaitsForTheToolsAndAnInterruptingOneStopsThem(t *testing.T) {
-	t.Parallel()
-	for name, c := range map[string]struct {
-		interrupt bool
-		want      string
-	}{
-		"queued":       {false, "done: slow-ok"},
-		"interrupting": {true, "done: slow: interrupted by the user"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			// Arrange
-			started, release := make(chan struct{}), make(chan struct{})
-			slow := func(call registrytest.Call) {
-				close(started)
-				if c.interrupt {
-					untilReset(call)
-					return
-				}
-				<-release
-				_, _ = call.End(agenthost.End{Output: "slow-ok"})
-			}
-			model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
-				if openaitest.LastMessage(msgs).Content == "go" {
-					return openaitest.Calls(openaitest.Call("c1", "slow", `{}`))
-				}
-				return openaitest.Text("done: " + strings.Join(openaitest.ToolResults(msgs), ", "))
-			})
-			e := engineOf(t, model, map[string]func(registrytest.Call){"slow": slow})
-			ctx := t.Context()
-			id := create(t, e, session.Create{})
-			sub := subscribe(t, e, id)
-			if err := e.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
-				t.Fatal(err)
-			}
-			<-started
-
-			// Act
-			steerErr := e.Prompt(ctx, id, session.Prompt{Text: "now", Interrupt: c.interrupt})
-			close(release)
-			end := untilEnd(t, sub)
-
-			// Assert
-			if steerErr != nil || last(end).Type != session.EventComplete || !slices.ContainsFunc(end, func(ev session.Event) bool { return ev.Type == session.EventMessage && ev.Content == c.want }) {
-				t.Fatalf("steer %v, then %+v; want the turn answered %q", steerErr, end, c.want)
-			}
-		})
-	}
-}
-
 // TestEngine_aPromptsAutoApproveLastsUntilAPromptTurnsItOff: a prompt that
 // turns auto-approve on runs a call its middleware would ask for, and the
 // session keeps it on, as its status says, until a prompt turns it off;

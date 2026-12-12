@@ -521,23 +521,19 @@ func (e *Engine) Jobs(ctx context.Context, id session.ID) ([]hostapi.Job, error)
 }
 
 // state is session id's state as the ledger has it now: its engine row
-// alone. A session closed, or delivered a close it did not take yet, is
+// alone (readState). A session closed, or delivered a close it did not take yet, is
 // not found.
 func (e *Engine) state(ctx context.Context, id session.ID) (*sessionState, error) {
 	rows, err := e.cfg.Ledger.State(ctx, id, math.MaxInt64, rowEngine)
 	if err != nil {
 		return nil, err
 	}
-	var st *sessionState
+	var raw json.RawMessage
 	for _, row := range rows {
-		if err := decode(id, "row "+row.Kind, row.Value, &st); err != nil {
-			return nil, err
-		}
+		raw = row.Value
 	}
-	if st == nil {
-		return nil, fmt.Errorf("%w: session %s has no state", ledger.ErrNotFound, id)
-	}
-	if st.Mail, err = mailbox(ctx, e.cfg.Ledger, id, st.TakenThrough, math.MaxInt64); err != nil {
+	st, err := readState(ctx, e.cfg.Ledger, id, raw, math.MaxInt64)
+	if err != nil {
 		return nil, err
 	}
 	if st.closed() {
@@ -610,15 +606,20 @@ func (e *Engine) Ingest(ctx context.Context, f knowledge.File) (brain.Object, er
 	if reg == nil {
 		return brain.Object{}, ErrUnavailable
 	}
-	k := reg.Manifest.Knowledge
-	if k == nil {
-		return brain.Object{}, fmt.Errorf("%w: agent host %s has no knowledge", fault.ErrInvalid, reg.Manifest.AgentHost.Name)
+	var ceiling knowledge.Namespace
+	var principals []string
+	if k := reg.Manifest.Knowledge; k != nil {
+		ceiling, principals = k.Namespace, k.Principals
+	}
+	scope, err := brain.NewScope(ceiling, principals, "")
+	if err != nil {
+		return brain.Object{}, fmt.Errorf("%w: agent host %s has no knowledge: %w", fault.ErrInvalid, reg.Manifest.AgentHost.Name, err)
 	}
 	built, err := e.live.registered(ctx, reg)
 	if err != nil {
 		return brain.Object{}, err
 	}
-	return built.Brain.PutFile(ctx, brain.Scope{Namespace: k.Namespace, Principals: k.Principals}, f)
+	return built.Brain.PutFile(ctx, scope, f)
 }
 
 // Authorize is what the authorize hook of the active registration's agent

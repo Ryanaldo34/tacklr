@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -98,7 +99,7 @@ var errStopped = errors.New("engine: shut down")
 // running turn's span, its State, the calls of the Tools step it waits on
 // that ran, the side effects it keeps and its mailbox. Call it with s.mu
 // held. It fails with ledger.ErrNotFound, and for a log the engine did
-// not write.
+// not write (readState).
 func (s *sess) load(ctx context.Context) error {
 	L := s.e.cfg.Ledger
 	rec, err := L.Session(ctx, s.id)
@@ -109,7 +110,7 @@ func (s *sess) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var state *sessionState
+	var engineRow json.RawMessage
 	var span telemetry.Carrier
 	var own []ledger.Row
 	var prompts int
@@ -119,7 +120,7 @@ func (s *sess) load(ctx context.Context) error {
 		what := "row " + row.Kind + " " + row.Key
 		switch row.Kind {
 		case rowEngine:
-			err = decode(s.id, what, row.Value, &state)
+			engineRow = row.Value
 		case rowSpan:
 			err = decode(s.id, what, row.Value, &span)
 		case rowCall:
@@ -140,15 +141,13 @@ func (s *sess) load(ctx context.Context) error {
 			return err
 		}
 	}
-	if state == nil {
-		return fmt.Errorf("%w: session %s has no state", ledger.ErrNotFound, s.id)
+	state, err := readState(ctx, L, s.id, engineRow, rec.Tail)
+	if err != nil {
+		return err
 	}
 	st, err := loadState(own)
 	if err != nil {
 		return fmt.Errorf("session %s: %w", s.id, err)
-	}
-	if state.Mail, err = mailbox(ctx, L, s.id, state.TakenThrough, rec.Tail); err != nil {
-		return err
 	}
 	s.rec, s.tail, s.state, s.span, s.st, s.pending, s.records, s.prompts = rec, rec.Tail, state, span, st, pending, records, prompts
 	s.stream.Lock()
@@ -156,6 +155,23 @@ func (s *sess) load(ctx context.Context) error {
 	s.published = max(s.published, rec.Published)
 	s.stream.Unlock()
 	return nil
+}
+
+// readState is session id's state as its engine row, raw, holds it, with
+// its mailbox in store through to: the one read of a session's state, for
+// its run (sess.load) and for its readers (Engine.Status). It fails for a
+// log the engine did not write, one with no state among them.
+func readState(ctx context.Context, store ledger.Store, id session.ID, raw json.RawMessage, to session.Seq) (*sessionState, error) {
+	st := new(sessionState)
+	if err := decode(id, "row "+rowEngine, raw, st); err != nil {
+		return nil, err
+	}
+	mail, err := mailbox(ctx, store, id, st.TakenThrough, to)
+	if err != nil {
+		return nil, err
+	}
+	st.Mail = mail
+	return st, nil
 }
 
 // busy reports whether the session has work: wakes, brain writes, a

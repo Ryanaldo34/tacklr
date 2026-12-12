@@ -12,6 +12,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/bus"
+	"github.com/ryanaldo34/tacklr/internal/engine/bus/bustest"
 	"github.com/ryanaldo34/tacklr/internal/engine/hostapi"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
@@ -22,52 +23,6 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
-
-// eventBus is an event bus in memory: the messages it has, in the order
-// it took them.
-type eventBus struct {
-	mu   sync.Mutex
-	msgs []bus.Message
-	took chan struct{}
-}
-
-func newBus() *eventBus { return &eventBus{took: make(chan struct{}, 1)} }
-
-func (b *eventBus) Publish(_ context.Context, msgs []bus.Message) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.msgs = append(b.msgs, msgs...)
-	select {
-	case b.took <- struct{}{}:
-	default:
-	}
-	return len(msgs), nil
-}
-
-// until waits until done holds for the bus's messages, and returns them
-// with their bodies.
-func (b *eventBus) until(t *testing.T, done func([]session.Published) bool) ([]bus.Message, []session.Published) {
-	t.Helper()
-	for {
-		b.mu.Lock()
-		msgs := slices.Clone(b.msgs)
-		b.mu.Unlock()
-		bodies := make([]session.Published, len(msgs))
-		for i, m := range msgs {
-			if err := json.Unmarshal(m.Body, &bodies[i]); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if done(bodies) {
-			return msgs, bodies
-		}
-		select {
-		case <-b.took:
-		case <-t.Context().Done():
-			t.Fatalf("the bus has %+v", bodies)
-		}
-	}
-}
 
 // replies are the replies of the model among ps, in order.
 func replies(ps []session.Published) []string {
@@ -165,7 +120,7 @@ func TestConsume_aQueuedCommandRunsForTheCallerItsAttributesNameAndIsAckedOnceDo
 	// Arrange
 	var mu sync.Mutex
 	var asked []string
-	events, q := newBus(), newQueue()
+	events, q := bustest.New(), newQueue()
 	m, host := authorizing(func(az agenthost.Authorize) agenthost.Decision {
 		mu.Lock()
 		defer mu.Unlock()
@@ -180,7 +135,7 @@ func TestConsume_aQueuedCommandRunsForTheCallerItsAttributesNameAndIsAckedOnceDo
 		queued(wire.Command{ID: "c2", Action: wire.ActionPrompt, Session: "s1", Prompt: session.Prompt{Text: "hi"}}),
 	}
 	acked := q.acked(t)
-	_, got := events.until(t, func(ps []session.Published) bool { return len(replies(ps)) == 1 })
+	_, got := events.Until(t, func(ps []session.Published) bool { return len(replies(ps)) == 1 })
 
 	// Assert
 	mu.Lock()
@@ -218,7 +173,7 @@ func consuming(t *testing.T, events bus.Publisher, q bus.Queue) {
 func TestConsume_aRejectedCommandIsPublishedThenAcked(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	events, q := newBus(), newQueue()
+	events, q := bustest.New(), newQueue()
 	consuming(t, events, q)
 
 	// Act
@@ -228,7 +183,7 @@ func TestConsume_aRejectedCommandIsPublishedThenAcked(t *testing.T) {
 		queued(wire.Command{ID: "c3", Action: wire.ActionPrompt, Session: "nope", Prompt: session.Prompt{Text: "hi"}}),
 	}
 	acked := q.acked(t)
-	msgs, got := events.until(t, func(ps []session.Published) bool { return len(rejections(ps)) == 3 })
+	msgs, got := events.Until(t, func(ps []session.Published) bool { return len(rejections(ps)) == 3 })
 
 	// Assert
 	type rejected struct {

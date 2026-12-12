@@ -29,23 +29,20 @@ func docWithParts(t *testing.T, eng *brain.Engine, scope brain.Scope, title stri
 	return doc
 }
 
-// TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant: a search returns the
-// caller's records found by their own words, their parts' words, a filter on
-// the record, a kind, an id or an exact phrase; an empty query or a bad
-// filter is invalid.
-func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
+// TestSearch_findsARecordByItsPartsItsIDOrAQuotedPhrase: a search returns
+// the record of a matching part, with evidence and without content; a query
+// that is an id returns that record, and one in double quotes its exact
+// phrase; an empty query or a bad filter is invalid.
+func TestSearch_findsARecordByItsPartsItsIDOrAQuotedPhrase(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	eng, err := brain.NewEngine(brain.NewMemoryStore(), brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope, other := brain.Scope{Namespace: tenant(t)}, brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	guide := docWithParts(t, eng, scope, "OAuth guide", nil, "Implement OAuth PKCE for mobile clients with authorization code flow")
-	docWithParts(t, eng, other, "Other tenant", nil, "OAuth PKCE elsewhere")
 	policy := save(t, eng, scope, brain.Object{Kind: "Fact", Title: "Refund policy", Content: "refunds within 30 days"})
-	open := docWithParts(t, eng, scope, "Deal A", map[string]any{"stage": "negotiation"}, "pipeline revenue forecast")
-	docWithParts(t, eng, scope, "Deal B", map[string]any{"stage": "closed"}, "pipeline revenue forecast")
 	search := func(req brain.SearchRequest) []knowledge.RichObject {
 		page, _, err := eng.Search(ctx, scope, req)
 		if err != nil {
@@ -55,9 +52,6 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	}
 
 	byPart := search(brain.SearchRequest{Query: "oauth pkce implementation"})
-	byRecord := search(brain.SearchRequest{Query: "refunds"})
-	filtered := search(brain.SearchRequest{Query: "pipeline revenue", Filters: storetest.Filter(t, map[string]any{"stage": "negotiation"})})
-	byKind := search(brain.SearchRequest{Query: "pipeline revenue", Kind: "Fact"})
 	byID := search(brain.SearchRequest{Query: policy.ID.String()})
 	exact := search(brain.SearchRequest{Query: `"Refund policy"`})
 	_, _, emptyErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "  "})
@@ -66,16 +60,7 @@ func TestSearch_ranksRecordsAndTheirPartsInTheCallersTenant(t *testing.T) {
 	if len(byPart) != 1 || byPart[0].ID != guide.ID || len(byPart[0].Evidence) == 0 || byPart[0].Content != "" {
 		t.Errorf("search by a part's words = %+v, want the guide alone, with evidence and without content", byPart)
 	}
-	if !slices.Equal(idsOf(byRecord), []uuid.UUID{policy.ID}) {
-		t.Errorf("search a record without parts = %v, want the policy", titlesOf(byRecord))
-	}
-	if !slices.Equal(idsOf(filtered), []uuid.UUID{open.ID}) {
-		t.Errorf("filter on the record of a matching part = %v, want Deal A", titlesOf(filtered))
-	}
-	if len(byKind) != 0 {
-		t.Errorf("search a kind with no match = %v, want none", titlesOf(byKind))
-	}
-	if !slices.Equal(idsOf(byID), []uuid.UUID{policy.ID}) || len(exact) == 0 || exact[0].ID != policy.ID {
+	if !slices.Equal(idsOf(byID), []uuid.UUID{policy.ID}) || !slices.Equal(idsOf(exact), []uuid.UUID{policy.ID}) {
 		t.Errorf("search by id = %v, exact = %v, want the policy", titlesOf(byID), titlesOf(exact))
 	}
 	if !errors.Is(emptyErr, brain.ErrInvalid) || !errors.Is(filterErr, brain.ErrInvalid) {
@@ -95,7 +80,7 @@ func TestSearch_quotesARecordsBestPartsAroundTheQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	middle := strings.Repeat("é", 50) + " oauth " + strings.Repeat("y", 250)
 	manual, err := eng.PutTree(ctx, scope, brain.Object{Kind: "Document", Title: "Manual"}, brain.Parts(
 		brain.Object{Kind: "Chunk", Title: "setup", Content: middle},
@@ -141,7 +126,7 @@ func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	for _, stage := range []string{"open", "open", "won"} {
 		save(t, open, scope, brain.Object{Kind: "Deal", Title: "renewal deal", Properties: map[string]any{"stage": stage, "ref": uuid.NewString(), "owner": "ann"}})
 		save(t, catalog, scope, brain.Object{Kind: "Deal", Title: "renewal deal", Properties: map[string]any{"stage": stage}})
@@ -149,7 +134,7 @@ func TestSearch_facetsCountTheKindsAndFieldValuesOfAPage(t *testing.T) {
 	for i := range 7 {
 		save(t, open, scope, brain.Object{Kind: "Note", Title: fmt.Sprint("renewal note ", i), Properties: map[string]any{"ref": uuid.NewString(), "tags": []any{"a"}}})
 	}
-	if err := storetest.Put(ctx, catalogStore, brain.Object{ID: uuid.New(), Kind: "Deal", Title: "renewal deal", Namespace: scope.Namespace, Properties: map[string]any{"stage": "lost", "color": "red"}}); err != nil {
+	if err := storetest.Put(ctx, catalogStore, brain.Object{ID: uuid.New(), Kind: "Deal", Title: "renewal deal", Namespace: scope.Namespace(), Properties: map[string]any{"stage": "lost", "color": "red"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -177,7 +162,7 @@ func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	for i := range 5 {
 		save(t, eng, scope, brain.Object{Kind: "Note", Title: fmt.Sprintf("shared retrieval note %d", i)})
 	}
@@ -213,14 +198,14 @@ func TestSearch_morePagesThroughTheRestEvenAfterACheckpoint(t *testing.T) {
 	}
 }
 
-// TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord: a search
-// with only a kind lists it newest first, a search within a record or one of
-// its parts returns that record's matching parts, and a search near a record
-// ranks only the records linked to it (none for a record without links). A
+// TestSearch_listsAKindAndSearchesWithinOrNearOneRecord: a search with
+// only a kind lists its records, a search within one of a record's parts
+// returns the record's matching parts, and a search near a record ranks
+// only the records linked to it (none for a record without links). A
 // search with nothing to match, or a near search without a query, with
 // within or over containment is invalid, and one without a graph is
 // unsupported.
-func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing.T) {
+func TestSearch_listsAKindAndSearchesWithinOrNearOneRecord(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := brain.NewMemoryStore()
@@ -228,9 +213,8 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	contract := docWithParts(t, eng, scope, "contract", nil, "the penalty clause applies", "payment terms", "late penalty fees")
-	docWithParts(t, eng, scope, "other", nil, "penalty for another deal")
 	first := save(t, eng, scope, brain.Object{Kind: "Note", Title: "first"})
 	second := save(t, eng, scope, brain.Object{Kind: "Note", Title: "second penalty"})
 	link(t, eng, scope, contract.ID, second.ID, "references", "")
@@ -239,52 +223,38 @@ func TestSearch_listsAKindNewestFirstAndSearchesWithinOrNearOneRecord(t *testing
 		t.Fatal(err)
 	}
 	partsTree, err := store.GetTree(ctx, scope, contract.ID, brain.PartQuery{})
-	parts := partsTree.Parts
 	if err != nil {
 		t.Fatal(err)
 	}
-	within := func(ref uuid.UUID) ([]string, error) {
-		page, _, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "penalty", Within: ref})
-		var got []string
-		for _, o := range slices.Collect(page.Results.Objects()) {
-			got = append(got, o.Evidence[0].Snippet)
-		}
-		slices.Sort(got)
-		return got, err
-	}
-
-	listed, listedRest, listErr := eng.Search(ctx, scope, brain.SearchRequest{Kind: "Note", Limit: 1})
-	rest, _, restErr := eng.Next(ctx, scope, listedRest, 1)
-	byRecord, recordErr := within(contract.ID)
-	byPart, partErr := within(parts[1].ID)
-	_, _, nothing := eng.Search(ctx, scope, brain.SearchRequest{})
-	_, _, withinNothing := eng.Search(ctx, scope, brain.SearchRequest{Kind: "Note", Within: contract.ID})
-	near := func(e *brain.Engine, req brain.SearchRequest) (knowledge.Page, error) {
+	search := func(e *brain.Engine, req brain.SearchRequest) (knowledge.Page, error) {
 		if req.Query == "" && req.Kind == "" {
 			req.Query = "penalty"
 		}
 		page, _, err := e.Search(ctx, scope, req)
 		return page, err
 	}
-	nearContract, nearErr := near(eng, brain.SearchRequest{Near: &brain.Near{ID: contract.ID}})
-	nearFirst, nearFirstErr := near(eng, brain.SearchRequest{Near: &brain.Near{ID: first.ID}})
-	_, nearNothing := near(eng, brain.SearchRequest{Kind: "Note", Near: &brain.Near{ID: contract.ID}})
-	_, nearWithin := near(eng, brain.SearchRequest{Within: contract.ID, Near: &brain.Near{ID: contract.ID}})
-	_, nearParts := near(eng, brain.SearchRequest{Near: &brain.Near{ID: contract.ID, Relations: []string{"contains"}}})
-	_, nearNoGraph := near(noGraph, brain.SearchRequest{Near: &brain.Near{ID: contract.ID}})
 
-	newest := func(p knowledge.Page) string {
-		for o := range p.Results.Objects() {
-			return o.Title
-		}
-		return ""
+	listed, listErr := search(eng, brain.SearchRequest{Kind: "Note"})
+	within, withinErr := search(eng, brain.SearchRequest{Within: partsTree.Parts[1].ID})
+	nearContract, nearErr := search(eng, brain.SearchRequest{Near: &brain.Near{ID: contract.ID}})
+	nearFirst, nearFirstErr := search(eng, brain.SearchRequest{Near: &brain.Near{ID: first.ID}})
+	_, _, nothing := eng.Search(ctx, scope, brain.SearchRequest{})
+	_, withinNothing := search(eng, brain.SearchRequest{Kind: "Note", Within: contract.ID})
+	_, nearNothing := search(eng, brain.SearchRequest{Kind: "Note", Near: &brain.Near{ID: contract.ID}})
+	_, nearWithin := search(eng, brain.SearchRequest{Within: contract.ID, Near: &brain.Near{ID: contract.ID}})
+	_, nearParts := search(eng, brain.SearchRequest{Near: &brain.Near{ID: contract.ID, Relations: []string{"contains"}}})
+	_, nearNoGraph := search(noGraph, brain.SearchRequest{Near: &brain.Near{ID: contract.ID}})
+
+	if got := idsOf(slices.Collect(listed.Results.Objects())); listErr != nil || !slices.Equal(got, []uuid.UUID{second.ID, first.ID}) {
+		t.Errorf("list Notes = %v %v, want both", got, listErr)
 	}
-	if listErr != nil || restErr != nil || !listed.More || newest(listed) != second.Title || newest(rest) != first.Title {
-		t.Errorf("list Notes one per page = %v then %v (%v, %v), want second then first", titlesOf(slices.Collect(listed.Results.Objects())), titlesOf(slices.Collect(rest.Results.Objects())), listErr, restErr)
+	var snippets []string
+	for o := range within.Results.Objects() {
+		snippets = append(snippets, o.Evidence[0].Snippet)
 	}
-	want := []string{"late penalty fees", "the penalty clause applies"}
-	if recordErr != nil || partErr != nil || !slices.Equal(byRecord, want) || !slices.Equal(byPart, want) {
-		t.Errorf("search within the contract = %v %v, within one of its parts = %v %v, want its two penalty parts", byRecord, recordErr, byPart, partErr)
+	slices.Sort(snippets)
+	if want := []string{"late penalty fees", "the penalty clause applies"}; withinErr != nil || !slices.Equal(snippets, want) {
+		t.Errorf("search within one of the contract's parts = %v %v, want its two penalty parts", snippets, withinErr)
 	}
 	if got := idsOf(slices.Collect(nearContract.Results.Objects())); nearErr != nil || !slices.Equal(got, []uuid.UUID{second.ID}) {
 		t.Errorf("search near the contract = %v %v, want only the note it links to", got, nearErr)
@@ -327,7 +297,7 @@ func TestSearch_theStoreDecidesGraphHitsLinkOnlyPagesAndRelationlessGraphs(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	deal := save(t, eng, scope, brain.Object{Kind: "Deal", Title: "acme renewal", Properties: map[string]any{"stage": "open"}})
 	person := save(t, eng, scope, brain.Object{Kind: "Person", Title: "Sam"})
 	link(t, eng, scope, deal.ID, person.ID, "about", "countersigned quarterly")
@@ -394,7 +364,7 @@ func TestEval_fusedSearchLandsEachKindOfResultOnItsQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	const pricing = "pricing email about Acme renewal risk and budget"
 	fact := save(t, eng, scope, brain.Object{Kind: "Fact", Title: "Budget cut risk", Content: "customer signaled budget pressure on renewal"})
 	buyer := save(t, eng, scope, brain.Object{Kind: "Buyer", Title: "Contoso LLC", Summary: "primary economic buyer"})

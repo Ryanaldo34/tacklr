@@ -27,9 +27,6 @@ import (
 // fails after the store write, the store row remains (source of truth);
 // Save again after fixing the graph.
 func (e *Engine) Save(ctx context.Context, scope Scope, obj Object) (Object, error) {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return Object{}, err
-	}
 	in, err := e.preparePut(ctx, scope, obj)
 	if err != nil {
 		return Object{}, err
@@ -48,9 +45,6 @@ func (e *Engine) Save(ctx context.Context, scope Scope, obj Object) (Object, err
 // graph first, so a graph failure keeps the store row. If the store
 // SoftDelete then fails, Save puts the record back in the graph.
 func (e *Engine) SoftDelete(ctx context.Context, scope Scope, id uuid.UUID) error {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return err
-	}
 	obj, err := e.store.Get(ctx, scope, id)
 	if err != nil {
 		return err
@@ -66,9 +60,6 @@ func (e *Engine) SoftDelete(ctx context.Context, scope Scope, id uuid.UUID) erro
 // PurgeDeleted hard-deletes objects under scope that were soft-deleted
 // before cutoff (retention). It returns how many rows it removed.
 func (e *Engine) PurgeDeleted(ctx context.Context, scope Scope, before time.Time) (int, error) {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return 0, err
-	}
 	return e.store.PurgeDeleted(ctx, scope, before)
 }
 
@@ -78,9 +69,6 @@ func (e *Engine) PurgeDeleted(ctx context.Context, scope Scope, before time.Time
 // The graph's erase is idempotent, so a failure leaves the store intact and
 // calling Erase again finishes the erase everywhere.
 func (e *Engine) Erase(ctx context.Context, scope Scope) error {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return err
-	}
 	if e.graph != nil {
 		if err := e.graph.Erase(ctx, scope); err != nil {
 			return fmt.Errorf("%w: %w", ErrGraphRemove, err)
@@ -116,9 +104,6 @@ type LinkRequest struct {
 // between records of the kinds it names. The edge takes the source
 // record's namespace. Link needs a graph (ErrUnsupported without one).
 func (e *Engine) Link(ctx context.Context, scope Scope, req LinkRequest) error {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return err
-	}
 	if e.graph == nil {
 		return fmt.Errorf("%w: links need a graph", ErrUnsupported)
 	}
@@ -168,14 +153,14 @@ func (e *Engine) preparePut(ctx context.Context, scope Scope, obj Object) (Index
 		obj.ID = uuid.New()
 	}
 	if obj.Namespace.Empty() {
-		obj.Namespace = scope.Namespace.Clone()
+		obj.Namespace = scope.namespace.Clone()
 	}
 	obj, err := e.prepare(obj)
 	if err != nil {
 		return Indexed{}, err
 	}
-	if !scope.Namespace.Covers(obj.Namespace) {
-		return Indexed{}, fmt.Errorf("%w: object namespace %s is outside scope %s", ErrInvalid, obj.Namespace, scope.Namespace)
+	if !scope.namespace.Covers(obj.Namespace) {
+		return Indexed{}, fmt.Errorf("%w: object namespace %s is outside scope %s", ErrInvalid, obj.Namespace, scope.namespace)
 	}
 	var parent *Object
 	if obj.ParentID != nil {

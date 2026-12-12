@@ -53,18 +53,21 @@ func (c hostCredentials) ask(ctx context.Context, typ string, body, out any) err
 // turnScope is the knowledge scope of turn's session for its turn, of
 // reg's agent host: its scope hook's answer, else its knowledge's
 // namespace and principals; none for an agent host with no knowledge. It
-// fails with the hook's error.
+// fails with the hook's error, and with the brain's for an invalid
+// namespace.
 func turnScope(ctx context.Context, reg *registry.Registration, turn turn) (brain.Scope, error) {
 	k := reg.Manifest.Knowledge
 	switch {
 	case k == nil:
 		return brain.Scope{}, nil
 	case !reg.Manifest.HostHooks.Scope:
-		return brain.Scope{Namespace: k.Namespace.Clone(), Principals: slices.Clone(k.Principals)}, nil
+		return brain.NewScope(k.Namespace.Clone(), slices.Clone(k.Principals), "")
 	}
 	var got agenthost.ScopeOf
-	err := hostHook(ctx, reg, agenthost.TypeScope, agenthost.ScopeRequest{Session: turn.ID, Root: turn.Root, Agent: turn.Agent, Specialist: turn.Specialist}, &got)
-	return brain.Scope{Namespace: got.Namespace, Principals: got.Principals}, err
+	if err := hostHook(ctx, reg, agenthost.TypeScope, agenthost.ScopeRequest{Session: turn.ID, Root: turn.Root, Agent: turn.Agent, Specialist: turn.Specialist}, &got); err != nil {
+		return brain.Scope{}, err
+	}
+	return brain.NewScope(got.Namespace, got.Principals, "")
 }
 
 // hostAuthorize is what the authorize hook of reg's agent host decides of

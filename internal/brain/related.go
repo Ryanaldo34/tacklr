@@ -43,9 +43,6 @@ type RelatedRequest struct {
 // returns the children only. When the graph fails, Related returns the
 // children, unless only graph relations were asked for.
 func (e *Engine) Related(ctx context.Context, scope Scope, req RelatedRequest) (knowledge.Page, Rest, error) {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return knowledge.Page{}, Rest{}, err
-	}
 	walk, children, err := e.walkFrom(req.ID, req.Relations, req.Direction, req.Depth, req.Edges)
 	if err != nil {
 		return knowledge.Page{}, Rest{}, err

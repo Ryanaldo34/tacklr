@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/brain/storetest"
+	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
@@ -135,7 +137,7 @@ func TestHostedTools_theKnowledgeHooksWorkTheSessionsScope(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	r := noting(t, notesMind(t, true), true)
-	st := state{Scope: brain.Scope{Namespace: acme}}
+	st := state{Scope: storetest.Scope(t, acme)}
 	results := map[string]string{}
 	run := func(id, typ, body string) {
 		in := probing(id, typ, body)
@@ -198,7 +200,7 @@ func TestHostedTools_aKnowledgeRequestTheBrainCannotServeFailsItsCall(t *testing
 	for name, c := range cases {
 		// Arrange
 		r := noting(t, notesMind(t, c.graph), c.graph)
-		st := state{Scope: brain.Scope{Namespace: acme}}
+		st := state{Scope: storetest.Scope(t, acme)}
 		_, _, saved, err := runIn(t, r, st, probing("s1", agenthost.TypeKnowledgeSave, `{"object":{"kind":"note","title":"Known"}}`), recording(t))
 		if err != nil {
 			t.Fatal(err)
@@ -457,5 +459,90 @@ func TestHostedTools_aCallTheAgentHostRefusesOrBreaksTheProtocolOfFailsForTheMod
 		!strings.Contains(rogue, `protocol violation: a call cannot send "teleport"`) ||
 		!strings.Contains(guarded, "protocol violation") || !strings.Contains(stray, `protocol violation: the agent host's middleware gave instruction "teleport"`) {
 		t.Fatalf("results %q, %q, %q, %q; want the unknown-tool correction and three violations", refused, rogue, guarded, stray)
+	}
+}
+
+// TestCallStream_aJobWhoseEndIsNotLoggedOrWhoseStreamIsResetIsLost: a
+// job whose end the session did not log fails its run with why, and a
+// run of it again on its call's stream is lost, as is a job whose stream
+// is reset: the session runs either again from its call.
+func TestCallStream_aJobWhoseEndIsNotLoggedOrWhoseStreamIsResetIsLost(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	errRefused := errors.New("refused")
+	queues := func(job func(c registrytest.Call)) func(registrytest.Call) {
+		return func(c registrytest.Call) {
+			_, _ = c.Ask("", agenthost.TypeJobQueue, agenthost.Key{Key: "ci"}, new(agenthost.Queued))
+			if logged, err := c.End(agenthost.End{Output: "queued"}); err == nil && len(logged.Start) == 1 {
+				job(c)
+			}
+		}
+	}
+	r := runner(t, map[string]func(registrytest.Call){
+		"build": queues(func(c registrytest.Call) { _ = c.EndJob("ci", agenthost.End{Output: "built"}) }),
+		"lose":  queues(func(c registrytest.Call) { c.Reset() }),
+	})
+	runJob := func(tool string, end func(string, error) error) (*callStream, error) {
+		out, l, err := ranOn(t.Context(), r, recording(t), state{}, tc("c1", tool, "{}"), func(session.Event) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.logged(t.Context(), true, out.Queued)
+		ctx, stop := context.WithCancelCause(t.Context())
+		defer stop(nil)
+		return l, l.job(ctx, "ci", stop, end)
+	}
+
+	// Act
+	l, refused := runJob("build", func(string, error) error { return errRefused })
+	again := l.job(t.Context(), "ci", func(error) {}, func(string, error) error { return nil })
+	_, reset := runJob("lose", func(string, error) error { return nil })
+
+	// Assert
+	if !errors.Is(refused, errRefused) || !errors.Is(again, registry.ErrLost) || !errors.Is(reset, registry.ErrLost) {
+		t.Fatalf("a refused end %v, then its job again %v, a reset job %v; want the refusal, then both lost", refused, again, reset)
+	}
+}
+
+// TestCallStream_aCancelledJobIsCancelledOnItsStream: a job cancelled
+// while another job of its call runs is cancelled on the call's stream;
+// the last one's cancel resets it.
+func TestCallStream_aCancelledJobIsCancelledOnItsStream(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	cancelled := make(chan []string, 1)
+	r := runner(t, map[string]func(registrytest.Call){"build": func(c registrytest.Call) {
+		for _, key := range []string{"ci", "lint"} {
+			_, _ = c.Ask("", agenthost.TypeJobQueue, agenthost.Key{Key: key}, new(agenthost.Queued))
+		}
+		_, _ = c.End(agenthost.End{Output: "queued"})
+		var got []string
+		for {
+			e, err := c.Recv()
+			if err != nil {
+				cancelled <- got
+				return
+			}
+			if e.Type == agenthost.TypeJobCancel {
+				got = append(got, e.Job)
+			}
+		}
+	}})
+	out, l, err := ranOn(t.Context(), r, recording(t), state{}, tc("c1", "build", "{}"), func(session.Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.logged(t.Context(), true, out.Queued)
+	stopped, stop := context.WithCancelCause(t.Context())
+	stop(nil)
+
+	// Act
+	for _, key := range []string{"ci", "lint"} {
+		_ = l.job(stopped, key, func(error) {}, func(string, error) error { return nil })
+	}
+
+	// Assert
+	if got := <-cancelled; !slices.Equal(got, []string{"ci"}) {
+		t.Fatalf("cancelled on the stream %q; want ci, then the stream reset", got)
 	}
 }

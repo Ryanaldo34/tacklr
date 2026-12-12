@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/brain/storetest"
 )
 
 // TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch: an engine search
@@ -20,9 +21,10 @@ func TestSearch_aSessionsMessagesJoinOnlyAnUnfilteredSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns := tenant(t)
-	scope := brain.Scope{Namespace: ns, SessionID: "s1"}
-	fact := save(t, eng, brain.Scope{Namespace: ns}, brain.Object{Kind: "Fact", Title: "fact", Content: "marker"})
-	if err := eng.SaveSessionMessages(t.Context(), ns, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "tool", SearchText: "marker"}}); err != nil {
+	scope := storetest.Scope(t, ns)
+	scope.SessionID = "s1"
+	fact := save(t, eng, storetest.Scope(t, ns), brain.Object{Kind: "Fact", Title: "fact", Content: "marker"})
+	if err := eng.SaveSessionMessages(t.Context(), storetest.Scope(t, ns), "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "tool", SearchText: "marker"}}); err != nil {
 		t.Fatal(err)
 	}
 	kinds := func(req brain.SearchRequest) []string {
@@ -61,7 +63,7 @@ func TestEngine_sessionWritesNeedASessionAndAKey(t *testing.T) {
 	ns := tenant(t)
 	msg := []brain.SessionMessage{{ID: uuid.New(), Role: "user", Body: []byte(`{"role":"user"}`)}}
 	save := func(sessionID string, key uuid.UUID, messages []brain.SessionMessage) error {
-		return eng.SaveSessionMessages(t.Context(), ns, sessionID, key, messages)
+		return eng.SaveSessionMessages(t.Context(), storetest.Scope(t, ns), sessionID, key, messages)
 	}
 
 	errs := map[string]error{

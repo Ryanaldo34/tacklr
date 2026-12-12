@@ -1,16 +1,13 @@
 package engine_test
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/engine"
-	"github.com/ryanaldo34/tacklr/internal/engine/bus"
+	"github.com/ryanaldo34/tacklr/internal/engine/bus/bustest"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
@@ -18,78 +15,6 @@ import (
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
-
-// eventBus is an event bus in memory: the messages it has, in the order
-// it took them. It refuses the next fails publishes, taking the first
-// message of one of several, and every publish while down; with hold, a
-// publish waits until hold closes.
-type eventBus struct {
-	hold  chan struct{}
-	mu    sync.Mutex
-	msgs  []bus.Message
-	fails int
-	down  bool
-	took  chan struct{}
-}
-
-func newBus() *eventBus { return &eventBus{took: make(chan struct{}, 1)} }
-
-func (b *eventBus) Publish(_ context.Context, msgs []bus.Message) (int, error) {
-	if b.hold != nil {
-		<-b.hold
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	defer func() {
-		select {
-		case b.took <- struct{}{}:
-		default:
-		}
-	}()
-	if b.down {
-		return 0, errors.New("bus: down")
-	}
-	if b.fails > 0 {
-		b.fails--
-		n := min(1, len(msgs)-1)
-		b.msgs = append(b.msgs, msgs[:n]...)
-		return n, errors.New("bus: unavailable")
-	}
-	b.msgs = append(b.msgs, msgs...)
-	return len(msgs), nil
-}
-
-// setDown takes the bus down.
-func (b *eventBus) setDown() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.down = true
-}
-
-// until waits until done holds for the bus's messages, and returns them
-// with their bodies.
-func (b *eventBus) until(t *testing.T, done func([]session.Published) bool) ([]bus.Message, []session.Published) {
-	t.Helper()
-	for {
-		b.mu.Lock()
-		msgs := slices.Clone(b.msgs)
-		b.mu.Unlock()
-		bodies := make([]session.Published, len(msgs))
-		for i, m := range msgs {
-			if err := json.Unmarshal(m.Body, &bodies[i]); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if done(bodies) {
-			return msgs, bodies
-		}
-		select {
-		case <-b.took:
-		case <-t.Context().Done():
-			t.Fatalf("the bus has %+v", bodies)
-		}
-	}
-}
 
 // completes holds once the bus has n complete events.
 func completes(n int) func([]session.Published) bool {
@@ -143,15 +68,15 @@ func hello(t *testing.T) string {
 func TestOutbox_aBusThatFailsIsPublishedToAgainOnceItTakesThem(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	b := newBus()
-	b.fails, b.hold = 3, make(chan struct{})
+	b := bustest.New()
+	b.Fails, b.Hold = 3, make(chan struct{})
 	e, _ := hostedWith(t, engine.Config{Bus: b}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, e, session.Create{})
 	turn(t, e, id, func() error { return e.Prompt(t.Context(), id, session.Prompt{Text: "hi"}) })
 
 	// Act
-	close(b.hold)
-	_, got := b.until(t, completes(1))
+	close(b.Hold)
+	_, got := b.Until(t, completes(1))
 
 	// Assert
 	if want := loggedSeqs(t, e, id); !slices.Equal(seqs(got, id), want) {
@@ -167,24 +92,24 @@ func TestOutbox_aRestartedEnginePublishesFromWhereTheLedgerSaysTheBusHasEvents(t
 	t.Parallel()
 	// Arrange
 	L := memory.New()
-	first := newBus()
+	first := bustest.New()
 	before, _ := hostedWith(t, engine.Config{Ledger: L, Bus: first}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, before, session.Create{})
 	if err := before.Prompt(t.Context(), id, session.Prompt{Text: "hi"}); err != nil {
 		t.Fatal(err)
 	}
-	_, published := first.until(t, completes(1))
-	first.setDown()
+	_, published := first.Until(t, completes(1))
+	first.Down()
 	prompt(t, before, id, "again")
 	if err := before.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	second := newBus()
+	second := bustest.New()
 	after, _ := hostedWith(t, engine.Config{Ledger: L, Bus: second}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 
 	// Act
 	err := after.Recover(t.Context())
-	_, republished := second.until(t, completes(1))
+	_, republished := second.Until(t, completes(1))
 
 	// Assert
 	all := append(seqs(published, id), seqs(republished, id)...)
@@ -207,8 +132,8 @@ func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
 		}
 		return nil
 	}
-	down := newBus()
-	down.setDown()
+	down := bustest.New()
+	down.Down()
 	before, _ := hostedWith(t, engine.Config{Ledger: L, Bus: down}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	create(t, before, session.Create{ID: "unreadable"})
 	id := create(t, before, session.Create{})
@@ -217,12 +142,12 @@ func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	unreadable.Store(true)
-	b := newBus()
+	b := bustest.New()
 	after, _ := hostedWith(t, engine.Config{Ledger: L, Bus: b}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 
 	// Act
 	err := after.Recover(t.Context())
-	_, published := b.until(t, completes(1))
+	_, published := b.Until(t, completes(1))
 
 	// Assert
 	if want := loggedSeqs(t, after, id); err != nil || !slices.Equal(seqs(published, id), want) {
@@ -236,8 +161,8 @@ func TestEngine_aRecoverGoesOnPastASessionTheLedgerCannotRead(t *testing.T) {
 func TestOutbox_theEventsOfATreeDeletedWhileTheyPublishArrive(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	b := newBus()
-	b.hold = make(chan struct{})
+	b := bustest.New()
+	b.Hold = make(chan struct{})
 	e, _ := hostedWith(t, engine.Config{Bus: b}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, e, session.Create{})
 	ctx := t.Context()
@@ -248,8 +173,8 @@ func TestOutbox_theEventsOfATreeDeletedWhileTheyPublishArrive(t *testing.T) {
 
 	// Act
 	err := e.Delete(ctx, id)
-	close(b.hold)
-	_, got := b.until(t, func(ps []session.Published) bool { return len(ps) > 0 })
+	close(b.Hold)
+	_, got := b.Until(t, func(ps []session.Published) bool { return len(ps) > 0 })
 
 	// Assert
 	if err != nil || got[0].Session != id || got[0].Seq == 0 {
@@ -274,13 +199,13 @@ func TestOutbox_aLedgerThatCannotRecordWhatTheBusHasHasItsEventsPublishedAgain(t
 		}
 		return nil
 	}
-	b := newBus()
+	b := bustest.New()
 	e, _ := hostedWith(t, engine.Config{Ledger: L, Bus: b}, hello(t), registrytest.Manifest(), registrytest.Tools{})
 	id := create(t, e, session.Create{})
 
 	// Act
 	err := e.Prompt(t.Context(), id, session.Prompt{Text: "hi"})
-	_, got := b.until(t, completes(2))
+	_, got := b.Until(t, completes(2))
 	failing.Store("")
 	want := loggedSeqs(t, e, id)
 	failing.Store("Unpublished")

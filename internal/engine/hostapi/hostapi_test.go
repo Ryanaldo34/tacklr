@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -106,10 +107,10 @@ func serveQueue(t *testing.T, m agenthost.Manifest, secrets agenthost.Secrets, h
 	return api{engine: e, ledger: L, reg: reg, server: s, url: "https://" + ln.Addr().String(), gateway: tlstest.NamedClientConfig(t, ca, ca, "gateway"), app: tlstest.NamedClientConfig(t, ca, ca, "app")}
 }
 
-// do sends app's request method at the path of pattern for session id,
-// with query and in as its JSON body (nil: none), and decodes its result
-// into out. It fails with the *session.Rejection the host API answered.
-func (a api) do(t *testing.T, method, pattern string, id session.ID, query url.Values, in, out any) error {
+// request sends app's request method at the path of pattern for session
+// id, with query and in as its JSON body (nil: none), and is the status
+// and body the host API answered.
+func (a api) request(t *testing.T, method, pattern string, id session.ID, query url.Values, in any) (int, []byte) {
 	t.Helper()
 	var body bytes.Buffer
 	if in != nil {
@@ -124,17 +125,29 @@ func (a api) do(t *testing.T, method, pattern string, id session.ID, query url.V
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
+	out, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.StatusCode, out
+}
+
+// do is request decoding its result into out. It fails with the
+// *session.Rejection the host API answered.
+func (a api) do(t *testing.T, method, pattern string, id session.ID, query url.Values, in, out any) error {
+	t.Helper()
+	status, body := a.request(t, method, pattern, id, query, in)
+	if status != http.StatusOK {
 		r := &session.Rejection{}
-		if err := json.NewDecoder(res.Body).Decode(r); err != nil {
-			t.Fatalf("the host API answered %s: %v", res.Status, err)
+		if err := json.Unmarshal(body, r); err != nil {
+			t.Fatalf("the host API answered %d: %v", status, err)
 		}
 		return r
 	}
 	if out == nil {
 		out = new(struct{})
 	}
-	return json.NewDecoder(res.Body).Decode(out)
+	return json.Unmarshal(body, out)
 }
 
 // socket is app's socket of a session: the events it read and holds
@@ -255,11 +268,6 @@ func ended(ev session.Event) bool {
 	return ev.Type == session.EventComplete || ev.Type == session.EventError || ev.Type == session.EventCancelled
 }
 
-// logged are the events of evs the session's log has.
-func logged(evs []session.Event) []session.Event {
-	return slices.DeleteFunc(slices.Clone(evs), func(ev session.Event) bool { return ev.Seq == 0 })
-}
-
 // authorizing is an agent host that answers its authorize hook with
 // decide.
 func authorizing(decide func(agenthost.Authorize) agenthost.Decision) (agenthost.Manifest, registrytest.Tools) {
@@ -272,18 +280,14 @@ func authorizing(decide func(agenthost.Authorize) agenthost.Decision) (agenthost
 	}}
 }
 
-// TestHostAPI_aSessionIsDrivenOverHTTPAndItsSocketToItsDeletion: a
-// session created over HTTP, again with the same request as a redelivery
-// would, is one session, and another request for its id is invalid; a
-// prompt runs its turn, its status is complete with the answer, and its
-// logged events read page by page are the ones its socket streamed. Its
-// renewal, jobs, interrupt and resume go over HTTP and its socket, it
-// closes over HTTP, another closes from its socket, and a deleted tree
-// ends its socket as not found. A socket to a session another engine
-// process owns is unavailable with that owner, a request for a socket
-// that does not upgrade is refused, a delete on a socket and an ingest of
-// an agent host with no knowledge are invalid.
-func TestHostAPI_aSessionIsDrivenOverHTTPAndItsSocketToItsDeletion(t *testing.T) {
+// TestHostAPI_eachRouteRunsItsCommandOnTheEngine: each route answers
+// with its command's result on the engine: a create redelivered as it was
+// is done and another create of the session is invalid, a read is the
+// engine's answer, a request for a socket that does not upgrade is
+// refused, a socket to a session another engine process owns is
+// unavailable, and an ingest of an agent host with no knowledge is
+// invalid.
+func TestHostAPI_eachRouteRunsItsCommandOnTheEngine(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	a := serve(t, registrytest.Manifest(), registrytest.Secrets(answers(t)), registrytest.Tools{})
@@ -293,103 +297,78 @@ func TestHostAPI_aSessionIsDrivenOverHTTPAndItsSocketToItsDeletion(t *testing.T)
 	if _, err := other.CreateSession(ctx, session.Create{ID: "theirs"}); err != nil {
 		t.Fatal(err)
 	}
-	var first, again wire.Created
-	firstErr := a.do(t, http.MethodPut, wire.PathSession, "s1", nil, session.Create{ID: "s1"}, &first)
-	againErr := a.do(t, http.MethodPut, wire.PathSession, "s1", nil, session.Create{ID: "s1"}, &again)
-	otherErr := a.do(t, http.MethodPut, wire.PathSession, "s1", nil, session.Create{ID: "s1", Agent: "support", AutoApprove: true}, nil)
-	if err := a.do(t, http.MethodPut, wire.PathSession, "s2", nil, session.Create{ID: "s2"}, nil); err != nil {
-		t.Fatal(err)
+	for _, id := range []session.ID{"s1", "prompted", "resumed", "interrupted", "closed", "renewed", "deleted"} {
+		if _, err := a.engine.CreateSession(ctx, session.Create{ID: id}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	s1, s2 := a.opened(t, "s1"), a.opened(t, "s2")
+	cases := []struct {
+		name    string
+		method  string
+		pattern string
+		id      session.ID
+		query   url.Values
+		in      any
+		status  int
+		body    string
+	}{
+		{"create", http.MethodPut, wire.PathSession, "new", nil, session.Create{}, http.StatusOK, `{"id":"new"}`},
+		{"a redelivered create", http.MethodPut, wire.PathSession, "new", nil, session.Create{}, http.StatusOK, `{"id":"new"}`},
+		{"another create", http.MethodPut, wire.PathSession, "new", nil, session.Create{Agent: "support"}, http.StatusBadRequest, ""},
+		{"status", http.MethodGet, wire.PathSession, "s1", nil, nil, http.StatusOK, `{"id":"s1","state":"running"}`},
+		{"head", http.MethodGet, wire.PathHead, "s1", nil, nil, http.StatusOK, `{"head":1}`},
+		{"events", http.MethodGet, wire.PathEvents, "s1", url.Values{"after": {"0"}, "limit": {"1"}}, nil, http.StatusOK, `{"events":[],"through":1,"more":false}`},
+		{"jobs", http.MethodGet, wire.PathJobs, "s1", nil, nil, http.StatusOK, `[]`},
+		{"prompt", http.MethodPost, wire.PathPrompt, "prompted", nil, session.Prompt{Text: "hi"}, http.StatusOK, `{}`},
+		{"resume", http.MethodPost, wire.PathResume, "resumed", nil, session.Resume{}, http.StatusOK, `{}`},
+		{"interrupt", http.MethodPost, wire.PathInterrupt, "interrupted", nil, session.Interrupt{}, http.StatusOK, `{}`},
+		{"close", http.MethodPost, wire.PathClose, "closed", nil, nil, http.StatusOK, `{}`},
+		{"renewed", http.MethodPost, wire.PathRenewed, "renewed", nil, wire.Renewed{Names: []string{"mcp:kb"}}, http.StatusOK, `{}`},
+		{"delete", http.MethodDelete, wire.PathSession, "deleted", nil, nil, http.StatusOK, `{}`},
+		{"a socket not upgraded", http.MethodGet, wire.PathSocket, "s1", nil, nil, http.StatusUpgradeRequired, ""},
+		{"a socket to another process's session", http.MethodGet, wire.PathSocket, "theirs", nil, nil, http.StatusServiceUnavailable, ""},
+		{"an ingest with no knowledge", http.MethodPut, wire.PathFiles, "", nil, knowledge.File{Path: "/a.md", Kind: "doc"}, http.StatusBadRequest, ""},
+	}
+	for _, c := range cases {
+		// Act
+		status, body := a.request(t, c.method, c.pattern, c.id, c.query, c.in)
 
-	// Act
-	promptErr := a.do(t, http.MethodPost, wire.PathPrompt, "s1", nil, session.Prompt{Number: 1, Text: "hi"}, nil)
-	streamed := s1.until(t, ended)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.url+"/v1/sessions/s1/socket", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := (&http.Client{Transport: &http.Transport{TLSClientConfig: a.app}}).Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = res.Body.Close()
-	var status session.Status
-	statusErr := a.do(t, http.MethodGet, wire.PathSession, "s1", nil, nil, &status)
-	var head wire.Head
-	headErr := a.do(t, http.MethodGet, wire.PathHead, "s1", nil, nil, &head)
-	var page session.EventPage
-	var paged []session.Event
-	pageErr := a.do(t, http.MethodGet, wire.PathEvents, "s1", url.Values{"after": {"0"}, "limit": {"1"}}, nil, &page)
-	for paged = page.Events; pageErr == nil && page.More; paged = append(paged, page.Events...) {
-		pageErr = a.do(t, http.MethodGet, wire.PathEvents, "s1", url.Values{"after": {strconv.FormatUint(uint64(page.Through), 10)}}, nil, &page)
-	}
-	renewErr := a.do(t, http.MethodPost, wire.PathRenewed, "s1", nil, wire.Renewed{Names: []string{"mcp:kb"}}, nil)
-	var jobs []json.RawMessage
-	jobsErr := a.do(t, http.MethodGet, wire.PathJobs, "s1", nil, nil, &jobs)
-	interruptErr := a.do(t, http.MethodPost, wire.PathInterrupt, "s1", nil, session.Interrupt{}, nil)
-	resumeErr := a.do(t, http.MethodPost, wire.PathResume, "s1", nil, session.Resume{}, nil)
-	socketResumeErr := s1.send(t, wire.Command{Action: wire.ActionResume})
-	socketInterruptErr := s1.send(t, wire.Command{Action: wire.ActionInterrupt})
-	deleted := command(t, a, "s1", wire.Command{ID: "d1", Action: wire.ActionDelete})
-	closeErr := a.do(t, http.MethodPost, wire.PathClose, "s1", nil, nil, nil)
-	closed := s1.until(t, func(ev session.Event) bool { return ev.Type == session.EventClosed })
-	socketCloseErr := s2.send(t, wire.Command{Action: wire.ActionClose})
-	s2.until(t, func(ev session.Event) bool { return ev.Type == session.EventClosed })
-	deleteErr := a.do(t, http.MethodDelete, wire.PathSession, "s2", nil, nil, nil)
-	gone := s2.drain(t)
-	_, owned := a.subscribe(t, "theirs", 0)
-	noKnowledge := a.do(t, http.MethodPut, wire.PathFiles, "", nil, knowledge.File{Path: "/a.md", Kind: "doc"}, nil)
-
-	// Assert
-	if firstErr != nil || againErr != nil || first.ID != "s1" || again.ID != "s1" {
-		t.Fatalf("created %q %v, again %q %v; want s1 both times", first.ID, firstErr, again.ID, againErr)
-	}
-	if r, ok := errors.AsType[*session.Rejection](otherErr); !ok || r.Kind != session.RejectInvalid || !strings.Contains(r.Text, "session s1 exists") {
-		t.Fatalf("another create of s1 %v; want it invalid", otherErr)
-	}
-	if promptErr != nil || statusErr != nil || status.State != session.Complete || status.Result != "hello" {
-		t.Fatalf("prompt %v, status %+v %v; want the turn complete with hello", promptErr, status, statusErr)
-	}
-	if headErr != nil || pageErr != nil || page.Through != head.Head || !slices.EqualFunc(paged, logged(streamed), func(a, b session.Event) bool { return a.Seq == b.Seq && a.Type == b.Type && a.Content == b.Content }) {
-		t.Fatalf("paged %+v through %d (head %d) %v %v; want the logged events streamed %+v", paged, page.Through, head.Head, headErr, pageErr, logged(streamed))
-	}
-	if err := errors.Join(renewErr, jobsErr, interruptErr, resumeErr, socketResumeErr, socketInterruptErr, closeErr, socketCloseErr, deleteErr); err != nil || len(jobs) != 0 || len(closed) == 0 {
-		t.Fatalf("the commands %v, jobs %s; want each done and none running", err, jobs)
-	}
-	if gone == nil || gone.Kind != session.RejectNotFound {
-		t.Fatalf("the deleted session's socket ended with %v; want not found", gone)
-	}
-	if r, ok := errors.AsType[*session.Rejection](owned); !ok || r.Kind != session.RejectUnavailable || r.Owner != "other" {
-		t.Fatalf("a socket to another process's session %v; want it unavailable with its owner", owned)
-	}
-	if r, ok := errors.AsType[*session.Rejection](noKnowledge); !ok || r.Kind != session.RejectInvalid || res.StatusCode != http.StatusUpgradeRequired {
-		t.Fatalf("an ingest with no knowledge %v, a socket not upgraded %d; want it invalid, and 426", noKnowledge, res.StatusCode)
-	}
-	if deleted.Type != wire.MessageRejected || deleted.Rejection.Kind != session.RejectInvalid {
-		t.Fatalf("a delete on a socket was answered %+v; want it invalid", deleted)
+		// Assert
+		if got := strings.TrimSpace(string(body)); status != c.status || (c.body != "" && got != c.body) {
+			t.Errorf("%s: %d %s; want %d %s", c.name, status, got, c.status, c.body)
+		}
 	}
 }
 
-// command sends c on a socket of session id and returns its answer.
-func command(t *testing.T, a api, id session.ID, c wire.Command) wire.Message {
-	t.Helper()
-	conn, _, err := websocket.Dial(t.Context(), "wss"+strings.TrimPrefix(a.url, "https")+"/v1/sessions/"+string(id)+"/socket", &websocket.DialOptions{HTTPClient: &http.Client{Transport: &http.Transport{TLSClientConfig: a.app}}}) //nolint:bodyclose // the socket owns the handshake answer's body
-	if err != nil {
+// TestHostAPI_aSocketStreamsItsSessionAndTakesItsCommandsUntilItIsDeleted:
+// a socket streams its session's events, runs a prompt sent on it and
+// refuses a delete as invalid, and ends as not found once the session's
+// tree is deleted.
+func TestHostAPI_aSocketStreamsItsSessionAndTakesItsCommandsUntilItIsDeleted(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	a := serve(t, registrytest.Manifest(), registrytest.Secrets(answers(t)), registrytest.Tools{})
+	if _, err := a.engine.CreateSession(t.Context(), session.Create{ID: "s1"}); err != nil {
 		t.Fatal(err)
 	}
-	defer conn.CloseNow()
-	if err := wsjson.Write(t.Context(), conn, c); err != nil {
-		t.Fatal(err)
+	s := a.opened(t, "s1")
+
+	// Act
+	promptErr := s.send(t, wire.Command{Action: wire.ActionPrompt, Prompt: session.Prompt{Text: "hi"}})
+	evs := s.until(t, ended)
+	deleteErr := s.send(t, wire.Command{Action: wire.ActionDelete})
+	deleted := a.do(t, http.MethodDelete, wire.PathSession, "s1", nil, nil, nil)
+	gone := s.drain(t)
+
+	// Assert
+	if last := evs[len(evs)-1]; promptErr != nil || last.Type != session.EventComplete {
+		t.Fatalf("prompt %v, then %+v; want the turn complete", promptErr, evs)
 	}
-	for {
-		var m wire.Message
-		if err := wsjson.Read(t.Context(), conn, &m); err != nil {
-			t.Fatal(err)
-		}
-		if m.ID == c.ID {
-			return m
-		}
+	if r, ok := errors.AsType[*session.Rejection](deleteErr); !ok || r.Kind != session.RejectInvalid {
+		t.Fatalf("a delete on the socket %v; want it invalid", deleteErr)
+	}
+	if deleted != nil || gone == nil || gone.Kind != session.RejectNotFound {
+		t.Fatalf("delete %v, the socket ended with %v; want it not found", deleted, gone)
 	}
 }
 

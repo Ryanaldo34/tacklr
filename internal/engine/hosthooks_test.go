@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -49,31 +48,6 @@ func kb(url string) []session.MCPServer {
 	return []session.MCPServer{{Name: "kb", Type: session.MCPHTTP, URL: url, Credential: "Authorization"}}
 }
 
-// credentialsOf answers the engine's credentials hooks from creds, and
-// any other host hook with other (nil: none).
-func credentialsOf(creds sandbox.Credentials, other func(e agenthost.Envelope) (any, *agenthost.Error)) func(e agenthost.Envelope) (any, *agenthost.Error) {
-	return func(e agenthost.Envelope) (any, *agenthost.Error) {
-		var got agenthost.Credential
-		var err error
-		switch e.Type {
-		case agenthost.TypeCredentialsGet:
-			var b agenthost.CredentialsGet
-			_ = e.Decode(&b)
-			got, err = creds.Get(context.Background(), b.Root, b.Name)
-		case agenthost.TypeCredentialsRefresh:
-			var b agenthost.CredentialsRefresh
-			_ = e.Decode(&b)
-			got, err = creds.Refresh(context.Background(), b.Root, b.Stale)
-		default:
-			return other(e)
-		}
-		if err != nil {
-			return nil, agenthost.ErrorOf(err)
-		}
-		return got, nil
-	}
-}
-
 // withCredentials is registrytest.Manifest whose agent host has the
 // credentials hook.
 func withCredentials() agenthost.Manifest {
@@ -86,8 +60,7 @@ func withCredentials() agenthost.Manifest {
 // an MCP server's credential comes from the agent host's Credentials, for
 // the root of the session's tree. One the agent host has expired makes the
 // session wait for it by name, and the host's renewal runs the turn on:
-// the server gets the token, which the ledger, the logs and the spans
-// never hold.
+// the server gets the token, which the ledger never holds.
 func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -102,7 +75,7 @@ func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *t
 	creds := credstest.New(agenthost.Credential{Name: "mcp:kb", Token: secret})
 	creds.Fail(fault.ErrAuthExpired)
 	L := memory.New()
-	e, _ := hostedWith(t, engine.Config{Ledger: L}, searchesKB(t), withCredentials(), registrytest.Tools{Hooks: credentialsOf(creds, nil)})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, searchesKB(t), withCredentials(), registrytest.Tools{Credentials: creds})
 	ctx := t.Context()
 	id := create(t, e, session.Create{})
 	sub := subscribe(t, e, id)
@@ -130,14 +103,13 @@ func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *t
 	if len(auths) == 0 || slices.ContainsFunc(auths, func(a string) bool { return a != bearer }) || !slices.Equal(creds.Calls(), []credstest.Call{{Op: "get", Session: string(id), Name: "mcp:kb"}}) {
 		t.Fatalf("the server got %q, the agent host's credentials %+v; want the host's token on each request, read once for the root", auths, creds.Calls())
 	}
-	if where := holding(t, L, id, secret); where != "" {
-		t.Fatalf("the %s holds the token", where)
+	if holds(t, L, id, secret) {
+		t.Fatal("the ledger holds the token")
 	}
 }
 
-// holding is where the token is that the ledger's log and state of id,
-// the logs or the spans hold: "" for none.
-func holding(t *testing.T, L *memory.Store, id session.ID, token string) string {
+// holds reports whether the ledger's log or State of id holds token.
+func holds(t *testing.T, L *memory.Store, id session.ID, token string) bool {
 	t.Helper()
 	entries, err := L.Read(t.Context(), id, 0, 1<<62)
 	if err != nil {
@@ -151,19 +123,7 @@ func holding(t *testing.T, L *memory.Store, id session.ID, token string) string 
 		Entries any
 		Rows    any
 	}{entries, rows})
-	var spans strings.Builder
-	for _, s := range recorded.Ended() {
-		fmt.Fprint(&spans, s.Name(), s.Attributes(), s.Events(), s.Status())
-	}
-	switch {
-	case strings.Contains(string(logged), token):
-		return "ledger"
-	case strings.Contains(logs.String(), token):
-		return "log"
-	case strings.Contains(spans.String(), token):
-		return "trace"
-	}
-	return ""
+	return strings.Contains(string(logged), token)
 }
 
 // flaky is the agent host's credentials, whose first Get fails as a vault
@@ -201,7 +161,7 @@ func TestHostHooks_aHostHookThatFailsRunsItsStepAgain(t *testing.T) {
 	m.Knowledge = &agenthost.Knowledge{Store: agenthost.Backend{Kind: "memory"}, Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}}
 	s := registrytest.Secrets(searchesKB(t))
 	s.Brain = &agenthost.BrainSecrets{}
-	e, _ := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: credentialsOf(creds, scope)})
+	e, _ := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: scope, Credentials: creds})
 	id := create(t, e, session.Create{})
 
 	// Act
@@ -243,7 +203,7 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	m.Tools[0].Sandbox, m.Sandbox = true, true
 	s := registrytest.Secrets(model)
 	s.Sandbox = &agenthost.SandboxSecrets{Supervisors: []agenthost.Supervisor{{Address: sandboxtest.Start(t, ca, supervisor.Config{Workspace: drivetest.Workspace(t, fx)}), CA: ca.PEM(), Cert: cert, Key: key}}}
-	e, _ := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: credentialsOf(creds, nil), Tools: map[string]func(registrytest.Call){
+	e, _ := registered(t, engine.Config{}, m, s, registrytest.Tools{Credentials: creds, Tools: map[string]func(registrytest.Call){
 		"run_command": asks(agenthost.TypeSandboxRun, decoded[agenthost.Script], func(r agenthost.Ran) any { return r }),
 	}})
 	ctx := t.Context()

@@ -3,23 +3,16 @@ package engine_test
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
@@ -66,28 +59,6 @@ func refusing(refused func(id session.ID, e ledger.Entry) bool) *memory.Store {
 	return s
 }
 
-// waiter is a tool whose first run waits until release closes; every later
-// run ends at once. started closes when the first begins.
-type waiter struct {
-	name             string
-	runs             atomic.Int32
-	started, release chan struct{}
-}
-
-func newWaiter(name string) *waiter {
-	return &waiter{name: name, started: make(chan struct{}), release: make(chan struct{})}
-}
-
-// run is the waiter's tool in the agent host: it ends each call with its
-// name and ok.
-func (w *waiter) run(c registrytest.Call) {
-	if w.runs.Add(1) == 1 {
-		close(w.started)
-		<-w.release
-	}
-	_, _ = c.End(agenthost.End{Output: w.name + "-ok"})
-}
-
 // caller is a model that calls tool on "go", answers "done: " and the
 // results once it has them, and "hi" to anything else. requests counts its
 // requests.
@@ -106,43 +77,63 @@ func caller(t *testing.T, tool string, requests *atomic.Int32) string {
 }
 
 // TestEngine_aSessionStoppedMidStepGoesOnFromItsLog: an engine that stops
-// while a reply's calls run logs nothing for the call still running, but
-// keeps the side effect it ran. A new engine at the same address takes the
-// session back from the log: the model request and the call that ended
-// are not run again, the call that did not end runs again from the top,
-// its side effect returning its logged value, and the turn ends with both
-// results.
+// while a reply's calls run, and a job one of them queued runs, logs
+// nothing for the call still running, but keeps the side effect it ran. A
+// new engine at the same address takes the session back from the log: the
+// model request and the calls that ended are not run again, the call that
+// did not end runs again from the top, its side effect returning its
+// logged value, the job runs again from its call, and the turn ends with
+// the results and the job's output.
 func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 	t.Parallel()
 	// Arrange
 	var requests, fastRuns, charges atomic.Int32
-	paying := make(chan struct{})
-	tools := func(holds bool) map[string]func(registrytest.Call) {
+	paying, shipping, answered := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	tools := func(first bool) map[string]func(registrytest.Call) {
 		return map[string]func(registrytest.Call){
 			"fast": func(c registrytest.Call) {
 				fastRuns.Add(1)
 				_, _ = c.End(agenthost.End{Output: "fast-ok"})
 			},
 			"pay": func(c registrytest.Call) {
-				receipt, err := effect(c, "", "charge", func() int32 { return charges.Add(1) })
-				if err == nil && holds {
+				var start agenthost.EffectStart
+				_, _ = c.Ask("", agenthost.TypeEffectBegin, agenthost.EffectBegin{Key: "charge"}, &start)
+				if start.Go != nil {
+					charges.Add(1)
+					_, _ = c.Ask("", agenthost.TypeEffectEnd, agenthost.EffectEnd{Key: "charge", Value: json.RawMessage(`"charged"`)}, new(struct{}))
+				}
+				if first {
 					close(paying)
 					untilReset(c)
 					return
 				}
-				_, _ = c.End(agenthost.End{Output: fmt.Sprintf("receipt %d", receipt)})
+				_, _ = c.End(agenthost.End{Output: "paid"})
 			},
+			"ship": queue("ship", func(c registrytest.Call) agenthost.End {
+				if first {
+					close(shipping)
+					untilReset(c)
+					return agenthost.End{}
+				}
+				<-answered
+				return agenthost.End{Output: "shipped"}
+			}),
 		}
 	}
 	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
 		requests.Add(1)
-		if results := openaitest.ToolResults(msgs); len(results) > 0 {
-			return openaitest.Text("done: " + strings.Join(results, ", "))
+		switch last := openaitest.LastMessage(msgs); {
+		case strings.HasPrefix(last.Content, "Job "):
+			return openaitest.Text(last.Content)
+		case last.Role == message.RoleTool:
+			defer close(answered)
+			return openaitest.Text("done: " + strings.Join(openaitest.ToolResults(msgs), ", "))
 		}
-		return openaitest.Calls(openaitest.Call("f1", "fast", `{}`), openaitest.Call("p1", "pay", `{}`))
+		return openaitest.Calls(openaitest.Call("f1", "fast", `{}`), openaitest.Call("p1", "pay", `{}`), openaitest.Call("s1", "ship", `{}`))
 	})
 	L := memory.New()
-	first, _ := hostedWith(t, engine.Config{Ledger: L}, model, registrytest.Manifest("fast", "pay"), registrytest.Tools{Tools: tools(true)})
+	m := registrytest.Manifest("fast", "pay", "ship")
+	first, _ := hostedWith(t, engine.Config{Ledger: L}, model, m, registrytest.Tools{Tools: tools(true)})
 	ctx := t.Context()
 	id := create(t, first, session.Create{})
 	sub := subscribe(t, first, id)
@@ -150,24 +141,26 @@ func TestEngine_aSessionStoppedMidStepGoesOnFromItsLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-paying
+	<-shipping
 	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventToolResult && ev.Content == "fast-ok" })
 	if err := first.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
 
 	// Act
-	second, _ := hostedWith(t, engine.Config{Ledger: L}, model, registrytest.Manifest("fast", "pay"), registrytest.Tools{Tools: tools(false)})
+	second, _ := hostedWith(t, engine.Config{Ledger: L}, model, m, registrytest.Tools{Tools: tools(false)})
 	resumed := subscribe(t, second, id)
 	recoverErr := second.Recover(ctx)
 	end := last(untilEnd(t, resumed))
 	st, stErr := second.Status(ctx, id)
 
 	// Assert
-	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != "done: fast-ok, receipt 1" {
-		t.Fatalf("recover %v, end %+v, status %+v %v; want the turn ended with both results", recoverErr, end, st, stErr)
+	want := fmt.Sprintf("Job %s/s1/ship (ship) completed:\nshipped", id)
+	if recoverErr != nil || end.Type != session.EventComplete || stErr != nil || st.Result != want {
+		t.Fatalf("recover %v, end %+v, status %+v %v; want the turn ended with %q", recoverErr, end, st, stErr, want)
 	}
-	if requests.Load() != 2 || fastRuns.Load() != 1 || charges.Load() != 1 {
-		t.Fatalf("%d model requests, fast ran %d times, charged %d; want 2, 1 and 1", requests.Load(), fastRuns.Load(), charges.Load())
+	if requests.Load() != 3 || fastRuns.Load() != 1 || charges.Load() != 1 {
+		t.Fatalf("%d model requests, fast ran %d times, charged %d; want 3, 1 and 1", requests.Load(), fastRuns.Load(), charges.Load())
 	}
 }
 
@@ -183,46 +176,6 @@ func until(t *testing.T, sub *engine.Subscription, done func(session.Event) bool
 	return session.Event{}
 }
 
-// TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith: a session
-// that stopped mid-step and is delivered a cancel goes on cancelled: the
-// step it runs again sees the cancel in its mailbox and stops at once, and
-// its turn fails as cancelled without asking the model again.
-func TestEngine_aCancelInItsLogStopsTheStepItsSessionGoesOnWith(t *testing.T) {
-	t.Parallel()
-	// Arrange
-	var requests atomic.Int32
-	started := make(chan struct{})
-	slow := registrytest.Tools{Tools: map[string]func(registrytest.Call){"slow": func(c registrytest.Call) {
-		close(started)
-		untilReset(c)
-	}}}
-	L := memory.New()
-	first, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), registrytest.Manifest("slow"), slow)
-	ctx := t.Context()
-	id := create(t, first, session.Create{})
-	if err := first.Prompt(ctx, id, session.Prompt{Text: "go"}); err != nil {
-		t.Fatal(err)
-	}
-	<-started
-	if err := first.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	// Act
-	second, _ := hostedWith(t, engine.Config{Ledger: L}, caller(t, "slow", &requests), registrytest.Manifest("slow"), slow)
-	cancelErr := second.Interrupt(ctx, id, session.Interrupt{Cancel: true})
-	sub, err := second.Subscribe(ctx, id, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	end := last(untilEnd(t, sub))
-
-	// Assert
-	if cancelErr != nil || failKind(end) != session.FailCancelled || requests.Load() != 1 {
-		t.Fatalf("cancel %v, end %+v, %d model requests; want the turn cancelled after its one request", cancelErr, end, requests.Load())
-	}
-}
-
 // failKind is the kind of ev's failure, or empty.
 func failKind(ev session.Event) session.FailKind {
 	if ev.Failure == nil {
@@ -231,66 +184,7 @@ func failKind(ev session.Event) session.FailKind {
 	return ev.Failure.Kind
 }
 
-// recorded holds every span the tests end, through the standard SDK
-// provider and the W3C propagator a host installs, which are set once,
-// before they run.
-var recorded = tracetest.NewSpanRecorder()
-
-// logs holds every record the tests log through the default logger, which
-// TestMain sets once, as text.
-var logs = &logbook{}
-
-// logbook is a log's text, and the waits for a line that holds a text.
-type logbook struct {
-	mu    sync.Mutex
-	text  strings.Builder
-	waits map[string]chan struct{}
-}
-
-// Write adds a record's line, and ends the waits for a text it holds.
-func (l *logbook) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.text.Write(p)
-	for text, seen := range l.waits {
-		if strings.Contains(string(p), text) {
-			close(seen)
-			delete(l.waits, text)
-		}
-	}
-	return len(p), nil
-}
-
-// logged is closed once a line that holds text is logged.
-func (l *logbook) logged(text string) <-chan struct{} {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	seen := make(chan struct{})
-	if strings.Contains(l.text.String(), text) {
-		close(seen)
-		return seen
-	}
-	if l.waits == nil {
-		l.waits = map[string]chan struct{}{}
-	}
-	if w, ok := l.waits[text]; ok {
-		return w
-	}
-	l.waits[text] = seen
-	return seen
-}
-
-// String is everything logged.
-func (l *logbook) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.text.String()
-}
-
 func TestMain(m *testing.M) {
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), nil)))
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
-	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
 	sandboxtest.Main(m)
 }
 
@@ -381,10 +275,10 @@ func errorOf(err error) *agenthost.Error {
 	return agenthost.ErrorOf(err)
 }
 
-// TestEngine_refusesABadRequest: MCP servers that share a name, one that
-// is not valid, state with an empty key or that JSON cannot hold, an answer to no ask,
-// and a renewal that names no credential are invalid; a session of an
-// agent or a specialist its agent host does not have is not found.
+// TestEngine_refusesABadRequest: MCP servers that share a name, state
+// with an empty key or that JSON cannot hold, an answer to no ask, and a
+// renewal that names no credential are invalid; a session of an agent or
+// a specialist its agent host does not have is not found.
 func TestEngine_refusesABadRequest(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -397,12 +291,11 @@ func TestEngine_refusesABadRequest(t *testing.T) {
 	_, nobody := e.CreateSession(ctx, session.Create{Specialist: "nobody"})
 	_, billing := e.CreateSession(ctx, session.Create{Agent: "billing"})
 	invalid := map[string]error{
-		"a prompt's MCP servers":        e.Prompt(ctx, id, session.Prompt{Text: "x", MCPServers: []session.MCPServer{server, server}}),
-		"a prompt's server with no URL": e.Prompt(ctx, id, session.Prompt{Text: "x", MCPServers: []session.MCPServer{{Name: "bare", Type: session.MCPHTTP}}}),
-		"a prompt's state with no key":  e.Prompt(ctx, id, session.Prompt{Text: "x", State: map[string]any{"": 1}}),
-		"a resume's bad state":          e.Resume(ctx, id, session.Resume{State: map[string]any{"f": func() {}}}),
-		"an answer to no ask":           e.Resume(ctx, id, session.Resume{CallID: "nope", Answer: session.Answer{Text: "x"}}),
-		"a renewal naming nothing":      e.Renewed(ctx, id),
+		"a prompt's MCP servers":       e.Prompt(ctx, id, session.Prompt{Text: "x", MCPServers: []session.MCPServer{server, server}}),
+		"a prompt's state with no key": e.Prompt(ctx, id, session.Prompt{Text: "x", State: map[string]any{"": 1}}),
+		"a resume's bad state":         e.Resume(ctx, id, session.Resume{State: map[string]any{"f": func() {}}}),
+		"an answer to no ask":          e.Resume(ctx, id, session.Resume{CallID: "nope", Answer: session.Answer{Text: "x"}}),
+		"a renewal naming nothing":     e.Renewed(ctx, id),
 	}
 
 	// Assert

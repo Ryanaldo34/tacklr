@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/model"
@@ -131,6 +132,44 @@ func scripted(reply Reply) Respond {
 		}
 		ch <- reply(msgs)
 	}
+}
+
+// Request is one request as a Script's provider got it: its messages,
+// the system prompt first, and the names of the tools it offers.
+type Request struct {
+	Messages []*message.Message
+	Tools    []string
+}
+
+// Script is a provider that answers its n-th request with the n-th of
+// Replies, a request after the last with "done", and keeps each request.
+type Script struct {
+	Replies [][]Chunk
+
+	mu       sync.Mutex
+	requests []Request
+}
+
+// Respond is the Script's Respond.
+func (s *Script) Respond(_ context.Context, msgs []*message.Message, tools []string, ch chan<- Chunk) {
+	s.mu.Lock()
+	n := len(s.requests)
+	s.requests = append(s.requests, Request{Messages: msgs, Tools: tools})
+	reply := []Chunk{Text("done")}
+	if n < len(s.Replies) {
+		reply = s.Replies[n]
+	}
+	s.mu.Unlock()
+	for _, c := range reply {
+		ch <- c
+	}
+}
+
+// Requests are the requests the Script got, in order.
+func (s *Script) Requests() []Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.requests)
 }
 
 // CallThenAnswer calls tool with args, and answers "done: " and the tool's

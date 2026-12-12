@@ -109,7 +109,7 @@ func TestSearch_catalogRestrictsKinds(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := brain.NewMemoryStore()
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	docID, orphanID := uuid.New(), uuid.New()
 	for _, obj := range []brain.Object{
 		{ID: docID, Kind: "Document", Title: "Deal memo"},
@@ -117,7 +117,7 @@ func TestSearch_catalogRestrictsKinds(t *testing.T) {
 		{ID: orphanID, Kind: "OrphanKind", Title: "orphan parent"},
 		{ID: uuid.New(), Kind: "OrphanKind", Content: "negotiation terms", ParentID: &orphanID, Position: new(1)},
 	} {
-		obj.Namespace = scope.Namespace
+		obj.Namespace = scope.Namespace()
 		if err := storetest.Put(ctx, store, obj); err != nil {
 			t.Fatal(err)
 		}

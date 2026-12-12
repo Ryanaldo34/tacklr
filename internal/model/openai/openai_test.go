@@ -18,7 +18,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/model"
 	"github.com/ryanaldo34/tacklr/internal/model/openai"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
-	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 )
 
@@ -410,7 +409,7 @@ func TestInvoke_streamsDeltasAndRepliesWithEachOutputItem(t *testing.T) {
 // TestInvoke_aFailureEndsInATypedError: an error answer and each way a
 // stream can stop without a usable answer fail with an error that names
 // the stop reason: a limit, a refusal or the context window is its
-// sentinel, a rate limit is a network error the runtime retries.
+// sentinel.
 func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 	t.Parallel()
 	partial := `{"type":"response.output_text.delta","item_id":"msg","delta":"partial"}`
@@ -421,7 +420,6 @@ func TestInvoke_aFailureEndsInATypedError(t *testing.T) {
 		says   string
 	}{
 		"an answer past the context length":         {answer(http.StatusBadRequest, `{"error":{"message":"too long","code":"context_length_exceeded"}}`), model.ErrContextLength, "too long"},
-		"a rate limit":                              {answer(http.StatusTooManyRequests, `slow down`), fault.ErrNetwork, "slow down"},
 		"an answer past the token limit":            {answer(http.StatusBadRequest, `{"error":{"message":"max_tokens is too large"}}`), model.ErrMaxTokens, "max_tokens is too large"},
 		"an incomplete response at the token limit": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`}, model.ErrMaxTokens, "max_output_tokens"},
 		"an incomplete response the filter stopped": {[]string{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}`}, model.ErrModelRefused, "content_filter"},

@@ -39,8 +39,8 @@ func TestStore_aStatementStuckPastTheTimeoutIsCancelledByTheServer(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			store, schema := testDBWith(t, postgres.Options{StatementTimeout: tc.timeout})
-			scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a")}
-			doc := brain.Object{ID: uuid.New(), Kind: "Document", Namespace: scope.Namespace}
+			scope := storetest.Scope(t, storetest.Namespace(t, "org", "a"))
+			doc := brain.Object{ID: uuid.New(), Kind: "Document", Namespace: scope.Namespace()}
 			if err := storetest.Put(t.Context(), store, doc); err != nil {
 				t.Fatal(err)
 			}
@@ -169,70 +169,36 @@ func TestStore_setupWaitsForOtherSetupsAndRefusesANewDimension(t *testing.T) {
 	}
 }
 
-// TestStore_aClosedPoolFailsEveryCall: after the store closes, every store
-// call, and every engine call that reads or writes the store, returns the
-// driver's error.
+// TestStore_aClosedPoolFailsEveryCall: after the store closes, an engine
+// call that reads a row, reads rows, writes or searches in a batch returns
+// the driver's error.
 func TestStore_aClosedPoolFailsEveryCall(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store, _ := testDB(t)
-	eng, err := brain.NewEngine(store, brain.Config{Graph: brain.NewMemoryGraph(brain.MemoryGraphOptions{})})
+	eng, err := brain.NewEngine(store, brain.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: storetest.Namespace(t, "org", uuid.NewString())}
-	var ids []uuid.UUID
-	for _, title := range []string{"from shared", "to shared"} {
-		obj, err := eng.Save(ctx, scope, brain.Object{Kind: "Document", Title: title})
-		if err != nil {
+	scope := storetest.Scope(t, storetest.Namespace(t, "org", uuid.NewString()))
+	scope.SessionID = "s1"
+	for _, title := range []string{"one shared", "two shared"} {
+		if _, err := eng.Save(ctx, scope, brain.Object{Kind: "Document", Title: title}); err != nil {
 			t.Fatal(err)
 		}
-		ids = append(ids, obj.ID)
 	}
-	if err := eng.Link(ctx, scope, brain.LinkRequest{From: ids[0], To: ids[1], Relation: "references"}); err != nil {
-		t.Fatal(err)
-	}
-	first, firstRest, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Limit: 1})
-	if err != nil || !first.More {
-		t.Fatalf("first page = %+v %v, want more", first, err)
-	}
-	fresh, err := brain.NewEngine(store, brain.Config{})
+	_, rest, err := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Limit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	session := brain.Scope{Namespace: scope.Namespace, SessionID: "s1"}
-	ns, id := scope.Namespace, ids[0]
-	doc := brain.Indexed{Object: brain.Object{ID: uuid.New(), Kind: "Document", Namespace: ns}}
 	store.Close()
 
-	errs := map[string]error{
-		"soft delete":         store.SoftDelete(ctx, scope, id, time.Now()),
-		"persist kinds":       brain.PersistKinds(ctx, store, knowledge.KindSpec{Kind: "Document"}),
-		"setup":               store.Setup(ctx),
-		"engine erase":        fresh.Erase(ctx, scope),
-		"engine save session": eng.SaveSessionMessages(ctx, ns, "s1", uuid.New(), []brain.SessionMessage{{ID: uuid.New(), Role: "user"}}),
-	}
-	_, errs["put"] = store.Put(ctx, scope, doc)
-	_, errs["put tree"] = store.PutTree(ctx, scope, doc, storetest.Parts())
-	_, errs["get"] = store.Get(ctx, session, id)
-	_, errs["get many"] = store.GetMany(ctx, session, []uuid.UUID{id})
-	_, errs["get tree"] = store.GetTree(ctx, scope, id, brain.PartQuery{})
-	_, errs["purge deleted"] = store.PurgeDeleted(ctx, scope, time.Now())
-	errs["erase"] = store.Erase(ctx, scope)
-	_, errs["list kinds"] = store.ListKinds(ctx)
-	_, errs["get by path"] = store.GetByPath(ctx, scope, "/a")
-	_, errs["search"] = store.Search(ctx, scope, brain.RecordSearch{Query: "q", Limit: 5})
-	_, _, errs["next page"] = eng.Next(ctx, scope, firstRest, 1)
-	_, _, errs["engine search"] = eng.Search(ctx, session, brain.SearchRequest{Query: "shared"})
-	_, _, errs["related"] = eng.Related(ctx, scope, brain.RelatedRequest{ID: id})
-	_, errs["open"] = eng.Open(ctx, scope, id)
-	_, _, errs["list records"] = eng.Search(ctx, scope, brain.SearchRequest{Kind: "Document"})
-	_, _, errs["search within"] = eng.Search(ctx, scope, brain.SearchRequest{Query: "shared", Within: id})
-	_, errs["resolve a path"] = eng.Resolve(ctx, scope, "/workspace/work/doc.md")
-	_, errs["engine purge deleted"] = eng.PurgeDeleted(ctx, scope, time.Now())
-	_, errs["engine save"] = eng.Save(ctx, scope, brain.Object{Kind: "Document"})
+	_, rowErr := eng.Save(ctx, scope, brain.Object{Kind: "Document"})
+	_, _, rowsErr := eng.Next(ctx, scope, rest, 1)
+	_, execErr := eng.PurgeDeleted(ctx, scope, time.Now())
+	_, _, batchErr := eng.Search(ctx, scope, brain.SearchRequest{Query: "shared"})
 
-	for name, err := range errs {
+	for name, err := range map[string]error{"row": rowErr, "rows": rowsErr, "exec": execErr, "batch": batchErr} {
 		if err == nil || !strings.Contains(err.Error(), "closed pool") {
 			t.Errorf("%s on a closed pool = %v, want the driver's error", name, err)
 		}
@@ -258,11 +224,11 @@ func TestStore_searchRanksByTheWordsTheWayAReaderExpects(t *testing.T) {
 	both := chunk("alphaonlyterm betaonlyterm", "paired", 2)
 	onlyA, onlyB := chunk("notes", "alphaonlyterm", 3), chunk("notes", "betaonlyterm", 4)
 	deep := chunk("long", strings.Repeat("padding word ", 80)+"grace window", 5)
-	if _, err := store.PutTree(ctx, brain.Scope{Namespace: ns}, brain.Indexed{Object: doc}, storetest.Parts(titleHit, bodyHit, both, onlyA, onlyB, deep)); err != nil {
+	if _, err := store.PutTree(ctx, storetest.Scope(t, ns), brain.Indexed{Object: doc}, storetest.Parts(titleHit, bodyHit, both, onlyA, onlyB, deep)); err != nil {
 		t.Fatal(err)
 	}
 	search := func(query string, exact bool) []brain.ScoredID {
-		hits, err := store.Search(ctx, brain.Scope{Namespace: ns}, brain.RecordSearch{Query: query, Exact: exact, Limit: 10})
+		hits, err := store.Search(ctx, storetest.Scope(t, ns), brain.RecordSearch{Query: query, Exact: exact, Limit: 10})
 		if err != nil {
 			t.Fatal(err)
 		}

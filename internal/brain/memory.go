@@ -165,7 +165,7 @@ func (s *MemoryStore) PurgeDeleted(_ context.Context, scope Scope, before time.T
 	for id, obj := range s.objects {
 		_, saved := obj.Namespace.Session()
 		expired := (obj.DeletedAt != nil && obj.DeletedAt.Before(before)) || (saved && obj.UpdatedAt.Before(before))
-		if expired && scope.Namespace.Covers(obj.Namespace) {
+		if expired && scope.namespace.Covers(obj.Namespace) {
 			delete(s.objects, id)
 			delete(s.treeRevs, id)
 			n++
@@ -179,7 +179,7 @@ func (s *MemoryStore) Erase(_ context.Context, scope Scope) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, obj := range s.objects {
-		if scope.Namespace.Covers(obj.Namespace) {
+		if scope.namespace.Covers(obj.Namespace) {
 			delete(s.objects, id)
 			delete(s.treeRevs, id)
 		}

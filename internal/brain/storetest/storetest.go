@@ -136,14 +136,14 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		ctx, s, f := arrange(t, newStore, nil)
 		teamNS := append(f.a.Clone(), knowledge.Attr{Name: "team", Value: "x"})
 		doc := newDoc(teamNS, "team plan")
-		_, err := s.PutTree(ctx, brain.Scope{Namespace: teamNS}, indexed(doc), Parts(Chunk(doc, "shared roadmap text", 0)))
+		_, err := s.PutTree(ctx, Scope(t, teamNS), indexed(doc), Parts(Chunk(doc, "shared roadmap text", 0)))
 		must(t, err)
-		other := brain.Scope{Namespace: knowledge.Namespace{{Name: "team", Value: "x"}, f.a[0]}}
+		other := Scope(t, knowledge.Namespace{{Name: "team", Value: "x"}, f.a[0]})
 
 		_, getErr := s.Get(ctx, other, doc.ID)
 		hits, _ := s.Search(ctx, other, brain.RecordSearch{Query: "shared", Limit: 10})
 		eraseErr := s.Erase(ctx, other)
-		kept, keptErr := s.Get(ctx, brain.Scope{Namespace: teamNS}, doc.ID)
+		kept, keptErr := s.Get(ctx, Scope(t, teamNS), doc.ID)
 
 		if !errors.Is(getErr, brain.ErrNotFound) || len(hits) != 0 {
 			t.Errorf("another tenant's get = %v, search = %v, want nothing", getErr, IDs(hits))
@@ -161,7 +161,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		chunk := Chunk(restricted, "quarterly board minutes", 0)
 		_, err := s.PutTree(ctx, f.scopeA, indexed(restricted), Parts(chunk))
 		must(t, err)
-		board := brain.Scope{Namespace: f.a, Principals: []string{"user:ann", "group:board"}}
+		board := Scope(t, f.a, "user:ann", "group:board")
 
 		got, getErr := s.Get(ctx, board, restricted.ID)
 		hits, _ := s.Search(ctx, board, brain.RecordSearch{Query: "quarterly", Limit: 10})
@@ -449,7 +449,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		saved := map[string]uuid.UUID{}
 		for name, ns := range map[string]knowledge.Namespace{"a": f.a, "b": f.b} {
 			window := newDoc(ns.ForSession("s1"), "window")
-			_, err := s.Put(ctx, brain.Scope{Namespace: window.Namespace, SessionID: "s1"}, indexed(window))
+			_, err := s.Put(ctx, Scope(t, ns).Session("s1"), indexed(window))
 			must(t, err)
 			saved[name] = window.ID
 		}
@@ -458,7 +458,7 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 		purgedB, purgeErr := s.PurgeDeleted(ctx, f.scopeB, time.Now().Add(time.Minute))
 		eraseErr := s.Erase(ctx, f.scopeA)
 		_, goneErr := s.Get(ctx, f.scopeA, f.docA)
-		_, windowErr := s.Get(ctx, brain.Scope{Namespace: f.a.ForSession("s1"), SessionID: "s1"}, saved["a"])
+		_, windowErr := s.Get(ctx, Scope(t, f.a).Session("s1"), saved["a"])
 		keptB, keptErr := s.Get(ctx, f.scopeB, f.docB)
 
 		if purgeErr != nil || purgedB != 2 {
@@ -475,10 +475,11 @@ func Run(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain.Sto
 	t.Run("what is saved under a session is read only by a scope that names the session", func(t *testing.T) {
 		t.Parallel()
 		ctx, s, f := arrange(t, newStore, nil)
-		session := brain.Scope{Namespace: f.a, SessionID: "s1"}
+		session := Scope(t, f.a)
+		session.SessionID = "s1"
 		window := newDoc(f.a.ForSession("s1"), "window")
 		message := Chunk(window, "zebra transcript", 0)
-		_, err := s.PutTree(ctx, brain.Scope{Namespace: window.Namespace, SessionID: "s1"}, indexed(window), Parts(message))
+		_, err := s.PutTree(ctx, session.Session("s1"), indexed(window), Parts(message))
 		must(t, err)
 
 		named, namedErr := s.Search(ctx, session, brain.RecordSearch{Query: "zebra", Limit: 10})
@@ -512,7 +513,7 @@ func arrange(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain
 		a: knowledge.Namespace{{Name: "org", Value: "a"}},
 		b: knowledge.Namespace{{Name: "org", Value: "b"}},
 	}
-	f.scopeA, f.scopeB = brain.Scope{Namespace: f.a}, brain.Scope{Namespace: f.b}
+	f.scopeA, f.scopeB = Scope(t, f.a), Scope(t, f.b)
 	for _, tenant := range []struct {
 		ns    knowledge.Namespace
 		doc   *uuid.UUID
@@ -521,7 +522,7 @@ func arrange(t *testing.T, newStore func(t *testing.T, emb brain.Embedder) brain
 	}{{f.a, &f.docA, &f.chunkA, "doc a"}, {f.b, &f.docB, &f.chunkB, "doc b"}} {
 		doc := newDoc(tenant.ns, tenant.title)
 		chunk := Chunk(doc, "shared roadmap text", 0)
-		_, err := s.PutTree(ctx, brain.Scope{Namespace: tenant.ns}, indexed(doc), Parts(chunk))
+		_, err := s.PutTree(ctx, Scope(t, tenant.ns), indexed(doc), Parts(chunk))
 		must(t, err)
 		*tenant.doc, *tenant.chunk = doc.ID, chunk.ID
 	}
@@ -635,6 +636,21 @@ func plan(t testing.TB, f brain.Filter) brain.FilterPlan {
 
 // Put writes obj straight to s under obj's own namespace, indexed by its text.
 func Put(ctx context.Context, s brain.Store, obj brain.Object) error {
-	_, err := s.Put(ctx, brain.Scope{Namespace: obj.Namespace}, brain.Indexed{Object: obj, Text: obj.IndexText()})
+	scope, err := brain.NewScope(obj.Namespace, nil, "")
+	if err != nil {
+		return err
+	}
+	_, err = s.Put(ctx, scope, brain.Indexed{Object: obj, Text: obj.IndexText()})
 	return err
+}
+
+// Scope is the scope of ns for principals, failing the test when ns is
+// invalid.
+func Scope(t testing.TB, ns knowledge.Namespace, principals ...string) brain.Scope {
+	t.Helper()
+	scope, err := brain.NewScope(ns, principals, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return scope
 }

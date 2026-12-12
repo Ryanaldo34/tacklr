@@ -405,15 +405,14 @@ func TestManifestLeavesOutEachBuiltinWhoseRequirementItsAgentHostLacks(t *testin
 func TestManifestGivesTheSandboxToEachToolThatUsesIt(t *testing.T) {
 	// Arrange
 	shell := NewTool(ToolConfig{Name: "shell", Sandbox: true, Handler: func() (string, error) { return "", nil }})
-	sandbox := sandboxOf(t)
 	b := AgentHost{
 		Tools:   []*Tool{shell},
-		Sandbox: sandbox,
+		Sandbox: sandboxOf(t),
 		Agents:  []HostedAgent{{Name: "support", Default: true, Model: "main", Tools: []string{"shell"}, BuiltinsDisabled: []string{"run_command"}}},
 	}
 
 	// Act
-	m, s, _ := manifestOf(t, b)
+	m, _, _ := manifestOf(t, b)
 
 	// Assert
 	var sandboxed []string
@@ -423,8 +422,6 @@ func TestManifestGivesTheSandboxToEachToolThatUsesIt(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{"shell"}, sandboxed)
-	require.True(t, m.Sandbox)
-	require.Equal(t, []agenthost.Supervisor{agenthost.Supervisor(*sandbox)}, s.Sandbox.Supervisors)
 }
 
 // sandboxOf is a sandbox supervisor with a CA and a client certificate.

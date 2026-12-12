@@ -100,8 +100,8 @@ func TestGraph_searchPastMaxOverfetchRanksOnlyReadableElements(t *testing.T) {
 	link(edges, b, secret, "veca")
 	link(edges, a, b, "vecb")
 
-	objects, objErr := g.FindObjects(ctx, brain.Scope{Namespace: nodes}, brain.ObjectSearch{Query: word + " veca", Limit: 1})
-	found, edgeErr := g.FindLinks(ctx, brain.Scope{Namespace: edges}, brain.LinkSearch{RelationType: storetest.EdgeSearchLabel, Query: word + " veca", Limit: 1})
+	objects, objErr := g.FindObjects(ctx, storetest.Scope(t, nodes), brain.ObjectSearch{Query: word + " veca", Limit: 1})
+	found, edgeErr := g.FindLinks(ctx, storetest.Scope(t, edges), brain.LinkSearch{RelationType: storetest.EdgeSearchLabel, Query: word + " veca", Limit: 1})
 
 	if objErr != nil || len(objects) != 1 || objects[0].ID != open {
 		t.Errorf("object search past the overfetch = %+v %v, want the readable node", objects, objErr)
@@ -134,7 +134,7 @@ func TestEngine_aGraphThatIsDownLeavesTheStoreTheSourceOfTruth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: knowledge.Namespace{{Name: "org", Value: uuid.NewString()}}}
+	scope := storetest.Scope(t, knowledge.Namespace{{Name: "org", Value: uuid.NewString()}})
 	doc, err := eng.PutTree(ctx, scope, brain.Object{Kind: "Document", Title: "doc"}, brain.Parts(brain.Object{Kind: "Chunk", Content: "part"}))
 	if err != nil {
 		t.Fatal(err)

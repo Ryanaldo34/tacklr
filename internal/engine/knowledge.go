@@ -20,11 +20,11 @@ import (
 // cannot change the ceiling's. It fails with the brain's error for a
 // namespace that would change the ceiling, and for a turn with no scope.
 func (l *callStream) knowledge(namespace knowledge.Namespace) (brain.Scope, error) {
-	bound, err := l.scope.Namespace.Bind(namespace)
+	bound, err := l.scope.Namespace().Bind(namespace)
 	if err != nil {
 		return brain.Scope{}, err
 	}
-	return brain.Scope{Namespace: bound, Principals: l.scope.Principals, SessionID: l.info.ID}, nil
+	return brain.NewScope(bound, l.scope.Principals, l.info.ID)
 }
 
 // ref is the id of the object ref names in scope, by UUID or a file's vfs

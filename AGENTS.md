@@ -47,6 +47,7 @@ The core goals of tacklr are:
 4. Durability and replayability
 5. Production ready telemetry by default to give everything someone needs to debug and improve long-running agentic workflows
 6. Security and sandboxing, debloat the model's context windows and protect against prompt injection and runaway agent turns
+7. Persistent memory, knowledge, and retrieval system built to ingest data from a variety of sources while retaining source access controls in search results. The "Brain".
 
 All design decisions and implementation must reflect these core goals
 

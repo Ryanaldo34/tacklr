@@ -106,16 +106,16 @@ func TestHarness_twoBuildsSendTheSameRequestPrefix(t *testing.T) {
 		ran = result(t, h, st, message.ToolCall{ID: "m1", Name: "alpha", Namespace: "svc", Arguments: "{}"})
 	}
 
-	sent := provider.sent()
+	sent := provider.Requests()
 	one, two := sent[0], sent[1]
-	if !slices.Equal(one.tools, two.tools) || one.msgs[0].Content != two.msgs[0].Content {
+	if !slices.Equal(one.Tools, two.Tools) || one.Messages[0].Content != two.Messages[0].Content {
 		t.Fatal("two builds from the same inputs sent different request prefixes")
 	}
-	mcpTools := slices.DeleteFunc(slices.Clone(one.tools), func(n string) bool { return !strings.Contains(n, "__") })
+	mcpTools := slices.DeleteFunc(slices.Clone(one.Tools), func(n string) bool { return !strings.Contains(n, "__") })
 	if !slices.Equal(mcpTools, []string{"svc__alpha", "svc__zeta"}) {
 		t.Fatalf("MCP tools = %v, want the reachable server's tools in name order", mcpTools)
 	}
-	if system := one.msgs[0].Content; system != "be brief" {
+	if system := one.Messages[0].Content; system != "be brief" {
 		t.Fatalf("system prompt = %q, want the agent's", system)
 	}
 	if !strings.Contains(ran, "alpha ran") {

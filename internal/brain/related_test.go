@@ -26,7 +26,7 @@ func TestRelated_listsARecordsChildrenOrAPartsParentAndNearbyParts(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	doc := docWithParts(t, eng, scope, "Doc", nil, "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13")
 	partsTree, err := store.GetTree(ctx, scope, doc.ID, brain.PartQuery{})
 	parts := partsTree.Parts
@@ -97,7 +97,7 @@ func TestRelated_pagesARecordsChildrenThenItsLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	doc := docWithParts(t, eng, scope, "Doc", nil, "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12")
 	person := save(t, eng, scope, brain.Object{Kind: "Person", Title: "Sam"})
 	link(t, eng, scope, doc.ID, person.ID, "about", "")

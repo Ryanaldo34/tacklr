@@ -41,7 +41,7 @@ func isPlan(m *message.Message) bool {
 func TestCommit_failsARoundTooLargeWithNoResultToCut(t *testing.T) {
 	t.Parallel()
 	model, _ := counted(t, windowTokens)
-	h := linked(t, agent{profile: modelSpec{Model: model, Window: 500}}, turn{ID: "too-large"})
+	h := bare("too-large", profile{Model: model, Window: 500})
 	st := prompt(t, h, state{}, "go")
 
 	_, _, err := h.commit(t.Context(), st, commitIn{Users: []*message.Message{userMsg(strings.Repeat("x", 2000))}}, newStream(t).out)
@@ -58,8 +58,8 @@ func TestCommit_failsARoundTooLargeWithNoResultToCut(t *testing.T) {
 func overPressure(t *testing.T, count func([]*message.Message) (int, error), reply ...[]openaitest.Chunk) (*harness, state) {
 	t.Helper()
 	model, _ := counted(t, count, reply...)
-	opts := agent{profile: modelSpec{Model: model, Window: 1000, Retry: agenthost.Retry{Attempts: 1}}}
-	h, st := planned(t, "collapse", opts, state{Scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}, agenthost.Todo{Title: "t", Status: agenthost.TodoInProgress})
+	opts := agent{profile: profile{Model: model, Window: 1000, Retry: agenthost.Retry{Attempts: 1}}}
+	h, st := planned(t, "collapse", opts, state{Scope: storetest.Scope(t, storetest.Namespace(t, "org", "acme"))}, agenthost.Todo{Title: "t", Status: agenthost.TodoInProgress})
 	st = prompt(t, h, st, strings.Repeat("a", 350))
 	return h, prompt(t, h, st, strings.Repeat("b", 350)+" "+collapsedToken)
 }
@@ -131,13 +131,13 @@ func TestCommit_aPlanHandedOffKeepsTheGoalThePlanAndTheHandoff(t *testing.T) {
 	// Arrange
 	const token = "unique-retain-handoff-token"
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Text("the handoff")})
-	opts := agent{profile: modelSpec{Model: model}, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
+	opts := agent{profile: profile{Model: model}, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
 		"lookup": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: token}) },
 	}}}
 	a := agenthost.Todo{Title: "A", Description: "first", Status: agenthost.TodoInProgress}
 	b := agenthost.Todo{Title: "B", Status: agenthost.TodoCompleted}
 	c := agenthost.Todo{Title: "C", Description: "next", Status: agenthost.TodoPending}
-	h, st := planned(t, "handoff", opts, state{Scope: brain.Scope{Namespace: storetest.Namespace(t, "org", "acme")}}, a, b, c)
+	h, st := planned(t, "handoff", opts, state{Scope: storetest.Scope(t, storetest.Namespace(t, "org", "acme"))}, a, b, c)
 	parts := &message.Message{Role: message.RoleUser, ContentParts: []message.ContentPart{
 		{Type: message.ContentTypeInputText, Text: "look it up"},
 		{Type: message.ContentTypeInputText},
@@ -179,9 +179,9 @@ func TestCommit_sizesTheWindowFromUsageWhenTheProviderCannotCount(t *testing.T) 
 	// Arrange
 	const window = 100_000
 	thought := openaitest.Reasoning("read it all")
-	p := &provider{replies: [][]openaitest.Chunk{{openaitest.Text("reading")}, {thought, openaitest.Calls(call("b1", "big", "{}"))}, {openaitest.Text("summary")}}}
-	model := openaitest.CountedHTTPModel(t, p.respond, nil)
-	h := linked(t, agent{profile: modelSpec{Model: model, Window: window}, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
+	p := &openaitest.Script{Replies: [][]openaitest.Chunk{{openaitest.Text("reading")}, {thought, openaitest.Calls(call("b1", "big", "{}"))}, {openaitest.Text("summary")}}}
+	model := openaitest.CountedHTTPModel(t, p.Respond, nil)
+	h := linked(t, agent{profile: profile{Model: model, Window: window}, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){
 		"big": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: strings.Repeat("x", 2*window)}) },
 	}}}, turn{ID: "uncounted"})
 	st := prompt(t, h, state{}, "go")
@@ -233,7 +233,7 @@ func TestInfer_aRequestOverTheWindowCollapsesItAndAsksOnceMore(t *testing.T) {
 			t.Parallel()
 			// Arrange
 			model, _ := scripted(t, tc.replies...)
-			h := linked(t, agent{profile: modelSpec{Model: model, Window: 100_000, Retry: agenthost.Retry{Attempts: 1}}}, turn{ID: "refit"})
+			h := bare("refit", profile{Model: model, Window: 100_000, Retry: agenthost.Retry{Attempts: 1}})
 			st := prompt(t, h, state{}, "go")
 			out := newStream(t).out
 			if tc.answer {

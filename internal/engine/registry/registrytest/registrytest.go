@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ryanaldo34/tacklr/internal/sandbox"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 )
@@ -214,11 +215,13 @@ func (c Call) EndJob(key string, end agenthost.End) error {
 // Tools serves each call stream with the run of its call's tool, by its
 // qualified name, and refuses a call of a tool it does not have. A
 // middleware or host stream is answered with middleware or hooks, which
-// answer one request each with its result body or its error.
+// answer one request each with its result body or its error; the
+// credentials hooks with Credentials when it is set.
 type Tools struct {
-	Tools      map[string]func(Call)
-	Middleware func(typ string, inv agenthost.Invocation) (any, *agenthost.Error)
-	Hooks      func(e agenthost.Envelope) (any, *agenthost.Error)
+	Tools       map[string]func(Call)
+	Middleware  func(typ string, inv agenthost.Invocation) (any, *agenthost.Error)
+	Hooks       func(e agenthost.Envelope) (any, *agenthost.Error)
+	Credentials sandbox.Credentials
 }
 
 // Serve serves s.
@@ -247,13 +250,40 @@ func (t Tools) Serve(s *Stream) {
 		body, failed := t.Middleware(first.Type, inv)
 		_ = s.Answer(first, body, failed)
 	case agenthost.EndpointHost:
-		if t.Hooks == nil {
+		body, failed, ok := t.host(first)
+		if !ok {
 			return
 		}
-		body, failed := t.Hooks(first)
 		_ = s.Answer(first, body, failed)
 	}
 	_, _ = s.Recv()
+}
+
+// host answers the host hook request e: the credentials hooks with
+// Credentials, any other with Hooks. ok is false for a request it has
+// nothing to answer with.
+func (t Tools) host(e agenthost.Envelope) (body any, failed *agenthost.Error, ok bool) {
+	var got agenthost.Credential
+	var err error
+	switch {
+	case t.Credentials != nil && e.Type == agenthost.TypeCredentialsGet:
+		var b agenthost.CredentialsGet
+		_ = e.Decode(&b)
+		got, err = t.Credentials.Get(context.Background(), b.Root, b.Name)
+	case t.Credentials != nil && e.Type == agenthost.TypeCredentialsRefresh:
+		var b agenthost.CredentialsRefresh
+		_ = e.Decode(&b)
+		got, err = t.Credentials.Refresh(context.Background(), b.Root, b.Stale)
+	case t.Hooks != nil:
+		body, failed = t.Hooks(e)
+		return body, failed, true
+	default:
+		return nil, nil, false
+	}
+	if err != nil {
+		return nil, agenthost.ErrorOf(err), true
+	}
+	return got, nil, true
 }
 
 // responseWriter is a streamed response written to a pipe.

@@ -61,9 +61,6 @@ type Near struct {
 // of each hop (Page.Truncated when a hop had more), and ranks the store's
 // records and the graph's objects among them only; links do not rank.
 func (e *Engine) Search(ctx context.Context, scope Scope, req SearchRequest) (knowledge.Page, Rest, error) {
-	if err := checkScope(ctx, scope.Namespace); err != nil {
-		return knowledge.Page{}, Rest{}, err
-	}
 	f := req.Filters
 	if req.Kind != "" {
 		f.Kind = StringMatch{Eq: req.Kind}
@@ -203,8 +200,7 @@ func (e *Engine) searchSources(ctx context.Context, scope, host Scope, text stri
 	})
 	if sid := scope.SessionID; sid != "" && ids == nil && f.allowsSessionMessages() {
 		wg.Go(func() {
-			session := Scope{Namespace: scope.Namespace.ForSession(sid), Principals: scope.Principals, SessionID: sid}
-			hits, err := e.store.Search(ctx, session, RecordSearch{Query: text, Exact: exact, Limit: candidateK, Now: now})
+			hits, err := e.store.Search(ctx, scope.Session(sid), RecordSearch{Query: text, Exact: exact, Limit: candidateK, Now: now})
 			if err != nil {
 				errs[1] = fmt.Errorf("brain: session search: %w", err)
 				return

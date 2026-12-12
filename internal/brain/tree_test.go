@@ -26,7 +26,7 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	var held int
 	parts := func(yield func(brain.Object, error) bool) {
 		for i := range total {
@@ -58,7 +58,7 @@ func TestEngine_putTreeHoldsAFewBatchesWhateverTheTreeSize(t *testing.T) {
 func TestEngine_putTreeFailsOnABadPartOrSourceAndKeepsThePreviousTree(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a")}
+	scope := storetest.Scope(t, storetest.Namespace(t, "org", "a"))
 	failing := func(yield func(brain.Object, error) bool) {
 		if yield(brain.Object{Kind: "Chunk", Content: "first"}, nil) {
 			yield(brain.Object{}, errors.New("disk read failed"))

@@ -1,7 +1,6 @@
 package brain_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -38,7 +37,7 @@ func TestPut_catalogEnforced(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns := storetest.Namespace(t, "id", uuid.NewString())
-	scope := brain.Scope{Namespace: ns}
+	scope := storetest.Scope(t, ns)
 	pid := uuid.New()
 
 	cases := []struct {
@@ -116,8 +115,8 @@ func TestObject_entityIndexTextListsTheIndexedFieldsInKeyOrder(t *testing.T) {
 }
 
 // TestLink_needsTwoVisibleRecordsARelationAndAGraph: a link needs two visible
-// records, a relation that is not containment and takes their kinds, a live
-// context and a graph; a soft-deleted object cannot be saved, and another
+// records, a relation that is not containment and takes their kinds, and a
+// graph; a soft-deleted object cannot be saved, and another
 // tenant cannot soft delete.
 func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 	t.Parallel()
@@ -135,7 +134,7 @@ func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := brain.Scope{Namespace: tenant(t)}
+	scope := storetest.Scope(t, tenant(t))
 	doc := docWithParts(t, eng, scope, "A", nil, "a part")
 	b := save(t, eng, scope, brain.Object{Kind: "Note", Title: "B"})
 	partsTree, err := store.GetTree(ctx, scope, doc.ID, brain.PartQuery{})
@@ -143,23 +142,20 @@ func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
-	try := func(eng *brain.Engine, ctx context.Context, req brain.LinkRequest) error {
+	try := func(eng *brain.Engine, req brain.LinkRequest) error {
 		return eng.Link(ctx, scope, req)
 	}
 
 	for name, tc := range map[string]struct {
 		err, want error
 	}{
-		"a part as an end":                  {try(eng, ctx, brain.LinkRequest{From: parts[0].ID, To: b.ID, Relation: "about"}), brain.ErrInvalid},
-		"a missing end":                     {try(eng, ctx, brain.LinkRequest{From: doc.ID, To: uuid.New(), Relation: "about"}), brain.ErrNotFound},
-		"no relation":                       {try(eng, ctx, brain.LinkRequest{From: doc.ID, To: b.ID}), brain.ErrInvalid},
-		"containment":                       {try(eng, ctx, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "contains"}), brain.ErrInvalid},
-		"a cancelled call":                  {try(eng, cancelled, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), context.Canceled},
-		"an engine without a graph":         {try(storeOnly, ctx, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), brain.ErrUnsupported},
-		"an end the relation does not take": {try(typed, ctx, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), brain.ErrInvalid},
-		"a relation not registered":         {try(typed, ctx, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "cites"}), brain.ErrInvalid},
+		"a part as an end":                  {try(eng, brain.LinkRequest{From: parts[0].ID, To: b.ID, Relation: "about"}), brain.ErrInvalid},
+		"a missing end":                     {try(eng, brain.LinkRequest{From: doc.ID, To: uuid.New(), Relation: "about"}), brain.ErrNotFound},
+		"no relation":                       {try(eng, brain.LinkRequest{From: doc.ID, To: b.ID}), brain.ErrInvalid},
+		"containment":                       {try(eng, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "contains"}), brain.ErrInvalid},
+		"an engine without a graph":         {try(storeOnly, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), brain.ErrUnsupported},
+		"an end the relation does not take": {try(typed, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "about"}), brain.ErrInvalid},
+		"a relation not registered":         {try(typed, brain.LinkRequest{From: doc.ID, To: b.ID, Relation: "cites"}), brain.ErrInvalid},
 	} {
 		if !errors.Is(tc.err, tc.want) {
 			t.Errorf("link with %s = %v, want %v", name, tc.err, tc.want)
@@ -171,7 +167,7 @@ func TestLink_needsTwoVisibleRecordsARelationAndAGraph(t *testing.T) {
 	if _, err := eng.Save(ctx, scope, gone); !errors.Is(err, brain.ErrInvalid) {
 		t.Errorf("save a soft-deleted object = %v, want ErrInvalid", err)
 	}
-	if err := eng.SoftDelete(ctx, brain.Scope{Namespace: tenant(t)}, doc.ID); !errors.Is(err, brain.ErrNotFound) {
+	if err := eng.SoftDelete(ctx, storetest.Scope(t, tenant(t)), doc.ID); !errors.Is(err, brain.ErrNotFound) {
 		t.Errorf("soft delete from another tenant = %v, want ErrNotFound", err)
 	}
 }
@@ -204,8 +200,8 @@ func TestEngine_putKeepsObjectsInsideTheCallersScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := brain.Scope{Namespace: storetest.Namespace(t, "org", "a")}
-	b := brain.Scope{Namespace: storetest.Namespace(t, "org", "b")}
+	a := storetest.Scope(t, storetest.Namespace(t, "org", "a"))
+	b := storetest.Scope(t, storetest.Namespace(t, "org", "b"))
 	parentA, err := eng.Save(ctx, a, brain.Object{Kind: "Document", Title: "A's doc"})
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +212,7 @@ func TestEngine_putKeepsObjectsInsideTheCallersScope(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, outsideErr := eng.Save(ctx, a, brain.Object{Kind: "Note", Namespace: b.Namespace})
+	_, outsideErr := eng.Save(ctx, a, brain.Object{Kind: "Note", Namespace: b.Namespace()})
 	_, nestedErr := eng.Save(ctx, a, brain.Object{Kind: "Chunk", ParentID: &chunk.ID, Content: "nested"})
 	_, partErr := eng.Save(ctx, b, brain.Object{Kind: "Chunk", ParentID: &parentA.ID, Content: "planted"})
 	_, treeErr := eng.PutTree(ctx, a, chunk, nil)

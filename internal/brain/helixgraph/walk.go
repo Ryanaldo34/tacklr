@@ -35,7 +35,7 @@ type walkBuilder struct {
 }
 
 func newWalk(q *helix.ReadQueryBuilder, scope brain.Scope, w brain.Walk) *walkBuilder {
-	b := &walkBuilder{w: w, scope: newScopeFilter(q.ParamString, scope)}
+	b := &walkBuilder{w: w, scope: newScopeFilter(q.ParamString, scope.Namespace(), scope.Principals)}
 	b.k = q.ParamI64("frontier_k", int64(w.FrontierK))
 	b.edges = edgePredicates(q, w.Relations, w.Edges)
 	b.q = q.VarAs(reachedName(0), helix.G().NWhere(helix.SourceEq(propObjectID, q.ParamString("object_id", w.ObjectID.String()))))

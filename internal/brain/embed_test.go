@@ -102,7 +102,8 @@ func repeatVector(v []float32, n int) [][]float32 {
 // Canceled and leave nothing to find.
 func TestEngine_aWriteCancelledWhileEmbeddingStoresNothing(t *testing.T) {
 	t.Parallel()
-	scope := brain.Scope{Namespace: storetest.Namespace(t, "org", "a"), SessionID: "s1"}
+	scope := storetest.Scope(t, storetest.Namespace(t, "org", "a"))
+	scope.SessionID = "s1"
 	msgs := []brain.SessionMessage{{ID: uuid.New(), Role: "user", SearchText: "one"}, {ID: uuid.New(), Role: "user", SearchText: "two"}, {ID: uuid.New(), Role: "user", SearchText: "three"}}
 	parts := []brain.Object{{Kind: "Chunk", Content: "one"}, {Kind: "Chunk", Content: "two"}, {Kind: "Chunk", Content: "three"}}
 	run := func(write func(context.Context, *brain.Engine) error) (int, error) {
@@ -125,7 +126,7 @@ func TestEngine_aWriteCancelledWhileEmbeddingStoresNothing(t *testing.T) {
 	}
 
 	saved, saveErr := run(func(ctx context.Context, eng *brain.Engine) error {
-		return eng.SaveSessionMessages(ctx, scope.Namespace, "s1", uuid.New(), msgs)
+		return eng.SaveSessionMessages(ctx, scope, "s1", uuid.New(), msgs)
 	})
 	stored, treeErr := run(func(ctx context.Context, eng *brain.Engine) error {
 		_, err := eng.PutTree(ctx, scope, brain.Object{Kind: "Document", Title: "doc"}, brain.Parts(parts...))

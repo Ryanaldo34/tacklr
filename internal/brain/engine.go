@@ -1,7 +1,6 @@
 package brain
 
 import (
-	"context"
 	"maps"
 
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
@@ -74,12 +73,4 @@ func (e *Engine) normalizeLimit(limit int) int {
 		return defaultLimit
 	}
 	return min(limit, maxLimit)
-}
-
-// checkScope fails when ctx is done or ns is invalid.
-func checkScope(ctx context.Context, ns knowledge.Namespace) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return ns.Validate()
 }

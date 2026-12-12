@@ -84,14 +84,10 @@ func (s *Store) listRecords(ctx context.Context, scope brain.Scope, plan brain.F
 		args = append(args, ids)
 	}
 	rows, _ := s.db.Query(ctx, fmt.Sprintf(listRecordsSQL, where), append(append([]any{limit}, scopeArgs(scope)...), args...)...)
-	hits, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (brain.ScoredID, error) {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (brain.ScoredID, error) {
 		var h brain.ScoredID
 		return h, row.Scan(&h.ID)
 	})
-	if err != nil {
-		return nil, fmt.Errorf("postgres: list records: %w", err)
-	}
-	return hits, nil
 }
 
 // listRecordsSQL takes the filters (%s); idx_objects_records_recent serves

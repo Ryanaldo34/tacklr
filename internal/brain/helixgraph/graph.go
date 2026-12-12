@@ -317,13 +317,13 @@ type scopeFilter struct {
 	readable helix.Predicate
 }
 
-func newScopeFilter(param func(name, value string) helix.ParamRef, scope brain.Scope) scopeFilter {
-	f := scopeFilter{tenant: param("tenant", scope.Namespace.Tenant().Key())}
-	for i, a := range scope.Namespace[1:] {
+func newScopeFilter(param func(name, value string) helix.ParamRef, ns knowledge.Namespace, principals []string) scopeFilter {
+	f := scopeFilter{tenant: param("tenant", ns.Tenant().Key())}
+	for i, a := range ns[1:] {
 		f.attrs = append(f.attrs, helix.PredContainsExpr(propNamespace, param(fmt.Sprintf("ns%d", i), member(attrToken(a))).Expr()))
 	}
 	readable := []helix.Predicate{helix.PredEq(propReaders, "")}
-	for i, p := range scope.Principals {
+	for i, p := range principals {
 		readable = append(readable, helix.PredContainsExpr(propReaders, param(fmt.Sprintf("principal%d", i), member(principalToken(p))).Expr()))
 	}
 	f.readable = helix.PredOr(readable...)
@@ -549,7 +549,7 @@ func (g *Graph) Remove(ctx context.Context, id uuid.UUID) error {
 // namespace covers, whatever its readers, and Helix drops their edges.
 func (g *Graph) Erase(ctx context.Context, scope brain.Scope) error {
 	q := helix.WriteQuery("brain_erase")
-	covered := newScopeFilter(q.ParamString, brain.Scope{Namespace: scope.Namespace}).covered()
+	covered := newScopeFilter(q.ParamString, scope.Namespace(), nil).covered()
 	req := q.VarAs("dropped", helix.G().NWithLabelWhere(nodeLabel, covered).Drop().Count()).Returning()
 	return g.exec(ctx, "brain_erase", req, nil, helix.WriterOnly())
 }
@@ -653,7 +653,7 @@ func (g *Graph) FindObjects(ctx context.Context, sc brain.Scope, sq brain.Object
 	extra := filterPredicates(sq.Filters)
 	vec := g.queryVector(ctx, sq.Query)
 	q := helix.ReadQuery("brain_find_objects")
-	scope := newScopeFilter(q.ParamString, sc)
+	scope := newScopeFilter(q.ParamString, sc.Namespace(), sc.Principals)
 	candidates := func() *helix.Traversal { return helix.G().NWithLabelWhere(nodeLabel, scope.nodes(extra...)) }
 	if len(sq.IDs) > 0 {
 		ids := make([]string, len(sq.IDs))
@@ -665,7 +665,7 @@ func (g *Graph) FindObjects(ctx context.Context, sc brain.Scope, sq brain.Object
 			return helix.G().NWhere(helix.SourceIsInExpr(propObjectID, in.Expr())).Where(scope.nodes(extra...))
 		}
 	}
-	p := g.planVisible(q, "", scope, sq.Limit, len(sc.Namespace) > 1 || len(extra) > 0 || len(sq.IDs) > 0,
+	p := g.planVisible(q, "", scope, sq.Limit, len(sc.Namespace()) > 1 || len(extra) > 0 || len(sq.IDs) > 0,
 		func(bounded *helix.Traversal) *helix.Traversal { return bounded },
 		func(name string) *helix.Traversal { return helix.G().N(helix.NodeVar(name)) })
 	project := func(rank string) []helix.Projection {
@@ -748,11 +748,11 @@ func (g *Graph) FindLinks(ctx context.Context, sc brain.Scope, lq brain.LinkSear
 	}
 	vec := g.queryVector(ctx, lq.Query)
 	q := helix.ReadQuery("brain_find_links")
-	scope := newScopeFilter(q.ParamString, sc)
+	scope := newScopeFilter(q.ParamString, sc.Namespace(), sc.Principals)
 	query := q.ParamString("query", lq.Query)
 	plans := make([]*visiblePlan, len(rels))
 	for i, rel := range rels {
-		p := g.planVisible(q, fmt.Sprintf("r%d_", i), scope, lq.Limit, len(sc.Namespace) > 1,
+		p := g.planVisible(q, fmt.Sprintf("r%d_", i), scope, lq.Limit, len(sc.Namespace()) > 1,
 			func(bounded *helix.Traversal) *helix.Traversal {
 				return bounded.BothE(rel).Dedup().Limit(g.maxOverfetch + 1)
 			},

@@ -3,17 +3,23 @@ package engine_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/ryanaldo34/tacklr/internal/engine"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry/registrytest"
+	"github.com/ryanaldo34/tacklr/internal/ledger/memory"
 	"github.com/ryanaldo34/tacklr/internal/model/openai/openaitest"
+	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -85,5 +91,78 @@ func TestEngine_aSessionKeepsItsMCPConnectionUntilItsServersChange(t *testing.T)
 	}
 	if kept != 1 || connects.Load() != 2 {
 		t.Fatalf("connections after two turns %d, after the servers changed %d; want 1, then 2", kept, connects.Load())
+	}
+}
+
+// TestEngine_aStepStopsTheJobAndTheSpecialistItsCallsCancel: calls that
+// cancel the session's running job and specialist stop both: the job is
+// cancelled in its agent host, the specialist ends cancelled, and the
+// turn ends with neither running.
+func TestEngine_aStepStopsTheJobAndTheSpecialistItsCallsCancel(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	stopped := make(chan struct{})
+	tools := map[string]func(registrytest.Call){
+		"watch": queue("watch", func(c registrytest.Call) agenthost.End {
+			for {
+				if ev, err := c.Recv(); err != nil || ev.Type == agenthost.TypeJobCancel {
+					break
+				}
+			}
+			close(stopped)
+			return agenthost.End{}
+		}),
+		"spawn_specialist": spawns("researcher", "slow", false, false),
+		"cancel_child": func(c registrytest.Call) {
+			var args agenthost.ChildID
+			_ = json.Unmarshal([]byte(c.Call.Arguments), &args)
+			_, err := c.Ask("", agenthost.TypeChildrenCancel, args, new(struct{}))
+			_, _ = c.End(agenthost.End{Output: "cancelled", Error: errorOf(err)})
+		},
+	}
+	model := openaitest.URL(t, func(ctx context.Context, msgs []*message.Message, _ []string, ch chan<- openaitest.Chunk) {
+		results := openaitest.ToolResults(msgs)
+		switch {
+		case openaitest.LastMessage(msgs).Content == "slow":
+			<-ctx.Done()
+		case len(results) == 0:
+			ch <- openaitest.Calls(openaitest.Call("w1", "watch", `{}`), openaitest.Call("sp1", "spawn_specialist", `{}`))
+		case len(results) == 2:
+			specialist, _, _ := strings.Cut(strings.TrimPrefix(results[1], "Specialist "), " ")
+			ch <- openaitest.Calls(
+				openaitest.Call("x1", "cancel_child", fmt.Sprintf(`{"id":%q}`, strings.TrimPrefix(results[0], "queued "))),
+				openaitest.Call("x2", "cancel_child", fmt.Sprintf(`{"id":%q}`, specialist)),
+			)
+		default:
+			ch <- openaitest.Text("done")
+		}
+	})
+	L := memory.New()
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, researching([]string{"cancel_child", "spawn_specialist", "watch"}, nil), registrytest.Tools{Tools: tools})
+	ctx := t.Context()
+	id := create(t, e, session.Create{})
+
+	// Act
+	end := last(prompt(t, e, id, "go"))
+	jobs, jobsErr := e.Jobs(ctx, id)
+	<-stopped
+	children, err := L.Children(ctx, id)
+	if err != nil || len(children) != 1 {
+		t.Fatalf("children %v %v; want the specialist", children, err)
+	}
+	sub, err := e.Subscribe(ctx, children[0], 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sub.Close)
+	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventEnded })
+	specialist, specialistErr := e.Status(ctx, children[0])
+
+	// Assert
+	if end.Type != session.EventComplete || jobsErr != nil || len(jobs) != 0 {
+		t.Fatalf("end %+v, jobs %+v %v; want the turn complete with none running", end, jobs, jobsErr)
+	}
+	if specialistErr != nil || specialist.State != session.Failed || specialist.Result != context.Canceled.Error() {
+		t.Fatalf("the specialist %+v %v; want it ended cancelled", specialist, specialistErr)
 	}
 }

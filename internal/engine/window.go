@@ -112,7 +112,7 @@ func (a *harness) collapse(ctx context.Context, scope brain.Scope, msgs []*messa
 		return nil, nil, err
 	}
 	content := contextSummaryPrefix + text
-	if len(scope.Namespace) > 0 {
+	if !scope.Namespace().Empty() {
 		content += "\n\n" + searchableHistoryNote
 	}
 	return slices.Concat(msgs[:keep], []*message.Message{{Role: message.RoleDeveloper, Content: content}}, withoutReasoning(msgs[end:])), a.archive(scope, msgs[keep:end]), nil

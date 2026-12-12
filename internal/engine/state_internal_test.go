@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/brain"
+	"github.com/ryanaldo34/tacklr/internal/brain/storetest"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
-	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
 )
@@ -36,7 +36,7 @@ func TestRows_loadBackAsTheStateTheyWrite(t *testing.T) {
 		Count:       tokenCount{Tokens: 40, Messages: 3},
 		Permissions: map[string]session.PermissionOption{"gate": session.AllowAlways},
 		Rests:       map[string]brain.Rest{"search": rest},
-		Scope:       brain.Scope{Namespace: knowledge.Namespace{{Name: "org", Value: "acme"}}, Principals: []string{"alice"}},
+		Scope:       storetest.Scope(t, storetest.Namespace(t, "org", "acme"), "alice"),
 	}
 	next := state{
 		Window:      []*message.Message{goal, userMsg("instead")},

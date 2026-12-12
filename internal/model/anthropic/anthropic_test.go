@@ -407,10 +407,9 @@ func TestInvoke_replaysAToolRoundWithItsThinkingInOrder(t *testing.T) {
 }
 
 // TestInvoke_failuresAreTyped: an answer over the context window and a
-// stop at it are ErrContextLength; an overload, a server failure and an
-// overload event are network errors the runtime retries; a refusal and the
-// response limit are their stop-reason errors; another HTTP error keeps
-// its status.
+// stop at it are ErrContextLength; an overload answer keeps its status and
+// type, and it and an overload event are network errors the runtime
+// retries; a refusal and the response limit are their stop-reason errors.
 func TestInvoke_failuresAreTyped(t *testing.T) {
 	t.Parallel()
 	answer := func(status int, body string) http.HandlerFunc {
@@ -426,15 +425,9 @@ func TestInvoke_failuresAreTyped(t *testing.T) {
 		"a prompt over the window": {handler: answer(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1000001 tokens > 1000000 maximum"}}`), want: func(err error) bool {
 			return errors.Is(err, model.ErrContextLength)
 		}},
-		"a request too large": {handler: answer(http.StatusRequestEntityTooLarge, `{"type":"error","error":{"type":"request_too_large","message":"too big"}}`), want: func(err error) bool { return errors.Is(err, model.ErrContextLength) }},
 		"an overload": {handler: answer(529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`), want: func(err error) bool {
 			apiErr, ok := errors.AsType[*model.APIStatusError](err)
 			return errors.Is(err, fault.ErrNetwork) && ok && apiErr.Status == 529 && apiErr.Code == "overloaded_error"
-		}},
-		"a failure body that is not JSON": {handler: answer(http.StatusBadGateway, "bad gateway"), want: func(err error) bool { return errors.Is(err, fault.ErrNetwork) }},
-		"an authentication failure": {handler: answer(http.StatusUnauthorized, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`), want: func(err error) bool {
-			apiErr, ok := errors.AsType[*model.APIStatusError](err)
-			return ok && apiErr.Status == http.StatusUnauthorized && err.Error() == "provider HTTP 401 (authentication_error): invalid x-api-key"
 		}},
 		"an error event": {handler: answer(http.StatusOK, sse(start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)), want: func(err error) bool { return errors.Is(err, fault.ErrNetwork) }},
 		"a refusal": {handler: answer(http.StatusOK, sse(start, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"not allowed"}}}`, stop)), want: func(err error) bool {

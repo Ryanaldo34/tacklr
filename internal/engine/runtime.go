@@ -17,7 +17,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/ryanaldo34/tacklr/internal/brain"
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/ledger"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
@@ -217,7 +216,7 @@ func (r *run) carryOut() error {
 		return err
 	}
 	for _, w := range s.state.Writes {
-		if err := reg.Brain.SaveSessionMessages(ctx, w.Keep.Scope.Namespace, w.Keep.Session, w.Keep.ID, w.Keep.Messages); err != nil {
+		if err := reg.Brain.SaveSessionMessages(ctx, w.Keep.Scope, w.Keep.Session, w.Keep.ID, w.Keep.Messages); err != nil {
 			return err
 		}
 	}
@@ -229,15 +228,15 @@ func (r *run) carryOut() error {
 // stops with the brain's error, and registered's, which run it again
 // before the close is told.
 func (r *run) forget(ctx context.Context) error {
-	ns := r.s.st.Scope.Namespace
-	if len(ns) == 0 {
+	scope := r.s.st.Scope
+	if scope.Namespace().Empty() {
 		return nil
 	}
 	reg, err := r.registered(ctx)
 	if err != nil || reg.Brain == nil {
 		return err
 	}
-	return reg.Brain.Erase(ctx, brain.Scope{Namespace: ns.ForSession(string(r.s.id))})
+	return reg.Brain.Erase(ctx, scope.Session(string(r.s.id)))
 }
 
 // take reports whether the state can take from its mailbox. With block

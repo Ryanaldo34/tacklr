@@ -129,7 +129,7 @@ func (a *harness) commitRound(ctx context.Context, st state, round []*message.Me
 // scope, so search finds them and open reads one exactly; none for a
 // scope with no namespace.
 func (a *harness) archive(scope brain.Scope, window []*message.Message) []keep {
-	if len(scope.Namespace) == 0 || len(window) == 0 {
+	if scope.Namespace().Empty() || len(window) == 0 {
 		return nil
 	}
 	msgs := make([]brain.SessionMessage, 0, len(window))

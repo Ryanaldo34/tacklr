@@ -18,7 +18,7 @@ import (
 // replaces its record and parts. It fails with ErrInvalid for a namespace
 // that would change scope's, and as PutTree does.
 func (e *Engine) PutFile(ctx context.Context, scope Scope, f knowledge.File) (Object, error) {
-	ns, err := scope.Namespace.Bind(f.Namespace)
+	ns, err := scope.namespace.Bind(f.Namespace)
 	if err != nil {
 		return Object{}, err
 	}

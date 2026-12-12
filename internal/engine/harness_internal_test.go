@@ -25,57 +25,21 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// sentRequest is one model request as the provider got it: the system
-// prompt is its first message.
-type sentRequest struct {
-	msgs  []*message.Message
-	tools []string
-}
-
-// provider is a model provider on a script: request n gets the n-th reply,
-// a request after the last gets "done", and each request is kept.
-type provider struct {
-	mu       sync.Mutex
-	replies  [][]openaitest.Chunk
-	requests []sentRequest
-}
-
-func (p *provider) respond(_ context.Context, msgs []*message.Message, tools []string, ch chan<- openaitest.Chunk) {
-	p.mu.Lock()
-	n := len(p.requests)
-	p.requests = append(p.requests, sentRequest{msgs: msgs, tools: tools})
-	reply := []openaitest.Chunk{openaitest.Text("done")}
-	if n < len(p.replies) {
-		reply = p.replies[n]
-	}
-	p.mu.Unlock()
-	for _, c := range reply {
-		ch <- c
-	}
-}
-
-// sent are the requests the provider got.
-func (p *provider) sent() []sentRequest {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return slices.Clone(p.requests)
-}
-
 // scripted is the real model client on a provider that answers with
 // replies, in order.
-func scripted(t *testing.T, replies ...[]openaitest.Chunk) (model.Model, *provider) {
+func scripted(t *testing.T, replies ...[]openaitest.Chunk) (model.Model, *openaitest.Script) {
 	t.Helper()
-	p := &provider{replies: replies}
-	return openaitest.HTTPModel(t, p.respond), p
+	p := &openaitest.Script{Replies: replies}
+	return openaitest.HTTPModel(t, p.Respond), p
 }
 
 // counted is scripted on a provider that counts a request's tokens with
 // count (nil: it cannot count). The provider also prices each response
 // with count, so a script that fails its n-th count counts those too.
-func counted(t *testing.T, count func([]*message.Message) (int, error), replies ...[]openaitest.Chunk) (model.Model, *provider) {
+func counted(t *testing.T, count func([]*message.Message) (int, error), replies ...[]openaitest.Chunk) (model.Model, *openaitest.Script) {
 	t.Helper()
-	p := &provider{replies: replies}
-	return openaitest.CountedHTTPModel(t, p.respond, count), p
+	p := &openaitest.Script{Replies: replies}
+	return openaitest.CountedHTTPModel(t, p.Respond, count), p
 }
 
 // failAfter is windowTokens for n counts, then a count that fails.
@@ -106,7 +70,7 @@ func windowTokens(msgs []*message.Message) (int, error) {
 // providers: registrytest.Secrets), and the agent host's side of the
 // streams the engine opens.
 type agent struct {
-	profile  modelSpec
+	profile  profile
 	brain    *brain.Engine
 	manifest agenthost.Manifest
 	secrets  agenthost.Secrets
@@ -149,12 +113,10 @@ func linked(t *testing.T, a agent, tn turn) *harness {
 	return h
 }
 
-// modelSpec is the model profile main an agent runs on: its model, its
-// window in tokens (zero: 8192), and how its requests run again.
-type modelSpec struct {
-	Model  model.Model
-	Window uint
-	Retry  agenthost.Retry
+// bare is the harness of session id of an agent with no tools on p, for
+// the tests of its window and its model requests.
+func bare(id string, p profile) *harness {
+	return newHarness(turn{ID: id, Root: id}, "support", nil, nil, p, "")
 }
 
 // commit commits in to st, and is the next state and the brain writes it
@@ -239,13 +201,13 @@ func TestInfer_aModelRequestRunsAgainAsModelRetrySays(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			model, provider := scripted(t, []openaitest.Chunk{refused}, []openaitest.Chunk{openaitest.Text("back")})
-			h := linked(t, agent{profile: modelSpec{Model: model, Window: 8192, Retry: tc.retry}}, turn{ID: "retry"})
+			h := bare("retry", profile{Model: model, Window: 8192, Retry: tc.retry})
 			st := prompt(t, h, state{}, "go")
 
 			round, _, _, err := h.infer(t.Context(), st, newStream(t).out)
 
-			if !errors.Is(err, tc.want) || len(provider.sent()) != tc.requests {
-				t.Fatalf("infer %v after %d requests; want %v after %d", err, len(provider.sent()), tc.want, tc.requests)
+			if !errors.Is(err, tc.want) || len(provider.Requests()) != tc.requests {
+				t.Fatalf("infer %v after %d requests; want %v after %d", err, len(provider.Requests()), tc.want, tc.requests)
 			}
 			if tc.want == nil && round.Result != "back" {
 				t.Fatalf("round %+v; want the second reply's", round)
@@ -315,7 +277,7 @@ func TestCommit_aPromptPastAnOpenRoundCancelsItsOpenCalls(t *testing.T) {
 	t.Parallel()
 	m := registrytest.Manifest("gate", "free")
 	m.Tools[0].Middleware.Before = true
-	h := linked(t, agent{profile: modelSpec{Model: openaitest.TextHTTPModel(t, nil)}, manifest: m, host: registrytest.Tools{
+	h := linked(t, agent{profile: profile{Model: openaitest.TextHTTPModel(t, nil)}, manifest: m, host: registrytest.Tools{
 		Tools: map[string]func(registrytest.Call){"free": func(c registrytest.Call) { _, _ = c.End(agenthost.End{Output: "free-ok"}) }},
 		Middleware: func(string, agenthost.Invocation) (any, *agenthost.Error) {
 			return agenthost.Instructions{Instructions: []agenthost.Instruction{{Kind: agenthost.InstructAsk}}}, nil
@@ -401,7 +363,7 @@ func TestCommit_aFailedCallChangesNothingButItsUsersAlwaysAnswer(t *testing.T) {
 func TestCommit_anInstalledPlanFollowsTheGoalAndIsStreamed(t *testing.T) {
 	t.Parallel()
 	model, _ := scripted(t)
-	h := linked(t, agent{profile: modelSpec{Model: model}, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){"plan": setsPlan}}}, turn{ID: "create"})
+	h := linked(t, agent{profile: profile{Model: model}, host: registrytest.Tools{Tools: map[string]func(registrytest.Call){"plan": setsPlan}}}, turn{ID: "create"})
 	st := prompt(t, h, state{}, "goal")
 	out := newStream(t)
 	todos := []agenthost.Todo{{Title: "done", Status: agenthost.TodoCompleted}, {Title: "next", Status: agenthost.TodoInProgress}, {Title: "later", Status: agenthost.TodoPending}}
@@ -431,7 +393,7 @@ func TestInfer_aToolThatRunsAloneIsTheModelsToCorrectInAReplyWithOtherCalls(t *t
 	model, _ := scripted(t, []openaitest.Chunk{openaitest.Calls(planning("c1", agenthost.EffectNone, "ship"), call("l1", "look", "{}"))})
 	m := registrytest.Manifest("plan", "look")
 	m.Tools[0].Parallel = false
-	h := linked(t, agent{profile: modelSpec{Model: model}, manifest: m}, turn{ID: "plan-alone"})
+	h := linked(t, agent{profile: profile{Model: model}, manifest: m}, turn{ID: "plan-alone"})
 	st := prompt(t, h, state{}, "go")
 
 	r, _, _, err := h.infer(t.Context(), st, newStream(t).out)
