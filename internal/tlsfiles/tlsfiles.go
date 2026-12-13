@@ -118,16 +118,28 @@ func Client(client *Files[*tls.Certificate], roots *Files[*x509.CertPool], serve
 		GetClientCertificate: func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			return client.Current(info.Context()), nil
 		},
-		InsecureSkipVerify: true, //nolint:gosec // G402: VerifyConnection verifies the server with the current roots
-		VerifyConnection: func(state tls.ConnectionState) error {
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if serverName == "" {
 				return errors.New("tlsfiles: the client names no server to verify")
 			}
+			if len(rawCerts) == 0 {
+				return errors.New("tlsfiles: server sent no certificate")
+			}
+
+			certs := make([]*x509.Certificate, 0, len(rawCerts))
+			for _, asn1Data := range rawCerts {
+				cert, err := x509.ParseCertificate(asn1Data)
+				if err != nil {
+					return err
+				}
+				certs = append(certs, cert)
+			}
+
 			intermediates := x509.NewCertPool()
-			for _, cert := range state.PeerCertificates[1:] {
+			for _, cert := range certs[1:] {
 				intermediates.AddCert(cert)
 			}
-			_, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{
+			_, err := certs[0].Verify(x509.VerifyOptions{
 				DNSName: serverName, Roots: roots.Current(context.Background()), Intermediates: intermediates,
 			})
 			return err
