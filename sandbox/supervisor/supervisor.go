@@ -102,7 +102,8 @@ type Config struct {
 	// gateway named serverName with, which a client names: the client
 	// certificate the gateway checks against its grants, valid for the
 	// supervisor's server name, and the roots that verify the gateway as
-	// serverName. It is required.
+	// serverName. The supervisor asks for it at each connection it opens,
+	// so it may change, as tlsfiles.Client's roots do. It is required.
 	GatewayTLS func(serverName string) *tls.Config
 	// Codecs are the codecs of the documents the guest reads as text,
 	// beyond Drive's own, such as vfs/adapters' Word and Excel.
@@ -143,7 +144,8 @@ func New(config Config) (*Supervisor, error) {
 }
 
 // gateway is the client of the file gateway at address, verified as
-// name, or else as address's host. The supervisor keeps it for the
+// name, or else as address's host, over HTTP/2 connections each dialed
+// with a GatewayTLS of their own. The supervisor keeps it for the
 // gateway's next workers.
 func (s *Supervisor) gateway(address, name string) *http.Client {
 	name = cmp.Or(name, (&url.URL{Host: address}).Hostname())
@@ -152,11 +154,14 @@ func (s *Supervisor) gateway(address, name string) *http.Client {
 	if c, ok := s.gateways[name]; ok {
 		return c
 	}
-	config := s.config.GatewayTLS(name).Clone()
-	config.MinVersion = tls.VersionTLS13
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		config := s.config.GatewayTLS(name).Clone()
+		config.MinVersion, config.NextProtos = tls.VersionTLS13, []string{"h2"}
+		return (&tls.Dialer{Config: config}).DialContext(ctx, network, address)
+	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
-	c := &http.Client{Transport: telemetry.Transport(&http.Transport{TLSClientConfig: config, Protocols: protocols})}
+	c := &http.Client{Transport: telemetry.Transport(&http.Transport{DialTLSContext: dial, Protocols: protocols})}
 	s.gateways[name] = c
 	return c
 }

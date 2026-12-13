@@ -106,11 +106,6 @@ func NamedClientConfig(t *testing.T, trust, issuer *Authority, name string) *tls
 	return &tls.Config{Certificates: []tls.Certificate{certificate}, RootCAs: trust.Pool, MinVersion: tls.VersionTLS13}
 }
 
-// Cert is a's certificate.
-func (a *Authority) Cert() *x509.Certificate {
-	return a.cert
-}
-
 // PEM is a's certificate in PEM.
 func (a *Authority) PEM() string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: a.cert.Raw}))

@@ -110,39 +110,13 @@ func Listener(server *Files[*tls.Certificate], clientCAs *Files[*x509.CertPool],
 
 // Client is the TLS of a client of the server named serverName: it
 // presents client's certificate, and verifies the server's with the CA
-// bundle roots, each handshake taking the files' current material. With
-// no serverName it verifies no server.
+// bundle roots as the files have it now. Make one per connection to take
+// rotated roots.
 func Client(client *Files[*tls.Certificate], roots *Files[*x509.CertPool], serverName string) *tls.Config {
 	return &tls.Config{
-		ServerName: serverName, MinVersion: tls.VersionTLS13,
+		ServerName: serverName, RootCAs: roots.Current(context.Background()), MinVersion: tls.VersionTLS13,
 		GetClientCertificate: func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			return client.Current(info.Context()), nil
-		},
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if serverName == "" {
-				return errors.New("tlsfiles: the client names no server to verify")
-			}
-			if len(rawCerts) == 0 {
-				return errors.New("tlsfiles: server sent no certificate")
-			}
-
-			certs := make([]*x509.Certificate, 0, len(rawCerts))
-			for _, asn1Data := range rawCerts {
-				cert, err := x509.ParseCertificate(asn1Data)
-				if err != nil {
-					return err
-				}
-				certs = append(certs, cert)
-			}
-
-			intermediates := x509.NewCertPool()
-			for _, cert := range certs[1:] {
-				intermediates.AddCert(cert)
-			}
-			_, err := certs[0].Verify(x509.VerifyOptions{
-				DNSName: serverName, Roots: roots.Current(context.Background()), Intermediates: intermediates,
-			})
-			return err
 		},
 	}
 }

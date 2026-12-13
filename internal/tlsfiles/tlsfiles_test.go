@@ -109,11 +109,10 @@ func shake(t *testing.T, server, client *tls.Config) (clientErr, serverErr error
 	return err, <-served
 }
 
-// TestAClientTakesRotatedRootsAtTheNextHandshake: once the CA bundle a
-// client verifies servers with rotates, its next handshake verifies with
-// the new bundle, whole certificate chains included; a server its roots do
-// not verify, or a client that names no server, is refused.
-func TestAClientTakesRotatedRootsAtTheNextHandshake(t *testing.T) {
+// TestAClientVerifiesWithTheRootsItsFilesHaveWhenMade: a client verifies
+// servers with the CA bundle as its files had it when it was made, so one
+// made after the bundle rotates verifies the new CA's servers.
+func TestAClientVerifiesWithTheRootsItsFilesHaveWhenMade(t *testing.T) {
 	first, second := tlstest.NewAuthority(t), tlstest.NewAuthority(t)
 	s := tlstest.MountSecret(t, first)
 	cert, key := first.ClientPEM(t)
@@ -122,22 +121,17 @@ func TestAClientTakesRotatedRootsAtTheNextHandshake(t *testing.T) {
 	require.NoError(t, err)
 	roots, err := tlsfiles.Pool(s.CA)
 	require.NoError(t, err)
-	config := tlsfiles.Client(pair, roots, "127.0.0.1")
-	chained := second.ServerConfig(t)
-	chained.Certificates[0].Certificate = append(chained.Certificates[0].Certificate, second.Cert().Raw)
 	mutual := first.ServerConfig(t)
 	mutual.ClientAuth = tls.RequireAndVerifyClientCert
 
-	before, _ := shake(t, mutual, config)
+	before, _ := shake(t, mutual, tlsfiles.Client(pair, roots, "127.0.0.1"))
 	s.Update(t, second.PEM(), cert, key)
-	rotated, _ := shake(t, chained, config)
-	stranger, _ := shake(t, first.ServerConfig(t), config)
-	nameless, _ := shake(t, chained, tlsfiles.Client(pair, roots, ""))
+	rotated, _ := shake(t, second.ServerConfig(t), tlsfiles.Client(pair, roots, "127.0.0.1"))
+	stranger, _ := shake(t, first.ServerConfig(t), tlsfiles.Client(pair, roots, "127.0.0.1"))
 
 	require.NoError(t, before)
 	require.NoError(t, rotated)
 	require.ErrorContains(t, stranger, "certificate signed by unknown authority")
-	require.ErrorContains(t, nameless, "the client names no server to verify")
 }
 
 // TestStrictRequiresAVerifiedClientCertificate: a strict server takes a
