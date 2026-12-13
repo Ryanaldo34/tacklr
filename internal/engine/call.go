@@ -95,7 +95,7 @@ type callContext struct {
 	runContext
 	in          callIn
 	st          state
-	specialists map[string][]mount.Binding
+	specialists []string
 	out         callOut
 	// host is the call stream of an agent host tool's run once the agent
 	// host ended it, which waits for the call's outcome to be logged.
@@ -202,14 +202,11 @@ func (cc *callContext) setRest(tool string, rest brain.Rest) {
 // the child's output is its result, whatever the tool returns, without its
 // tool running again; otherwise the output arrives later as a message to
 // the session. A specialist the session may not start, and an empty task,
-// fail with a correction for the model. The child mounts the session's
-// folders and the specialist's defaults, which a folder of the session of
-// the same name replaces.
+// fail with a correction for the model.
 func (cc *callContext) spawn(s agenthost.Spawn) (hostapi.Job, error) {
 	name, task := strings.TrimSpace(s.Specialist), strings.TrimSpace(s.Task)
-	mounts, ok := cc.specialists[name]
 	switch {
-	case !ok:
+	case !slices.Contains(cc.specialists, name):
 		return hostapi.Job{}, fault.Correctionf(fault.ErrNotFound, "%q is not one of the agent's specialists", name)
 	case task == "":
 		return hostapi.Job{}, fault.Correctionf(fault.ErrInvalid, "a task is required: the specialist's goal and constraints")
@@ -217,7 +214,7 @@ func (cc *callContext) spawn(s agenthost.Spawn) (hostapi.Job, error) {
 	j := hostapi.Job{ID: fmt.Sprintf("%s/j/%s/%s", cc.sessionID, name, uuid.NewString()), Name: name}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.out.Starts = append(cc.out.Starts, jobStart{ID: j.ID, Name: name, Task: task, Fork: s.Fork, Mounts: mounts})
+	cc.out.Starts = append(cc.out.Starts, jobStart{ID: j.ID, Name: name, Task: task, Fork: s.Fork})
 	if s.Block {
 		cc.out.Await = j.ID
 	}

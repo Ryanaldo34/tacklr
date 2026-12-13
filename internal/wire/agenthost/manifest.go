@@ -120,7 +120,7 @@ func (m Manifest) Session(agent, specialist string) (Agent, Specialist, error) {
 		a = m.Agents[i]
 	}
 	if specialist == "" {
-		return a, Specialist{Name: a.Name, Model: a.Model, Prompt: a.Prompt, Tools: a.Tools, Specialists: a.Specialists, Mounts: a.Mounts}, nil
+		return a, Specialist{Name: a.Name, Model: a.Model, Prompt: a.Prompt, Tools: a.Tools, Specialists: a.Specialists}, nil
 	}
 	i := slices.IndexFunc(m.Specialists, func(s Specialist) bool { return s.Name == specialist })
 	if i < 0 {
@@ -191,7 +191,8 @@ type Embedder struct {
 // Agent is an agent a session runs. Tools are qualified tool names, MCP
 // server names and Specialists specialist names, each of the manifest's.
 // Mounts are the folders its sessions mount unless the session binds
-// another of the same name.
+// another of the same name; the specialists a session starts mount the
+// session's folders.
 type Agent struct {
 	Name        string          `json:"name"`
 	Default     bool            `json:"default,omitempty"`
@@ -206,13 +207,12 @@ type Agent struct {
 
 // Specialist is an agent an agent or specialist starts as a child session.
 type Specialist struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Model       string          `json:"model"`
-	Prompt      []Section       `json:"prompt"`
-	Tools       []string        `json:"tools"`
-	Specialists []string        `json:"specialists,omitempty"`
-	Mounts      []mount.Binding `json:"mounts,omitempty"`
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	Model       string    `json:"model"`
+	Prompt      []Section `json:"prompt"`
+	Tools       []string  `json:"tools"`
+	Specialists []string  `json:"specialists,omitempty"`
 }
 
 // Section is one section of a system prompt.
@@ -472,7 +472,7 @@ func Validate(m Manifest, s Secrets) error {
 			fail("%s has no name or another specialist's: give each specialist a name of its own", at)
 		}
 		specialists[sp.Name] = true
-		refs(at, sp.Model, sp.Tools, sp.Specialists, sp.Mounts)
+		refs(at, sp.Model, sp.Tools, sp.Specialists, nil)
 	}
 
 	switch sandboxed := slices.ContainsFunc(m.Tools, func(t Tool) bool { return t.Sandbox }); {

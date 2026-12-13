@@ -41,7 +41,7 @@ func full(t *testing.T) (Manifest, Secrets) {
 		Sandbox:     true,
 		HostHooks:   HostHooks{Filesystems: []string{"notes"}},
 		Agents:      []Agent{{Name: "support", Default: true, Model: "main", Tools: []string{"lookup", "run_command"}, MCP: []string{"crm"}, Specialists: []string{"researcher"}, Mounts: []mount.Binding{notes}}},
-		Specialists: []Specialist{{Name: "researcher", Model: "main", Tools: []string{"lookup"}, Mounts: []mount.Binding{notes}}},
+		Specialists: []Specialist{{Name: "researcher", Model: "main", Tools: []string{"lookup"}}},
 	}, Secrets{
 		Providers: map[string]Provider{"claude": {Kind: "anthropic", APIKey: "sk-secret"}},
 		Brain:     &BrainSecrets{Store: DSN{DSN: "postgres://db"}, Graph: &DSN{DSN: "http://helix"}, Embedder: &EmbedderSecrets{Endpoint: "https://api.openai.com/v1"}},
@@ -109,9 +109,8 @@ func TestValidateRefusesEachBrokenRuleNamingNoSecret(t *testing.T) {
 		{"a mount with no name", func(m *Manifest, _ *Secrets) {
 			m.Agents[0].Mounts = []mount.Binding{{Provider: mount.ProviderGoogleDrive}}
 		}, `agent "support" (agents[0]): mount 0 has no name or another mount's: give each mount a name of its own`},
-		{"two mounts of one name", func(m *Manifest, _ *Secrets) { m.Specialists[0].Mounts = []mount.Binding{notes, notes} }, `specialist "researcher" (specialists[0]): mount 1 has no name or another mount's: give each mount a name of its own`},
-		{"a mount of a filesystem the agent host has not", func(m *Manifest, _ *Secrets) { m.HostHooks.Filesystems = nil }, `agent "support" (agents[0]): mount "notes" is of filesystem "notes", which is none of the agent host's filesystems` + "\n" +
-			`specialist "researcher" (specialists[0]): mount "notes" is of filesystem "notes", which is none of the agent host's filesystems`},
+		{"two mounts of one name", func(m *Manifest, _ *Secrets) { m.Agents[0].Mounts = []mount.Binding{notes, notes} }, `agent "support" (agents[0]): mount 1 has no name or another mount's: give each mount a name of its own`},
+		{"a mount of a filesystem the agent host has not", func(m *Manifest, _ *Secrets) { m.HostHooks.Filesystems = nil }, `agent "support" (agents[0]): mount "notes" is of filesystem "notes", which is none of the agent host's filesystems`},
 		{"two specialists of one name", func(m *Manifest, _ *Secrets) { m.Specialists = append(m.Specialists, m.Specialists[0]) }, `specialist "researcher" (specialists[1]) has no name or another specialist's: give each specialist a name of its own`},
 		{"a specialist of an unknown tool", func(m *Manifest, _ *Secrets) { m.Specialists[0].Tools = []string{"lookup2"} }, `specialist "researcher" (specialists[0]): tool "lookup2" is none of the agent host's tools`},
 		{"a sandbox tool without sandbox", func(m *Manifest, s *Secrets) { m.Sandbox = false; s.Sandbox = nil }, "sandbox is false, but a tool uses the sandbox: true"},
@@ -154,7 +153,7 @@ func TestSessionIsTheNamedAgentOrTheDefaultAndTheNamedSpecialist(t *testing.T) {
 	require.NoError(t, errors.Join(agentErr, namedErr, researcherErr))
 	require.Equal(t, m.Agents[0], agent)
 	require.Equal(t, m.Agents[0], named)
-	require.Equal(t, Specialist{Name: "support", Model: "main", Tools: []string{"lookup", "run_command"}, Specialists: []string{"researcher"}, Mounts: []mount.Binding{notes}}, asSpecialist)
+	require.Equal(t, Specialist{Name: "support", Model: "main", Tools: []string{"lookup", "run_command"}, Specialists: []string{"researcher"}}, asSpecialist)
 	require.Equal(t, m.Specialists[0], researcher)
 	require.EqualError(t, ghostAgent, "agent ghost is not in agent host acme-agents 1")
 	require.EqualError(t, ghostSpecialist, "specialist ghost is not in agent host acme-agents 1")

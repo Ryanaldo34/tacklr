@@ -113,7 +113,7 @@ func (r *run) write(in input) error {
 		case out.EndTurn != "":
 			ended = &out
 		case out.Start != nil:
-			ident := identity{Agent: next.Agent, Specialist: out.Start.Name, Parent: s.id, Mounts: applyAuth(session.AuthContext{Bindings: next.Mounts}, out.Start.Mounts), Task: true}
+			ident := identity{Agent: next.Agent, Specialist: out.Start.Name, Parent: s.id, Mounts: next.Mounts, Task: true}
 			task := wake{Kind: wakePrompt, Prompt: session.Prompt{Text: out.Start.Task}, Trace: s.span}
 			var rows []ledger.RowChange
 			if out.Start.Fork {

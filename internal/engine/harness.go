@@ -22,13 +22,11 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // harness is an agent as one session runs it: the turn it runs for (the
 // session and its root), the agent's label in telemetry, its tools, its
-// agent host's and the MCP servers', the specialists it may spawn, by
-// name, with the folders each mounts by default, and
+// agent host's and the MCP servers', the specialists it may spawn, and
 // whether its agent locks write tools until the session has a plan; with
 // the session's model, which keeps its window (Infer and Commit), and
 // runs its tool calls (runCall). It holds no State: each step takes the
@@ -38,7 +36,7 @@ type harness struct {
 	turn        turn
 	label       string
 	tools       []*tool
-	specialists map[string][]mount.Binding
+	specialists []string
 	planLock    bool
 	profile     profile
 	// prompt, defs, prefixSize and fingerprint are the system prompt and
@@ -62,7 +60,7 @@ type harness struct {
 // prompt. The prompt is the same for every request and every build from
 // the same inputs, so a provider's prompt cache holds across requests and
 // rebuilds: it computes the request prefix once.
-func newHarness(turn turn, label string, tools []*tool, specialists map[string][]mount.Binding, profile profile, prompt string) *harness {
+func newHarness(turn turn, label string, tools []*tool, specialists []string, profile profile, prompt string) *harness {
 	h := &harness{turn: turn, label: label, tools: tools, specialists: specialists, profile: profile, prompt: prompt}
 	sum := sha256.New()
 	_, _ = io.WriteString(sum, h.prompt)

@@ -460,13 +460,12 @@ func TestManifestGivesTheSandboxToEachToolThatUsesIt(t *testing.T) {
 	require.Equal(t, []string{"shell"}, sandboxed)
 }
 
-func TestManifestNamesItsFilesystemsAndTheMountsOfEachSession(t *testing.T) {
+func TestManifestNamesItsFilesystemsAndTheMountsOfEachAgent(t *testing.T) {
 	// Arrange
 	notes := mount.Binding{Provider: mount.ProviderHost, Params: map[string]string{mount.ParamName: "notes", mount.ParamFilesystem: "notes"}}
 	b := AgentHost{
 		Filesystems: map[string]vfs.Open{"notes": vfs.Local(t.TempDir()), "archive": vfs.Local(t.TempDir())},
 		Agents:      []HostedAgent{{Name: "support", Default: true, Model: "main", Mounts: []mount.Binding{notes}}},
-		Specialists: []HostedSpecialist{{Name: "researcher", Model: "main", Mounts: []mount.Binding{notes}}},
 	}
 
 	// Act
@@ -475,7 +474,6 @@ func TestManifestNamesItsFilesystemsAndTheMountsOfEachSession(t *testing.T) {
 	// Assert
 	require.Equal(t, []string{"archive", "notes"}, m.HostHooks.Filesystems)
 	require.Equal(t, []mount.Binding{notes}, m.Agents[0].Mounts)
-	require.Equal(t, []mount.Binding{notes}, m.Specialists[0].Mounts)
 }
 
 // sandboxOf is a sandbox supervisor with a CA and a client certificate.

@@ -16,7 +16,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // profile is a model a session runs on: its client, its context window in
@@ -106,12 +105,7 @@ func (r *registered) harness(ctx context.Context, turn turn) (*harness, error) {
 	for _, s := range spec.Prompt {
 		fmt.Fprintln(&prompt, s.Text)
 	}
-	specialists := map[string][]mount.Binding{}
-	for _, name := range spec.Specialists {
-		_, s, _ := m.Session(agent.Name, name)
-		specialists[name] = s.Mounts
-	}
-	h := newHarness(turn, cmp.Or(turn.Specialist, agent.Name), slices.Concat(host.tools(spec), mcpTools), specialists, profile, prompt.String())
+	h := newHarness(turn, cmp.Or(turn.Specialist, agent.Name), slices.Concat(host.tools(spec), mcpTools), spec.Specialists, profile, prompt.String())
 	h.planLock = turn.Specialist == "" && agent.PlanLock
 	h.mcpClose, h.sandbox = mcpClose, host.sandbox
 	return h, nil

@@ -13,7 +13,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/hostapi"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // tool is a tool a session's model calls, as the engine runs it: an agent
@@ -155,8 +154,6 @@ type jobStart struct {
 	Name string `json:"name"`
 	Task string `json:"task"`
 	Fork bool   `json:"fork,omitempty"`
-	// Mounts are the folders the specialist mounts by default.
-	Mounts []mount.Binding `json:"mounts,omitempty"`
 }
 
 // jobEnd is how a job or a specialist ended: its output, or with Failed,

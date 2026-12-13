@@ -398,7 +398,7 @@ func (e *Engine) CreateSession(ctx context.Context, req session.Create) (session
 	if reg == nil {
 		return "", ErrUnavailable
 	}
-	agent, spec, err := reg.Manifest.Session(req.Agent, req.Specialist)
+	agent, _, err := reg.Manifest.Session(req.Agent, req.Specialist)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", fault.ErrNotFound, err)
 	}
@@ -413,7 +413,7 @@ func (e *Engine) CreateSession(ctx context.Context, req session.Create) (session
 		parent.evict()
 		parent.mu.Unlock()
 	}
-	ident := identity{Agent: agent.Name, Specialist: req.Specialist, Parent: req.Parent, Mounts: applyAuth(session.AuthContext{Bindings: req.Mounts}, spec.Mounts)}
+	ident := identity{Agent: agent.Name, Specialist: req.Specialist, Parent: req.Parent, Mounts: applyAuth(session.AuthContext{Bindings: req.Mounts}, agent.Mounts)}
 	st := newState(id, ident, req.State)
 	st.AutoApprove, st.MCP = req.AutoApprove, req.MCPServers
 	req.ID = id

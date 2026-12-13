@@ -190,7 +190,8 @@ type HostedAgent struct {
 	// Mounts are the folders its sessions' sandboxes mount under
 	// /workspace, by alias, unless the session binds another of the same
 	// alias (session.Create.Mounts): the agent host's Filesystems
-	// (mount.ProviderHost) and the user's cloud folders alike.
+	// (mount.ProviderHost) and the user's cloud folders alike. The
+	// specialists a session spawns mount the session's folders.
 	Mounts []mount.Binding
 }
 
@@ -199,12 +200,11 @@ type HostedAgent struct {
 // CallContext.Spawn): what it does, for the model that spawns it, and
 // like a HostedAgent, the model profile it runs on, its instructions,
 // the agent host's tools it calls, by Tool.Name, the specialists it may
-// spawn in turn, the built-in tools and groups it turns off, and the
-// folders its sessions mount.
+// spawn in turn, and the built-in tools and groups it turns off. It
+// mounts the folders of the session that spawns it.
 type HostedSpecialist struct {
 	Name, Description, Model, Instructions string
 	Tools, Specialists, BuiltinsDisabled   []string
-	Mounts                                 []mount.Binding
 }
 
 // Knowledge is an agent host's brain: its store and graph (nil: none),
@@ -357,7 +357,7 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 	}
 	for i, sp := range b.Specialists {
 		prompt, names, _ := sessionOf(fmt.Sprintf("specialist %q (specialists[%d])", sp.Name, i), sp.Instructions, sp.Tools, sp.Specialists, sp.BuiltinsDisabled)
-		m.Specialists = append(m.Specialists, agenthost.Specialist{Name: sp.Name, Description: sp.Description, Model: sp.Model, Prompt: prompt, Tools: names, Specialists: sp.Specialists, Mounts: sp.Mounts})
+		m.Specialists = append(m.Specialists, agenthost.Specialist{Name: sp.Name, Description: sp.Description, Model: sp.Model, Prompt: prompt, Tools: names, Specialists: sp.Specialists})
 	}
 	for _, server := range b.MCP {
 		srv := server.Server

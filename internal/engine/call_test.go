@@ -1,7 +1,6 @@
 package engine_test
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/internal/engine"
@@ -17,8 +16,7 @@ import (
 
 // TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMounts: a tool a
 // specialist calls runs in its own session, under the root of its tree,
-// with the folders the root's prompt mounts and the specialist's defaults,
-// of which the root's folder of the same name wins.
+// with the folders the root's prompt mounts.
 func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMounts(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -43,13 +41,9 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMounts(t *testing.T) {
 		return openaitest.Calls(openaitest.Call("sp1", "spawn_specialist", `{}`))
 	})
 	L := memory.New()
-	docs := mount.Binding{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}
-	notes := mount.Binding{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "notes"}}
-	m := researching([]string{"spawn_specialist"}, []string{"whoami"})
-	m.Specialists[0].Mounts = []mount.Binding{{Provider: mount.ProviderMicrosoft, Params: map[string]string{mount.ParamName: "docs"}}, notes}
-	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, m, registrytest.Tools{Tools: tools})
+	e, _ := hostedWith(t, engine.Config{Ledger: L}, model, researching([]string{"spawn_specialist"}, []string{"whoami"}), registrytest.Tools{Tools: tools})
 	id := create(t, e, session.Create{})
-	auth := session.AuthContext{Bindings: []mount.Binding{docs}}
+	auth := session.AuthContext{Bindings: []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "docs"}}}}
 
 	// Act
 	end := last(turn(t, e, id, func() error { return e.Prompt(t.Context(), id, "", session.Prompt{Text: "go", Auth: auth}) }))
@@ -60,7 +54,7 @@ func TestEngine_aSpecialistsToolSeesItsSessionAndItsRootsMounts(t *testing.T) {
 		t.Fatalf("end %+v, children %v %v; want the turn answered by its specialist", end, children, err)
 	}
 	got := <-seen
-	if got.ID != string(children[0]) || got.Root != string(id) || !reflect.DeepEqual(got.Mounts, []mount.Binding{docs, notes}) {
-		t.Fatalf("the tool ran in %+v; want the specialist's session under %s with the root's docs and its own notes", got, id)
+	if got.ID != string(children[0]) || got.Root != string(id) || len(got.Mounts) != 1 || got.Mounts[0].Alias()+":"+got.Mounts[0].Provider != "docs:gdrive" {
+		t.Fatalf("the tool ran in %+v; want the specialist's session under %s with docs:gdrive", got, id)
 	}
 }
