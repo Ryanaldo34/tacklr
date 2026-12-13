@@ -5,14 +5,13 @@ package engine_test
 import (
 	"context"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/moby/moby/api/types/build"
-	"github.com/moby/moby/client"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
@@ -85,10 +84,11 @@ func TestEngine_theImageRunsATurnWhoseToolRunsInTheAgentHostAndStopsOnSIGTERM(t 
 	dsn, pgPort := hostPort(t, pgtest.Conn(t))
 	dsn.Host = testcontainers.HostInternal + ":" + strconv.Itoa(pgPort)
 	out := &logs{registered: make(chan struct{})}
+	platform := "linux/" + runtime.GOARCH
 	ctr, err := testcontainers.Run(ctx, "",
 		testcontainers.WithDockerfile(testcontainers.FromDockerfile{
 			Context: "../..", Dockerfile: "cmd/tacklr-engine/Dockerfile", Repo: "tacklr-engine", Tag: "e2e", KeepImage: true,
-			BuildOptionsModifier: func(o *client.ImageBuildOptions) { o.Version = build.BuilderBuildKit },
+			BuildArgs: map[string]*string{"BUILDPLATFORM": &platform},
 		}),
 		testcontainers.WithHostPortAccess(modelPort, pgPort),
 		testcontainers.WithFiles(
