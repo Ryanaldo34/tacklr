@@ -1,8 +1,10 @@
 # Publishes a release tag (v*): the engine's and the file gateway's images
-# to GHCR, for linux/amd64 and linux/arm64, with an SBOM; and to the GitHub
-# release, the sandbox supervisor for each architecture as a tarball, a .deb
-# and an .rpm (packaging/supervisor), the guest kernel's source, and
-# SHA256SUMS. Each image and file has a build provenance attestation GitHub
+# to GHCR, for linux/amd64 and linux/arm64, with an SBOM; and to the tag's
+# draft GitHub release, which it makes when the tag has none, the sandbox
+# supervisor for each architecture as a tarball, a .deb and an .rpm
+# (packaging/supervisor), the guest kernel's source, and SHA256SUMS. A
+# published release is immutable: write its notes and publish the draft
+# once the run is done. Each image and file has a build provenance attestation GitHub
 # signs (gh attestation verify <file or oci://image> -R Ryanaldo34/tacklr).
 # Run it by hand with a tag to publish a release again: it builds the tag's
 # source with this workflow's packaging.
@@ -106,9 +108,31 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
+  draft:
+    name: Draft release
+    if: github.event_name == 'push' || inputs.artifacts != 'images'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Draft the tag's release
+        run: |
+          draft=$(gh release view "$TAG" --json isDraft -q .isDraft -R "$GITHUB_REPOSITORY" 2>/dev/null || true)
+          case "$draft" in
+          true) ;;
+          false)
+            echo "::error::$TAG is published, and GitHub keeps a published release's assets fixed: publish another tag"
+            exit 1
+            ;;
+          *) gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "" -R "$GITHUB_REPOSITORY" ;;
+          esac
+
   supervisor:
     name: tacklr-supervisor (${{ matrix.arch }})
-    if: github.event_name == 'push' || inputs.artifacts != 'images'
+    needs: draft
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
@@ -124,7 +148,6 @@ jobs:
             runner: ubuntu-24.04-arm
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
-      ARCH: ${{ matrix.arch }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout the release
@@ -171,6 +194,8 @@ jobs:
         run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
 
       - name: Package
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           version=${TAG#v}
           root=$RUNNER_TEMP/root
@@ -202,7 +227,7 @@ jobs:
 
   kernel-source:
     name: Guest kernel source
-    if: github.event_name == 'push' || inputs.artifacts != 'images'
+    needs: draft
     runs-on: ubuntu-latest
     permissions:
       contents: write
