@@ -1,0 +1,26 @@
+# The sandbox supervisor as a systemd service: it boots a Firecracker
+# microVM for each sandbox worker an engine starts. It runs as
+# tacklr-supervisor, which systemd-sysusers makes a member of kvm, and reads
+# its configuration from /etc/tacklr/supervisor.env.
+[Unit]
+Description=Tacklr sandbox supervisor
+Documentation=https://github.com/Ryanaldo34/tacklr
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/dev/kvm
+
+[Service]
+User=tacklr-supervisor
+Group=tacklr-supervisor
+Environment=TACKLR_FIRECRACKER=/usr/libexec/tacklr/firecracker
+EnvironmentFile=/etc/tacklr/supervisor.env
+ExecStart=/usr/bin/tacklr-supervisor
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

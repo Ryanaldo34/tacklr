@@ -1,8 +1,11 @@
-# Publishes the engine's and the file gateway's images to GHCR for each
-# release tag (v*), for linux/amd64 and linux/arm64, with an SBOM and a
-# build provenance attestation GitHub signs (gh attestation verify
-# oci://ghcr.io/ryanaldo34/tacklr-engine:<version> -R Ryanaldo34/tacklr).
-# Run it by hand with a tag to publish a release again.
+# Publishes a release tag (v*): the engine's and the file gateway's images
+# to GHCR, for linux/amd64 and linux/arm64, with an SBOM; and to the GitHub
+# release, the sandbox supervisor for each architecture as a tarball, a .deb
+# and an .rpm (packaging/supervisor), the guest kernel's source, and
+# SHA256SUMS. Each image and file has a build provenance attestation GitHub
+# signs (gh attestation verify <file or oci://image> -R Ryanaldo34/tacklr).
+# Run it by hand with a tag to publish a release again: it builds the tag's
+# source with this workflow's packaging.
 
 name: Release images
 
@@ -15,6 +18,14 @@ on:
       tag:
         description: The release tag to publish, such as v0.6.1
         required: true
+      artifacts:
+        description: What to publish
+        type: choice
+        default: all
+        options:
+          - all
+          - images
+          - supervisor
 
 permissions:
   contents: read
@@ -26,6 +37,7 @@ concurrency:
 jobs:
   image:
     name: ${{ matrix.image }}
+    if: github.event_name == 'push' || inputs.artifacts != 'supervisor'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -93,3 +105,163 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+
+  supervisor:
+    name: tacklr-supervisor (${{ matrix.arch }})
+    if: github.event_name == 'push' || inputs.artifacts != 'images'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      ARCH: ${{ matrix.arch }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout the release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          path: src
+
+      - name: Checkout the packaging
+        uses: actions/checkout@v4
+        with:
+          path: packaging
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Kernel build tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends flex bison bc libelf-dev libssl-dev
+
+      # The kernel takes minutes to build: it is kept until its version, its
+      # configuration or Firecracker's changes.
+      - name: Cache the guest kernel and Firecracker
+        uses: actions/cache@v4
+        with:
+          path: |
+            src/sandbox/image/out/firecracker
+            src/sandbox/image/out/firecracker.stamp
+            src/sandbox/image/out/vmlinux
+            src/sandbox/image/out/vmlinux.stamp
+          key: guest-${{ matrix.arch }}-${{ hashFiles('src/scripts/sandbox-image.sh', 'src/sandbox/image/kernel.config') }}
+
+      - name: Build the guest
+        working-directory: src
+        run: ./scripts/sandbox-image.sh
+
+      - name: Build the supervisor
+        working-directory: src
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/tacklr-supervisor" ./cmd/tacklr-supervisor
+
+      - name: Install nfpm
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+
+      - name: Package
+        run: |
+          version=${TAG#v}
+          root=$RUNNER_TEMP/root
+          dist=$GITHUB_WORKSPACE/dist
+          mkdir "$dist"
+          packaging/packaging/supervisor/stage.sh "$TAG" "$RUNNER_TEMP/tacklr-supervisor" src/sandbox/image/out "$root"
+          tar -C "$root" --owner=0 --group=0 --numeric-owner -czf "$dist/tacklr-supervisor_${version}_linux_${ARCH}.tar.gz" .
+          sed "s#\${ROOT}#$root#g" packaging/packaging/supervisor/nfpm.yaml >"$RUNNER_TEMP/nfpm.yaml"
+          cd packaging
+          for format in deb rpm; do
+            VERSION=$version nfpm pkg -f "$RUNNER_TEMP/nfpm.yaml" -p "$format" -t "$dist/"
+          done
+          cd "$dist"
+          sha256sum -- * >"$RUNNER_TEMP/sums"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+
+      - name: Upload to the release
+        run: gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
+
+      - name: Keep the checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: sums-supervisor-${{ matrix.arch }}
+          path: ${{ runner.temp }}/sums
+
+  kernel-source:
+    name: Guest kernel source
+    if: github.event_name == 'push' || inputs.artifacts != 'images'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout the release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      # The guest kernel's complete source (GPL-2.0): Linux, Firecracker's
+      # microVM configurations, Tacklr's options and the build script.
+      - name: Fetch
+        run: |
+          script=scripts/sandbox-image.sh
+          linux=$(sed -n 's/^linux_version=//p' "$script")
+          linux_sha=$(sed -n 's/^linux_sha=//p' "$script")
+          firecracker=$(sed -n 's/^firecracker_version=//p' "$script")
+          mkdir -p dist build
+          curl -sSfLo "dist/linux-$linux.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$linux.tar.xz"
+          echo "$linux_sha  dist/linux-$linux.tar.xz" | sha256sum -c --quiet
+          for arch in x86_64 aarch64; do
+            config=microvm-kernel-ci-$arch-${linux%.*}.config
+            curl -sSfLo "build/$config" "https://raw.githubusercontent.com/firecracker-microvm/firecracker/$firecracker/resources/guest_configs/$config"
+          done
+          cp "$script" sandbox/image/kernel.config build/
+          tar -C build -czf dist/tacklr-guest-kernel-build.tar.gz .
+          (cd dist && sha256sum -- * >"$RUNNER_TEMP/sums")
+
+      - name: Upload to the release
+        run: gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
+
+      - name: Keep the checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: sums-kernel-source
+          path: ${{ runner.temp }}/sums
+
+  checksums:
+    name: SHA256SUMS
+    needs:
+      - supervisor
+      - kernel-source
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Collect
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sums-*
+
+      - name: Upload to the release
+        run: |
+          cat sums-*/sums | sort -k2 >SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
+

@@ -1,0 +1,10 @@
+# Lets the sandbox supervisor create the user namespaces it runs Firecracker
+# in, on hosts that restrict them (Ubuntu 23.10 and later).
+abi <abi/4.0>,
+include <tunables/global>
+
+profile tacklr-supervisor /usr/bin/tacklr-supervisor flags=(unconfined) {
+  userns,
+
+  include if exists <local/tacklr-supervisor>
+}

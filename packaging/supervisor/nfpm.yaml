@@ -1,0 +1,52 @@
+# The sandbox supervisor's .deb and .rpm, from the release's staged files
+# in ${ROOT} (stage.sh), which sed replaces with their directory, from the
+# module's root, with VERSION and ARCH (amd64 or arm64) set:
+# sed "s#\${ROOT}#$root#g" packaging/supervisor/nfpm.yaml > nfpm.yaml, then
+# nfpm pkg -f nfpm.yaml -p deb (and rpm).
+name: tacklr-supervisor
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+maintainer: Tacklr <https://github.com/Ryanaldo34/tacklr>
+description: Runs Tacklr's sandboxed scripts in Firecracker microVMs, with the guest kernel and root file system they boot.
+vendor: Tacklr
+homepage: https://github.com/Ryanaldo34/tacklr
+license: Apache-2.0 and GPL-2.0 (the guest kernel) and Debian's licenses (the guest root file system)
+depends:
+  - systemd
+contents:
+  - src: ${ROOT}/usr/bin/tacklr-supervisor
+    dst: /usr/bin/tacklr-supervisor
+    file_info:
+      mode: 0755
+  - src: ${ROOT}/usr/libexec/tacklr/firecracker
+    dst: /usr/libexec/tacklr/firecracker
+    file_info:
+      mode: 0755
+  - src: ${ROOT}/var/lib/tacklr/vmlinux
+    dst: /var/lib/tacklr/vmlinux
+    file_info:
+      mode: 0644
+  - src: ${ROOT}/var/lib/tacklr/rootfs.ext4
+    dst: /var/lib/tacklr/rootfs.ext4
+    file_info:
+      mode: 0644
+  - src: ${ROOT}/usr/lib/systemd/system/tacklr-supervisor.service
+    dst: /usr/lib/systemd/system/tacklr-supervisor.service
+  - src: ${ROOT}/usr/lib/sysusers.d/tacklr-supervisor.conf
+    dst: /usr/lib/sysusers.d/tacklr-supervisor.conf
+  - src: ${ROOT}/etc/apparmor.d/tacklr-supervisor
+    dst: /etc/apparmor.d/tacklr-supervisor
+    type: config|noreplace
+  - src: ${ROOT}/etc/tacklr/supervisor.env
+    dst: /etc/tacklr/supervisor.env
+    type: config|noreplace
+    file_info:
+      mode: 0644
+  - src: ${ROOT}/usr/share/doc/tacklr-supervisor
+    dst: /usr/share/doc/tacklr-supervisor
+    type: tree
+scripts:
+  postinstall: packaging/supervisor/postinstall.sh
+  preremove: packaging/supervisor/preremove.sh
