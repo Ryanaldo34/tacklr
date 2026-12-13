@@ -54,6 +54,9 @@ type Fault struct {
 	Status int
 	// Message is the message of the Google error reply.
 	Message string
+	// After lets this many of the calls it matches succeed before it
+	// takes one.
+	After int
 	// Cut answers 200 and then drops the connection in the body. It is
 	// for drops: a request that gets no reply at all is sent again by
 	// net/http, so the call does not fail.
@@ -189,6 +192,10 @@ func (d *FX) fault(w http.ResponseWriter, call, id string) bool {
 		return false
 	}
 	f := d.faults[i]
+	if f.After > 0 {
+		f.After--
+		return false
+	}
 	d.faults = slices.Delete(d.faults, i, i+1)
 	if !f.Cut {
 		writeDriveErr(w, f.Status, f.Message)

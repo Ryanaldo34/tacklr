@@ -108,28 +108,51 @@ func Listener(server *Files[*tls.Certificate], clientCAs *Files[*x509.CertPool],
 	}
 }
 
-// Server is the TLS of a server that serves server's certificate, each
-// handshake taking the files' current one, to clients whose certificate
-// the CA bundle clientCAs has now verifies.
-func Server(server *Files[*tls.Certificate], clientCAs *Files[*x509.CertPool]) *tls.Config {
+// Client is the TLS of a client of the server named serverName: it
+// presents client's certificate, and verifies the server's with the CA
+// bundle roots, each handshake taking the files' current material. With
+// no serverName it verifies no server.
+func Client(client *Files[*tls.Certificate], roots *Files[*x509.CertPool], serverName string) *tls.Config {
 	return &tls.Config{
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			return server.Current(hello.Context()), nil
-		},
-		ClientCAs: clientCAs.Current(context.Background()), ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13,
-	}
-}
-
-// Client is the TLS of a client that presents client's certificate, each
-// handshake taking the files' current one, to servers whose certificate
-// the CA bundle roots has now verifies.
-func Client(client *Files[*tls.Certificate], roots *Files[*x509.CertPool]) *tls.Config {
-	return &tls.Config{
+		ServerName: serverName, MinVersion: tls.VersionTLS13,
 		GetClientCertificate: func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			return client.Current(info.Context()), nil
 		},
-		RootCAs: roots.Current(context.Background()), MinVersion: tls.VersionTLS13,
+		InsecureSkipVerify: true, //nolint:gosec // G402: VerifyConnection verifies the server with the current roots
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if serverName == "" {
+				return errors.New("tlsfiles: the client names no server to verify")
+			}
+			intermediates := x509.NewCertPool()
+			for _, cert := range state.PeerCertificates[1:] {
+				intermediates.AddCert(cert)
+			}
+			_, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{
+				DNSName: serverName, Roots: roots.Current(context.Background()), Intermediates: intermediates,
+			})
+			return err
+		},
 	}
+}
+
+// Strict is config for a server that takes only TLS 1.3 clients with a
+// certificate its client CAs verify: a clone of config that requires them,
+// and whose GetConfigForClient, if any, requires them of the config it
+// gives.
+func Strict(config *tls.Config) *tls.Config {
+	strict := config.Clone()
+	strict.MinVersion, strict.ClientAuth = tls.VersionTLS13, tls.RequireAndVerifyClientCert
+	if get := config.GetConfigForClient; get != nil {
+		strict.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			c, err := get(hello)
+			if c != nil {
+				c = c.Clone()
+				c.MinVersion, c.ClientAuth = tls.VersionTLS13, tls.RequireAndVerifyClientCert
+			}
+			return c, err
+		}
+	}
+	return strict
 }
 
 // Admit is the check of a verified client certificate that admits one

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
+	"github.com/ryanaldo34/tacklr/sandbox/gateway"
 	"github.com/ryanaldo34/tacklr/vfs"
 )
 
@@ -43,7 +44,8 @@ func TestParseConfig_everyMountKindIsAMountOfTheGateway(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, ":9443", c.addr)
-	require.NotNil(t, c.gateway.TLS.ClientCAs)
+	_, err = gateway.New(c.gateway)
+	require.NoError(t, err)
 	names := map[string]bool{}
 	for _, m := range c.gateway.Mounts {
 		names[m.Name] = m.ReadOnly

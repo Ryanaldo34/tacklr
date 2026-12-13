@@ -82,9 +82,28 @@ func TestEachRunOpensTheGatewaysTreeInTheCallersTrace(t *testing.T) {
 	require.Equal(t, 1, spans["tacklr.gateway.bind"])
 }
 
+func TestARunReachesItsGatewayByTheServerNameItsClientVerifiesItAs(t *testing.T) {
+	ca := tlstest.NewAuthority(t)
+	gatewayTLS := tlstest.ClientConfig(t, ca, ca)
+	gatewayTLS.ServerName = "gateway.test"
+	client := sandbox.NewClient(
+		sandbox.Endpoint{Address: sandboxtest.Start(t, ca, supervisor.Config{}), TLS: tlstest.ClientConfig(t, ca, ca)},
+		sandbox.Endpoint{Address: sandboxtest.Gateway(t, ca, gateway.Config{TLS: ca.NamedServerConfig(t, "gateway.test")}), TLS: gatewayTLS},
+		nil,
+	)
+	worker, err := client.Start(t.Context(), "s", "root")
+	require.NoError(t, err)
+	defer worker.Close()
+
+	code, err := worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
+
+	require.NoError(t, err)
+	require.Zero(t, code)
+}
+
 func TestARunWhoseGatewayTheSupervisorCannotVerifyDoesNotRun(t *testing.T) {
 	stranger := tlstest.NewAuthority(t)
-	worker, err := start(t, supervisor.Config{GatewayTLS: tlstest.ClientConfig(t, stranger, stranger)}, gateway.Config{})
+	worker, err := start(t, supervisor.Config{GatewayTLS: func(string) *tls.Config { return tlstest.ClientConfig(t, stranger, stranger) }}, gateway.Config{})
 	require.NoError(t, err)
 
 	_, runErr := worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
@@ -158,7 +177,7 @@ func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
 
 func TestServeReturnsTheErrorOfItsListener(t *testing.T) {
 	ca := tlstest.NewAuthority(t)
-	sup, err := supervisor.New(supervisor.Config{Boot: sandboxtest.Boot(func(context.Context, func(uint32) (net.Conn, error)) {}), TLS: ca.ServerConfig(t), GatewayTLS: tlstest.ClientConfig(t, ca, ca)})
+	sup, err := supervisor.New(supervisor.Config{Boot: sandboxtest.Boot(func(context.Context, func(uint32) (net.Conn, error)) {}), TLS: ca.ServerConfig(t), GatewayTLS: func(string) *tls.Config { return tlstest.ClientConfig(t, ca, ca) }})
 	require.NoError(t, err)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -172,7 +191,7 @@ func TestServeReturnsTheErrorOfItsListener(t *testing.T) {
 func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
 	ca := tlstest.NewAuthority(t)
 	valid := func() supervisor.Config {
-		return supervisor.Config{Boot: sandboxtest.Boot(func(context.Context, func(uint32) (net.Conn, error)) {}), TLS: ca.ServerConfig(t), GatewayTLS: tlstest.ClientConfig(t, ca, ca)}
+		return supervisor.Config{Boot: sandboxtest.Boot(func(context.Context, func(uint32) (net.Conn, error)) {}), TLS: ca.ServerConfig(t), GatewayTLS: func(string) *tls.Config { return tlstest.ClientConfig(t, ca, ca) }}
 	}
 	cases := []struct {
 		name   string
@@ -181,10 +200,7 @@ func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
 	}{
 		{"no Boot", func(c *supervisor.Config) { c.Boot = nil }, "supervisor: Boot is required"},
 		{"no TLS", func(c *supervisor.Config) { c.TLS = nil }, "supervisor: TLS is required"},
-		{"no client roots", func(c *supervisor.Config) { c.TLS.ClientCAs = nil }, "supervisor: TLS.ClientCAs is required to verify clients"},
-		{"a per-client TLS config", func(c *supervisor.Config) {
-			c.TLS.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }
-		}, "supervisor: TLS.GetConfigForClient is not supported"},
+		{"no client roots", func(c *supervisor.Config) { c.TLS.ClientCAs = nil }, "supervisor: TLS.ClientCAs or GetConfigForClient is required to verify clients"},
 		{"no gateway TLS", func(c *supervisor.Config) { c.GatewayTLS = nil }, "supervisor: GatewayTLS is required to reach the file gateways"},
 	}
 	for _, c := range cases {

@@ -70,11 +70,19 @@ func (a *Authority) issue(t *testing.T, template *x509.Certificate) tls.Certific
 // clients of a.
 func (a *Authority) ServerConfig(t *testing.T) *tls.Config {
 	t.Helper()
-	certificate := a.issue(t, &x509.Certificate{
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	})
-	return &tls.Config{Certificates: []tls.Certificate{certificate}, ClientCAs: a.Pool, MinVersion: tls.VersionTLS13}
+	return a.server(t, &x509.Certificate{IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}})
+}
+
+// NamedServerConfig is ServerConfig for the server name name alone.
+func (a *Authority) NamedServerConfig(t *testing.T, name string) *tls.Config {
+	t.Helper()
+	return a.server(t, &x509.Certificate{DNSNames: []string{name}})
+}
+
+func (a *Authority) server(t *testing.T, template *x509.Certificate) *tls.Config {
+	t.Helper()
+	template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+	return &tls.Config{Certificates: []tls.Certificate{a.issue(t, template)}, ClientCAs: a.Pool, MinVersion: tls.VersionTLS13}
 }
 
 // ClientConfig is a client TLS config that trusts servers of trust and has
@@ -96,6 +104,11 @@ func NamedClientConfig(t *testing.T, trust, issuer *Authority, name string) *tls
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	})
 	return &tls.Config{Certificates: []tls.Certificate{certificate}, RootCAs: trust.Pool, MinVersion: tls.VersionTLS13}
+}
+
+// Cert is a's certificate.
+func (a *Authority) Cert() *x509.Certificate {
+	return a.cert
 }
 
 // PEM is a's certificate in PEM.

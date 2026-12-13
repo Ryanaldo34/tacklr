@@ -26,10 +26,10 @@ services:
       TACKLR_GATEWAY_TLS_KEY: /certs/gateway-key.pem
       TACKLR_GATEWAY_CLIENT_CA: /certs/sandbox-ca.pem
       TACKLR_GATEWAY_ENGINE_IDS: spiffe://tacklr.example/engine
-      TACKLR_GATEWAY_MOUNTS: '[{"name":"scratch","kind":"local","dir":"/scratch"}]'
+      TACKLR_GATEWAY_MOUNTS: '[{"name":"scratch","kind":"local","dir":"/data"}]'
     volumes:
       - ./certs:/certs:ro
-      - scratch:/scratch
+      - scratch:/data
     restart: on-failure
 
   # The supervisor boots Firecracker microVMs: /dev/kvm, and seccomp and

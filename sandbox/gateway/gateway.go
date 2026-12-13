@@ -50,6 +50,7 @@ import (
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/tlsfiles"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	gw "github.com/ryanaldo34/tacklr/internal/wire/gateway"
 	"github.com/ryanaldo34/tacklr/vfs"
@@ -70,11 +71,11 @@ type Mount struct {
 // Config configures a Gateway.
 type Config struct {
 	// TLS is the server's TLS configuration. It must have the server
-	// certificate (Certificates or GetCertificate) and ClientCAs, the
-	// roots that verify the session runtimes' and the supervisors' client
-	// certificates. The gateway sets TLS 1.3 as the minimum version and
-	// requires a verified client certificate. GetConfigForClient is
-	// refused, because it could replace those settings.
+	// certificate and the roots that verify the session runtimes' and the
+	// supervisors' client certificates, itself or in the config its
+	// GetConfigForClient gives, as tlsfiles.Listener's does. The gateway
+	// requires TLS 1.3 and a verified client certificate of either
+	// (tlsfiles.Strict).
 	TLS *tls.Config
 	// Engines, if set, decides if a verified client may open grants. It
 	// gets the client's leaf certificate. An error gets 403 Forbidden. If
@@ -104,15 +105,10 @@ func New(config Config) (*Gateway, error) {
 	switch {
 	case config.TLS == nil:
 		return nil, errors.New("gateway: TLS is required")
-	case config.TLS.ClientCAs == nil:
-		return nil, errors.New("gateway: TLS.ClientCAs is required to verify clients")
-	case config.TLS.GetConfigForClient != nil:
-		return nil, errors.New("gateway: TLS.GetConfigForClient is not supported")
+	case config.TLS.ClientCAs == nil && config.TLS.GetConfigForClient == nil:
+		return nil, errors.New("gateway: TLS.ClientCAs or GetConfigForClient is required to verify clients")
 	}
-	serverTLS := config.TLS.Clone()
-	serverTLS.MinVersion = tls.VersionTLS13
-	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
-	return &Gateway{config: config, tls: serverTLS, grants: map[string]*grant{}}, nil
+	return &Gateway{config: config, tls: tlsfiles.Strict(config.TLS), grants: map[string]*grant{}}, nil
 }
 
 // Serve accepts mTLS connections on listener until ctx ends. When ctx
@@ -299,8 +295,9 @@ func (g *Gateway) relay(ctx context.Context, gr *grant, body io.Closer, in *fram
 // open opens the tree of gr's session with bindings: the gateway's own
 // mounts, and a folder for each binding with an alias, of its kind, whose
 // credentials come from creds. A binding with no name, of a kind the
-// gateway has not, or that takes the name of one of its own mounts, is
-// refused.
+// gateway has not, or that takes the name of one of its own mounts is
+// left out: the session's host tools may serve it, and a binding never
+// stands in for one of the gateway's mounts.
 func (g *Gateway) open(ctx context.Context, gr *grant, bindings []mount.Binding, creds credential.Credentials) (*vfs.MountSession, []gw.Mount, error) {
 	members := make([]vfs.Member, 0, len(g.config.Mounts)+len(bindings))
 	mounts := make([]gw.Mount, 0, cap(members))
@@ -312,21 +309,18 @@ func (g *Gateway) open(ctx context.Context, gr *grant, bindings []mount.Binding,
 		members = append(members, member)
 		mounts = append(mounts, gw.Mount{Name: m.Name, Writable: !m.ReadOnly})
 	}
+	served := make([]mount.Binding, 0, len(bindings))
 	for _, b := range bindings {
 		alias := b.Alias()
 		open, ok := g.config.Kinds[b.Provider]
-		switch {
-		case alias == "":
-			return nil, nil, fmt.Errorf("a %q folder has no name", b.Provider)
-		case slices.ContainsFunc(g.config.Mounts, func(m Mount) bool { return m.Name == alias }):
-			return nil, nil, fmt.Errorf("folder %q takes the name of one of the gateway's own mounts", alias)
-		case !ok:
-			return nil, nil, fmt.Errorf("folder %q is a %q folder, which the gateway does not serve", alias, b.Provider)
+		if !ok || alias == "" || slices.ContainsFunc(g.config.Mounts, func(m Mount) bool { return m.Name == alias }) {
+			continue
 		}
+		served = append(served, b)
 		members = append(members, vfs.At(alias, open))
 		mounts = append(mounts, gw.Mount{Name: alias, Writable: b.Writable})
 	}
-	tree, err := vfs.Tree(members...)(ctx, gr.session, vfs.Request{Bindings: bindings, Credentials: creds, Root: gr.root})
+	tree, err := vfs.Tree(members...)(ctx, gr.session, vfs.Request{Bindings: served, Credentials: creds, Root: gr.root})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -484,9 +478,11 @@ func serveRemove(ctx context.Context, w http.ResponseWriter, _ *http.Request, _ 
 }
 
 // serveRead answers the one byte range of the Range header, bytes=a-b,
-// with 206 and the bytes the file has of it, and the file's size as it
-// opened in the Content-Range: bytes a-c/size, or bytes */size when it has
-// none of them.
+// with 206 and the bytes the file has of it, streamed through one buffer
+// of at most readBuffer bytes, and the file's size as it opened in the
+// Content-Range: bytes a-c/size, or bytes */size when it has none of
+// them. A read that fails once the answer has started cuts the stream, so
+// the client sees it fail.
 func serveRead(ctx context.Context, w http.ResponseWriter, r *http.Request, _ []gw.Mount, rt vfs.Route) error {
 	first, last, ok := byteRange(r.Header.Get("Range"))
 	if !ok {
@@ -498,7 +494,8 @@ func serveRead(ctx context.Context, w http.ResponseWriter, r *http.Request, _ []
 	}
 	defer f.Close()
 	size := f.Stat().Size
-	buf := make([]byte, max(min(last+1, size)-first, 0))
+	end := min(last+1, size)
+	buf := make([]byte, min(max(end-first, 0), readBuffer))
 	n, err := f.ReadAt(ctx, buf, first)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
@@ -506,12 +503,24 @@ func serveRead(ctx context.Context, w http.ResponseWriter, r *http.Request, _ []
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
 	if n > 0 {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", first, first+int64(n)-1, size))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", first, end-1, size))
 	}
 	w.WriteHeader(http.StatusPartialContent)
-	_, _ = w.Write(buf[:n]) //nolint:gosec // G705: an application/octet-stream body, which no browser renders
-	return nil
+	for off := first; ; {
+		_, _ = w.Write(buf[:n]) //nolint:gosec // G705: an application/octet-stream body, which no browser renders
+		off += int64(n)
+		if off >= end {
+			return nil
+		}
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		n, err = f.ReadAt(ctx, buf[:min(int64(len(buf)), end-off)], off)
+	}
 }
+
+// readBuffer is the most bytes of a read the gateway holds at once.
+const readBuffer = 256 << 10
 
 // byteRange is the first and last byte of h, a Range header of one range
 // bytes=a-b with a <= b.

@@ -44,6 +44,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -55,6 +56,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
+	"github.com/ryanaldo34/tacklr/internal/tlsfiles"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/vfs"
@@ -87,21 +89,21 @@ type Config struct {
 	// sandbox host.
 	Boot func(ctx context.Context) (*VM, error)
 	// TLS is the server's TLS configuration. It must have the server
-	// certificate (Certificates or GetCertificate) and ClientCAs, the roots
-	// that verify client certificates. The supervisor sets TLS 1.3 as the
-	// minimum version and requires a verified client certificate.
-	// GetConfigForClient is refused, because it could replace those
-	// settings.
+	// certificate and the roots that verify client certificates, itself
+	// or in the config its GetConfigForClient gives, as tlsfiles.Listener's
+	// does. The supervisor requires TLS 1.3 and a verified client
+	// certificate of either (tlsfiles.Strict).
 	TLS *tls.Config
 	// Authorize, if set, decides if a verified client may start a worker.
 	// It gets the client's leaf certificate. An error gets 403 Forbidden.
 	// If it is nil, every client that ClientCAs verifies may start workers.
 	Authorize func(client *x509.Certificate) error
 	// GatewayTLS is the TLS configuration the supervisor dials the file
-	// gateways that clients name with: the client certificate the gateway
-	// checks against its grants, valid for the supervisor's server name,
-	// and the roots that verify the gateway. It is required.
-	GatewayTLS *tls.Config
+	// gateway named serverName with, which a client names: the client
+	// certificate the gateway checks against its grants, valid for the
+	// supervisor's server name, and the roots that verify the gateway as
+	// serverName. It is required.
+	GatewayTLS func(serverName string) *tls.Config
 	// Codecs are the codecs of the documents the guest reads as text,
 	// beyond Drive's own, such as vfs/adapters' Word and Excel.
 	Codecs []vfs.Codec
@@ -116,9 +118,11 @@ type Config struct {
 
 // Supervisor starts and watches the workers of one host.
 type Supervisor struct {
-	config  Config
-	tls     *tls.Config
-	gateway *http.Client
+	config Config
+	tls    *tls.Config
+
+	mu       sync.Mutex
+	gateways map[string]*http.Client
 }
 
 // New checks config and returns a Supervisor.
@@ -128,24 +132,33 @@ func New(config Config) (*Supervisor, error) {
 		return nil, errors.New("supervisor: Boot is required")
 	case config.TLS == nil:
 		return nil, errors.New("supervisor: TLS is required")
-	case config.TLS.ClientCAs == nil:
-		return nil, errors.New("supervisor: TLS.ClientCAs is required to verify clients")
-	case config.TLS.GetConfigForClient != nil:
-		return nil, errors.New("supervisor: TLS.GetConfigForClient is not supported")
+	case config.TLS.ClientCAs == nil && config.TLS.GetConfigForClient == nil:
+		return nil, errors.New("supervisor: TLS.ClientCAs or GetConfigForClient is required to verify clients")
 	case config.GatewayTLS == nil:
 		return nil, errors.New("supervisor: GatewayTLS is required to reach the file gateways")
 	}
 	config.StopTimeout = cmp.Or(config.StopTimeout, defaultStopTimeout)
 	config.BootTimeout = cmp.Or(config.BootTimeout, defaultBootTimeout)
-	serverTLS := config.TLS.Clone()
-	serverTLS.MinVersion = tls.VersionTLS13
-	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
-	gatewayTLS := config.GatewayTLS.Clone()
-	gatewayTLS.MinVersion = tls.VersionTLS13
+	return &Supervisor{config: config, tls: tlsfiles.Strict(config.TLS), gateways: map[string]*http.Client{}}, nil
+}
+
+// gateway is the client of the file gateway at address, verified as
+// name, or else as address's host. The supervisor keeps it for the
+// gateway's next workers.
+func (s *Supervisor) gateway(address, name string) *http.Client {
+	name = cmp.Or(name, (&url.URL{Host: address}).Hostname())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.gateways[name]; ok {
+		return c
+	}
+	config := s.config.GatewayTLS(name).Clone()
+	config.MinVersion = tls.VersionTLS13
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
-	gateway := &http.Client{Transport: telemetry.Transport(&http.Transport{TLSClientConfig: gatewayTLS, Protocols: protocols})}
-	return &Supervisor{config: config, tls: serverTLS, gateway: gateway}, nil
+	c := &http.Client{Transport: telemetry.Transport(&http.Transport{TLSClientConfig: config, Protocols: protocols})}
+	s.gateways[name] = c
+	return c
 }
 
 // Serve accepts mTLS connections on listener until ctx ends. When ctx
@@ -241,7 +254,7 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		kill:   kill,
 		ws:     ws,
 		open: func(ctx context.Context) (*vfs.MountSession, error) {
-			return vfs.OpenGateway(ctx, "https://"+open.Message.Gateway+"/", open.Message.Grant, s.gateway, s.config.Codecs...)
+			return vfs.OpenGateway(ctx, "https://"+open.Message.Gateway+"/", open.Message.Grant, s.gateway(open.Message.Gateway, open.Message.GatewayName), s.config.Codecs...)
 		},
 		session:     session,
 		stopTimeout: s.config.StopTimeout,

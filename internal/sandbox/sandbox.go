@@ -125,9 +125,9 @@ type Client struct {
 	supervisor, grant *url.URL
 	// gateway is the gateway's address, which the supervisor dials, and
 	// name the supervisor's server name, which the grant pins.
-	gateway, name             string
-	supervisorHTTP, grantHTTP *http.Client
-	creds                     Credentials
+	gateway, gatewayName, name string
+	supervisorHTTP, grantHTTP  *http.Client
+	creds                      Credentials
 }
 
 // NewClient returns a client for supervisor, whose workers' files gateway
@@ -145,6 +145,7 @@ func NewClient(supervisor, gateway Endpoint, creds Credentials) *Client {
 		supervisor:     &url.URL{Scheme: "https", Host: supervisor.Address, Path: wire.StreamPath},
 		grant:          &url.URL{Scheme: "https", Host: gateway.Address, Path: gw.GrantPath},
 		gateway:        gateway.Address,
+		gatewayName:    gateway.TLS.ServerName,
 		name:           name,
 		supervisorHTTP: http2Client(supervisor.TLS),
 		grantHTTP:      http2Client(gateway.TLS),
@@ -217,7 +218,7 @@ func (c *Client) Start(ctx context.Context, session, root string) (*Worker, erro
 		return nil, err
 	}
 	first.Reset()
-	_ = wire.Write(wire.NewWriter(&first), wire.ClientMessage{Type: wire.TypeOpen, Session: session, Gateway: c.gateway, Grant: grant.header.Get(gw.GrantHeader), Trace: telemetry.Inject(ctx)})
+	_ = wire.Write(wire.NewWriter(&first), wire.ClientMessage{Type: wire.TypeOpen, Session: session, Gateway: c.gateway, GatewayName: c.gatewayName, Grant: grant.header.Get(gw.GrantHeader), Trace: telemetry.Inject(ctx)})
 	worker, err := open(streamCtx, c.supervisorHTTP, c.supervisor, "supervisor", first.Bytes())
 	if err != nil {
 		_ = grant.body.Close()

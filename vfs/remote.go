@@ -66,9 +66,12 @@ func gatewayError(e *rest.Error) error {
 }
 
 // gatewayCache is what the providers of one gateway tree know of their
-// mounts' files, by mount and path.
+// mounts' files, by mount and path. Each change through the tree starts a
+// generation (gen): an answer asked for in an earlier one is not kept, so
+// a read that raced a change cannot outlive it.
 type gatewayCache struct {
 	mu    sync.Mutex
+	gen   uint64
 	stats map[string]FileInfo
 	lists map[string][]DirEntry
 }
@@ -77,6 +80,7 @@ type gatewayCache struct {
 func (c *gatewayCache) forget() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	clear(c.stats)
 	clear(c.lists)
 }
@@ -93,6 +97,7 @@ func (p gatewayProvider) Stat(ctx context.Context, name string) (FileInfo, error
 	key := path.Join(p.mount, name)
 	p.known.mu.Lock()
 	st, ok := p.known.stats[key]
+	gen := p.known.gen
 	p.known.mu.Unlock()
 	if ok {
 		return st, nil
@@ -103,7 +108,9 @@ func (p gatewayProvider) Stat(ctx context.Context, name string) (FileInfo, error
 	}
 	p.known.mu.Lock()
 	defer p.known.mu.Unlock()
-	p.known.stats[key] = FileInfo(got)
+	if p.known.gen == gen {
+		p.known.stats[key] = FileInfo(got)
+	}
 	return FileInfo(got), nil
 }
 
@@ -150,6 +157,7 @@ func (p gatewayProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, 
 	key := path.Join(p.mount, name)
 	p.known.mu.Lock()
 	ents, ok := p.known.lists[key]
+	gen := p.known.gen
 	p.known.mu.Unlock()
 	if ok {
 		return ents, nil
@@ -164,7 +172,9 @@ func (p gatewayProvider) ReadDir(ctx context.Context, name string) ([]DirEntry, 
 	}
 	p.known.mu.Lock()
 	defer p.known.mu.Unlock()
-	p.known.lists[key] = ents
+	if p.known.gen == gen {
+		p.known.lists[key] = ents
+	}
 	return ents, nil
 }
 

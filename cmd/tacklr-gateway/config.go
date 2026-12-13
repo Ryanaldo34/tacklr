@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -65,7 +67,7 @@ func parseConfig(getenv func(string) string) (config, error) {
 		},
 	}
 	if server != nil && clients != nil {
-		c.gateway.TLS = tlsfiles.Server(server, clients)
+		c.gateway.TLS = tlsfiles.Listener(server, clients, "h2")
 	}
 	var mounts []mountConfig
 	if v := getenv("TACKLR_GATEWAY_MOUNTS"); v != "" {
@@ -106,7 +108,7 @@ func (m mountConfig) open(getenv func(string) string, chain **awsauth.Chain) (vf
 			return nil, errors.New("an s3 mount needs its bucket, and a region or AWS_REGION")
 		}
 		if *chain == nil {
-			*chain = awsauth.New(nil, region)
+			*chain = awsauth.New(&http.Client{Timeout: credentialsTimeout}, region)
 		}
 		signer := *chain
 		options := s3.Options{
@@ -133,6 +135,10 @@ func (m mountConfig) open(getenv func(string) string, chain **awsauth.Chain) (vf
 	}
 	return nil, fmt.Errorf("its kind %q is local, s3 or azureblob", m.Kind)
 }
+
+// credentialsTimeout bounds each request for the AWS credentials of the
+// S3 mounts, whose signer waits for them with no deadline of its own.
+const credentialsTimeout = 30 * time.Second
 
 // prefixed is open, of the bucket's objects under prefix.
 func prefixed(open vfs.Open, prefix string) vfs.Open {

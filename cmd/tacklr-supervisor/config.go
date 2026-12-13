@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"crypto/tls"
 	"os"
 
 	"github.com/ryanaldo34/tacklr/internal/envconfig"
@@ -47,8 +48,8 @@ func parseConfig(getenv func(string) string) (config, error) {
 		},
 	}
 	if own != nil && clients != nil && gateways != nil {
-		c.supervisor.TLS = tlsfiles.Server(own, clients)
-		c.supervisor.GatewayTLS = tlsfiles.Client(own, gateways)
+		c.supervisor.TLS = tlsfiles.Listener(own, clients, "h2")
+		c.supervisor.GatewayTLS = func(serverName string) *tls.Config { return tlsfiles.Client(own, gateways, serverName) }
 	}
 	c.supervisor.Boot = c.vm.Boot
 	return c, env.Err()

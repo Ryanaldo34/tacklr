@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -54,10 +54,19 @@ func client(t *testing.T, ca *tlstest.Authority) *http.Client {
 // driveBinding binds the Drive folder root-a as drive.
 var driveBinding = mount.Binding{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}
 
+// TestABindsTreeHasTheGatewaysMountsAndTheBoundFolders: a bind's tree is
+// the gateway's own mounts and the folders it serves; a folder with no
+// name, of a kind it does not serve, or named as one of its own mounts is
+// left out.
 func TestABindsTreeHasTheGatewaysMountsAndTheBoundFolders(t *testing.T) {
 	ca, address, work := served(t, drivetest.Tree())
 	creds := credstest.New(agenthost.Credential{Name: "drive", Token: "t"})
-	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, creds)
+	unserved := []mount.Binding{
+		{Provider: mount.ProviderGoogleDrive},
+		{Provider: "dropbox", Params: map[string]string{mount.ParamName: "box"}},
+		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "work", mount.ParamFolderID: "root-a"}},
+	}
+	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, append([]mount.Binding{driveBinding}, unserved...), creds)
 	ctx := t.Context()
 	tree, err := vfs.OpenGateway(ctx, "https://"+address+"/", grant, client(t, ca))
 	require.NoError(t, err)
@@ -80,29 +89,12 @@ func TestABindsTreeHasTheGatewaysMountsAndTheBoundFolders(t *testing.T) {
 	require.Equal(t, []credstest.Call{{Op: "get", Session: "root", Name: "drive"}}, creds.Calls())
 }
 
-func TestABindTheGatewayCannotServeIsAnsweredWithWhy(t *testing.T) {
+func TestABindOfAFolderWhoseUserHasNoCredentialAnswersItExpired(t *testing.T) {
 	ca, address, _ := served(t, drivetest.Tree())
-	named := func(provider, name string) mount.Binding {
-		return mount.Binding{Provider: provider, Params: map[string]string{mount.ParamName: name, mount.ParamFolderID: "root-a"}}
-	}
-	cases := []struct {
-		name    string
-		binding mount.Binding
-		creds   *credstest.Store
-		bound   gw.Message
-	}{
-		{"a folder with no name", mount.Binding{Provider: mount.ProviderGoogleDrive}, credstest.New(), gw.Message{Type: gw.TypeBound, Re: 1, Error: `a "gdrive" folder has no name`}},
-		{"a kind it does not serve", named("dropbox", "box"), credstest.New(), gw.Message{Type: gw.TypeBound, Re: 1, Error: `folder "box" is a "dropbox" folder, which the gateway does not serve`}},
-		{"a folder named as one of its own mounts", named(mount.ProviderGoogleDrive, "work"), credstest.New(), gw.Message{Type: gw.TypeBound, Re: 1, Error: `folder "work" takes the name of one of the gateway's own mounts`}},
-		{"a folder whose user has no credential", driveBinding, credstest.New(), gw.Message{Type: gw.TypeBound, Re: 1, Expired: []string{"drive"}}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			_, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{c.binding}, c.creds)
 
-			require.Equal(t, c.bound, <-bound)
-		})
-	}
+	_, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, credstest.New())
+
+	require.Equal(t, gw.Message{Type: gw.TypeBound, Re: 1, Expired: []string{"drive"}}, <-bound)
 }
 
 func TestFileCallsTheGatewayRefuses(t *testing.T) {
@@ -202,6 +194,28 @@ func TestAGrantWhoseStreamEndsWhileItBindsEnds(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, response.StatusCode)
 }
 
+func TestAReadWhoseBackendFailsPartwayCutsItsStream(t *testing.T) {
+	api := drivetest.Tree()
+	big := bytes.Repeat([]byte("x"), 2<<20)
+	api.Add("root-a", drivetest.File{ID: "big", Name: "big.bin", MimeType: "application/octet-stream", Size: int64(len(big))}, big)
+	api.Fail(drivetest.Fault{Call: "files.media", ID: "big", After: 1, Status: http.StatusInternalServerError, Message: "down"})
+	ca, address, _ := served(t, api)
+	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, credstest.New(agenthost.Credential{Name: "drive", Token: "t"}))
+	<-bound
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+address+gw.ReadPath+"?mount=drive&path=big.bin", nil)
+	require.NoError(t, err)
+	r.Header.Set(gw.GrantHeader, grant)
+	r.Header.Set("Range", fmt.Sprintf("bytes=0-%d", len(big)-1))
+
+	response, err := client(t, ca).Do(r)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	_, readErr := io.ReadAll(response.Body)
+
+	require.Equal(t, http.StatusPartialContent, response.StatusCode)
+	require.Error(t, readErr)
+}
+
 // unanswered is credentials the runtime never answers: each ask waits for
 // its context to end, after a send on the channel, when it has room.
 type unanswered chan struct{}
@@ -240,10 +254,7 @@ func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
 		err    string
 	}{
 		{"no TLS", func(c *gateway.Config) { c.TLS = nil }, "gateway: TLS is required"},
-		{"no client roots", func(c *gateway.Config) { c.TLS.ClientCAs = nil }, "gateway: TLS.ClientCAs is required to verify clients"},
-		{"a per-client TLS config", func(c *gateway.Config) {
-			c.TLS.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }
-		}, "gateway: TLS.GetConfigForClient is not supported"},
+		{"no client roots", func(c *gateway.Config) { c.TLS.ClientCAs = nil }, "gateway: TLS.ClientCAs or GetConfigForClient is required to verify clients"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -260,15 +271,18 @@ func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
 // TestReadsAnswerTheRangeTheyAsk: a read is the bytes of its range that
 // the file has.
 func TestReadsAnswerTheRangeTheyAsk(t *testing.T) {
-	ca, address, _ := served(t, drivetest.New())
+	ca, address, work := served(t, drivetest.New())
+	large := bytes.Repeat([]byte("0123456789"), 300_000)
+	require.NoError(t, os.WriteFile(filepath.Join(work, "large"), large, 0o600))
 	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, nil, credstest.New())
 	<-bound
-	for name, c := range map[string]struct{ rng, body, contentRange string }{
-		"a range within the file":    {"bytes=1-2", "or", "bytes 1-2/4"},
-		"a range past the end of it": {"bytes=2-9", "rk", "bytes 2-3/4"},
+	for name, c := range map[string]struct{ path, rng, body, contentRange string }{
+		"a range within the file":    {"a.txt", "bytes=1-2", "or", "bytes 1-2/4"},
+		"a range past the end of it": {"a.txt", "bytes=2-9", "rk", "bytes 2-3/4"},
+		"a range of many buffers":    {"large", "bytes=0-99999999", string(large), fmt.Sprintf("bytes 0-%d/%d", len(large)-1, len(large))},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+address+gw.ReadPath+"?mount=work&path=a.txt", nil)
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+address+gw.ReadPath+"?mount=work&path="+c.path, nil)
 			require.NoError(t, err)
 			r.Header.Set(gw.GrantHeader, grant)
 			r.Header.Set("Range", c.rng)

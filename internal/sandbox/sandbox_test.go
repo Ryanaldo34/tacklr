@@ -121,18 +121,15 @@ func TestWarmKeepsItsWorkerUntilItEnds(t *testing.T) {
 	api.Fail(drivetest.Fault{Call: "files.list", Status: http.StatusUnauthorized})
 	warm := NewWarm(newClient(t, supervisor.Config{}, drive(t, api), credstest.New(agenthost.Credential{Name: "drive", Token: "t"})), "s", "root")
 	defer warm.Close()
-	broken := []mount.Binding{{Provider: "broken", Params: map[string]string{mount.ParamName: "drive"}}}
 	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}
 
 	_, keptErr := warm.Run(t.Context(), "touch kept", nil)
-	_, failErr := warm.Run(t.Context(), "true", broken)
 	_, lapsedErr := warm.Run(t.Context(), "echo walk drive/a > ../vm; sleep 30", drive)
 	kept, _ := warm.Run(t.Context(), "ls", nil)
 	_, endErr := warm.Run(t.Context(), "echo poweroff > ../vm; sleep 30", nil)
 	next, _ := warm.Run(t.Context(), "ls", nil)
 
 	require.NoError(t, keptErr)
-	require.Equal(t, &RunError{Message: `the workspace could not open: folder "drive" is a "broken" folder, which the gateway does not serve`}, failErr)
 	require.Equal(t, &fault.Expired{Credentials: []string{"drive"}}, lapsedErr)
 	require.Equal(t, Output{Stdout: "kept\n"}, kept)
 	require.ErrorIs(t, endErr, ErrExited)

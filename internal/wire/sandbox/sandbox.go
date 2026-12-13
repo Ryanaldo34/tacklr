@@ -64,22 +64,25 @@ const (
 
 // ClientMessage is a control message of the client link. Open names the
 // session, the file gateway that serves its /workspace (Gateway, its
-// host:port) and the grant the client opened there (Grant), and carries
+// host:port, and GatewayName, the server name that verifies it when it is
+// not Gateway's host) and the grant the client opened there (Grant), and
+// carries
 // the trace context (Trace, W3C) of the start. A run carries its script
 // and its trace context. Done has the script's exit code, or the reason
 // (Error) it did not run, and the folders whose credentials lapsed during
 // the run (Expired). Exit is how the VM ended.
 type ClientMessage struct {
-	Type    string            `json:"type"`
-	Session string            `json:"session,omitempty"`
-	Gateway string            `json:"gateway,omitempty"`
-	Grant   string            `json:"grant,omitempty"`
-	Script  string            `json:"script,omitempty"`
-	Trace   map[string]string `json:"trace,omitempty"`
-	Code    int               `json:"code,omitempty"`
-	Error   string            `json:"error,omitempty"`
-	Expired []string          `json:"expired,omitempty"`
-	Exit    *Exit             `json:"exit,omitempty"`
+	Type        string            `json:"type"`
+	Session     string            `json:"session,omitempty"`
+	Gateway     string            `json:"gateway,omitempty"`
+	GatewayName string            `json:"gateway_name,omitempty"`
+	Grant       string            `json:"grant,omitempty"`
+	Script      string            `json:"script,omitempty"`
+	Trace       map[string]string `json:"trace,omitempty"`
+	Code        int               `json:"code,omitempty"`
+	Error       string            `json:"error,omitempty"`
+	Expired     []string          `json:"expired,omitempty"`
+	Exit        *Exit             `json:"exit,omitempty"`
 }
 
 // GuestMessage is a control message of the guest link: a run's script, and

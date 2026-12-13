@@ -10,6 +10,7 @@ package sandboxtest
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -80,7 +81,8 @@ func Boot(guest Guest) func(ctx context.Context) (*supervisor.VM, error) {
 
 // Start serves a supervisor of config on a loopback port with ca's server
 // TLS, until the test ends, and returns its address. A config with no
-// GatewayTLS dials gateways with a client certificate of ca. A config with no Boot
+// GatewayTLS dials gateways with a client certificate of ca, verifying them
+// with ca as the server name they are dialed by. A config with no Boot
 // boots VMs whose guest is the worker: it attaches to /workspace over 9P
 // and serves the control port with worker.Serve and /bin/bash, as the
 // test's user, in a new directory of its own, which is not the
@@ -94,7 +96,11 @@ func Start(t *testing.T, ca *tlstest.Authority, config supervisor.Config) string
 	}
 	config.TLS = ca.ServerConfig(t)
 	if config.GatewayTLS == nil {
-		config.GatewayTLS = tlstest.ClientConfig(t, ca, ca)
+		config.GatewayTLS = func(serverName string) *tls.Config {
+			c := tlstest.ClientConfig(t, ca, ca)
+			c.ServerName = serverName
+			return c
+		}
 	}
 	sup, err := supervisor.New(config)
 	require.NoError(t, err)
@@ -106,12 +112,14 @@ func Start(t *testing.T, ca *tlstest.Authority, config supervisor.Config) string
 	return listener.Addr().String()
 }
 
-// Gateway starts a file gateway of config on a loopback port with a
-// server certificate of ca, which trusts ca's clients, and returns its
-// address. It serves until the test ends.
+// Gateway starts a file gateway of config on a loopback port and returns
+// its address. A config with no TLS has ca's server TLS for 127.0.0.1. It
+// serves until the test ends.
 func Gateway(t *testing.T, ca *tlstest.Authority, config gateway.Config) string {
 	t.Helper()
-	config.TLS = ca.ServerConfig(t)
+	if config.TLS == nil {
+		config.TLS = ca.ServerConfig(t)
+	}
 	g, err := gateway.New(config)
 	require.NoError(t, err)
 	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")

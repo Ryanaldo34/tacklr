@@ -37,6 +37,7 @@ func TestParseConfig_theRequiredVariablesAloneTakeTheDefaults(t *testing.T) {
 	require.Equal(t, supervisor.Firecracker{Path: "/usr/local/bin/firecracker", Kernel: "/var/lib/tacklr/vmlinux", Rootfs: "/var/lib/tacklr/rootfs.ext4", Log: os.Stderr}, c.vm)
 	_, err = supervisor.New(c.supervisor)
 	require.NoError(t, err)
+	require.Equal(t, "gateway", c.supervisor.GatewayTLS("gateway").ServerName)
 }
 
 func TestParseConfig_everyOptionalVariableConfiguresItsSetting(t *testing.T) {
