@@ -15,6 +15,7 @@ run:
   tests: true
   build-tags:
     - integration
+    - e2e
 
 formatters:
   enable:

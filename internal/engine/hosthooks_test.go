@@ -83,7 +83,9 @@ func TestHostHooks_anMCPServerConnectsWithTheAgentHostsTokenOnceItIsRenewed(t *t
 	if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go", MCPServers: kb(url)}); err != nil {
 		t.Fatal(err)
 	}
-	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
+	if parked := last(untilEnd(t, sub)); parked.Type != session.EventExpired {
+		t.Fatalf("the turn ended on %+v; want it waiting for the lapsed credential", parked)
+	}
 	waiting, waitingErr := e.Status(ctx, id)
 	creds.Fail(nil)
 
@@ -214,7 +216,9 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go", Auth: auth}); err != nil {
 		t.Fatal(err)
 	}
-	until(t, sub, func(ev session.Event) bool { return ev.Type == session.EventExpired })
+	if parked := last(untilEnd(t, sub)); parked.Type != session.EventExpired {
+		t.Fatalf("the turn ended on %+v; want it waiting for the lapsed credential", parked)
+	}
 	waiting, waitingErr := e.Status(ctx, id)
 	creds.Renews(agenthost.Credential{Name: "drive", Provider: mount.ProviderGoogleDrive, Token: "fresh"})
 

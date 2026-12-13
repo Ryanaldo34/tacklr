@@ -1,81 +1,89 @@
-// Package sandboxtest starts sandbox supervisors for tests: a test
-// certificate authority, and a supervisor on a loopback port. A test that
-// boots real Firecracker microVMs builds the guest image (make
-// sandbox-image), and needs /dev/kvm.
+// Package sandboxtest starts sandbox supervisors for tests: a supervisor
+// on a loopback port whose VMs boot in-process (Boot). Each VM's guest is
+// a func of the test process that dials the supervisor's listeners over
+// loopback, with no VMM, guest image, /dev/kvm or namespaces. By default
+// it is the real worker (package sandbox/worker), serving runs with
+// /bin/bash.
 package sandboxtest
 
 import (
-	"bytes"
-	"cmp"
+	"bufio"
+	"context"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
+	"strings"
 	"sync"
-	"syscall"
 	"testing"
 
+	"github.com/hugelgupf/p9/p9"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
+	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
+	"github.com/ryanaldo34/tacklr/sandbox/worker"
 )
 
-// Image is the paths of the guest image.
-type Image struct {
-	Firecracker, Kernel, Rootfs string
-}
+// Guest is the guest of an in-process VM: it runs until the VM powers off
+// (it returns) or is killed (ctx ends). dial connects to a port of the
+// host (wire.ControlPort, wire.WorkspacePort); the connections close when
+// the VM ends.
+type Guest func(ctx context.Context, dial func(port uint32) (net.Conn, error))
 
-// BuildImage builds the guest image, one test binary at a time (make
-// sandbox-image), and returns its paths. It fails the test on a host
-// without /dev/kvm: the sandbox tests boot real microVMs.
-func BuildImage(t *testing.T) Image {
-	t.Helper()
-	_, err := os.Stat("/dev/kvm")
-	require.NoError(t, err, "the sandbox tests boot Firecracker microVMs and need /dev/kvm")
-	_, file, _, ok := runtime.Caller(0)
-	require.True(t, ok)
-	root := filepath.Join(filepath.Dir(file), "..", "..")
-	out := filepath.Join(root, "sandbox", "image", "out")
-	require.NoError(t, os.MkdirAll(out, 0o750))
-	lock, err := os.OpenFile(filepath.Join(out, ".build.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	require.NoError(t, err)
-	defer lock.Close()
-	require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX))
-	output, err := exec.Command("make", "-C", root, "sandbox-image").CombinedOutput()
-	require.NoError(t, err, "build the sandbox image:\n%s", output)
-	return Image{
-		Firecracker: filepath.Join(out, "firecracker"),
-		Kernel:      filepath.Join(out, "vmlinux"),
-		Rootfs:      filepath.Join(out, "rootfs.ext4"),
+// Boot is a supervisor.Config.Boot whose VMs run guest in the test
+// process. A VM whose guest returns exits 0, as Firecracker does when its
+// guest reboots; one that the supervisor kills exits with SIGKILL.
+func Boot(guest Guest) func(ctx context.Context) (*supervisor.VM, error) {
+	return func(ctx context.Context) (*supervisor.VM, error) {
+		var listen net.ListenConfig
+		control, err := listen.Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		workspace, err := listen.Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = control.Close()
+			return nil, err
+		}
+		ports := map[uint32]string{wire.ControlPort: control.Addr().String(), wire.WorkspacePort: workspace.Addr().String()}
+		on, powerOff := context.WithCancel(ctx)
+		dial := func(port uint32) (net.Conn, error) {
+			conn, err := new(net.Dialer).DialContext(on, "tcp", ports[port])
+			if err == nil {
+				context.AfterFunc(on, func() { _ = conn.Close() })
+			}
+			return conn, err
+		}
+		ended := make(chan supervisor.Exit, 1)
+		go func() {
+			defer powerOff()
+			guest(on, dial)
+			if ctx.Err() != nil {
+				ended <- supervisor.Exit{Code: -1, Signal: "SIGKILL"}
+				return
+			}
+			ended <- supervisor.Exit{}
+		}()
+		return &supervisor.VM{Control: control, Workspace: workspace, Wait: func() supervisor.Exit { return <-ended }}, nil
 	}
 }
 
-// Start serves a supervisor on a loopback port with ca's server TLS, until
-// the test ends, and returns its address. A
-// config with no Firecracker boots fake VMs: the test binary, which Main
-// runs as Firecracker. Kernel, /dev/null when empty, picks the fake
-// guest's behavior (KernelNeverConnects, KernelHangsUp,
-// KernelBreaksProtocol). A test that boots real VMs sets the paths of
-// BuildImage. The VMs' log is in the test's output when the test fails.
+// Start serves a supervisor of config on a loopback port with ca's server
+// TLS, until the test ends, and returns its address. A config with no Boot
+// boots VMs whose guest is the worker: it attaches to /workspace over 9P
+// and serves the control port with worker.Serve and /bin/bash, as the
+// test's user, in a new directory of its own, which is not the
+// workspace. A script controls its VM with lines it writes to the FIFO
+// ../vm: "walk path" walks the /workspace path over 9P, and "poweroff"
+// powers the VM off.
 func Start(t *testing.T, ca *tlstest.Authority, config supervisor.Config) string {
 	t.Helper()
-	if config.Firecracker == "" {
-		executable, err := os.Executable()
-		require.NoError(t, err)
-		config.Firecracker = executable
+	if config.Boot == nil {
+		config.Boot = Boot(serve)
 	}
-	config.Kernel = cmp.Or(config.Kernel, "/dev/null")
-	config.Rootfs = cmp.Or(config.Rootfs, "/dev/null")
 	config.TLS = ca.ServerConfig(t)
-	log := &syncBuffer{}
-	config.Log = log
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("the VMs' log:\n%s", log.String())
-		}
-	})
 	sup, err := supervisor.New(config)
 	require.NoError(t, err)
 	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -86,20 +94,56 @@ func Start(t *testing.T, ca *tlstest.Authority, config supervisor.Config) string
 	return listener.Addr().String()
 }
 
-// syncBuffer is a buffer that the VMs write their log to concurrently.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
+// serve is the worker's guest: it attaches to /workspace, serves the
+// control port, and takes its scripts' lines to ../vm, until a poweroff
+// or the VM's end.
+func serve(ctx context.Context, dial func(port uint32) (net.Conn, error)) {
+	ctx, powerOff := context.WithCancel(ctx)
+	defer powerOff()
+	conn, err := dial(wire.WorkspacePort)
+	if err != nil {
+		return
+	}
+	client, err := p9.NewClient(conn)
+	if err != nil {
+		return
+	}
+	defer client.Close()
+	root, err := client.Attach("")
+	if err != nil {
+		return
+	}
+	control, err := dial(wire.ControlPort)
+	if err != nil {
+		return
+	}
+	context.AfterFunc(ctx, func() { _ = control.Close() })
+	dir, err := os.MkdirTemp("", "tacklr-guest-")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(dir)
+	work, lines := filepath.Join(dir, "work"), filepath.Join(dir, "vm")
+	if os.Mkdir(work, 0o700) != nil || unix.Mkfifo(lines, 0o600) != nil {
+		return
+	}
+	fifo, err := os.OpenFile(lines, os.O_RDWR, 0) //nolint:gosec // G304: the guest's own FIFO
+	if err != nil {
+		return
+	}
+	context.AfterFunc(ctx, func() { _ = fifo.Close() })
+	var taking sync.WaitGroup
+	defer taking.Wait()
+	defer powerOff()
+	taking.Go(func() {
+		for scan := bufio.NewScanner(fifo); scan.Scan(); {
+			switch command, path, _ := strings.Cut(scan.Text(), " "); command {
+			case "walk":
+				_, _, _ = root.Walk(strings.Split(path, "/"))
+			case "poweroff":
+				powerOff()
+			}
+		}
+	})
+	_ = worker.Serve(ctx, control, worker.Runner{Bash: "/bin/bash", Dir: work, Env: []string{"PATH=/usr/bin:/bin"}})
 }

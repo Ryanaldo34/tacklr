@@ -1,4 +1,4 @@
-//go:build integration
+//go:build e2e
 
 package supervisor_test
 
@@ -16,9 +16,9 @@ import (
 )
 
 func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
-	image := sandboxtest.BuildImage(t)
+	firecracker := sandboxtest.BuildImage(t)
 	dir := t.TempDir()
-	worker, err := start(t, supervisor.Config{Firecracker: image.Firecracker, Kernel: image.Kernel, Rootfs: image.Rootfs, Workspace: vfs.Tree(vfs.At("work", vfs.Local(dir)))})
+	worker, err := start(t, supervisor.Config{Boot: firecracker.Boot, Workspace: vfs.Tree(vfs.At("work", vfs.Local(dir)))})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.txt"), []byte("b\na\n"), 0o600))
 	var stdout, stderr strings.Builder

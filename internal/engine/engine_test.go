@@ -24,7 +24,6 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/message"
-	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/session"
 )
 
@@ -191,10 +190,6 @@ func failKind(ev session.Event) session.FailKind {
 	return ev.Failure.Kind
 }
 
-func TestMain(m *testing.M) {
-	sandboxtest.Main(m)
-}
-
 // engineOf is an engine whose agent host's agent runs on the provider at
 // the URL provider with tools, by name.
 func engineOf(t *testing.T, provider string, tools map[string]func(registrytest.Call)) *engine.Engine {
@@ -251,7 +246,7 @@ func untilEnd(t *testing.T, sub *engine.Subscription) []session.Event {
 	var got []session.Event
 	until(t, sub, func(ev session.Event) bool {
 		got = append(got, ev)
-		return ev.Type == session.EventComplete || ev.Type == session.EventAsk || ev.Type == session.EventError
+		return ev.Type == session.EventComplete || ev.Type == session.EventAsk || ev.Type == session.EventExpired || ev.Type == session.EventError
 	})
 	return got
 }
