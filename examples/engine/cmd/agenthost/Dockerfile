@@ -2,12 +2,12 @@
 # examples/engine/cmd/agenthost on a distroless base, run as its non-root
 # user, with the shop's policies in /policies. compose.yaml builds it from
 # the module's root.
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS build
 WORKDIR /src
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agenthost ./examples/engine/cmd/agenthost
 
-FROM gcr.io/distroless/static-debian13:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/agenthost /agenthost
 COPY examples/engine/policies /policies
 ENTRYPOINT ["/agenthost"]

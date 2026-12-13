@@ -1,0 +1,26 @@
+# Weekly version updates of the images the Dockerfiles build on (pinned by
+# digest) and of the workflows' actions. Go modules get security updates
+# only.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directories:
+      - /cmd/tacklr-engine
+      - /cmd/tacklr-gateway
+      - /cmd/tacklr-supervisor
+      - /examples/engine/cmd/agenthost
+      - /sandbox/image
+    schedule:
+      interval: weekly
+    groups:
+      images:
+        patterns:
+          - "*"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - "*"
