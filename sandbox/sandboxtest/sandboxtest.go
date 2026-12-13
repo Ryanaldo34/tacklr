@@ -32,6 +32,7 @@ import (
 	"github.com/ryanaldo34/tacklr/sandbox/gateway"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 	"github.com/ryanaldo34/tacklr/sandbox/worker"
+	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -133,12 +134,13 @@ func Gateway(t *testing.T, ca *tlstest.Authority, config gateway.Config) string 
 // Grant opens a grant of session s, of the tree whose root is root, on the
 // gateway at address, for the supervisor named supervisor, as the session
 // runtime does, with a client certificate of ca; it binds bindings, and
-// answers the gateway's credential requests from creds for root until
-// the grant ends. It returns the grant and the gateway's answer to the
+// until the grant ends answers the gateway's credential requests from
+// creds for root, and the calls of the folders the agent host serves with
+// host, as the agent host's SDK does (vfs.Serve). It returns the grant and the gateway's answer to the
 // bind, once it comes. end ends the stream, as the runtime does when its worker ends,
 // and returns once the gateway has ended the grant; the test's end ends
 // it too.
-func Grant(t *testing.T, ca *tlstest.Authority, address, supervisor string, bindings []mount.Binding, creds credential.Credentials) (grant string, bound <-chan gw.Message, end func()) {
+func Grant(t *testing.T, ca *tlstest.Authority, address, supervisor string, bindings []mount.Binding, creds credential.Credentials, host vfs.Open) (grant string, bound <-chan gw.Message, end func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -170,6 +172,11 @@ func Grant(t *testing.T, ca *tlstest.Authority, address, supervisor string, bind
 				return
 			case m.Type == gw.TypeBound:
 				answers <- m
+			case m.Type == gw.TypeFile:
+				go func() {
+					r, data := vfs.Serve(ctx, host, vfs.Slot{Session: "s", Name: m.File.Mount, Binding: *m.File.Binding}, m.File, m.Data)
+					_ = gw.Write(out, gw.Message{Type: gw.TypeFileResult, Re: m.ID, Result: r, Data: data})
+				}()
 			default:
 				go func() { _ = gw.Write(out, answer(ctx, creds, "root", m)) }()
 			}

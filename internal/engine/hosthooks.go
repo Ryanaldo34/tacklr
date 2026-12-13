@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"slices"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/engine/registry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	gw "github.com/ryanaldo34/tacklr/internal/wire/gateway"
 )
 
 // hostCredentials is the engine's source of its users' credentials: the
@@ -48,6 +50,29 @@ func (c hostCredentials) ask(ctx context.Context, typ string, body, out any) err
 		return fault.ErrAuthExpired
 	}
 	return hostHook(ctx, reg, typ, body, out)
+}
+
+// hostFiles answers the calls of the folders the agent host serves: the
+// file host hook of the active registration's agent host, which it waits
+// for. Each call is one host stream, and it keeps nothing.
+type hostFiles struct {
+	Registry *registry.Server
+}
+
+// File implements sandbox.Files: a hook that could not be asked, or
+// whose answer is no file result, answers with its error, registry.ErrLost
+// among them.
+func (f hostFiles) File(ctx context.Context, c gw.FileCall, data []byte) (gw.FileResult, []byte) {
+	var raw agenthost.Raw
+	reg, err := f.Registry.Current(ctx)
+	if err == nil {
+		err = hostHook(ctx, reg, agenthost.TypeFile, agenthost.Raw(gw.Pack(c, data)), &raw)
+	}
+	r, out, unpackErr := gw.Unpack[gw.FileResult](raw)
+	if err = cmp.Or(err, unpackErr); err != nil {
+		return gw.FileResult{Error: &gw.Error{Message: err.Error()}}, nil
+	}
+	return r, out
 }
 
 // turnScope is the knowledge scope of turn's session for its turn, of

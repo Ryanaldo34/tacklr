@@ -240,7 +240,7 @@ func (g *Gateway) relay(ctx context.Context, gr *grant, body io.Closer, in *fram
 			}
 		}
 	})
-	creds := &broker{asks: make(chan ask)}
+	runtime := &broker{asks: make(chan ask)}
 	asks := map[uint64]ask{}
 	var asked uint64
 	var binding chan bound
@@ -248,7 +248,7 @@ func (g *Gateway) relay(ctx context.Context, gr *grant, body io.Closer, in *fram
 		select {
 		case m := <-received:
 			switch {
-			case m.Type == gw.TypeCredentials:
+			case m.Type == gw.TypeCredentials || m.Type == gw.TypeFileResult:
 				if a, ok := asks[m.Re]; ok {
 					delete(asks, m.Re)
 					a.answer <- m
@@ -257,7 +257,7 @@ func (g *Gateway) relay(ctx context.Context, gr *grant, body io.Closer, in *fram
 				binding = make(chan bound, 1)
 				work.Go(func() {
 					bindCtx, span := telemetry.Tracer().Start(telemetry.Carrier(m.Trace).Context(ctx), spanBind, trace.WithAttributes(attribute.String(telemetry.AttrGenAIConversationID, gr.session)))
-					tree, mounts, err := g.open(bindCtx, gr, m.Bindings, creds)
+					tree, mounts, err := g.open(bindCtx, gr, m.Bindings, runtime)
 					endSpan(bindCtx, span, err)
 					binding <- bound{re: m.ID, tree: tree, mounts: mounts, err: err}
 				})
@@ -279,7 +279,7 @@ func (g *Gateway) relay(ctx context.Context, gr *grant, body io.Closer, in *fram
 				gr.mu.Unlock()
 			}
 			send(reply)
-		case a := <-creds.asks:
+		case a := <-runtime.asks:
 			asked++
 			asks[asked] = a
 			a.request.ID = asked
@@ -294,11 +294,13 @@ func (g *Gateway) relay(ctx context.Context, gr *grant, body io.Closer, in *fram
 
 // open opens the tree of gr's session with bindings: the gateway's own
 // mounts, and a folder for each binding with an alias, of its kind, whose
-// credentials come from creds. A binding with no name, of a kind the
-// gateway has not, or that takes the name of one of its own mounts is
-// left out: the session's host tools may serve it, and a binding never
-// stands in for one of the gateway's mounts.
-func (g *Gateway) open(ctx context.Context, gr *grant, bindings []mount.Binding, creds credential.Credentials) (*vfs.MountSession, []gw.Mount, error) {
+// credentials come from b; a binding of kind mount.ProviderHost is a
+// folder the agent host serves, whose calls b asks the session runtime.
+// A binding with no name, of a kind the gateway has not, or that takes
+// the name of one of its own mounts is left out: the session's host
+// tools may serve it, and a binding never stands in for one of the
+// gateway's mounts.
+func (g *Gateway) open(ctx context.Context, gr *grant, bindings []mount.Binding, b *broker) (*vfs.MountSession, []gw.Mount, error) {
 	members := make([]vfs.Member, 0, len(g.config.Mounts)+len(bindings))
 	mounts := make([]gw.Mount, 0, cap(members))
 	for _, m := range g.config.Mounts {
@@ -310,17 +312,21 @@ func (g *Gateway) open(ctx context.Context, gr *grant, bindings []mount.Binding,
 		mounts = append(mounts, gw.Mount{Name: m.Name, Writable: !m.ReadOnly})
 	}
 	served := make([]mount.Binding, 0, len(bindings))
-	for _, b := range bindings {
-		alias := b.Alias()
-		open, ok := g.config.Kinds[b.Provider]
+	host := vfs.Host(b.file)
+	for _, binding := range bindings {
+		alias := binding.Alias()
+		open, ok := g.config.Kinds[binding.Provider]
+		if binding.Provider == mount.ProviderHost {
+			open, ok = host, true
+		}
 		if !ok || alias == "" || slices.ContainsFunc(g.config.Mounts, func(m Mount) bool { return m.Name == alias }) {
 			continue
 		}
-		served = append(served, b)
+		served = append(served, binding)
 		members = append(members, vfs.At(alias, open))
-		mounts = append(mounts, gw.Mount{Name: alias, Writable: b.Writable})
+		mounts = append(mounts, gw.Mount{Name: alias, Writable: binding.Writable})
 	}
-	tree, err := vfs.Tree(members...)(ctx, gr.session, vfs.Request{Bindings: served, Credentials: creds, Root: gr.root})
+	tree, err := vfs.Tree(members...)(ctx, gr.session, vfs.Request{Bindings: served, Credentials: b, Root: gr.root})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -328,16 +334,16 @@ func (g *Gateway) open(ctx context.Context, gr *grant, bindings []mount.Binding,
 	return tree, mounts, nil
 }
 
-// broker is the credentials of a grant's folders, which the gateway asks
-// the session runtime for on the grant stream: it answers for the root of
-// the session's tree, so the session a request names is not sent. The
-// relay sends each ask, and gives it the runtime's answer.
+// broker is the credentials of a grant's folders, and the calls of the
+// folders the agent host serves, which the gateway asks the session
+// runtime for on the grant stream: it answers for the session and the
+// root of its tree, so a request names neither. The relay sends each ask,
+// and gives it the runtime's answer.
 type broker struct {
 	asks chan ask
 }
 
-// ask is one credentials request to the session runtime, and where its
-// answer goes.
+// ask is one request to the session runtime, and where its answer goes.
 type ask struct {
 	request gw.Message
 	answer  chan gw.Message
@@ -345,20 +351,42 @@ type ask struct {
 
 // Get implements credential.Credentials.
 func (b *broker) Get(ctx context.Context, _, name string) (credential.Credential, error) {
-	return b.ask(ctx, gw.Message{Type: gw.TypeCredentialsGet, Name: name})
+	return b.credential(ctx, gw.Message{Type: gw.TypeCredentialsGet, Name: name})
 }
 
 // Refresh implements credential.Credentials.
 func (b *broker) Refresh(ctx context.Context, _ string, stale credential.Credential) (credential.Credential, error) {
-	return b.ask(ctx, gw.Message{Type: gw.TypeCredentialsRefresh, Name: stale.Name, Credential: stale})
+	return b.credential(ctx, gw.Message{Type: gw.TypeCredentialsRefresh, Name: stale.Name, Credential: stale})
 }
 
-// ask sends request to the session runtime and is its answer: the
+// credential is the answer to the credentials request request: the
 // credential, or credential.ErrExpired when the user has none or must
-// reconnect, or the error of a request the runtime could not answer. It
-// fails with ctx's error once ctx ends first: a request's ends when the
-// grant's stream ends, as the worker that sent it then ends.
-func (b *broker) ask(ctx context.Context, request gw.Message) (credential.Credential, error) {
+// reconnect, or the error of a request the runtime could not answer.
+func (b *broker) credential(ctx context.Context, request gw.Message) (credential.Credential, error) {
+	m, err := b.ask(ctx, request)
+	switch {
+	case err != nil:
+		return credential.Credential{}, err
+	case len(m.Expired) > 0:
+		return credential.Credential{}, credential.ErrExpired
+	case m.Error != "":
+		return credential.Credential{}, errors.New(m.Error)
+	}
+	return m.Credential, nil
+}
+
+// file is the runtime's result of c, a call of a folder the agent host
+// serves, with data a write's bytes, in the trace of ctx: with a read's
+// bytes.
+func (b *broker) file(ctx context.Context, c gw.FileCall, data []byte) (gw.FileResult, []byte, error) {
+	m, err := b.ask(ctx, gw.Message{Type: gw.TypeFile, File: c, Data: data, Trace: telemetry.Inject(ctx)})
+	return m.Result, m.Data, err
+}
+
+// ask sends request to the session runtime and is its answer. It fails
+// with ctx's error once ctx ends first: a request's ends when the grant's
+// stream ends, as the worker that sent it then ends.
+func (b *broker) ask(ctx context.Context, request gw.Message) (gw.Message, error) {
 	a := ask{request: request, answer: make(chan gw.Message, 1)}
 	asks := b.asks
 	for {
@@ -366,15 +394,9 @@ func (b *broker) ask(ctx context.Context, request gw.Message) (credential.Creden
 		case asks <- a:
 			asks = nil
 		case m := <-a.answer:
-			switch {
-			case len(m.Expired) > 0:
-				return credential.Credential{}, credential.ErrExpired
-			case m.Error != "":
-				return credential.Credential{}, errors.New(m.Error)
-			}
-			return m.Credential, nil
+			return m, nil
 		case <-ctx.Done():
-			return credential.Credential{}, ctx.Err()
+			return gw.Message{}, ctx.Err()
 		}
 	}
 }
@@ -405,11 +427,12 @@ func (g *Gateway) file(op string, serve func(ctx context.Context, w http.Respons
 		if err == nil {
 			return
 		}
-		e := gw.Error{Code: vfs.ErrorCode(err), Message: err.Error()}
+		e := vfs.ErrorOf(err)
 		status := http.StatusBadRequest
-		if exp, ok := errors.AsType[*credential.Expired](err); ok {
-			e.Code, e.Expired, status = gw.CodeExpired, exp.Credentials, http.StatusUnauthorized
-		} else if e.Code == "" {
+		switch e.Code {
+		case gw.CodeExpired:
+			status = http.StatusUnauthorized
+		case "":
 			status = http.StatusBadGateway
 		}
 		reply(w, status, e)

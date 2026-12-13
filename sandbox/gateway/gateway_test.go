@@ -55,18 +55,24 @@ func client(t *testing.T, ca *tlstest.Authority) *http.Client {
 var driveBinding = mount.Binding{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}
 
 // TestABindsTreeHasTheGatewaysMountsAndTheBoundFolders: a bind's tree is
-// the gateway's own mounts and the folders it serves; a folder with no
-// name, of a kind it does not serve, or named as one of its own mounts is
-// left out.
+// the gateway's own mounts, the folders it serves, and the folders the
+// agent host serves, whose calls it asks the session runtime; a folder
+// with no name, of a kind it does not serve, or named as one of its own
+// mounts is left out.
 func TestABindsTreeHasTheGatewaysMountsAndTheBoundFolders(t *testing.T) {
 	ca, address, work := served(t, drivetest.Tree())
 	creds := credstest.New(agenthost.Credential{Name: "drive", Token: "t"})
+	notesDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(notesDir, "a.txt"), []byte("notes"), 0o600))
+	notes := mount.Binding{Provider: mount.ProviderHost, Params: map[string]string{mount.ParamName: "notes", mount.ParamFilesystem: "notes"}, Writable: true}
 	unserved := []mount.Binding{
 		{Provider: mount.ProviderGoogleDrive},
 		{Provider: "dropbox", Params: map[string]string{mount.ParamName: "box"}},
 		{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "work", mount.ParamFolderID: "root-a"}},
+		{Provider: mount.ProviderHost, Params: map[string]string{mount.ParamName: "work", mount.ParamFilesystem: "notes"}, Writable: true},
 	}
-	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, append([]mount.Binding{driveBinding}, unserved...), creds)
+	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, append([]mount.Binding{driveBinding, notes}, unserved...), creds, vfs.Local(notesDir))
+	require.Equal(t, gw.Message{Type: gw.TypeBound, Re: 1}, <-bound)
 	ctx := t.Context()
 	tree, err := vfs.OpenGateway(ctx, "https://"+address+"/", grant, client(t, ca))
 	require.NoError(t, err)
@@ -75,10 +81,11 @@ func TestABindsTreeHasTheGatewaysMountsAndTheBoundFolders(t *testing.T) {
 	nda, readErr := tree.Route(ctx, "/workspace/drive/nda.pdf").ReadFile(ctx)
 	writeErr := tree.Route(ctx, "/workspace/work/b.txt").WriteFile(ctx, []byte("new"))
 	driveWriteErr := tree.Route(ctx, "/workspace/drive/b.txt").WriteFile(ctx, []byte("new"))
+	note, noteErr := tree.Route(ctx, "/workspace/notes/a.txt").ReadFile(ctx)
+	noteWriteErr := tree.Route(ctx, "/workspace/notes/c.txt").WriteFile(ctx, []byte("new note"))
 
-	require.Equal(t, gw.Message{Type: gw.TypeBound, Re: 1}, <-bound)
 	require.NoError(t, listErr)
-	require.Equal(t, []vfs.DirEntry{{Name: "drive", IsDir: true}, {Name: "shared", IsDir: true}, {Name: "work", IsDir: true}}, mounts)
+	require.Equal(t, []vfs.DirEntry{{Name: "drive", IsDir: true}, {Name: "notes", IsDir: true}, {Name: "shared", IsDir: true}, {Name: "work", IsDir: true}}, mounts)
 	require.NoError(t, readErr)
 	require.Equal(t, "%PDF", string(nda))
 	require.NoError(t, writeErr)
@@ -86,13 +93,19 @@ func TestABindsTreeHasTheGatewaysMountsAndTheBoundFolders(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "new", string(written))
 	require.ErrorIs(t, driveWriteErr, vfs.ErrReadOnly)
+	require.NoError(t, noteErr)
+	require.Equal(t, "notes", string(note))
+	require.NoError(t, noteWriteErr)
+	written, err = os.ReadFile(filepath.Join(notesDir, "c.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "new note", string(written))
 	require.Equal(t, []credstest.Call{{Op: "get", Session: "root", Name: "drive"}}, creds.Calls())
 }
 
 func TestABindOfAFolderWhoseUserHasNoCredentialAnswersItExpired(t *testing.T) {
 	ca, address, _ := served(t, drivetest.Tree())
 
-	_, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, credstest.New())
+	_, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, credstest.New(), nil)
 
 	require.Equal(t, gw.Message{Type: gw.TypeBound, Re: 1, Expired: []string{"drive"}}, <-bound)
 }
@@ -101,9 +114,9 @@ func TestFileCallsTheGatewayRefuses(t *testing.T) {
 	api := drivetest.Tree()
 	api.Fail(drivetest.Fault{Call: "files.media", ID: "nda", Status: http.StatusInternalServerError, Message: "down"})
 	ca, address, _ := served(t, api)
-	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, credstest.New(agenthost.Credential{Name: "drive", Token: "t"}))
-	elsewhere, _, _ := sandboxtest.Grant(t, ca, address, "other.test", nil, credstest.New())
-	ended, _, end := sandboxtest.Grant(t, ca, address, supervisor, nil, credstest.New())
+	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, credstest.New(agenthost.Credential{Name: "drive", Token: "t"}), nil)
+	elsewhere, _, _ := sandboxtest.Grant(t, ca, address, "other.test", nil, credstest.New(), nil)
+	ended, _, end := sandboxtest.Grant(t, ca, address, supervisor, nil, credstest.New(), nil)
 	<-bound
 	end()
 	cases := []struct {
@@ -180,7 +193,7 @@ func TestAGrantStreamEndsWhenItBreaksTheProtocol(t *testing.T) {
 func TestAGrantWhoseStreamEndsWhileItBindsEnds(t *testing.T) {
 	ca, address, _ := served(t, drivetest.Tree())
 	asked := make(unanswered, 1)
-	grant, _, end := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, asked)
+	grant, _, end := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, asked, nil)
 	<-asked
 	r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+address+gw.MountsPath, nil)
 	require.NoError(t, err)
@@ -200,7 +213,7 @@ func TestAReadWhoseBackendFailsPartwayCutsItsStream(t *testing.T) {
 	api.Add("root-a", drivetest.File{ID: "big", Name: "big.bin", MimeType: "application/octet-stream", Size: int64(len(big))}, big)
 	api.Fail(drivetest.Fault{Call: "files.media", ID: "big", After: 1, Status: http.StatusInternalServerError, Message: "down"})
 	ca, address, _ := served(t, api)
-	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, credstest.New(agenthost.Credential{Name: "drive", Token: "t"}))
+	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, []mount.Binding{driveBinding}, credstest.New(agenthost.Credential{Name: "drive", Token: "t"}), nil)
 	<-bound
 	r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+address+gw.ReadPath+"?mount=drive&path=big.bin", nil)
 	require.NoError(t, err)
@@ -274,7 +287,7 @@ func TestReadsAnswerTheRangeTheyAsk(t *testing.T) {
 	ca, address, work := served(t, drivetest.New())
 	large := bytes.Repeat([]byte("0123456789"), 300_000)
 	require.NoError(t, os.WriteFile(filepath.Join(work, "large"), large, 0o600))
-	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, nil, credstest.New())
+	grant, bound, _ := sandboxtest.Grant(t, ca, address, supervisor, nil, credstest.New(), nil)
 	<-bound
 	for name, c := range map[string]struct{ path, rng, body, contentRange string }{
 		"a range within the file":    {"a.txt", "bytes=1-2", "or", "bytes 1-2/4"},

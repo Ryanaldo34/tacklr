@@ -413,7 +413,7 @@ func (e *Engine) CreateSession(ctx context.Context, req session.Create) (session
 		parent.evict()
 		parent.mu.Unlock()
 	}
-	ident := identity{Agent: agent.Name, Specialist: req.Specialist, Parent: req.Parent, Mounts: applyAuth(session.AuthContext{Bindings: req.Mounts}, nil)}
+	ident := identity{Agent: agent.Name, Specialist: req.Specialist, Parent: req.Parent, Mounts: applyAuth(session.AuthContext{Bindings: req.Mounts}, agent.Mounts)}
 	st := newState(id, ident, req.State)
 	st.AutoApprove, st.MCP = req.AutoApprove, req.MCPServers
 	req.ID = id

@@ -32,7 +32,7 @@ func gatewayTree(t *testing.T, dir string, api *drivetest.FX, creds credential.C
 		Kinds:  map[string]vfs.Open{mount.ProviderGoogleDrive: drivetest.Open(t, api)},
 	})
 	drive := mount.Binding{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}
-	grant, bound, _ := sandboxtest.Grant(t, ca, address, "127.0.0.1", []mount.Binding{drive}, creds)
+	grant, bound, _ := sandboxtest.Grant(t, ca, address, "127.0.0.1", []mount.Binding{drive}, creds, nil)
 	<-bound
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)

@@ -104,9 +104,11 @@ func (l *live) needs(reg *registry.Registration, out *registered) []need {
 	if reg.Manifest.Sandbox {
 		sup, gateway := reg.Secrets.Sandbox.Supervisors[0], reg.Secrets.Sandbox.Gateway
 		ns = append(ns, need{
-			key:   key("sandbox", sup, gateway),
-			build: func(context.Context) (any, func(), error) { return sandboxOf(sup, gateway, l.creds), func() {}, nil },
-			set:   func(v any) { out.Sandbox, _ = v.(*sandbox.Client) },
+			key: key("sandbox", sup, gateway),
+			build: func(context.Context) (any, func(), error) {
+				return sandboxOf(sup, gateway, l.creds, hostFiles{Registry: l.registry}.File), func() {}, nil
+			},
+			set: func(v any) { out.Sandbox, _ = v.(*sandbox.Client) },
 		})
 	}
 	return ns
@@ -290,9 +292,10 @@ func brainOf(ctx context.Context, k agenthost.Knowledge, s agenthost.BrainSecret
 }
 
 // sandboxOf is the client of supervisor sup, whose workers' files gateway
-// serves, and whose workers' folders get their credentials from creds.
-func sandboxOf(sup, gateway agenthost.SandboxServer, creds sandbox.Credentials) *sandbox.Client {
-	return sandbox.NewClient(sandboxEndpoint(sup), sandboxEndpoint(gateway), creds)
+// serves, whose workers' folders get their credentials from creds, and
+// the folders the agent host serves their calls' results from files.
+func sandboxOf(sup, gateway agenthost.SandboxServer, creds sandbox.Credentials, files sandbox.Files) *sandbox.Client {
+	return sandbox.NewClient(sandboxEndpoint(sup), sandboxEndpoint(gateway), creds, files)
 }
 
 // sandboxEndpoint is where the engine dials s: with s's client

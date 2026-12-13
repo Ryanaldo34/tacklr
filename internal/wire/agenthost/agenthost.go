@@ -23,8 +23,9 @@ const Protocol = 1
 
 // MaxMessage is the largest message on the link, and the most bytes of
 // unfinished messages one stream carries at once: 32 MiB, the largest
-// file a VFS reads whole and the largest body of the engine's host API.
-const MaxMessage = 32 << 20
+// file a VFS reads whole and the largest body of the engine's host API,
+// behind one frame of JSON.
+const MaxMessage = 32<<20 + frame.Size
 
 var format = frame.Format{MaxMessage: MaxMessage, MaxKind: frame.Control}
 
@@ -74,15 +75,26 @@ type Envelope struct {
 	Body  json.RawMessage   `json:"-"`
 }
 
-// New is an envelope of typ with trace and body as its JSON. body must
-// encode as JSON.
+// New is an envelope of typ with trace and body as its JSON, or as
+// itself when body is Raw. Any other body must encode as JSON.
 func New(typ string, trace map[string]string, body any) Envelope {
+	if raw, ok := body.(Raw); ok {
+		return Envelope{Type: typ, Trace: trace, Body: json.RawMessage(raw)}
+	}
 	raw, _ := json.Marshal(body)
 	return Envelope{Type: typ, Trace: trace, Body: raw}
 }
 
-// Decode decodes e's body into v, refusing a field v does not have.
+// Raw is a body that an envelope carries as its own bytes, not as JSON.
+type Raw []byte
+
+// Decode decodes e's body into v, refusing a field v does not have, or
+// takes it as it is into a *Raw.
 func (e Envelope) Decode(v any) error {
+	if raw, ok := v.(*Raw); ok {
+		*raw = Raw(e.Body)
+		return nil
+	}
 	return frame.Decode(e.Body, v)
 }
 

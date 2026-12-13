@@ -22,6 +22,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
+	gw "github.com/ryanaldo34/tacklr/internal/wire/gateway"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/sandbox/gateway"
@@ -244,5 +245,76 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	get, refresh := credstest.Call{Op: "get", Session: string(id), Name: "drive"}, credstest.Call{Op: "refresh", Session: string(id), Name: "drive"}
 	if !slices.Equal(creds.Calls(), []credstest.Call{get, refresh, get, refresh}) {
 		t.Fatalf("the agent host's credentials %+v; want each run's get and refresh for the root", creds.Calls())
+	}
+}
+
+// TestHostHooks_aSandboxRunAsksTheAgentHostForTheFilesOfItsAgentsMounts:
+// a session mounts its agent's default folders, a folder the session
+// binds replaces the default of its name, and the calls of a folder the
+// agent host serves reach its fs hook through the gateway and the engine,
+// for the session and the root of its tree: one whose credential lapses
+// there makes the session wait for it by name.
+func TestHostHooks_aSandboxRunAsksTheAgentHostForTheFilesOfItsAgentsMounts(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	ca := tlstest.NewAuthority(t)
+	cert, key := ca.ClientPEM(t)
+	model := openaitest.ScriptedURL(t, func(msgs []*message.Message) openaitest.Chunk {
+		if openaitest.LastMessage(msgs).Content == "go" {
+			return openaitest.Calls(openaitest.Call("c1", "run_command", `{"script":"echo walk notes/a.txt > ../vm; sleep 30"}`))
+		}
+		return openaitest.Text("done")
+	})
+	notes := func(filesystem string) mount.Binding {
+		return mount.Binding{Provider: mount.ProviderHost, Params: map[string]string{mount.ParamName: "notes", mount.ParamFilesystem: filesystem}}
+	}
+	m := registrytest.Manifest()
+	m.Tools, m.Agents[0].Tools, m.Agents[0].Mounts = []agenthost.Tool{registrytest.Tool("run_command")}, []string{"run_command"}, []mount.Binding{notes("notes")}
+	m.Tools[0].Sandbox, m.Sandbox, m.HostHooks.Filesystems = true, true, []string{"archive", "notes"}
+	s := registrytest.Secrets(model)
+	s.Sandbox = &agenthost.SandboxSecrets{
+		Supervisors: []agenthost.SandboxServer{{Address: sandboxtest.Start(t, ca, supervisor.Config{}), CA: ca.PEM(), Cert: cert, Key: key}},
+		Gateway:     agenthost.SandboxServer{Address: sandboxtest.Gateway(t, ca, gateway.Config{}), CA: ca.PEM(), Cert: cert, Key: key},
+	}
+	var mu sync.Mutex
+	asked := map[string]gw.FileCall{}
+	lapsed := agenthost.Raw(gw.Pack(gw.FileResult{Error: &gw.Error{Code: gw.CodeExpired, Expired: []string{"notes"}}}, nil))
+	hooks := func(e agenthost.Envelope) (any, *agenthost.Error) {
+		c, _, _ := gw.Unpack[gw.FileCall](e.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		asked[c.Session] = c
+		return lapsed, nil
+	}
+	e, _ := registered(t, engine.Config{}, m, s, registrytest.Tools{Hooks: hooks, Tools: map[string]func(registrytest.Call){
+		"run_command": asks(agenthost.TypeSandboxRun, decoded[agenthost.Script], func(r agenthost.Ran) any { return r }),
+	}})
+	ctx := t.Context()
+	byDefault := create(t, e, session.Create{})
+	bound := create(t, e, session.Create{Mounts: []mount.Binding{notes("archive")}})
+
+	// Act
+	var parked []session.Event
+	for _, id := range []session.ID{byDefault, bound} {
+		sub := subscribe(t, e, id)
+		if err := e.Prompt(ctx, id, "", session.Prompt{Text: "go"}); err != nil {
+			t.Fatal(err)
+		}
+		parked = append(parked, last(untilEnd(t, sub)))
+	}
+
+	// Assert
+	for i, ev := range parked {
+		if ev.Type != session.EventExpired {
+			t.Fatalf("session %d ended on %+v; want it waiting for the lapsed notes", i, ev)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for id, filesystem := range map[session.ID]string{byDefault: "notes", bound: "archive"} {
+		c := asked[string(id)]
+		if c.Root != string(id) || c.Mount != "notes" || c.Path != "a.txt" || c.Binding.Params[mount.ParamFilesystem] != filesystem {
+			t.Fatalf("the agent host was asked %+v for session %s; want a.txt of notes, filesystem %s, for its root", c, id, filesystem)
+		}
 	}
 }

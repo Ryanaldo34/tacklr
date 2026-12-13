@@ -11,7 +11,7 @@
 // Linux host with /dev/kvm, make supervisor-image, then compose.sandbox.yaml
 // adds a sandbox supervisor and a file gateway, and the support agent runs
 // scripts with run_command on a /workspace with the gateway's scratch
-// mount.
+// mount and policies, a filesystem this agent host serves itself.
 //
 // Its environment:
 //
@@ -26,6 +26,7 @@
 //	SANDBOX_GATEWAY                with a supervisor, required: the file gateway, host:port
 //	SANDBOX_CA                     with a supervisor, required: the CA bundle of both
 //	SANDBOX_CERT, _KEY             with a supervisor, required: the engine's client certificate and key of both
+//	POLICIES_DIR                   the directory of the shop's policies (/policies)
 package main
 
 import (
@@ -41,6 +42,8 @@ import (
 	"syscall"
 
 	"github.com/ryanaldo34/tacklr"
+	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 func main() {
@@ -69,7 +72,7 @@ func start() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	return tacklr.Serve(ctx, link, support(profile, sandbox))
+	return tacklr.Serve(ctx, link, support(profile, sandbox, cmp.Or(os.Getenv("POLICIES_DIR"), "/policies")))
 }
 
 // sandboxOf is the sandbox the environment getenv reads names, or nil when
@@ -139,8 +142,10 @@ type refundArgs struct {
 
 // support is the agent host of the support agent on profile, with its
 // tools: lookup_order reads an order, and refund_order refunds one, once
-// however often its call runs again; and with sandbox, run_command.
-func support(profile tacklr.ModelProfile, sandbox *tacklr.Sandbox) tacklr.AgentHost {
+// however often its call runs again; and with sandbox, run_command on a
+// /workspace that mounts policies, the shop's policies in the directory
+// of that name, which the agent host serves itself.
+func support(profile tacklr.ModelProfile, sandbox *tacklr.Sandbox, policies string) tacklr.AgentHost {
 	lookup := tacklr.NewTool(tacklr.ToolConfig{
 		Name:        "lookup_order",
 		Description: "Look up an order of the shop by its id.",
@@ -171,15 +176,17 @@ func support(profile tacklr.ModelProfile, sandbox *tacklr.Sandbox) tacklr.AgentH
 		},
 	})
 	return tacklr.AgentHost{
-		Name:    "example-shop",
-		Version: "1",
-		Models:  []tacklr.ModelProfile{profile},
-		Tools:   []*tacklr.Tool{lookup, refund},
-		Sandbox: sandbox,
+		Name:        "example-shop",
+		Version:     "1",
+		Models:      []tacklr.ModelProfile{profile},
+		Tools:       []*tacklr.Tool{lookup, refund},
+		Sandbox:     sandbox,
+		Filesystems: map[string]vfs.Open{"policies": vfs.Local(policies)},
 		Agents: []tacklr.HostedAgent{{
 			Name: "support", Default: true, Model: profile.Name,
-			Instructions: "You are the shop's support agent. Look orders up before you answer about them, and refund one only when the customer asks.",
+			Instructions: "You are the shop's support agent. Look orders up before you answer about them, and refund one only when the customer asks and the shop's policies, in /workspace/policies, allow it.",
 			Tools:        []string{lookup.Name(), refund.Name()},
+			Mounts:       []mount.Binding{{Provider: mount.ProviderHost, Params: map[string]string{mount.ParamName: "policies", mount.ParamFilesystem: "policies"}}},
 		}},
 	}
 }

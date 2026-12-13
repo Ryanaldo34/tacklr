@@ -19,9 +19,13 @@ const WorkspacePoint = "/workspace"
 
 // ProviderGoogleDrive is the bind kind for Drive.
 // ProviderMicrosoft is the bind kind for OneDrive and SharePoint libraries.
+// ProviderHost is the bind kind of a filesystem the agent host serves,
+// which ParamFilesystem names; the agent host reads its other params.
 const (
 	ProviderGoogleDrive = "gdrive"
 	ProviderMicrosoft   = "msgraph"
+	ProviderHost        = "host"
+	ParamFilesystem     = "filesystem"
 	ParamFolderID       = "folderId"
 	ParamName           = "name"
 	ParamDriveID        = "driveId"
