@@ -75,7 +75,7 @@ func (e *RunError) Error() string {
 
 // RefusedError is the error of Start when the supervisor refuses to start a
 // worker: 400 when the stream does not start with open, 403 when the client
-// is not authorized, 500 when Firecracker cannot start.
+// is not authorized, 500 when its VM cannot boot.
 type RefusedError struct {
 	StatusCode int
 	Message    string

@@ -23,8 +23,6 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-func TestMain(m *testing.M) { sandboxtest.Main(m) }
-
 // newClient is a client of a supervisor of config, whose workers' folders
 // get their credentials from creds.
 func newClient(t *testing.T, config supervisor.Config, creds Credentials) *Client {
@@ -45,7 +43,7 @@ func start(t *testing.T, config supervisor.Config) *Worker {
 func TestRunIsTheVMsExitWhenItEndsAndErrExitedAfter(t *testing.T) {
 	worker := start(t, supervisor.Config{})
 
-	_, endErr := worker.Run(t.Context(), "kill 1; sleep 30", nil, io.Discard, io.Discard)
+	_, endErr := worker.Run(t.Context(), "echo poweroff > ../vm; sleep 30", nil, io.Discard, io.Discard)
 	_, endedErr := worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
 
 	require.Equal(t, &ExitError{Exit: Exit{Code: 0}}, endErr)
@@ -81,9 +79,9 @@ func TestWarmKeepsItsWorkerUntilItEnds(t *testing.T) {
 
 	_, keptErr := warm.Run(t.Context(), "touch kept", nil)
 	_, failErr := warm.Run(t.Context(), "true", broken)
-	_, lapsedErr := warm.Run(t.Context(), "echo drive/a > ../walk; sleep 30", drive)
+	_, lapsedErr := warm.Run(t.Context(), "echo walk drive/a > ../vm; sleep 30", drive)
 	kept, _ := warm.Run(t.Context(), "ls", nil)
-	_, endErr := warm.Run(t.Context(), "kill 1; sleep 30", nil)
+	_, endErr := warm.Run(t.Context(), "echo poweroff > ../vm; sleep 30", nil)
 	next, _ := warm.Run(t.Context(), "ls", nil)
 
 	require.NoError(t, keptErr)

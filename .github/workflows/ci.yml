@@ -12,7 +12,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -81,54 +80,10 @@ jobs:
           check-latest: true
           cache: true
 
-      - name: Download modules
-        run: go mod download
-
       - name: Verify go.mod tidy
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-
-      - name: Vet
-        run: go vet -tags integration ./...
-
-      - name: Build
-        run: go build ./...
-
-      # Ubuntu 24.04 AppArmor restricts unprivileged user namespaces. The
-      # sandbox supervisor starts each Firecracker in new ones.
-      - name: Allow unprivileged user namespaces
-        run: |
-          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
-          if sudo sysctl -a 2>/dev/null | grep -q '^kernel.apparmor_restrict_unprivileged_userns'; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-
-      # The sandbox tests boot Firecracker microVMs: they need /dev/kvm,
-      # which the runner has but only root may open.
-      - name: Allow /dev/kvm
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-
-      - name: Install the kernel build tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends flex bison bc libelf-dev libssl-dev
-
-      # The guest kernel takes minutes to build; it changes only with the
-      # image script and the kernel options.
-      - name: Cache the guest kernel
-        uses: actions/cache@v4
-        with:
-          path: |
-            sandbox/image/out/vmlinux
-            sandbox/image/out/vmlinux.stamp
-          key: sandbox-kernel-${{ runner.arch }}-${{ hashFiles('scripts/sandbox-image.sh', 'sandbox/image/kernel.config') }}
-
-      # Once, before the test packages run in parallel.
-      - name: Build the sandbox image
-        run: make sandbox-image
 
       - name: Test (race + coverage)
         run: |

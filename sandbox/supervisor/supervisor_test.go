@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"testing"
 	"time"
@@ -26,8 +27,6 @@ import (
 	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
-
-func TestMain(m *testing.M) { sandboxtest.Main(m) }
 
 // start starts a worker on a supervisor of config.
 func start(t *testing.T, config supervisor.Config) (*sandbox.Worker, error) {
@@ -90,6 +89,19 @@ func TestARunOpensItsTreeOnlyWhenItsBindingsChange(t *testing.T) {
 
 func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
 	killed := "sandbox: the worker ended: code -1 SIGKILL"
+	controls := func(guest func(control net.Conn)) func(context.Context) (*supervisor.VM, error) {
+		return sandboxtest.Boot(func(ctx context.Context, dial func(port uint32) (net.Conn, error)) {
+			if control, err := dial(wire.ControlPort); err == nil {
+				guest(control)
+			}
+			<-ctx.Done()
+		})
+	}
+	neverConnects := sandboxtest.Boot(func(ctx context.Context, _ func(uint32) (net.Conn, error)) { <-ctx.Done() })
+	hangsUp := controls(func(control net.Conn) { _ = control.Close() })
+	breaksProtocol := controls(func(control net.Conn) {
+		_ = wire.Write(wire.NewWriter(control), wire.GuestMessage{Type: wire.TypeDone})
+	})
 	cases := []struct {
 		name   string
 		config supervisor.Config
@@ -98,10 +110,12 @@ func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
 		{"a client that Authorize denies", supervisor.Config{Authorize: func(client *x509.Certificate) error {
 			return fmt.Errorf("%s may not start workers", client.URIs[0])
 		}}, "sandbox: the supervisor refused the worker: 403 spiffe://tacklr.test/runtime may not start workers"},
-		{"a Firecracker that cannot start", supervisor.Config{Firecracker: "/nonexistent/firecracker"}, "sandbox: the supervisor refused the worker: 500 the worker could not start"},
-		{"a guest that does not connect in the boot timeout", supervisor.Config{Kernel: sandboxtest.KernelNeverConnects, BootTimeout: time.Millisecond}, killed},
-		{"a guest that closed its connection, at the stop timeout", supervisor.Config{Kernel: sandboxtest.KernelHangsUp, StopTimeout: time.Millisecond}, killed},
-		{"a guest that breaks the protocol", supervisor.Config{Kernel: sandboxtest.KernelBreaksProtocol}, killed},
+		{"a VM that cannot boot", supervisor.Config{Boot: func(context.Context) (*supervisor.VM, error) {
+			return nil, errors.New("no /dev/kvm")
+		}}, "sandbox: the supervisor refused the worker: 500 the worker could not start"},
+		{"a guest that does not connect in the boot timeout", supervisor.Config{Boot: neverConnects, BootTimeout: time.Millisecond}, killed},
+		{"a guest that closed its connection, at the stop timeout", supervisor.Config{Boot: hangsUp, StopTimeout: time.Millisecond}, killed},
+		{"a guest that breaks the protocol", supervisor.Config{Boot: breaksProtocol}, killed},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -138,13 +152,14 @@ func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
 func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
 	ca := tlstest.NewAuthority(t)
 	valid := func() supervisor.Config {
-		return supervisor.Config{Firecracker: "/usr/bin/firecracker", Kernel: "/dev/null", Rootfs: "/dev/null", TLS: ca.ServerConfig(t)}
+		return supervisor.Config{Boot: sandboxtest.Boot(func(context.Context, func(uint32) (net.Conn, error)) {}), TLS: ca.ServerConfig(t)}
 	}
 	cases := []struct {
 		name   string
 		change func(*supervisor.Config)
 		err    string
 	}{
+		{"no Boot", func(c *supervisor.Config) { c.Boot = nil }, "supervisor: Boot is required"},
 		{"no TLS", func(c *supervisor.Config) { c.TLS = nil }, "supervisor: TLS is required"},
 		{"no client roots", func(c *supervisor.Config) { c.TLS.ClientCAs = nil }, "supervisor: TLS.ClientCAs is required to verify clients"},
 		{"a per-client TLS config", func(c *supervisor.Config) {

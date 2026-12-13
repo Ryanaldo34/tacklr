@@ -1,12 +1,11 @@
 // Package supervisor runs sandboxed workers on one host for the session
-// runtime (package internal/sandbox is the client). Each worker is a Firecracker
-// microVM.
+// runtime (package internal/sandbox is the client). Each worker is a
+// microVM that Config.Boot boots: Firecracker (Firecracker.Boot) on a
+// sandbox host.
 //
 // A client opens one HTTP/2 stream over mTLS for each worker, and names the
-// session first. The supervisor boots a VM: Firecracker in new user, pid,
-// mount, network, IPC, UTS and cgroup namespaces, with the guest kernel,
-// the read-only root file system image, no network device, and a vsock
-// device. The guest's init, the worker (sandbox/worker), mounts
+// session first. The supervisor boots a VM, with no network device. The
+// guest's init, the worker (sandbox/worker), mounts
 // /workspace over 9P2000.L on one vsock connection, which the supervisor
 // serves itself, and sends ready on another. Then the supervisor relays
 // control frames between the stream and the guest: only a run's output
@@ -70,29 +69,29 @@ import (
 const (
 	defaultStopTimeout = 5 * time.Second
 	defaultBootTimeout = 10 * time.Second
-	defaultVCPUs       = 1
-	defaultMemoryMiB   = 512
 	readHeaderTimeout  = 10 * time.Second
 )
 
+// Exit is how a VM ended: the exit of its VMM. Signal SIGKILL means that
+// the supervisor killed the VM.
+type Exit = wire.Exit
+
+// VM is a VM that Config.Boot booted: the listeners that its guest
+// connects to, on the host's control port and workspace port, and Wait,
+// which returns how the VM ended once it has ended, and removes what it
+// left on the host.
+type VM struct {
+	Control   net.Listener
+	Workspace net.Listener
+	Wait      func() Exit
+}
+
 // Config configures a Supervisor.
 type Config struct {
-	// Firecracker is the path of the firecracker binary. The supervisor's
-	// user must be able to open /dev/kvm.
-	Firecracker string
-	// Kernel is the path of the guest kernel (make sandbox-image):
-	// it has 9P and vsock built in.
-	Kernel string
-	// Rootfs is the path of the guest's root file system image
-	// (make sandbox-image): ext4 with the worker as its init. Every VM
-	// opens it read-only.
-	Rootfs string
-	// VCPUs is the vCPU count of each VM. Zero is 1.
-	VCPUs int
-	// MemoryMiB is the memory of each VM. Zero is 512.
-	MemoryMiB int
-	// Log, if set, gets Firecracker's log and each guest's console.
-	Log io.Writer
+	// Boot boots the VM of one worker, which ends when ctx ends, or fails
+	// with why it could not start. It is required: Firecracker.Boot on a
+	// sandbox host.
+	Boot func(ctx context.Context) (*VM, error)
 	// TLS is the server's TLS configuration. It must have the server
 	// certificate (Certificates or GetCertificate) and ClientCAs, the roots
 	// that verify client certificates. The supervisor sets TLS 1.3 as the
@@ -122,28 +121,21 @@ type Config struct {
 
 // Supervisor starts and watches the workers of one host.
 type Supervisor struct {
-	config  Config
-	machine machine
-	tls     *tls.Config
+	config Config
+	tls    *tls.Config
 }
 
 // New checks config and returns a Supervisor.
 func New(config Config) (*Supervisor, error) {
 	switch {
+	case config.Boot == nil:
+		return nil, errors.New("supervisor: Boot is required")
 	case config.TLS == nil:
 		return nil, errors.New("supervisor: TLS is required")
 	case config.TLS.ClientCAs == nil:
 		return nil, errors.New("supervisor: TLS.ClientCAs is required to verify clients")
 	case config.TLS.GetConfigForClient != nil:
 		return nil, errors.New("supervisor: TLS.GetConfigForClient is not supported")
-	}
-	m := machine{
-		firecracker: config.Firecracker,
-		kernel:      config.Kernel,
-		rootfs:      config.Rootfs,
-		vcpus:       cmp.Or(config.VCPUs, defaultVCPUs),
-		memoryMiB:   cmp.Or(config.MemoryMiB, defaultMemoryMiB),
-		log:         config.Log,
 	}
 	config.StopTimeout = cmp.Or(config.StopTimeout, defaultStopTimeout)
 	config.BootTimeout = cmp.Or(config.BootTimeout, defaultBootTimeout)
@@ -153,7 +145,7 @@ func New(config Config) (*Supervisor, error) {
 	serverTLS := config.TLS.Clone()
 	serverTLS.MinVersion = tls.VersionTLS13
 	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
-	return &Supervisor{config: config, machine: m, tls: serverTLS}, nil
+	return &Supervisor{config: config, tls: serverTLS}, nil
 }
 
 // Serve accepts mTLS connections on listener until ctx ends. When ctx
@@ -201,7 +193,7 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	ctx, span := telemetry.Tracer().Start(telemetry.Carrier(open.Message.Trace).Context(r.Context()), spanBoot, trace.WithAttributes(attribute.String(telemetry.AttrGenAIConversationID, session)))
 	vm, kill := context.WithCancel(r.Context())
 	defer kill()
-	p, err := startProcess(vm, s.machine)
+	booted, err := s.config.Boot(vm)
 	if err != nil {
 		endSpan(ctx, span, err)
 		http.Error(w, "the worker could not start", http.StatusInternalServerError)
@@ -218,21 +210,22 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	creds := &broker{asks: make(chan ask)}
 	ws := newWorkspace(r.Context(), vfs.NewFiles(new(vfs.MountSession)))
-	boot, booted := context.WithTimeout(p.ended, s.config.BootTimeout)
-	defer booted()
+	p := watch(vm, booted)
+	boot, bootEnded := context.WithTimeout(p.ended, s.config.BootTimeout)
+	defer bootEnded()
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		if conn, err := accept(boot, p.workspace); err == nil {
+		if conn, err := accept(boot, p.Workspace); err == nil {
 			_ = p9.NewServer(ws).Handle(conn, conn)
 		}
 	}()
 	defer func() {
 		kill()
 		<-served
-		p.close()
+		<-p.ended.Done()
 	}()
-	guest, err := accept(boot, p.control)
+	guest, err := accept(boot, p.Control)
 	endSpan(ctx, span, err)
 	if err != nil {
 		kill()
@@ -255,6 +248,35 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		session:     session,
 		stopTimeout: s.config.StopTimeout,
 	}.run(r.Context())
+}
+
+// process is a booted VM that the supervisor watches: ended is done once
+// the VM has ended, and status, how it ended, is set before.
+type process struct {
+	*VM
+	ended  context.Context
+	status *Exit
+}
+
+// watch watches vm, which ctx's end kills, until it has ended.
+func watch(ctx context.Context, vm *VM) *process {
+	ended, end := context.WithCancel(context.WithoutCancel(ctx))
+	p := &process{VM: vm, ended: ended}
+	go func() {
+		exit := vm.Wait()
+		p.status = &exit
+		end()
+	}()
+	return p
+}
+
+// accept waits for the guest to connect to l, once, and stops listening.
+// It fails when ctx ends first.
+func accept(ctx context.Context, l net.Listener) (net.Conn, error) {
+	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
+	defer stop()
+	defer l.Close()
+	return l.Accept()
 }
 
 // relay is one worker's links: the client's stream (client and send) and

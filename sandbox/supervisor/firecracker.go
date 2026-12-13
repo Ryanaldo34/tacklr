@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -39,14 +40,29 @@ const (
 const vmmNamespaces = syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS |
 	syscall.CLONE_NEWNET | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS | syscall.CLONE_NEWCGROUP
 
-// machine is what each VM of a supervisor runs.
-type machine struct {
-	firecracker string
-	kernel      string
-	rootfs      string
-	vcpus       int
-	memoryMiB   int
-	log         io.Writer
+const (
+	defaultVCPUs     = 1
+	defaultMemoryMiB = 512
+)
+
+// Firecracker boots each worker's VM with Firecracker (make sandbox-image
+// builds the binary, the kernel and the root file system): Boot is a
+// Config.Boot. The supervisor's user must be able to open /dev/kvm and
+// create user namespaces.
+type Firecracker struct {
+	// Path is the path of the firecracker binary.
+	Path string
+	// Kernel is the path of the guest kernel: it has 9P and vsock built in.
+	Kernel string
+	// Rootfs is the path of the guest's root file system image: ext4 with
+	// the worker as its init. Every VM opens it read-only.
+	Rootfs string
+	// VCPUs is the vCPU count of each VM. Zero is 1.
+	VCPUs int
+	// MemoryMiB is the memory of each VM. Zero is 512.
+	MemoryMiB int
+	// Log, if set, gets Firecracker's log and each guest's console.
+	Log io.Writer
 }
 
 // vmConfig is Firecracker's configuration file (--config-file).
@@ -73,51 +89,43 @@ type vmDrive struct {
 	IsReadOnly   bool   `json:"is_read_only"`
 }
 
-// process is one running VM: the listeners of the guest's connections to
-// the host, and its end. ended is done once the VM has ended, and status,
-// how it ended, is set before. cleanup removes what the VM left on the
-// host.
-type process struct {
-	control   net.Listener
-	workspace net.Listener
-	ended     context.Context
-	status    *wire.Exit
-	cleanup   func()
-}
-
-// startProcess boots a VM of m. Firecracker runs with no API socket, from
-// a configuration file in a new directory, in new namespaces, with an
-// empty environment, in the supervisor's working directory. Its stdout (its log and the guest's console) goes to
-// m.log. The guest connects to the listeners of the VM's vsock ports.
-// When ctx ends, Firecracker is killed: it is the first process of its pid
-// namespace, so the whole namespace, and the VM, ends with it.
-func startProcess(ctx context.Context, m machine) (_ *process, err error) {
+// Boot boots a VM. Firecracker runs with no API socket, from a
+// configuration file in a new directory, in new user, pid, mount,
+// network, IPC, UTS and cgroup namespaces, with an empty environment, in
+// the supervisor's working directory. Its stdout (its log and the guest's
+// console) goes to f.Log. The guest connects to the Unix sockets of the
+// VM's vsock ports. When ctx ends, Firecracker is killed: it is the first
+// process of its pid namespace, so the whole namespace, and the VM, ends
+// with it. The VM's Wait removes its directory.
+func (f Firecracker) Boot(ctx context.Context) (_ *VM, err error) {
 	dir, err := os.MkdirTemp("", "tacklr-vm-")
 	if err != nil {
 		return nil, fmt.Errorf("supervisor: the VM directory: %w", err)
 	}
-	ended, end := context.WithCancel(context.WithoutCancel(ctx))
-	p := &process{ended: ended, cleanup: func() { _ = os.RemoveAll(dir) }}
+	vm := &VM{}
 	defer func() {
 		if err != nil {
-			end()
-			p.closeListeners()
+			for _, l := range []net.Listener{vm.Control, vm.Workspace} {
+				if l != nil {
+					_ = l.Close()
+				}
+			}
 			_ = os.RemoveAll(dir)
 		}
 	}()
 	vsock := filepath.Join(dir, "v.sock")
-	if p.control, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, wire.ControlPort)); err != nil {
+	if vm.Control, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, wire.ControlPort)); err != nil {
 		return nil, fmt.Errorf("supervisor: the control socket: %w", err)
 	}
-	if p.workspace, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, wire.WorkspacePort)); err != nil {
+	if vm.Workspace, err = net.Listen("unix", fmt.Sprintf("%s_%d", vsock, wire.WorkspacePort)); err != nil {
 		return nil, fmt.Errorf("supervisor: the workspace socket: %w", err)
 	}
 	var config vmConfig
-	config.BootSource.KernelImagePath = m.kernel
+	config.BootSource.KernelImagePath = f.Kernel
 	config.BootSource.BootArgs = bootArgs
-	config.Drives = []vmDrive{{DriveID: "root", PathOnHost: m.rootfs, IsRootDevice: true, IsReadOnly: true}}
-	config.Machine.VCPUCount = m.vcpus
-	config.Machine.MemSizeMiB = m.memoryMiB
+	config.Drives = []vmDrive{{DriveID: "root", PathOnHost: f.Rootfs, IsRootDevice: true, IsReadOnly: true}}
+	config.Machine.VCPUCount = cmp.Or(f.VCPUs, defaultVCPUs)
+	config.Machine.MemSizeMiB = cmp.Or(f.MemoryMiB, defaultMemoryMiB)
 	config.Vsock.GuestCID = guestCID
 	config.Vsock.UDSPath = vsock
 	encoded, _ := json.Marshal(config)
@@ -125,9 +133,9 @@ func startProcess(ctx context.Context, m machine) (_ *process, err error) {
 	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
 		return nil, fmt.Errorf("supervisor: the VM configuration: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, m.firecracker, "--no-api", "--config-file", configPath, "--level", "Warning") //nolint:gosec // G204: the host's own Firecracker, from its Config
+	cmd := exec.CommandContext(ctx, f.Path, "--no-api", "--config-file", configPath, "--level", "Warning") //nolint:gosec // G204: the host's own Firecracker, from its configuration
 	cmd.Env = []string{}
-	cmd.Stdout, cmd.Stderr = m.log, m.log
+	cmd.Stdout, cmd.Stderr = f.Log, f.Log
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:                 vmmNamespaces,
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: vmmUID, HostID: os.Getuid(), Size: 1}},
@@ -139,44 +147,14 @@ func startProcess(ctx context.Context, m machine) (_ *process, err error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("supervisor: start Firecracker: %w", err)
 	}
-	go func() {
+	vm.Wait = func() Exit {
 		_ = cmd.Wait()
-		p.status = exitOf(cmd.ProcessState)
-		end()
-	}()
-	return p, nil
-}
-
-// accept waits for the guest to connect to l, once, and stops listening.
-// It fails when ctx ends first.
-func accept(ctx context.Context, l net.Listener) (net.Conn, error) {
-	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
-	defer stop()
-	defer l.Close()
-	return l.Accept()
-}
-
-// closeListeners stops listening for the guest.
-func (p *process) closeListeners() {
-	for _, l := range []net.Listener{p.control, p.workspace} {
-		if l != nil {
-			_ = l.Close()
+		_ = os.RemoveAll(dir)
+		status, _ := cmd.ProcessState.Sys().(syscall.WaitStatus)
+		if status.Signaled() {
+			return Exit{Code: -1, Signal: unix.SignalName(status.Signal())}
 		}
+		return Exit{Code: status.ExitStatus()}
 	}
-}
-
-// close waits until the VM has ended, and removes what it left.
-func (p *process) close() {
-	<-p.ended.Done()
-	p.closeListeners()
-	p.cleanup()
-}
-
-// exitOf is how a Firecracker process ended.
-func exitOf(state *os.ProcessState) *wire.Exit {
-	status, _ := state.Sys().(syscall.WaitStatus)
-	if status.Signaled() {
-		return &wire.Exit{Code: -1, Signal: unix.SignalName(status.Signal())}
-	}
-	return &wire.Exit{Code: status.ExitStatus()}
+	return vm, nil
 }

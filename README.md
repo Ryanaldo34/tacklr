@@ -49,10 +49,10 @@ Read [AGENTS.md](AGENTS.md) for the coding and testing standards. Tacklr support
 ```bash
 make cover          # all tests with the race detector, and the coverage gate
 make lint
-make sandbox-image  # the sandbox VM image
+make e2e            # real Firecracker microVMs: builds the sandbox image, needs /dev/kvm
 ```
 
-The tests need Docker, and the sandbox tests need `/dev/kvm`.
+The tests need Docker. The e2e tests are not part of the suite and never run in CI.
 
 ## License
 

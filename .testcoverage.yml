@@ -31,4 +31,6 @@ exclude:
     - internal/tlstest
     # The sandbox supervisor and worker for tests.
     - sandbox/sandboxtest
+    # Boots real microVMs: the e2e tests (make e2e) cover it.
+    - sandbox/supervisor/firecracker.go
 
