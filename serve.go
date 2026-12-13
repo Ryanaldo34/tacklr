@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -26,6 +27,8 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	"github.com/ryanaldo34/tacklr/session"
 	"github.com/ryanaldo34/tacklr/skills"
+	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // ErrReplaced is the error an agent host's serve loop ends with once a newer
@@ -98,6 +101,15 @@ type AgentHost struct {
 	// lists each skill's name and description, and read_skill reads one.
 	// Nil: none.
 	Skills skills.Provider
+	// Filesystems are the filesystems the agent host serves its sessions'
+	// sandboxes, by name: a mount of kind mount.ProviderHost names one in
+	// its mount.ParamFilesystem, and the file gateway sends each call of
+	// it through the engine to the agent host, which opens the filesystem
+	// for the call's slot and answers it (vfs.Serve). The slot's Token
+	// gets its credentials from Credentials, for the root of the session's
+	// tree. Any vfs.Open serves: the agent host's own code, or vfs.Local
+	// and vfs.S3.
+	Filesystems map[string]vfs.Open
 	// Credentials is the agent host's source of its users' credentials, by
 	// the id of a session tree's root: its tools' side effects read them,
 	// and the engine asks it for the ones it uses (an MCP server's
@@ -175,6 +187,11 @@ type HostedAgent struct {
 	// specialists, knowledge, sandbox, web, skills, ask, children), it
 	// turns off.
 	BuiltinsDisabled []string
+	// Mounts are the folders its sessions' sandboxes mount under
+	// /workspace, by alias, unless the session binds another of the same
+	// alias (session.Create.Mounts): the agent host's Filesystems
+	// (mount.ProviderHost) and the user's cloud folders alike.
+	Mounts []mount.Binding
 }
 
 // HostedSpecialist is a specialist of an agent host, which an agent or
@@ -182,10 +199,12 @@ type HostedAgent struct {
 // CallContext.Spawn): what it does, for the model that spawns it, and
 // like a HostedAgent, the model profile it runs on, its instructions,
 // the agent host's tools it calls, by Tool.Name, the specialists it may
-// spawn in turn, and the built-in tools and groups it turns off.
+// spawn in turn, the built-in tools and groups it turns off, and the
+// folders its sessions mount.
 type HostedSpecialist struct {
 	Name, Description, Model, Instructions string
 	Tools, Specialists, BuiltinsDisabled   []string
+	Mounts                                 []mount.Binding
 }
 
 // Knowledge is an agent host's brain: its store and graph (nil: none),
@@ -272,6 +291,7 @@ func Serve(ctx context.Context, link Link, b AgentHost) error {
 func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.Secrets, map[string]*Tool, error) {
 	m := agenthost.Manifest{AgentHost: agenthost.Info{Name: b.Name, Version: b.Version}, HostHooks: agenthost.HostHooks{
 		Credentials: b.Credentials != nil, Scope: b.Scope != nil, Authorize: b.Authorize != nil,
+		Filesystems: slices.Sorted(maps.Keys(b.Filesystems)),
 	}}
 	s := agenthost.Secrets{Providers: map[string]agenthost.Provider{}, MCP: map[string]agenthost.MCPSecrets{}}
 	var catalog []skills.Summary
@@ -332,12 +352,12 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		prompt, names, lock := sessionOf(fmt.Sprintf("agent %q (agents[%d])", a.Name, i), a.Instructions, a.Tools, a.Specialists, a.BuiltinsDisabled)
 		m.Agents = append(m.Agents, agenthost.Agent{
 			Name: a.Name, Default: a.Default, Model: a.Model, Prompt: prompt, Tools: names, MCP: a.MCP,
-			Specialists: a.Specialists, PlanLock: lock,
+			Specialists: a.Specialists, Mounts: a.Mounts, PlanLock: lock,
 		})
 	}
 	for i, sp := range b.Specialists {
 		prompt, names, _ := sessionOf(fmt.Sprintf("specialist %q (specialists[%d])", sp.Name, i), sp.Instructions, sp.Tools, sp.Specialists, sp.BuiltinsDisabled)
-		m.Specialists = append(m.Specialists, agenthost.Specialist{Name: sp.Name, Description: sp.Description, Model: sp.Model, Prompt: prompt, Tools: names, Specialists: sp.Specialists})
+		m.Specialists = append(m.Specialists, agenthost.Specialist{Name: sp.Name, Description: sp.Description, Model: sp.Model, Prompt: prompt, Tools: names, Specialists: sp.Specialists, Mounts: sp.Mounts})
 	}
 	for _, server := range b.MCP {
 		srv := server.Server

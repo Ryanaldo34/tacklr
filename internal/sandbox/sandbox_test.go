@@ -7,10 +7,12 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/internal/drivetest"
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
@@ -27,15 +29,15 @@ import (
 )
 
 // newClient is a client of a supervisor of config, whose workers' files
-// a gateway of files serves, and whose folders get their credentials from
-// creds.
-func newClient(t *testing.T, config supervisor.Config, files gateway.Config, creds Credentials) *Client {
+// a gateway of files serves, whose folders get their credentials from
+// creds, and whose folders the agent host serves answer from host.
+func newClient(t *testing.T, config supervisor.Config, files gateway.Config, creds Credentials, host Files) *Client {
 	t.Helper()
 	ca := tlstest.NewAuthority(t)
 	return NewClient(
 		Endpoint{Address: sandboxtest.Start(t, ca, config), TLS: tlstest.ClientConfig(t, ca, ca)},
 		Endpoint{Address: sandboxtest.Gateway(t, ca, files), TLS: tlstest.ClientConfig(t, ca, ca)},
-		creds,
+		creds, host,
 	)
 }
 
@@ -47,7 +49,7 @@ func drive(t *testing.T, api *drivetest.FX) gateway.Config {
 // start starts a worker on a supervisor of config.
 func start(t *testing.T, config supervisor.Config) *Worker {
 	t.Helper()
-	worker, err := newClient(t, config, gateway.Config{}, nil).Start(t.Context(), "s", "root")
+	worker, err := newClient(t, config, gateway.Config{}, nil, nil).Start(t.Context(), "s", "root")
 	require.NoError(t, err)
 	t.Cleanup(worker.Close)
 	return worker
@@ -119,7 +121,7 @@ func TestRunEndsWithItsContext(t *testing.T) {
 func TestWarmKeepsItsWorkerUntilItEnds(t *testing.T) {
 	api := drivetest.Tree()
 	api.Fail(drivetest.Fault{Call: "files.list", Status: http.StatusUnauthorized})
-	warm := NewWarm(newClient(t, supervisor.Config{}, drive(t, api), credstest.New(agenthost.Credential{Name: "drive", Token: "t"})), "s", "root")
+	warm := NewWarm(newClient(t, supervisor.Config{}, drive(t, api), credstest.New(agenthost.Credential{Name: "drive", Token: "t"}), nil), "s", "root")
 	defer warm.Close()
 	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}
 
@@ -149,7 +151,7 @@ func TestWarmReportsAWorkerThatCannotStart(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			warm := NewWarm(newClient(t, c.config, c.files, nil), "s", "root")
+			warm := NewWarm(newClient(t, c.config, c.files, nil, nil), "s", "root")
 
 			_, err := warm.Run(t.Context(), "true", nil)
 
@@ -167,7 +169,7 @@ func TestWarmOutputIsTheExitAndTheValidOutputWithinTheCap(t *testing.T) {
 		{"output and an exit", "printf done; printf '\\377' >&2; exit 3", Output{Exit: 3, Stdout: "done", Stderr: "\uFFFD"}},
 		{"output over the cap", "head -c 1048577 /dev/zero | tr '\\0' x", Output{Truncated: true, Stdout: strings.Repeat("x", OutputCap)}},
 	}
-	warm := NewWarm(newClient(t, supervisor.Config{}, gateway.Config{}, nil), "s", "root")
+	warm := NewWarm(newClient(t, supervisor.Config{}, gateway.Config{}, nil, nil), "s", "root")
 	defer warm.Close()
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -198,7 +200,7 @@ func TestAFolderWhoseCredentialTheClientCannotGetDoesNotOpen(t *testing.T) {
 	folder := []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root-a"}}}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			worker, err := newClient(t, supervisor.Config{}, drive(t, drivetest.Tree()), c.creds).Start(t.Context(), "s", "root")
+			worker, err := newClient(t, supervisor.Config{}, drive(t, drivetest.Tree()), c.creds, nil).Start(t.Context(), "s", "root")
 			require.NoError(t, err)
 			t.Cleanup(worker.Close)
 
@@ -207,4 +209,33 @@ func TestAFolderWhoseCredentialTheClientCannotGetDoesNotOpen(t *testing.T) {
 			c.check(t, runErr)
 		})
 	}
+}
+
+// TestARunWhoseHostFolderLapsesEndsNamingIt: the calls of a folder the
+// agent host serves reach its Files with the worker's session and the
+// root of its tree, and a folder whose credential lapses there ends the
+// run naming it.
+func TestARunWhoseHostFolderLapsesEndsNamingIt(t *testing.T) {
+	var asked []gw.FileCall
+	var mu sync.Mutex
+	lapsed := func(context.Context, vfs.Slot) (vfs.Provider, error) {
+		return nil, &credential.Expired{Credentials: []string{"notes"}}
+	}
+	files := func(ctx context.Context, c gw.FileCall, data []byte) (gw.FileResult, []byte) {
+		mu.Lock()
+		asked = append(asked, c)
+		mu.Unlock()
+		return vfs.Serve(ctx, lapsed, vfs.Slot{Name: c.Mount, Binding: *c.Binding}, c, data)
+	}
+	notes := mount.Binding{Provider: mount.ProviderHost, Params: map[string]string{mount.ParamName: "notes", mount.ParamFilesystem: "notes"}}
+	worker, err := newClient(t, supervisor.Config{}, gateway.Config{}, nil, files).Start(t.Context(), "s", "root")
+	require.NoError(t, err)
+	defer worker.Close()
+
+	_, runErr := worker.Run(t.Context(), "echo walk notes/a.txt > ../vm; sleep 30", []mount.Binding{notes}, io.Discard, io.Discard)
+
+	require.Equal(t, &fault.Expired{Credentials: []string{"notes"}}, runErr)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, gw.FileCall{Op: gw.OpStat, Mount: "notes", Path: "a.txt", Binding: &notes, Session: "s", Root: "root"}, asked[0])
 }

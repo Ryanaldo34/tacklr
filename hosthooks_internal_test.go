@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/credstest"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	gw "github.com/ryanaldo34/tacklr/internal/wire/gateway"
+	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // asked is what an agent host of hooks answers the host hook request e.
@@ -34,10 +40,19 @@ func asked(t *testing.T, hooks map[string]hookFunc, e agenthost.Envelope) agenth
 // TestServeHost_answersEachHostHookWithWhatTheAgentHostGives: credentials
 // get and refresh are the user's credential of the session tree's root,
 // or the source's error, an expiry as auth_expired; scope is the
-// session's knowledge scope; authorize is the decision; a request that
-// does not decode, and a hook that panics, is an error.
+// session's knowledge scope; authorize is the decision; fs is the result
+// of a call of its filesystem, or not mounted for a filesystem it has not;
+// a request that does not decode, and a hook that panics, is an error.
 func TestServeHost_answersEachHostHookWithWhatTheAgentHostGives(t *testing.T) {
 	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list := func(filesystem string) agenthost.Envelope {
+		binding := mount.Binding{Provider: mount.ProviderHost, Params: map[string]string{mount.ParamName: "notes", mount.ParamFilesystem: filesystem}}
+		return agenthost.New(agenthost.TypeFile, nil, agenthost.Raw(gw.Pack(gw.FileCall{Op: gw.OpList, Mount: "notes", Binding: &binding}, nil)))
+	}
 	crm := func() *credstest.Store {
 		creds := credstest.New(credential.Credential{Name: "crm", Token: "tok"})
 		creds.Renews(credential.Credential{Name: "crm", Token: "tok2"})
@@ -46,6 +61,7 @@ func TestServeHost_answersEachHostHookWithWhatTheAgentHostGives(t *testing.T) {
 	down := credstest.New()
 	down.Fail(errors.New("vault down"))
 	b := AgentHost{
+		Filesystems: map[string]vfs.Open{"notes": vfs.Local(dir)},
 		Scope: func(_ context.Context, s ScopeRequest) (KnowledgeScope, error) {
 			if s.Root == "" {
 				panic("no root")
@@ -78,6 +94,10 @@ func TestServeHost_answersEachHostHookWithWhatTheAgentHostGives(t *testing.T) {
 			agenthost.TypeResult, `{"allow":true,"reason":"ops prompts s1"}`},
 		"an authorize that does not decode": {nil, agenthost.New(agenthost.TypeAuthorize, nil, "not an authorize"),
 			agenthost.TypeError, ""},
+		"fs":                            {nil, list("notes"), agenthost.TypeResult, `{"entries":[{"name":"a.txt"}]}` + "\n"},
+		"fs of a filesystem it has not": {nil, list("gone"), agenthost.TypeResult, `{"error":{"code":"not mounted","message":"not mounted"}}` + "\n"},
+		"an fs call that does not decode": {nil, agenthost.New(agenthost.TypeFile, nil, agenthost.Raw("not a call")),
+			agenthost.TypeError, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -106,7 +126,7 @@ func TestServeHost_aHookTheAgentHostDoesNotImplementIsAViolation(t *testing.T) {
 	m, _, _, err := b.manifest(t.Context())
 
 	// Assert
-	if scope.Type != agenthost.TypeViolation || m.HostHooks != (agenthost.HostHooks{Authorize: true}) {
+	if scope.Type != agenthost.TypeViolation || !reflect.DeepEqual(m.HostHooks, agenthost.HostHooks{Authorize: true}) {
 		t.Fatalf("scope answered %q, the manifest names %+v (%v); want a violation, and authorize alone", scope.Type, m.HostHooks, err)
 	}
 }

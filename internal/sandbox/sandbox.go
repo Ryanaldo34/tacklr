@@ -10,10 +10,11 @@
 // gateway opens with the bindings of the run; its folders ask the client
 // for their credentials on the grant stream, which it gets from its own
 // source for the root of the session's tree, so no credential reaches the
-// sandbox host.
+// sandbox host. The folders the agent host serves send their calls on the
+// grant stream too, and the client answers them with its Files.
 //
 //	client := sandbox.NewClient(sandbox.Endpoint{Address: "worker-host:7443", TLS: supervisorTLS},
-//		sandbox.Endpoint{Address: "gateway:7443", TLS: gatewayTLS}, creds)
+//		sandbox.Endpoint{Address: "gateway:7443", TLS: gatewayTLS}, creds, files)
 //	worker, err := client.Start(ctx, sessionID, rootID)
 //	if err != nil { ... }
 //	defer worker.Close()
@@ -109,6 +110,12 @@ type Credentials interface {
 	Refresh(ctx context.Context, root string, stale gw.Credential) (gw.Credential, error)
 }
 
+// Files answers c, a call of a folder the agent host serves, of the
+// session and the root of the tree c names, with data a write's bytes:
+// its result, with a read's bytes, or the error of a call that failed,
+// one that did not reach the agent host among them.
+type Files func(ctx context.Context, c gw.FileCall, data []byte) (gw.FileResult, []byte)
+
 // Endpoint is where the client dials a supervisor or a file gateway: its
 // address, host:port, and the TLS configuration with the client
 // certificate and the roots that verify it. Its server name, TLS's
@@ -128,6 +135,7 @@ type Client struct {
 	gateway, gatewayName, name string
 	supervisorHTTP, grantHTTP  *http.Client
 	creds                      Credentials
+	files                      Files
 }
 
 // NewClient returns a client for supervisor, whose workers' files gateway
@@ -135,8 +143,9 @@ type Client struct {
 // roots that verify the server. The client requires TLS 1.3 and HTTP/2.
 // creds is where the workers' folders get their credentials, for the
 // root of the session's tree: the gateway holds none, and asks the client
-// on the worker's grant stream.
-func NewClient(supervisor, gateway Endpoint, creds Credentials) *Client {
+// on the worker's grant stream. files answers the calls of the folders the
+// agent host serves, which the gateway sends on the same stream.
+func NewClient(supervisor, gateway Endpoint, creds Credentials, files Files) *Client {
 	name := supervisor.TLS.ServerName
 	if name == "" {
 		name, _, _ = net.SplitHostPort(supervisor.Address)
@@ -150,6 +159,7 @@ func NewClient(supervisor, gateway Endpoint, creds Credentials) *Client {
 		supervisorHTTP: http2Client(supervisor.TLS),
 		grantHTTP:      http2Client(gateway.TLS),
 		creds:          creds,
+		files:          files,
 	}
 }
 
@@ -226,7 +236,7 @@ func (c *Client) Start(ctx context.Context, session, root string) (*Worker, erro
 		return nil, err
 	}
 	w := &Worker{
-		root: root, creds: c.creds, cancel: cancel,
+		session: session, root: root, creds: c.creds, files: c.files, cancel: cancel,
 		pipe: worker.pipe, send: wire.NewWriter(worker.pipe), body: worker.body, recv: wire.NewReader(worker.body),
 		grantPipe: grant.pipe, grantSend: gw.NewWriter(grant.pipe), grantBody: grant.body,
 		bound: make(chan gw.Message, 1),
@@ -238,17 +248,19 @@ func (c *Client) Start(ctx context.Context, session, root string) (*Worker, erro
 	return w, nil
 }
 
-// Worker is one running worker of a session of the tree whose root is
-// root, whose folders get their credentials from creds. Runs on it go one
-// at a time (running), and so do the binds of its grant.
+// Worker is one running worker of session, of the tree whose root is
+// root, whose folders get their credentials from creds, and the folders
+// the agent host serves their calls' results from files. Runs on it go
+// one at a time (running), and so do the binds of its grant.
 type Worker struct {
-	root   string
-	creds  Credentials
-	cancel context.CancelFunc
-	pipe   *io.PipeWriter
-	send   *frame.Writer
-	body   io.ReadCloser
-	recv   *frame.Reader
+	session, root string
+	creds         Credentials
+	files         Files
+	cancel        context.CancelFunc
+	pipe          *io.PipeWriter
+	send          *frame.Writer
+	body          io.ReadCloser
+	recv          *frame.Reader
 
 	grantPipe *io.PipeWriter
 	grantSend *frame.Writer
@@ -344,9 +356,9 @@ func (w *Worker) Close() {
 
 // serveGrant takes the gateway's messages on the grant stream from recv
 // until it ends, which closes the worker and bound: it answers each
-// credentials request, and hands each bound to the bind that waits for
-// it. A worker has one bind at a time, so a bound never waits for bound's
-// room.
+// credentials request, answers each file call as it goes on (file), and
+// hands each bound to the bind that waits for it. A worker has one bind
+// at a time, so a bound never waits for bound's room.
 func (w *Worker) serveGrant(ctx context.Context, recv *frame.Reader) {
 	defer close(w.bound)
 	defer w.Close()
@@ -359,6 +371,8 @@ func (w *Worker) serveGrant(ctx context.Context, recv *frame.Reader) {
 			w.bound <- m
 		case m.Type == gw.TypeCredentialsGet || m.Type == gw.TypeCredentialsRefresh:
 			_ = gw.Write(w.grantSend, w.answer(ctx, m))
+		case m.Type == gw.TypeFile:
+			go func() { _ = gw.Write(w.grantSend, w.file(ctx, m)) }()
 		}
 	}
 }
@@ -390,6 +404,16 @@ func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.Clien
 		w.Close()
 		return wire.ClientMessage{}, err
 	}
+}
+
+// file is the answer to the gateway's file call m, of the worker's
+// session and the root of its tree, in the trace m carries: the result
+// files gives.
+func (w *Worker) file(ctx context.Context, m gw.Message) gw.Message {
+	c := m.File
+	c.Session, c.Root = w.session, w.root
+	r, data := w.files(telemetry.Carrier(m.Trace).Context(ctx), c, m.Data)
+	return gw.Message{Type: gw.TypeFileResult, Re: m.ID, Result: r, Data: data}
 }
 
 // answer is the answer to the gateway's credentials request m, for the

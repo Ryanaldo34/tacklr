@@ -36,7 +36,7 @@ func newClient(t *testing.T, config supervisor.Config, files gateway.Config) *sa
 	return sandbox.NewClient(
 		sandbox.Endpoint{Address: sandboxtest.Start(t, ca, config), TLS: tlstest.ClientConfig(t, ca, ca)},
 		sandbox.Endpoint{Address: sandboxtest.Gateway(t, ca, files), TLS: tlstest.ClientConfig(t, ca, ca)},
-		nil,
+		nil, nil,
 	)
 }
 
@@ -89,7 +89,7 @@ func TestARunReachesItsGatewayByTheServerNameItsClientVerifiesItAs(t *testing.T)
 	client := sandbox.NewClient(
 		sandbox.Endpoint{Address: sandboxtest.Start(t, ca, supervisor.Config{}), TLS: tlstest.ClientConfig(t, ca, ca)},
 		sandbox.Endpoint{Address: sandboxtest.Gateway(t, ca, gateway.Config{TLS: ca.NamedServerConfig(t, "gateway.test")}), TLS: gatewayTLS},
-		nil,
+		nil, nil,
 	)
 	worker, err := client.Start(t.Context(), "s", "root")
 	require.NoError(t, err)
@@ -156,7 +156,7 @@ func TestSupervisorRefusesAClientCertificateFromAnotherAuthority(t *testing.T) {
 	supervisorAt := sandbox.Endpoint{Address: sandboxtest.Start(t, ca, supervisor.Config{}), TLS: tlstest.ClientConfig(t, ca, tlstest.NewAuthority(t))}
 	gatewayAt := sandbox.Endpoint{Address: sandboxtest.Gateway(t, ca, gateway.Config{}), TLS: tlstest.ClientConfig(t, ca, ca)}
 
-	_, err := sandbox.NewClient(supervisorAt, gatewayAt, nil).Start(t.Context(), "s", "s")
+	_, err := sandbox.NewClient(supervisorAt, gatewayAt, nil, nil).Start(t.Context(), "s", "s")
 
 	require.ErrorContains(t, err, "sandbox: start a worker on the supervisor:")
 }

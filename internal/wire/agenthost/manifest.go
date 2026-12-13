@@ -12,6 +12,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Manifest is what an agent host serves: its agents, specialists, models, tools,
@@ -119,7 +120,7 @@ func (m Manifest) Session(agent, specialist string) (Agent, Specialist, error) {
 		a = m.Agents[i]
 	}
 	if specialist == "" {
-		return a, Specialist{Name: a.Name, Model: a.Model, Prompt: a.Prompt, Tools: a.Tools, Specialists: a.Specialists}, nil
+		return a, Specialist{Name: a.Name, Model: a.Model, Prompt: a.Prompt, Tools: a.Tools, Specialists: a.Specialists, Mounts: a.Mounts}, nil
 	}
 	i := slices.IndexFunc(m.Specialists, func(s Specialist) bool { return s.Name == specialist })
 	if i < 0 {
@@ -189,25 +190,29 @@ type Embedder struct {
 
 // Agent is an agent a session runs. Tools are qualified tool names, MCP
 // server names and Specialists specialist names, each of the manifest's.
+// Mounts are the folders its sessions mount unless the session binds
+// another of the same name.
 type Agent struct {
-	Name        string    `json:"name"`
-	Default     bool      `json:"default,omitempty"`
-	Model       string    `json:"model"`
-	Prompt      []Section `json:"prompt"`
-	Tools       []string  `json:"tools"`
-	MCP         []string  `json:"mcp,omitempty"`
-	Specialists []string  `json:"specialists,omitempty"`
-	PlanLock    bool      `json:"plan_lock,omitempty"`
+	Name        string          `json:"name"`
+	Default     bool            `json:"default,omitempty"`
+	Model       string          `json:"model"`
+	Prompt      []Section       `json:"prompt"`
+	Tools       []string        `json:"tools"`
+	MCP         []string        `json:"mcp,omitempty"`
+	Specialists []string        `json:"specialists,omitempty"`
+	Mounts      []mount.Binding `json:"mounts,omitempty"`
+	PlanLock    bool            `json:"plan_lock,omitempty"`
 }
 
 // Specialist is an agent an agent or specialist starts as a child session.
 type Specialist struct {
-	Name        string    `json:"name"`
-	Description string    `json:"description,omitempty"`
-	Model       string    `json:"model"`
-	Prompt      []Section `json:"prompt"`
-	Tools       []string  `json:"tools"`
-	Specialists []string  `json:"specialists,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Model       string          `json:"model"`
+	Prompt      []Section       `json:"prompt"`
+	Tools       []string        `json:"tools"`
+	Specialists []string        `json:"specialists,omitempty"`
+	Mounts      []mount.Binding `json:"mounts,omitempty"`
 }
 
 // Section is one section of a system prompt.
@@ -216,11 +221,13 @@ type Section struct {
 	Text string `json:"text"`
 }
 
-// HostHooks are the host hooks the agent host implements.
+// HostHooks are the host hooks the agent host implements, and the names
+// of the filesystems its file hook serves.
 type HostHooks struct {
-	Credentials bool `json:"credentials,omitempty"`
-	Authorize   bool `json:"authorize,omitempty"`
-	Scope       bool `json:"scope,omitempty"`
+	Credentials bool     `json:"credentials,omitempty"`
+	Authorize   bool     `json:"authorize,omitempty"`
+	Scope       bool     `json:"scope,omitempty"`
+	Filesystems []string `json:"filesystems,omitempty"`
 }
 
 // Secrets is everything sensitive the engine needs to run an agent host's
@@ -409,7 +416,18 @@ func Validate(m Manifest, s Secrets) error {
 		}
 	}
 
-	refs := func(at, model string, toolNames, specialists []string) {
+	refs := func(at, model string, toolNames, specialists []string, mounts []mount.Binding) {
+		aliases := map[string]bool{}
+		for j, b := range mounts {
+			alias := b.Alias()
+			if alias == "" || aliases[alias] {
+				fail("%s: mount %d has no name or another mount's: give each mount a name of its own", at, j)
+			}
+			aliases[alias] = true
+			if fs := b.Params[mount.ParamFilesystem]; b.Provider == mount.ProviderHost && !slices.Contains(m.HostHooks.Filesystems, fs) {
+				fail("%s: mount %q is of filesystem %q, which is none of the agent host's filesystems", at, alias, fs)
+			}
+		}
 		if !models[model] {
 			fail("%s: model profile %q is none of the agent host's: name one of its model profiles", at, model)
 		}
@@ -437,7 +455,7 @@ func Validate(m Manifest, s Secrets) error {
 		if a.Default {
 			defaults++
 		}
-		refs(at, a.Model, a.Tools, a.Specialists)
+		refs(at, a.Model, a.Tools, a.Specialists, a.Mounts)
 		for _, name := range a.MCP {
 			if !servers[name] {
 				fail("%s: MCP server %q is none of the agent host's MCP servers", at, name)
@@ -454,7 +472,7 @@ func Validate(m Manifest, s Secrets) error {
 			fail("%s has no name or another specialist's: give each specialist a name of its own", at)
 		}
 		specialists[sp.Name] = true
-		refs(at, sp.Model, sp.Tools, sp.Specialists)
+		refs(at, sp.Model, sp.Tools, sp.Specialists, sp.Mounts)
 	}
 
 	switch sandboxed := slices.ContainsFunc(m.Tools, func(t Tool) bool { return t.Sandbox }); {

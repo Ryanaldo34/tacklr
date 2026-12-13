@@ -35,6 +35,7 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // api is an engine over a memory ledger with an agent host registered,
@@ -290,7 +291,9 @@ func authorizing(decide func(agenthost.Authorize) agenthost.Decision) (agenthost
 func TestHostAPI_eachRouteRunsItsCommandOnTheEngine(t *testing.T) {
 	t.Parallel()
 	// Arrange
-	a := serve(t, registrytest.Manifest(), registrytest.Secrets(answers(t)), registrytest.Tools{})
+	m := registrytest.Manifest()
+	m.Agents[0].Mounts = []mount.Binding{{Provider: mount.ProviderGoogleDrive, Params: map[string]string{mount.ParamName: "drive", mount.ParamFolderID: "root"}}}
+	a := serve(t, m, registrytest.Secrets(answers(t)), registrytest.Tools{})
 	ctx := t.Context()
 	other := engine.New(engine.Config{Ledger: a.ledger, Registry: a.reg, Addr: "other"})
 	t.Cleanup(func() { _ = other.Shutdown(context.Background()) })

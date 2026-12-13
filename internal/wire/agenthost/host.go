@@ -10,12 +10,15 @@ import (
 // result or an error, and the stream ends. A credentials hook answers
 // Credential, scope ScopeOf and authorize Decision; an error of kind
 // auth_expired from a credentials hook is a user who has no credential, or
-// must reconnect.
+// must reconnect. A file hook's body is a gateway.FileCall with a write's
+// bytes, as gateway.Pack makes it, and its result's is the
+// gateway.FileResult with a read's bytes: each is Raw.
 const (
 	TypeCredentialsGet     = "credentials.get"
 	TypeCredentialsRefresh = "credentials.refresh"
 	TypeScope              = "scope"
 	TypeAuthorize          = "authorize"
+	TypeFile               = "fs"
 )
 
 // CredentialsGet is the body of credentials.get: the credential Name of

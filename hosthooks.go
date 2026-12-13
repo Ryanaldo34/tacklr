@@ -13,6 +13,9 @@ import (
 	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/agenthost"
+	gw "github.com/ryanaldo34/tacklr/internal/wire/gateway"
+	"github.com/ryanaldo34/tacklr/vfs"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // ScopeRequest is the session whose knowledge scope the engine asks an
@@ -63,10 +66,20 @@ type hookFunc func(ctx context.Context, e agenthost.Envelope) (any, error)
 
 // hostHooks are the host hooks b implements, by the type of their
 // request, with creds as its credentials: credentials.get and
-// credentials.refresh with credentials, scope with Scope and authorize
-// with Authorize.
+// credentials.refresh with credentials, scope with Scope, authorize with
+// Authorize, and fs, which answers the calls of its Filesystems, a
+// filesystem it has not being not mounted.
 func (b AgentHost) hostHooks(creds credential.Credentials) map[string]hookFunc {
 	hooks := map[string]hookFunc{}
+	hooks[agenthost.TypeFile] = func(ctx context.Context, e agenthost.Envelope) (any, error) {
+		c, data, err := gw.Unpack[gw.FileCall](e.Body)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %w", ErrInvalid, e.Type, err)
+		}
+		slot := vfs.Slot{Session: c.Session, Name: c.Mount, Binding: *c.Binding, Token: &vfs.Holder{Credentials: creds, Session: c.Root, Name: c.Mount}}
+		r, out := vfs.Serve(ctx, b.Filesystems[c.Binding.Params[mount.ParamFilesystem]], slot, c, data)
+		return agenthost.Raw(gw.Pack(r, out)), nil
+	}
 	if creds != nil {
 		hooks[agenthost.TypeCredentialsGet] = func(ctx context.Context, e agenthost.Envelope) (any, error) {
 			return hookOf(e, func(r agenthost.CredentialsGet) (any, error) {
