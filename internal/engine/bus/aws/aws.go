@@ -1,10 +1,7 @@
 // Package aws is the engine's bus adapter for AWS: commands from an SQS
 // FIFO queue (Queue) and events on an SNS FIFO topic (Topic), over
 // hand-written clients of their HTTP APIs signed with Signature Version
-// 4. Credentials come from the standard sources a container has, in
-// order: the environment, a web identity token (EKS IRSA), the container
-// credentials endpoint (ECS, EKS Pod Identity), then the instance
-// metadata service (IMDSv2).
+// 4, with the credentials of the environment's awsauth.Chain.
 package aws
 
 import (
@@ -18,6 +15,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/ryanaldo34/tacklr/internal/awsauth"
 )
 
 // Config is where the adapter reaches AWS. It is infrastructure
@@ -57,13 +56,13 @@ func (e *Error) Error() string {
 type client struct {
 	cfg   Config
 	hc    *http.Client
-	creds *credentials
+	creds *awsauth.Chain
 }
 
 // newClient is a client of cfg over hc (nil: http.DefaultClient).
 func newClient(cfg Config, hc *http.Client) *client {
 	hc = cmp.Or(hc, http.DefaultClient)
-	return &client{cfg: cfg, hc: hc, creds: &credentials{hc: hc, region: cfg.Region}}
+	return &client{cfg: cfg, hc: hc, creds: awsauth.New(hc, cfg.Region)}
 }
 
 // call posts body, of contentType, to service with the extra headers,
@@ -73,7 +72,7 @@ func newClient(cfg Config, hc *http.Client) *client {
 func (c *client) call(ctx context.Context, wait time.Duration, service, contentType string, headers map[string]string, body []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, wait+cmp.Or(c.cfg.Timeout, 30*time.Second))
 	defer cancel()
-	creds, err := c.creds.get(ctx)
+	creds, err := c.creds.Get(ctx)
 	if err != nil {
 		return nil, err
 	}

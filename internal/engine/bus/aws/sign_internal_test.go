@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ryanaldo34/tacklr/internal/awsauth"
 )
 
 // TestSign_matchesAWSsTestSuite: requests of the AWS Signature Version 4
@@ -12,7 +14,7 @@ import (
 func TestSign_matchesAWSsTestSuite(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2015, 8, 30, 12, 36, 0, 0, time.UTC)
-	key := creds{ID: "AKIDEXAMPLE", Secret: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
+	key := awsauth.Credentials{ID: "AKIDEXAMPLE", Secret: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
 	for name, tc := range map[string]struct {
 		method, url, contentType, body, want string
 	}{

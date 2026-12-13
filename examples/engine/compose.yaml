@@ -1,5 +1,7 @@
 # The engine example: Postgres, the engine and the example agent host,
-# over the development mTLS material of cmd/certs in ./certs.
+# over the development mTLS material of cmd/certs in ./certs. With
+# compose.sandbox.yaml, the agent host runs scripts with run_command on a
+# sandbox supervisor and a file gateway.
 name: tacklr-example
 
 services:

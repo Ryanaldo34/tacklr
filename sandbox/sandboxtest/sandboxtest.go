@@ -1,5 +1,6 @@
-// Package sandboxtest starts sandbox supervisors for tests: a supervisor
-// on a loopback port whose VMs boot in-process (Boot). Each VM's guest is
+// Package sandboxtest starts sandbox supervisors and file gateways for
+// tests: a supervisor on a loopback port whose VMs boot in-process (Boot),
+// a gateway on another (Gateway), and a grant on a gateway (Grant). Each VM's guest is
 // a func of the test process that dials the supervisor's listeners over
 // loopback, with no VMM, guest image, /dev/kvm or namespaces. By default
 // it is the real worker (package sandbox/worker), serving runs with
@@ -9,7 +10,10 @@ package sandboxtest
 import (
 	"bufio"
 	"context"
+	"errors"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,10 +24,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
+	gw "github.com/ryanaldo34/tacklr/internal/wire/gateway"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
+	"github.com/ryanaldo34/tacklr/sandbox/gateway"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 	"github.com/ryanaldo34/tacklr/sandbox/worker"
+	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 // Guest is the guest of an in-process VM: it runs until the VM powers off
@@ -71,7 +79,8 @@ func Boot(guest Guest) func(ctx context.Context) (*supervisor.VM, error) {
 }
 
 // Start serves a supervisor of config on a loopback port with ca's server
-// TLS, until the test ends, and returns its address. A config with no Boot
+// TLS, until the test ends, and returns its address. A config with no
+// GatewayTLS dials gateways with a client certificate of ca. A config with no Boot
 // boots VMs whose guest is the worker: it attaches to /workspace over 9P
 // and serves the control port with worker.Serve and /bin/bash, as the
 // test's user, in a new directory of its own, which is not the
@@ -84,6 +93,9 @@ func Start(t *testing.T, ca *tlstest.Authority, config supervisor.Config) string
 		config.Boot = Boot(serve)
 	}
 	config.TLS = ca.ServerConfig(t)
+	if config.GatewayTLS == nil {
+		config.GatewayTLS = tlstest.ClientConfig(t, ca, ca)
+	}
 	sup, err := supervisor.New(config)
 	require.NoError(t, err)
 	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -92,6 +104,94 @@ func Start(t *testing.T, ca *tlstest.Authority, config supervisor.Config) string
 	go func() { served <- sup.Serve(t.Context(), listener) }()
 	t.Cleanup(func() { require.NoError(t, <-served) })
 	return listener.Addr().String()
+}
+
+// Gateway starts a file gateway of config on a loopback port with a
+// server certificate of ca, which trusts ca's clients, and returns its
+// address. It serves until the test ends.
+func Gateway(t *testing.T, ca *tlstest.Authority, config gateway.Config) string {
+	t.Helper()
+	config.TLS = ca.ServerConfig(t)
+	g, err := gateway.New(config)
+	require.NoError(t, err)
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() { served <- g.Serve(t.Context(), listener) }()
+	t.Cleanup(func() { require.NoError(t, <-served) })
+	return listener.Addr().String()
+}
+
+// Grant opens a grant of session s, of the tree whose root is root, on the
+// gateway at address, for the supervisor named supervisor, as the session
+// runtime does, with a client certificate of ca; it binds bindings, and
+// answers the gateway's credential requests from creds for root until
+// the grant ends. It returns the grant and the gateway's answer to the
+// bind, once it comes. end ends the stream, as the runtime does when its worker ends,
+// and returns once the gateway has ended the grant; the test's end ends
+// it too.
+func Grant(t *testing.T, ca *tlstest.Authority, address, supervisor string, bindings []mount.Binding, creds credential.Credentials) (grant string, bound <-chan gw.Message, end func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlstest.ClientConfig(t, ca, ca), Protocols: protocols}}
+	requests, send := io.Pipe()
+	context.AfterFunc(ctx, func() { _ = send.Close() })
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+address+gw.GrantPath, requests)
+	require.NoError(t, err)
+	out := gw.NewWriter(send)
+	go func() {
+		_ = gw.Write(out, gw.Message{Type: gw.TypeOpen, Session: "s", Root: "root", Supervisor: supervisor})
+	}()
+	response, err := client.Do(request)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	context.AfterFunc(ctx, func() { _ = response.Body.Close() })
+	in := gw.NewReader(response.Body)
+	require.NoError(t, gw.Write(out, gw.Message{Type: gw.TypeBind, ID: 1, Bindings: bindings}))
+	answers := make(chan gw.Message, 1)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		for {
+			m, err := gw.Read(in)
+			switch {
+			case err != nil:
+				return
+			case m.Type == gw.TypeBound:
+				answers <- m
+			default:
+				go func() { _ = gw.Write(out, answer(ctx, creds, "root", m)) }()
+			}
+		}
+	}()
+	end = func() {
+		_ = send.Close()
+		<-ended
+	}
+	return response.Header.Get(gw.GrantHeader), answers, end
+}
+
+// answer is the answer of creds, for root, to the gateway's credentials
+// request m.
+func answer(ctx context.Context, creds credential.Credentials, root string, m gw.Message) gw.Message {
+	var c credential.Credential
+	var err error
+	if m.Type == gw.TypeCredentialsGet {
+		c, err = creds.Get(ctx, root, m.Name)
+	} else {
+		c, err = creds.Refresh(ctx, root, m.Credential)
+	}
+	a := gw.Message{Type: gw.TypeCredentials, Re: m.ID, Credential: c}
+	switch {
+	case errors.Is(err, credential.ErrExpired):
+		a.Expired = []string{m.Name}
+	case err != nil:
+		a.Error = err.Error()
+	}
+	return a
 }
 
 // serve is the worker's guest: it attaches to /workspace, serves the

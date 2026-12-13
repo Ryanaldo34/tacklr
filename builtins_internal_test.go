@@ -103,8 +103,11 @@ func TestBuiltins_aCallTheyCannotServeIsTheModelsToCorrect(t *testing.T) {
 		tool, args string
 	}{
 		"the arguments do not fit the tool's schema": {AgentHost{}, "ask_user", `{"question":3}`},
-		"command is required":                        {AgentHost{Sandbox: &Sandbox{Address: "sbx-1:7443", CA: ca.PEM(), Cert: cert, Key: key}}, "run_command", `{"command":" "}`},
-		"title is required":                          {AgentHost{Knowledge: k}, "save", `{"kind":"note","title":" "}`},
+		"command is required": {AgentHost{Sandbox: &Sandbox{
+			Supervisor: SandboxServer{Address: "sbx-1:7443", CA: ca.PEM(), Cert: cert, Key: key},
+			Gateway:    SandboxServer{Address: "gateway:7443", CA: ca.PEM(), Cert: cert, Key: key},
+		}}, "run_command", `{"command":" "}`},
+		"title is required": {AgentHost{Knowledge: k}, "save", `{"kind":"note","title":" "}`},
 	} {
 		t.Run(want, func(t *testing.T) {
 			t.Parallel()

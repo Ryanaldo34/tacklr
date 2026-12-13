@@ -22,69 +22,75 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/sandbox"
 	"github.com/ryanaldo34/tacklr/internal/tlstest"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
+	"github.com/ryanaldo34/tacklr/sandbox/gateway"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 	"github.com/ryanaldo34/tacklr/vfs"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
-// start starts a worker on a supervisor of config.
-func start(t *testing.T, config supervisor.Config) (*sandbox.Worker, error) {
+// newClient is a client of a supervisor of config, whose workers' files
+// a gateway of files serves.
+func newClient(t *testing.T, config supervisor.Config, files gateway.Config) *sandbox.Client {
 	t.Helper()
 	ca := tlstest.NewAuthority(t)
-	worker, err := sandbox.NewClient(sandboxtest.Start(t, ca, config), tlstest.ClientConfig(t, ca, ca), nil).Start(t.Context(), "s", "root")
+	return sandbox.NewClient(
+		sandbox.Endpoint{Address: sandboxtest.Start(t, ca, config), TLS: tlstest.ClientConfig(t, ca, ca)},
+		sandbox.Endpoint{Address: sandboxtest.Gateway(t, ca, files), TLS: tlstest.ClientConfig(t, ca, ca)},
+		nil,
+	)
+}
+
+// start starts a worker on a supervisor of config, whose files a gateway
+// of files serves.
+func start(t *testing.T, config supervisor.Config, files gateway.Config) (*sandbox.Worker, error) {
+	t.Helper()
+	worker, err := newClient(t, config, files).Start(t.Context(), "s", "root")
 	if err == nil {
 		t.Cleanup(worker.Close)
 	}
 	return worker, err
 }
 
-// TestARunOpensItsTreeOnlyWhenItsBindingsChange: a run with the last
-// run's bindings works on the tree that is open, one with others opens
-// its own, and one whose tree cannot open fails; the runs are spans of
-// the caller's trace.
-func TestARunOpensItsTreeOnlyWhenItsBindingsChange(t *testing.T) {
+// TestEachRunOpensTheGatewaysTreeInTheCallersTrace: every run opens the
+// tree its gateway serves, the gateway opens it again only for bindings
+// that changed, and the runs, the opens and the gateway's calls are spans
+// of the caller's trace.
+func TestEachRunOpensTheGatewaysTreeInTheCallersTrace(t *testing.T) {
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 	recorded := tracetest.NewSpanRecorder()
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorded)))
-	opens := make(chan []mount.Binding, 4)
-	ca := tlstest.NewAuthority(t)
-	client := sandbox.NewClient(sandboxtest.Start(t, ca, supervisor.Config{Workspace: func(ctx context.Context, session string, req vfs.Request) (*vfs.MountSession, error) {
-		opens <- req.Bindings
-		if req.Bindings[0].Provider == "broken" {
-			return nil, errors.New("no folder")
-		}
-		return vfs.Tree()(ctx, session, req)
-	}}), tlstest.ClientConfig(t, ca, ca), nil)
 	callerTrace := trace.TraceID{1}
 	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: callerTrace, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled}))
-	worker, err := client.Start(ctx, "s", "root")
+	worker, err := newClient(t, supervisor.Config{}, gateway.Config{Mounts: []gateway.Mount{{Name: "work", Open: vfs.Local(t.TempDir())}}}).Start(ctx, "s", "root")
 	require.NoError(t, err)
 	defer worker.Close()
-	drive := []mount.Binding{{Provider: mount.ProviderGoogleDrive}}
-	broken := []mount.Binding{{Provider: "broken"}}
-	mail := []mount.Binding{{Provider: mount.ProviderMicrosoft}}
-	var errs []error
 
-	for _, bindings := range [][]mount.Binding{drive, drive, broken, mail} {
-		_, err := worker.Run(ctx, "true", bindings, io.Discard, io.Discard)
-		errs = append(errs, err)
+	for range 2 {
+		_, err := worker.Run(ctx, "true", nil, io.Discard, io.Discard)
+		require.NoError(t, err)
 	}
 
-	close(opens)
-	var got [][]mount.Binding
-	for o := range opens {
-		got = append(got, o)
-	}
-	require.Equal(t, [][]mount.Binding{drive, broken, mail}, got)
-	require.Equal(t, []error{nil, nil, &sandbox.RunError{Message: "the workspace could not open: no folder"}, nil}, errs)
-	var runs int
+	spans := map[string]int{}
 	for _, span := range recorded.Ended() {
-		if span.SpanContext().TraceID() == callerTrace && span.Name() == "tacklr.sandbox.run" {
-			runs++
+		if span.SpanContext().TraceID() == callerTrace {
+			spans[span.Name()]++
 		}
 	}
-	require.Equal(t, 4, runs)
+	require.Equal(t, 2, spans["tacklr.sandbox.run"])
+	require.Equal(t, 2, spans["tacklr.sandbox.open_tree"])
+	require.Equal(t, 2, spans["tacklr.gateway.mounts"])
+	require.Equal(t, 1, spans["tacklr.gateway.bind"])
+}
+
+func TestARunWhoseGatewayTheSupervisorCannotVerifyDoesNotRun(t *testing.T) {
+	stranger := tlstest.NewAuthority(t)
+	worker, err := start(t, supervisor.Config{GatewayTLS: tlstest.ClientConfig(t, stranger, stranger)}, gateway.Config{})
+	require.NoError(t, err)
+
+	_, runErr := worker.Run(t.Context(), "true", nil, io.Discard, io.Discard)
+
+	require.ErrorContains(t, runErr, "sandbox: the worker could not run the script: the workspace could not open: ")
+	require.ErrorContains(t, runErr, "certificate signed by unknown authority")
 }
 
 func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
@@ -119,7 +125,7 @@ func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := start(t, c.config)
+			_, err := start(t, c.config, gateway.Config{})
 
 			require.EqualError(t, err, c.err)
 		})
@@ -128,11 +134,12 @@ func TestStartReportsWhyTheSupervisorHasNoWorker(t *testing.T) {
 
 func TestSupervisorRefusesAClientCertificateFromAnotherAuthority(t *testing.T) {
 	ca := tlstest.NewAuthority(t)
-	address := sandboxtest.Start(t, ca, supervisor.Config{})
+	supervisorAt := sandbox.Endpoint{Address: sandboxtest.Start(t, ca, supervisor.Config{}), TLS: tlstest.ClientConfig(t, ca, tlstest.NewAuthority(t))}
+	gatewayAt := sandbox.Endpoint{Address: sandboxtest.Gateway(t, ca, gateway.Config{}), TLS: tlstest.ClientConfig(t, ca, ca)}
 
-	_, err := sandbox.NewClient(address, tlstest.ClientConfig(t, ca, tlstest.NewAuthority(t)), nil).Start(t.Context(), "s", "s")
+	_, err := sandbox.NewClient(supervisorAt, gatewayAt, nil).Start(t.Context(), "s", "s")
 
-	require.ErrorContains(t, err, "sandbox: start a worker:")
+	require.ErrorContains(t, err, "sandbox: start a worker on the supervisor:")
 }
 
 func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
@@ -149,10 +156,23 @@ func TestSupervisorRefusesAStreamThatDoesNotStartWithOpen(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, response.StatusCode)
 }
 
+func TestServeReturnsTheErrorOfItsListener(t *testing.T) {
+	ca := tlstest.NewAuthority(t)
+	sup, err := supervisor.New(supervisor.Config{Boot: sandboxtest.Boot(func(context.Context, func(uint32) (net.Conn, error)) {}), TLS: ca.ServerConfig(t), GatewayTLS: tlstest.ClientConfig(t, ca, ca)})
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, listener.Close())
+
+	err = sup.Serve(t.Context(), listener)
+
+	require.ErrorIs(t, err, net.ErrClosed)
+}
+
 func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
 	ca := tlstest.NewAuthority(t)
 	valid := func() supervisor.Config {
-		return supervisor.Config{Boot: sandboxtest.Boot(func(context.Context, func(uint32) (net.Conn, error)) {}), TLS: ca.ServerConfig(t)}
+		return supervisor.Config{Boot: sandboxtest.Boot(func(context.Context, func(uint32) (net.Conn, error)) {}), TLS: ca.ServerConfig(t), GatewayTLS: tlstest.ClientConfig(t, ca, ca)}
 	}
 	cases := []struct {
 		name   string
@@ -165,6 +185,7 @@ func TestNewRefusesAConfigItCannotRunSafely(t *testing.T) {
 		{"a per-client TLS config", func(c *supervisor.Config) {
 			c.TLS.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }
 		}, "supervisor: TLS.GetConfigForClient is not supported"},
+		{"no gateway TLS", func(c *supervisor.Config) { c.GatewayTLS = nil }, "supervisor: GatewayTLS is required to reach the file gateways"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

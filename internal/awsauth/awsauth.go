@@ -1,4 +1,9 @@
-package aws
+// Package awsauth is the AWS credentials of the process's environment,
+// without the AWS SDK: from the standard sources a container has, in
+// order, the environment, a web identity token (EKS IRSA), the container
+// credentials endpoint (ECS, EKS Pod Identity), then the instance
+// metadata service (IMDSv2).
+package awsauth
 
 import (
 	"cmp"
@@ -16,32 +21,38 @@ import (
 	"time"
 )
 
-// creds are AWS credentials: temporary ones have a Token and expire.
-type creds struct {
+// Credentials are AWS credentials: temporary ones have a Token and expire.
+type Credentials struct {
 	ID      string    `json:"AccessKeyId"`
 	Secret  string    `json:"SecretAccessKey"`
 	Token   string    `json:"Token"`
 	Expires time.Time `json:"Expiration"`
 }
 
-// credentials are the credentials of the process's environment, from the
-// first standard source it configures, kept until five minutes before
-// they expire.
-type credentials struct {
+// Chain is the credentials of the process's environment, from the first
+// standard source it configures, kept until five minutes before they
+// expire.
+type Chain struct {
 	hc     *http.Client
 	region string
 
 	mu  sync.Mutex
-	got creds
+	got Credentials
+}
+
+// New is the Chain of the environment over hc (nil: http.DefaultClient),
+// whose web identity is exchanged at the STS of region.
+func New(hc *http.Client, region string) *Chain {
+	return &Chain{hc: cmp.Or(hc, http.DefaultClient), region: region}
 }
 
 // refreshBefore is how long before temporary credentials expire they are
 // fetched again.
 const refreshBefore = 5 * time.Minute
 
-// get is the credentials to sign with. It fails naming the source that
+// Get is the credentials to sign with. It fails naming the source that
 // failed, or when no source is configured.
-func (c *credentials) get(ctx context.Context) (creds, error) {
+func (c *Chain) Get(ctx context.Context) (Credentials, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.got.ID != "" && (c.got.Expires.IsZero() || time.Until(c.got.Expires) > refreshBefore) {
@@ -49,7 +60,7 @@ func (c *credentials) get(ctx context.Context) (creds, error) {
 	}
 	got, err := c.fetch(ctx)
 	if err != nil {
-		return creds{}, err
+		return Credentials{}, err
 	}
 	c.got = got
 	return got, nil
@@ -58,9 +69,9 @@ func (c *credentials) get(ctx context.Context) (creds, error) {
 // fetch reads the credentials of the first source the environment
 // configures: its keys, a web identity token for a role, the container
 // credentials endpoint, else the instance metadata service.
-func (c *credentials) fetch(ctx context.Context) (creds, error) {
+func (c *Chain) fetch(ctx context.Context) (Credentials, error) {
 	if id := os.Getenv("AWS_ACCESS_KEY_ID"); id != "" {
-		return creds{ID: id, Secret: os.Getenv("AWS_SECRET_ACCESS_KEY"), Token: os.Getenv("AWS_SESSION_TOKEN")}, nil
+		return Credentials{ID: id, Secret: os.Getenv("AWS_SECRET_ACCESS_KEY"), Token: os.Getenv("AWS_SESSION_TOKEN")}, nil
 	}
 	if file := os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE"); file != "" {
 		return c.webIdentity(ctx, file)
@@ -73,10 +84,10 @@ func (c *credentials) fetch(ctx context.Context) (creds, error) {
 
 // webIdentity assumes the role AWS_ROLE_ARN with the web identity token
 // in file, at STS (AWS_ENDPOINT_URL_STS, else the region's).
-func (c *credentials) webIdentity(ctx context.Context, file string) (creds, error) {
+func (c *Chain) webIdentity(ctx context.Context, file string) (Credentials, error) {
 	token, err := os.ReadFile(file) //nolint:gosec // G703: the token file the environment names
 	if err != nil {
-		return creds{}, fmt.Errorf("aws: web identity token: %w", err)
+		return Credentials{}, fmt.Errorf("aws: web identity token: %w", err)
 	}
 	form := url.Values{
 		"Action": {"AssumeRoleWithWebIdentity"}, "Version": {"2011-06-15"},
@@ -86,7 +97,7 @@ func (c *credentials) webIdentity(ctx context.Context, file string) (creds, erro
 	endpoint := cmp.Or(os.Getenv("AWS_ENDPOINT_URL_STS"), "https://sts."+c.region+".amazonaws.com")
 	body, err := c.fetchBody(ctx, http.MethodPost, endpoint+"/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, form.Encode())
 	if err != nil {
-		return creds{}, fmt.Errorf("aws: web identity: %w", err)
+		return Credentials{}, fmt.Errorf("aws: web identity: %w", err)
 	}
 	var out struct {
 		Creds struct {
@@ -97,20 +108,20 @@ func (c *credentials) webIdentity(ctx context.Context, file string) (creds, erro
 		} `xml:"AssumeRoleWithWebIdentityResult>Credentials"`
 	}
 	if err := xml.Unmarshal(body, &out); err != nil { //nolint:gosec // G709: STS's answer decodes into a typed struct
-		return creds{}, fmt.Errorf("aws: web identity: %w", err)
+		return Credentials{}, fmt.Errorf("aws: web identity: %w", err)
 	}
-	return creds(out.Creds), nil
+	return Credentials(out.Creds), nil
 }
 
 // container reads the credentials of the container credentials endpoint
 // at uri, authorized by AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE's token,
 // else AWS_CONTAINER_AUTHORIZATION_TOKEN.
-func (c *credentials) container(ctx context.Context, uri string) (creds, error) {
+func (c *Chain) container(ctx context.Context, uri string) (Credentials, error) {
 	token := os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN")
 	if file := os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"); file != "" {
 		raw, err := os.ReadFile(file) //nolint:gosec // G703: the token file the environment names
 		if err != nil {
-			return creds{}, fmt.Errorf("aws: container credentials token: %w", err)
+			return Credentials{}, fmt.Errorf("aws: container credentials token: %w", err)
 		}
 		token = strings.TrimSpace(string(raw))
 	}
@@ -123,16 +134,16 @@ func (c *credentials) container(ctx context.Context, uri string) (creds, error) 
 
 // instance reads the credentials of the instance's role from the
 // instance metadata service at base, with an IMDSv2 session token.
-func (c *credentials) instance(ctx context.Context, base string) (creds, error) {
+func (c *Chain) instance(ctx context.Context, base string) (Credentials, error) {
 	token, err := c.fetchBody(ctx, http.MethodPut, base+"/latest/api/token", map[string]string{"X-aws-ec2-metadata-token-ttl-seconds": "21600"}, "")
 	if err != nil {
-		return creds{}, fmt.Errorf("aws: no credentials in the environment, and the instance metadata service: %w", err)
+		return Credentials{}, fmt.Errorf("aws: no credentials in the environment, and the instance metadata service: %w", err)
 	}
 	headers := map[string]string{"X-aws-ec2-metadata-token": string(token)}
 	roles := base + "/latest/meta-data/iam/security-credentials/"
 	role, err := c.fetchBody(ctx, http.MethodGet, roles, headers, "")
 	if err != nil {
-		return creds{}, fmt.Errorf("aws: instance role: %w", err)
+		return Credentials{}, fmt.Errorf("aws: instance role: %w", err)
 	}
 	name, _, _ := strings.Cut(strings.TrimSpace(string(role)), "\n")
 	return c.fetchJSON(ctx, "instance credentials", roles+name, headers)
@@ -140,9 +151,9 @@ func (c *credentials) instance(ctx context.Context, base string) (creds, error) 
 
 // fetchJSON gets the JSON credentials at uri with headers; what names the
 // source in its error.
-func (c *credentials) fetchJSON(ctx context.Context, what, uri string, headers map[string]string) (creds, error) {
+func (c *Chain) fetchJSON(ctx context.Context, what, uri string, headers map[string]string) (Credentials, error) {
 	body, err := c.fetchBody(ctx, http.MethodGet, uri, headers, "")
-	var out creds
+	var out Credentials
 	if err == nil {
 		err = json.Unmarshal(body, &out)
 	}
@@ -150,14 +161,14 @@ func (c *credentials) fetchJSON(ctx context.Context, what, uri string, headers m
 		err = errors.New("no AccessKeyId")
 	}
 	if err != nil {
-		return creds{}, fmt.Errorf("aws: %s: %w", what, err)
+		return Credentials{}, fmt.Errorf("aws: %s: %w", what, err)
 	}
 	return out, nil
 }
 
 // fetchBody is the body of a method request to uri with headers and body.
 // It fails for an answer that is not 200.
-func (c *credentials) fetchBody(ctx context.Context, method, uri string, headers map[string]string, body string) ([]byte, error) {
+func (c *Chain) fetchBody(ctx context.Context, method, uri string, headers map[string]string, body string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, uri, strings.NewReader(body)) //nolint:gosec // G704: the credential endpoints the environment names
 	if err != nil {
 		return nil, err

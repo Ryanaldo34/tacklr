@@ -1,5 +1,5 @@
 # Requires Go 1.27 (go.mod).
-.PHONY: build test integration e2e vet lint fmt cover coverage check deadcode sandbox-image engine-image
+.PHONY: build test integration e2e vet lint fmt cover coverage check deadcode sandbox-image engine-image gateway-image supervisor-image
 
 # The default target compiles every package and runs no test.
 build:
@@ -40,6 +40,16 @@ sandbox-image:
 # The engine's container image, tacklr-engine, from cmd/tacklr-engine.
 engine-image:
 	docker build -f cmd/tacklr-engine/Dockerfile -t tacklr-engine .
+
+# The file gateway's container image, tacklr-gateway, from cmd/tacklr-gateway.
+gateway-image:
+	docker build -f cmd/tacklr-gateway/Dockerfile -t tacklr-gateway .
+
+# The sandbox supervisor's container image, tacklr-supervisor, from
+# cmd/tacklr-supervisor and the guest image of sandbox-image. It needs
+# BuildKit (docker buildx) for the guest's build context.
+supervisor-image: sandbox-image
+	docker build -f cmd/tacklr-supervisor/Dockerfile --build-context guest=sandbox/image/out -t tacklr-supervisor .
 
 # Functions nothing reaches: not the tests, not a main. Any finding fails.
 DEADCODE = $(CURDIR)/.bin/deadcode

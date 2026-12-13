@@ -258,15 +258,17 @@ type EmbedderSecrets struct {
 	APIKey   string `json:"api_key,omitempty"`
 }
 
-// SandboxSecrets are the sandbox supervisors the engine dials.
+// SandboxSecrets are the sandbox supervisors the engine dials, and the
+// file gateway that serves their workers' files.
 type SandboxSecrets struct {
-	Supervisors []Supervisor `json:"supervisors"`
+	Supervisors []SandboxServer `json:"supervisors"`
+	Gateway     SandboxServer   `json:"gateway"`
 }
 
-// Supervisor is one sandbox supervisor: its address, the server name and
-// CA that verify it, and the client certificate and key the engine dials
-// it with, in PEM.
-type Supervisor struct {
+// SandboxServer is one sandbox supervisor or file gateway: its address, the
+// server name and CA that verify it, and the client certificate and key
+// the engine dials it with, in PEM.
+type SandboxServer struct {
 	Address    string `json:"address"`
 	ServerName string `json:"server_name"`
 	CA         string `json:"ca"`
@@ -468,18 +470,21 @@ func Validate(m Manifest, s Secrets) error {
 		fail("secrets.sandbox is set without sandbox")
 	}
 	if s.Sandbox != nil {
-		for i, sup := range s.Sandbox.Supervisors {
-			at := fmt.Sprintf("sandbox supervisor %d", i)
-			if sup.Address == "" {
+		endpoint := func(at string, e SandboxServer) {
+			if e.Address == "" {
 				fail("%s has no address: set its host:port", at)
 			}
-			if _, err := tls.X509KeyPair([]byte(sup.Cert), []byte(sup.Key)); err != nil {
+			if _, err := tls.X509KeyPair([]byte(e.Cert), []byte(e.Key)); err != nil {
 				fail("%s: its cert and key are no PEM certificate and key the engine can dial it with: %w", at, err)
 			}
-			if !x509.NewCertPool().AppendCertsFromPEM([]byte(sup.CA)) {
+			if !x509.NewCertPool().AppendCertsFromPEM([]byte(e.CA)) {
 				fail("%s: its CA holds no PEM certificate to verify it with", at)
 			}
 		}
+		for i, sup := range s.Sandbox.Supervisors {
+			endpoint(fmt.Sprintf("sandbox supervisor %d", i), sup)
+		}
+		endpoint("sandbox gateway", s.Sandbox.Gateway)
 	}
 	return errors.Join(errs...)
 }

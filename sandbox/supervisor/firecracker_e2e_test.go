@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ryanaldo34/tacklr/sandbox/gateway"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 	"github.com/ryanaldo34/tacklr/vfs"
@@ -18,7 +19,7 @@ import (
 func TestAVMRunsAScriptOnItsWorkspace(t *testing.T) {
 	firecracker := sandboxtest.BuildImage(t)
 	dir := t.TempDir()
-	worker, err := start(t, supervisor.Config{Boot: firecracker.Boot, Workspace: vfs.Tree(vfs.At("work", vfs.Local(dir)))})
+	worker, err := start(t, supervisor.Config{Boot: firecracker.Boot}, gateway.Config{Mounts: []gateway.Mount{{Name: "work", Open: vfs.Local(dir)}}})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.txt"), []byte("b\na\n"), 0o600))
 	var stdout, stderr strings.Builder

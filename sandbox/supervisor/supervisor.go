@@ -10,20 +10,17 @@
 // serves itself, and sends ready on another. Then the supervisor relays
 // control frames between the stream and the guest: only a run's output
 // and its done reach the client, and no credential reaches the VM.
-// /workspace is empty until the first run. Each run carries the bindings
-// of its call: when they differ from the last run's, the supervisor opens
-// the session's tree with them (Config.Workspace) before it sends the run
-// on, and the run and every later 9P request see the new tree. The
-// supervisor holds no credentials: the tree's folders ask the client for
-// their tokens on the worker's stream (credentials.get and
-// credentials.refresh), which it answers for the root of the session's
-// tree it bound the stream to, and refresh them in place, so a run goes
-// on through an expiry; a token never reaches the VM. A VM's boot is a
-// span in the trace that open carries, and each run, and each open of the
-// tree, a span in the run's. A tree that cannot open because a folder's
-// credentials lapsed, and a 9P request whose folder's credentials lapsed,
-// which fails with EKEYEXPIRED and stops the run, end the run with a done
-// that names the folders.
+// /workspace is empty until the first run. The session's files are on its
+// file gateway (sandbox/gateway), which the client names in open with the
+// grant it opened there: before each run, the supervisor opens the tree
+// the gateway serves for the grant (vfs.OpenGateway) and the run and every
+// later 9P request see it. The supervisor holds no credentials and no
+// backend: every file call is a request to the gateway, which holds the
+// users' tokens, and a token never reaches the sandbox host. A VM's boot
+// is a span in the trace that open carries, and each run, and each open
+// of the tree, a span in the run's, which the gateway's requests continue.
+// A 9P request whose folder's credentials lapsed fails with EKEYEXPIRED,
+// stops the run, and ends it with a done that names the folders.
 //
 // The guest is not trusted. The supervisor holds at most wire.MaxMessage
 // of the guest's unfinished messages at once, and accepts only guest-link
@@ -47,7 +44,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"reflect"
 	"sync"
 	"time"
 
@@ -58,12 +54,10 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
-	"github.com/ryanaldo34/tacklr/credential"
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/vfs"
-	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
 const (
@@ -103,13 +97,14 @@ type Config struct {
 	// It gets the client's leaf certificate. An error gets 403 Forbidden.
 	// If it is nil, every client that ClientCAs verifies may start workers.
 	Authorize func(client *x509.Certificate) error
-	// Workspace opens a session's tree for its workers: the host's tree, as
-	// its session runtime builds it, with the bindings the client sends with
-	// each run and the client's credentials (vfs.Request), from which
-	// vfs.Tree gives each user's folder the token named by the folder's
-	// name. The supervisor serves the guest's /workspace from it; the guest
-	// never holds a credential. Nil is an empty tree.
-	Workspace vfs.OpenVFS
+	// GatewayTLS is the TLS configuration the supervisor dials the file
+	// gateways that clients name with: the client certificate the gateway
+	// checks against its grants, valid for the supervisor's server name,
+	// and the roots that verify the gateway. It is required.
+	GatewayTLS *tls.Config
+	// Codecs are the codecs of the documents the guest reads as text,
+	// beyond Drive's own, such as vfs/adapters' Word and Excel.
+	Codecs []vfs.Codec
 	// BootTimeout is the time a VM has to boot and connect. After it, the
 	// supervisor kills the VM. Zero is 10 seconds.
 	BootTimeout time.Duration
@@ -121,8 +116,9 @@ type Config struct {
 
 // Supervisor starts and watches the workers of one host.
 type Supervisor struct {
-	config Config
-	tls    *tls.Config
+	config  Config
+	tls     *tls.Config
+	gateway *http.Client
 }
 
 // New checks config and returns a Supervisor.
@@ -136,16 +132,20 @@ func New(config Config) (*Supervisor, error) {
 		return nil, errors.New("supervisor: TLS.ClientCAs is required to verify clients")
 	case config.TLS.GetConfigForClient != nil:
 		return nil, errors.New("supervisor: TLS.GetConfigForClient is not supported")
+	case config.GatewayTLS == nil:
+		return nil, errors.New("supervisor: GatewayTLS is required to reach the file gateways")
 	}
 	config.StopTimeout = cmp.Or(config.StopTimeout, defaultStopTimeout)
 	config.BootTimeout = cmp.Or(config.BootTimeout, defaultBootTimeout)
-	if config.Workspace == nil {
-		config.Workspace = vfs.Tree()
-	}
 	serverTLS := config.TLS.Clone()
 	serverTLS.MinVersion = tls.VersionTLS13
 	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
-	return &Supervisor{config: config, tls: serverTLS}, nil
+	gatewayTLS := config.GatewayTLS.Clone()
+	gatewayTLS.MinVersion = tls.VersionTLS13
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	gateway := &http.Client{Transport: telemetry.Transport(&http.Transport{TLSClientConfig: gatewayTLS, Protocols: protocols})}
+	return &Supervisor{config: config, tls: serverTLS, gateway: gateway}, nil
 }
 
 // Serve accepts mTLS connections on listener until ctx ends. When ctx
@@ -185,8 +185,8 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	client := wire.NewReader(r.Body)
 	open, err := wire.Read[wire.ClientMessage](client)
-	if err != nil || open.Message.Type != wire.TypeOpen {
-		http.Error(w, "the stream must start with open", http.StatusBadRequest)
+	if err != nil || open.Message.Type != wire.TypeOpen || open.Message.Gateway == "" || open.Message.Grant == "" {
+		http.Error(w, "the stream must start with open, naming the file gateway and the grant", http.StatusBadRequest)
 		return
 	}
 	session := open.Message.Session
@@ -208,7 +208,6 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 			_ = stream.Flush()
 		}
 	}
-	creds := &broker{asks: make(chan ask)}
 	ws := newWorkspace(r.Context(), vfs.NewFiles(new(vfs.MountSession)))
 	p := watch(vm, booted)
 	boot, bootEnded := context.WithTimeout(p.ended, s.config.BootTimeout)
@@ -241,9 +240,8 @@ func (s *Supervisor) serveWorker(w http.ResponseWriter, r *http.Request) {
 		vm:     p,
 		kill:   kill,
 		ws:     ws,
-		creds:  creds,
-		open: func(ctx context.Context, bindings []mount.Binding) (*vfs.MountSession, error) {
-			return s.config.Workspace(ctx, session, vfs.Request{Bindings: bindings, Credentials: creds})
+		open: func(ctx context.Context) (*vfs.MountSession, error) {
+			return vfs.OpenGateway(ctx, "https://"+open.Message.Gateway+"/", open.Message.Grant, s.gateway, s.config.Codecs...)
 		},
 		session:     session,
 		stopTimeout: s.config.StopTimeout,
@@ -280,11 +278,10 @@ func accept(ctx context.Context, l net.Listener) (net.Conn, error) {
 }
 
 // relay is one worker's links: the client's stream (client and send) and
-// the guest's control connection, the VM (vm, which kill ends), the
-// guest's /workspace (ws), and the credentials its folders ask the client
-// for (creds). open opens the session's tree with a run's bindings.
-// stopTimeout is the time a guest that closed its connection has to power
-// off.
+// the guest's control connection, the VM (vm, which kill ends), and the
+// guest's /workspace (ws). open opens the session's tree on its file
+// gateway. stopTimeout is the time a guest that closed its connection has
+// to power off.
 type relay struct {
 	client      io.ReadCloser
 	recv        *frame.Reader
@@ -293,18 +290,15 @@ type relay struct {
 	vm          *process
 	kill        context.CancelFunc
 	ws          *workspace
-	creds       *broker
-	open        func(ctx context.Context, bindings []mount.Binding) (*vfs.MountSession, error)
+	open        func(ctx context.Context) (*vfs.MountSession, error)
 	session     string
 	stopTimeout time.Duration
 }
 
-// opened is a tree open of a run's bindings that ended: the tree, or why
-// it did not open.
+// opened is a tree open that ended: the tree, or why it did not open.
 type opened struct {
-	tree     *vfs.MountSession
-	bindings []mount.Binding
-	err      error
+	tree *vfs.MountSession
+	err  error
 }
 
 // run moves frames between the client and the guest until the client's
@@ -312,14 +306,12 @@ type opened struct {
 // stream's, ends, which it sends the exit of. A guest that breaks the
 // protocol is killed, and one that closes its connection is killed at the
 // stop timeout. Each run is a span in the trace the run carries, and so
-// is an open of the tree: a run opens it again, in the background, when
-// its bindings differ from the last that opened it, and a tree that
-// cannot open is the run's done, naming the folders whose credentials
-// lapsed, else with its error. The first lapsed credential of a run stops
-// it, and the run's done names the folders whose credentials lapsed. The
-// folders' credential requests go to the client, and its answers back to
-// them. run closes both links and waits for their reads and the tree's
-// open before it returns.
+// is an open of the tree: each run opens it again, in the background, so
+// it sees the files as they are, and a tree that cannot open is the run's
+// done, with its error. The first lapsed credential of a run stops it,
+// and the run's done names the folders whose credentials lapsed. run
+// closes both links and waits for their reads and the tree's open before
+// it returns.
 func (l relay) run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	var reads sync.WaitGroup
@@ -334,12 +326,8 @@ func (l relay) run(ctx context.Context) {
 	endGrace := context.CancelFunc(func() {})
 	defer func() { endGrace() }()
 	var stream protocol
-	var open bool
-	var bindings []mount.Binding
 	var opening chan opened
 	var script string
-	asks := map[uint64]ask{}
-	var asked uint64
 	runCtx, runSpan := ctx, trace.Span(noop.Span{})
 	defer func() {
 		runSpan.SetAttributes(attribute.String(telemetry.AttrOutcome, telemetry.OutcomeCancelled))
@@ -355,50 +343,28 @@ func (l relay) run(ctx context.Context) {
 	for {
 		select {
 		case c := <-client:
-			if c.err == nil && c.frame.Kind == wire.KindControl && c.frame.Message.Type == wire.TypeCredentials {
-				if a, ok := asks[c.frame.Message.Re]; ok {
-					delete(asks, c.frame.Message.Re)
-					a.answer <- c.frame.Message
-				}
-				continue
-			}
 			if c.err != nil || !stream.fromClient(c.frame) {
 				return
 			}
 			run := c.frame.Message
 			runCtx, runSpan = telemetry.Tracer().Start(telemetry.Carrier(run.Trace).Context(ctx), spanRun, trace.WithAttributes(attribute.String(telemetry.AttrGenAIConversationID, l.session)))
 			l.ws.inRun(runCtx)
-			if open && reflect.DeepEqual(run.Bindings, bindings) {
-				_ = wire.Write(toGuest, wire.GuestMessage{Type: wire.TypeRun, Script: run.Script})
-				continue
-			}
 			script, opening = run.Script, make(chan opened, 1)
 			openCtx, span := telemetry.Tracer().Start(runCtx, spanOpenTree)
 			reads.Go(func() {
-				tree, err := l.open(openCtx, run.Bindings)
+				tree, err := l.open(openCtx)
 				endSpan(openCtx, span, err)
-				opening <- opened{tree: tree, bindings: run.Bindings, err: err}
+				opening <- opened{tree: tree, err: err}
 			})
 		case o := <-opening:
 			opening = nil
-			exp, lapsed := errors.AsType[*credential.Expired](o.err)
-			switch {
-			case lapsed:
-				stream.done()
-				done(wire.ClientMessage{Code: -1, Expired: exp.Credentials})
-			case o.err != nil:
+			if o.err != nil {
 				stream.done()
 				done(wire.ClientMessage{Code: -1, Error: "the workspace could not open: " + o.err.Error()})
-			default:
-				l.ws.serve(vfs.NewFiles(o.tree))
-				open, bindings = true, o.bindings
-				_ = wire.Write(toGuest, wire.GuestMessage{Type: wire.TypeRun, Script: script})
+				continue
 			}
-		case a := <-l.creds.asks:
-			asked++
-			asks[asked] = a
-			a.request.ID = asked
-			l.send(control(a.request))
+			l.ws.serve(vfs.NewFiles(o.tree))
+			_ = wire.Write(toGuest, wire.GuestMessage{Type: wire.TypeRun, Script: script})
 		case g := <-guest:
 			if errors.Is(g.err, io.EOF) {
 				guest = nil
@@ -430,57 +396,6 @@ func (l relay) run(ctx context.Context) {
 		case <-l.vm.ended.Done():
 			l.send(control(wire.ClientMessage{Type: wire.TypeExit, Exit: l.vm.status}))
 			return
-		}
-	}
-}
-
-// broker is the credentials of a worker's tree, which the supervisor does
-// not hold: each Get and Refresh asks the client on the worker's stream,
-// which answers for the root of the session's tree it bound the stream
-// to, so the session a request names is not sent. The relay sends each
-// ask, and gives it the client's answer.
-type broker struct {
-	asks chan ask
-}
-
-// ask is one credentials request to the client, and where its answer
-// goes.
-type ask struct {
-	request wire.ClientMessage
-	answer  chan wire.ClientMessage
-}
-
-// Get implements credential.Credentials.
-func (b *broker) Get(ctx context.Context, _, name string) (credential.Credential, error) {
-	return b.ask(ctx, wire.ClientMessage{Type: wire.TypeCredentialsGet, Name: name})
-}
-
-// Refresh implements credential.Credentials.
-func (b *broker) Refresh(ctx context.Context, _ string, stale credential.Credential) (credential.Credential, error) {
-	return b.ask(ctx, wire.ClientMessage{Type: wire.TypeCredentialsRefresh, Name: stale.Name, Credential: stale})
-}
-
-// ask sends request to the client and is its answer: the credential, or
-// credential.ErrExpired when the user has none or must reconnect, or the
-// error of a request the client could not answer. It fails with ctx's
-// error once ctx ends first.
-func (b *broker) ask(ctx context.Context, request wire.ClientMessage) (credential.Credential, error) {
-	a := ask{request: request, answer: make(chan wire.ClientMessage, 1)}
-	asks := b.asks
-	for {
-		select {
-		case asks <- a:
-			asks = nil
-		case m := <-a.answer:
-			switch {
-			case len(m.Expired) > 0:
-				return credential.Credential{}, credential.ErrExpired
-			case m.Error != "":
-				return credential.Credential{}, errors.New(m.Error)
-			}
-			return m.Credential, nil
-		case <-ctx.Done():
-			return credential.Credential{}, ctx.Err()
 		}
 	}
 }

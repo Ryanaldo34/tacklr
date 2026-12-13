@@ -217,11 +217,17 @@ type KnowledgeEmbedder struct {
 	Endpoint, APIKey string
 }
 
-// Sandbox is the sandbox supervisor an agent host's scripts run on: its
-// address, host:port, the server name that verifies it (empty: Address's
-// host), and in PEM, the CA bundle that verifies it and the client
-// certificate and key the engine dials it with.
+// Sandbox is the sandbox supervisor an agent host's scripts run on, and
+// the file gateway that serves their /workspace.
 type Sandbox struct {
+	Supervisor, Gateway SandboxServer
+}
+
+// SandboxServer is a sandbox supervisor or file gateway the engine dials:
+// its address, host:port, the server name that verifies it (empty:
+// Address's host), and in PEM, the CA bundle that verifies it and the
+// client certificate and key the engine dials it with.
+type SandboxServer struct {
 	Address, ServerName, CA, Cert, Key string
 }
 
@@ -353,7 +359,10 @@ func (b AgentHost) manifest(ctx context.Context) (agenthost.Manifest, agenthost.
 		m.Knowledge, s.Brain = k.wire()
 	}
 	if m.Sandbox = slices.ContainsFunc(m.Tools, func(t agenthost.Tool) bool { return t.Sandbox }); m.Sandbox && b.Sandbox != nil {
-		s.Sandbox = &agenthost.SandboxSecrets{Supervisors: []agenthost.Supervisor{agenthost.Supervisor(*b.Sandbox)}}
+		s.Sandbox = &agenthost.SandboxSecrets{
+			Supervisors: []agenthost.SandboxServer{agenthost.SandboxServer(b.Sandbox.Supervisor)},
+			Gateway:     agenthost.SandboxServer(b.Sandbox.Gateway),
+		}
 	}
 	if err := errors.Join(append(errs, agenthost.Validate(m, s))...); err != nil {
 		return m, s, nil, fmt.Errorf("%w: %w", ErrInvalid, err)
