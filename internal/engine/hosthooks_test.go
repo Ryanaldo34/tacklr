@@ -24,9 +24,11 @@ import (
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
 	"github.com/ryanaldo34/tacklr/message"
+	"github.com/ryanaldo34/tacklr/sandbox/gateway"
 	"github.com/ryanaldo34/tacklr/sandbox/sandboxtest"
 	"github.com/ryanaldo34/tacklr/sandbox/supervisor"
 	"github.com/ryanaldo34/tacklr/session"
+	"github.com/ryanaldo34/tacklr/vfs"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
 
@@ -205,7 +207,13 @@ func TestHostHooks_aSandboxFolderGetsItsTokenFromTheAgentHostOnceItIsRenewed(t *
 	m.Tools, m.Agents[0].Tools = []agenthost.Tool{registrytest.Tool("run_command")}, []string{"run_command"}
 	m.Tools[0].Sandbox, m.Sandbox = true, true
 	s := registrytest.Secrets(model)
-	s.Sandbox = &agenthost.SandboxSecrets{Supervisors: []agenthost.Supervisor{{Address: sandboxtest.Start(t, ca, supervisor.Config{Workspace: drivetest.Workspace(t, fx)}), CA: ca.PEM(), Cert: cert, Key: key}}}
+	s.Sandbox = &agenthost.SandboxSecrets{
+		Supervisors: []agenthost.SandboxServer{{Address: sandboxtest.Start(t, ca, supervisor.Config{}), CA: ca.PEM(), Cert: cert, Key: key}},
+		Gateway: agenthost.SandboxServer{
+			Address: sandboxtest.Gateway(t, ca, gateway.Config{Kinds: map[string]vfs.Open{mount.ProviderGoogleDrive: drivetest.Open(t, fx)}}),
+			CA:      ca.PEM(), Cert: cert, Key: key,
+		},
+	}
 	e, _ := registered(t, engine.Config{}, m, s, registrytest.Tools{Credentials: creds, Tools: map[string]func(registrytest.Call){
 		"run_command": asks(agenthost.TypeSandboxRun, decoded[agenthost.Script], func(r agenthost.Ran) any { return r }),
 	}})

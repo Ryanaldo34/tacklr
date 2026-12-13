@@ -102,10 +102,10 @@ func (l *live) needs(reg *registry.Registration, out *registered) []need {
 		})
 	}
 	if reg.Manifest.Sandbox {
-		sup := reg.Secrets.Sandbox.Supervisors[0]
+		sup, gateway := reg.Secrets.Sandbox.Supervisors[0], reg.Secrets.Sandbox.Gateway
 		ns = append(ns, need{
-			key:   key("sandbox", sup),
-			build: func(context.Context) (any, func(), error) { return sandboxOf(sup, l.creds), func() {}, nil },
+			key:   key("sandbox", sup, gateway),
+			build: func(context.Context) (any, func(), error) { return sandboxOf(sup, gateway, l.creds), func() {}, nil },
 			set:   func(v any) { out.Sandbox, _ = v.(*sandbox.Client) },
 		})
 	}
@@ -289,11 +289,16 @@ func brainOf(ctx context.Context, k agenthost.Knowledge, s agenthost.BrainSecret
 	return engine, closer, nil
 }
 
-// sandboxOf is the client of supervisor s, which it dials with s's
-// client certificate, verifying it with s's CA and server name (empty:
-// its address's host), and whose workers' folders get their credentials
-// from creds.
-func sandboxOf(s agenthost.Supervisor, creds sandbox.Credentials) *sandbox.Client {
+// sandboxOf is the client of supervisor sup, whose workers' files gateway
+// serves, and whose workers' folders get their credentials from creds.
+func sandboxOf(sup, gateway agenthost.SandboxServer, creds sandbox.Credentials) *sandbox.Client {
+	return sandbox.NewClient(sandboxEndpoint(sup), sandboxEndpoint(gateway), creds)
+}
+
+// sandboxEndpoint is where the engine dials s: with s's client
+// certificate, verifying it with s's CA and server name (empty: its
+// address's host).
+func sandboxEndpoint(s agenthost.SandboxServer) sandbox.Endpoint {
 	cert, _ := tls.X509KeyPair([]byte(s.Cert), []byte(s.Key))
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM([]byte(s.CA))
@@ -301,7 +306,7 @@ func sandboxOf(s agenthost.Supervisor, creds sandbox.Credentials) *sandbox.Clien
 	if name == "" {
 		name, _, _ = net.SplitHostPort(s.Address)
 	}
-	return sandbox.NewClient(s.Address, &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: roots, ServerName: name, MinVersion: tls.VersionTLS13}, creds)
+	return sandbox.Endpoint{Address: s.Address, TLS: &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: roots, ServerName: name, MinVersion: tls.VersionTLS13}}
 }
 
 // redact is err with every value of s in its text replaced, so an error a

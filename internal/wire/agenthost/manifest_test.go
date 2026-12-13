@@ -40,8 +40,11 @@ func full(t *testing.T) (Manifest, Secrets) {
 	}, Secrets{
 		Providers: map[string]Provider{"claude": {Kind: "anthropic", APIKey: "sk-secret"}},
 		Brain:     &BrainSecrets{Store: DSN{DSN: "postgres://db"}, Graph: &DSN{DSN: "http://helix"}, Embedder: &EmbedderSecrets{Endpoint: "https://api.openai.com/v1"}},
-		Sandbox:   &SandboxSecrets{Supervisors: []Supervisor{{Address: "sbx-1:7443", CA: ca.PEM(), Cert: cert, Key: key}}},
-		MCP:       map[string]MCPSecrets{"crm": {Headers: map[string]string{"X-Api-Key": "secret"}}},
+		Sandbox: &SandboxSecrets{
+			Supervisors: []SandboxServer{{Address: "sbx-1:7443", CA: ca.PEM(), Cert: cert, Key: key}},
+			Gateway:     SandboxServer{Address: "gateway:7443", CA: ca.PEM(), Cert: cert, Key: key},
+		},
+		MCP: map[string]MCPSecrets{"crm": {Headers: map[string]string{"X-Api-Key": "secret"}}},
 	}
 }
 
@@ -106,11 +109,14 @@ func TestValidateRefusesEachBrokenRuleNamingNoSecret(t *testing.T) {
 		{"sandbox secrets without sandbox", func(m *Manifest, _ *Secrets) {
 			m.Tools[2].Sandbox, m.Sandbox = false, false
 		}, "secrets.sandbox is set without sandbox"},
-		{"a supervisor the engine cannot dial", func(_ *Manifest, s *Secrets) {
-			s.Sandbox.Supervisors[0] = Supervisor{CA: "no certificate", Key: "sk-secret"}
+		{"a supervisor and a gateway the engine cannot dial", func(_ *Manifest, s *Secrets) {
+			s.Sandbox.Supervisors[0] = SandboxServer{CA: "no certificate", Key: "sk-secret"}
+			s.Sandbox.Gateway = SandboxServer{Address: "gateway:7443"}
 		}, "sandbox supervisor 0 has no address: set its host:port\n" +
 			"sandbox supervisor 0: its cert and key are no PEM certificate and key the engine can dial it with: tls: failed to find any PEM data in certificate input\n" +
-			"sandbox supervisor 0: its CA holds no PEM certificate to verify it with"},
+			"sandbox supervisor 0: its CA holds no PEM certificate to verify it with\n" +
+			"sandbox gateway: its cert and key are no PEM certificate and key the engine can dial it with: tls: failed to find any PEM data in certificate input\n" +
+			"sandbox gateway: its CA holds no PEM certificate to verify it with"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

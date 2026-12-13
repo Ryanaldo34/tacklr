@@ -414,7 +414,10 @@ func TestManifestGivesEachSessionTheBuiltinsItsAgentHostConfiguresAndItDoesNotDi
 	require.Equal(t, []any{"note"}, tools["save"].def.Schema["properties"].(map[string]any)["kind"].(map[string]any)["enum"])
 	require.True(t, m.Tools[slices.IndexFunc(m.Tools, func(t agenthost.Tool) bool { return t.Name == "run_command" })].Sandbox)
 	require.True(t, m.Sandbox)
-	require.Equal(t, []agenthost.Supervisor{agenthost.Supervisor(*sandbox)}, s.Sandbox.Supervisors)
+	require.Equal(t, &agenthost.SandboxSecrets{
+		Supervisors: []agenthost.SandboxServer{agenthost.SandboxServer(sandbox.Supervisor)},
+		Gateway:     agenthost.SandboxServer(sandbox.Gateway),
+	}, s.Sandbox)
 	require.False(t, off.Sandbox)
 	require.Nil(t, offSecrets.Sandbox)
 }
@@ -460,5 +463,8 @@ func sandboxOf(t *testing.T) *Sandbox {
 	t.Helper()
 	ca := tlstest.NewAuthority(t)
 	cert, key := ca.ClientPEM(t)
-	return &Sandbox{Address: "supervisor:7443", CA: ca.PEM(), Cert: cert, Key: key}
+	return &Sandbox{
+		Supervisor: SandboxServer{Address: "supervisor:7443", CA: ca.PEM(), Cert: cert, Key: key},
+		Gateway:    SandboxServer{Address: "gateway:7443", CA: ca.PEM(), Cert: cert, Key: key},
+	}
 }

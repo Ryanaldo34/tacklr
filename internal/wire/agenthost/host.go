@@ -1,8 +1,8 @@
 package agenthost
 
 import (
+	"github.com/ryanaldo34/tacklr/internal/wire/gateway"
 	"github.com/ryanaldo34/tacklr/internal/wire/knowledge"
-	"github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 )
 
 // The frame types of a host stream: the engine sends one host hook
@@ -35,8 +35,8 @@ type CredentialsRefresh struct {
 
 // Credential is one access token of a user: the result of credentials.get
 // and credentials.refresh. It is the one credential of every link: the
-// sandbox client's carries it too.
-type Credential = sandbox.Credential
+// grant link carries it too.
+type Credential = gateway.Credential
 
 // ScopeRequest is the body of scope: the session whose knowledge scope the
 // engine asks for, the root of its tree, its agent and its specialist.

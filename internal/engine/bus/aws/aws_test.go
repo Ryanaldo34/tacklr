@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -164,8 +163,9 @@ func TestTopic_aBatchTheTopicTookInPartCountsTheMessagesBeforeItsFirstRefusal(t 
 }
 
 // TestAdapters_failWithWhatAWSAnswered: a service's JSON or XML error, a
-// batch's refused entries, an answer that does not decode and a
-// transport that fails each fail the call with what went wrong.
+// batch's refused entries, an answer that does not decode, a transport
+// that fails and credentials that fail each fail the call with what went
+// wrong.
 func TestAdapters_failWithWhatAWSAnswered(t *testing.T) {
 	// Arrange
 	keys(t)
@@ -204,6 +204,9 @@ func TestAdapters_failWithWhatAWSAnswered(t *testing.T) {
 	_, got["unexpected EOF"] = aws.NewQueue(aws.Config{Region: "us-east-1", Endpoint: cut.URL}, nil).Receive(t.Context())
 	endpoint, _ := service(t, `{"Failed":[{"Id":"0","Code":"ReceiptHandleIsInvalid","Message":"gone"}]}`)
 	got["ReceiptHandleIsInvalid"] = aws.NewQueue(aws.Config{Region: "us-east-1", Endpoint: endpoint}, nil).Ack(t.Context(), make([]bus.Delivery, 1))
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
+	_, got["web identity token"] = aws.NewQueue(aws.Config{Region: "us-east-1", Endpoint: endpoint}, nil).Receive(t.Context())
 
 	// Assert
 	for want, err := range got {
@@ -213,138 +216,5 @@ func TestAdapters_failWithWhatAWSAnswered(t *testing.T) {
 	}
 	if e, ok := errors.AsType[*aws.Error](got["QueueDoesNotExist"]); !ok || e.Status != http.StatusBadRequest || e.Message != "no queue" {
 		t.Errorf("a JSON error is %#v; want its status, code and message", got["QueueDoesNotExist"])
-	}
-}
-
-// TestCredentials_comeFromTheFirstSourceTheEnvironmentConfigures: a web
-// identity token is exchanged at STS for the role, the container
-// endpoint is read with its token, and with neither the instance
-// metadata service gives its role's; temporary credentials are kept
-// until shortly before they expire.
-func TestCredentials_comeFromTheFirstSourceTheEnvironmentConfigures(t *testing.T) {
-	// Arrange
-	dir := t.TempDir()
-	token := filepath.Join(dir, "token")
-	if err := os.WriteFile(token, []byte("jwt\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	later := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-	soon := time.Now().Add(time.Minute).UTC().Format(time.RFC3339)
-	var mu sync.Mutex
-	var seen []string
-	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		seen = append(seen, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization")+r.Header.Get("X-aws-ec2-metadata-token")+string(body))
-		mu.Unlock()
-		switch r.URL.Path {
-		case "/sts/":
-			fmt.Fprintf(w, `<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>WEB</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>%s</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`, later)
-		case "/ecs":
-			fmt.Fprintf(w, `{"AccessKeyId":"ECS","SecretAccessKey":"s","Token":"t","Expiration":%q}`, soon)
-		case "/latest/api/token":
-			_, _ = io.WriteString(w, "imds-token")
-		case "/latest/meta-data/iam/security-credentials/":
-			_, _ = io.WriteString(w, "role\n")
-		case "/latest/meta-data/iam/security-credentials/role":
-			fmt.Fprintf(w, `{"Code":"Success","AccessKeyId":"EC2","SecretAccessKey":"s","Token":"t","Expiration":%q}`, later)
-		}
-	}))
-	t.Cleanup(src.Close)
-	endpoint, took := service(t, `{"Messages":[]}`)
-	receive := func(env map[string]string, times int) {
-		for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"} {
-			t.Setenv(k, env[k])
-		}
-		for k, v := range env {
-			t.Setenv(k, v)
-		}
-		q := aws.NewQueue(aws.Config{Region: "us-east-1", Endpoint: endpoint}, nil)
-		for range times {
-			if _, err := q.Receive(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	t.Setenv("AWS_ENDPOINT_URL_STS", src.URL+"/sts")
-	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", src.URL)
-	t.Setenv("AWS_ROLE_ARN", "arn:role")
-
-	// Act
-	receive(map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": token}, 2)
-	receive(map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": src.URL + "/ecs", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": token}, 2)
-	receive(nil, 1)
-
-	// Assert
-	var signed []string
-	for _, r := range took() {
-		_, cred, _ := strings.Cut(r.header.Get("Authorization"), "Credential=")
-		signed = append(signed, cred[:3])
-	}
-	if !slices.Equal(signed, []string{"WEB", "WEB", "ECS", "ECS", "EC2"}) {
-		t.Fatalf("signed with %v; want the web identity's twice, the container's twice and the instance's", signed)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	want := []string{
-		"POST /sts/ Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Arole&RoleSessionName=tacklr&Version=2011-06-15&WebIdentityToken=jwt",
-		"GET /ecs jwt", "GET /ecs jwt",
-		"PUT /latest/api/token ", "GET /latest/meta-data/iam/security-credentials/ imds-token", "GET /latest/meta-data/iam/security-credentials/role imds-token",
-	}
-	if !slices.Equal(seen, want) {
-		t.Fatalf("the sources saw %q; want %q", seen, want)
-	}
-}
-
-// TestCredentials_aSourceThatFailsFailsTheCallNamingIt: a token file that
-// is not there, a source that answers an error or no keys, and no source
-// at all each fail the call naming the source.
-func TestCredentials_aSourceThatFailsFailsTheCallNamingIt(t *testing.T) {
-	// Arrange
-	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/nokeys", "/latest/api/token":
-			_, _ = io.WriteString(w, "{}")
-		case "/garbled/":
-			_, _ = io.WriteString(w, "<")
-		default:
-			w.WriteHeader(http.StatusForbidden)
-		}
-	}))
-	t.Cleanup(src.Close)
-	hangsUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		c, _, _ := w.(http.Hijacker).Hijack()
-		_ = c.Close()
-	}))
-	t.Cleanup(hangsUp.Close)
-	missing := filepath.Join(t.TempDir(), "missing")
-	cases := []struct {
-		want string
-		env  map[string]string
-	}{
-		{"web identity token", map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": missing}},
-		{"web identity: POST 403", map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "/dev/null", "AWS_ENDPOINT_URL_STS": src.URL}},
-		{"web identity: XML", map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "/dev/null", "AWS_ENDPOINT_URL_STS": src.URL + "/garbled"}},
-		{"container credentials token", map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": src.URL, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": missing}},
-		{"container credentials: no AccessKeyId", map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": src.URL + "/nokeys", "AWS_CONTAINER_AUTHORIZATION_TOKEN": "t"}},
-		{"container credentials: GET 403", map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": src.URL + "/forbidden"}},
-		{"container credentials: parse", map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://bad host"}},
-		{"instance role: GET 403", map[string]string{"AWS_EC2_METADATA_SERVICE_ENDPOINT": src.URL}},
-		{"the instance metadata service", map[string]string{"AWS_EC2_METADATA_SERVICE_ENDPOINT": hangsUp.URL}},
-	}
-	vars := []string{"AWS_ACCESS_KEY_ID", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ENDPOINT_URL_STS", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_EC2_METADATA_SERVICE_ENDPOINT"}
-
-	for _, tc := range cases {
-		for _, k := range vars {
-			t.Setenv(k, tc.env[k])
-		}
-
-		// Act
-		_, err := aws.NewQueue(aws.Config{Region: "us-east-1", Endpoint: src.URL}, nil).Receive(t.Context())
-
-		// Assert
-		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: %v; want an error naming it", tc.want, err)
-		}
 	}
 }

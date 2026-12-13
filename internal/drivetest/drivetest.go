@@ -54,6 +54,9 @@ type Fault struct {
 	Status int
 	// Message is the message of the Google error reply.
 	Message string
+	// After lets this many of the calls it matches succeed before it
+	// takes one.
+	After int
 	// Cut answers 200 and then drops the connection in the body. It is
 	// for drops: a request that gets no reply at all is sent again by
 	// net/http, so the call does not fail.
@@ -140,13 +143,6 @@ func Open(t testing.TB, fx *FX) vfs.Open {
 	return vfs.Drive(srv.URL+"/", srv.Client())
 }
 
-// Workspace is a session tree for a supervisor whose one member, drive,
-// is the Drive of fx: a binding named drive mounts one of its folders.
-func Workspace(t testing.TB, fx *FX) vfs.OpenVFS {
-	t.Helper()
-	return vfs.Tree(vfs.At("drive", Open(t, fx)))
-}
-
 // ServeHTTP answers the Drive v3, Docs v1 and Sheets v4 calls of the vfs
 // clients.
 func (d *FX) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -196,6 +192,10 @@ func (d *FX) fault(w http.ResponseWriter, call, id string) bool {
 		return false
 	}
 	f := d.faults[i]
+	if f.After > 0 {
+		f.After--
+		return false
+	}
 	d.faults = slices.Delete(d.faults, i, i+1)
 	if !f.Cut {
 		writeDriveErr(w, f.Status, f.Message)

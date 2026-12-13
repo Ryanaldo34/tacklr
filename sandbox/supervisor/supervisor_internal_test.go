@@ -25,7 +25,6 @@ func TestARelayWhoseClientHangsUpClosesTheGuestsConnection(t *testing.T) {
 		vm:     &process{ended: ended},
 		kill:   kill,
 		ws:     newWorkspace(t.Context(), vfs.NewFiles(new(vfs.MountSession))),
-		creds:  &broker{asks: make(chan ask)},
 	}
 	ran := make(chan struct{})
 	go func() {

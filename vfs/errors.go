@@ -46,3 +46,21 @@ func StatusErr(status int, err error) error {
 		return err
 	}
 }
+
+// coded are the sentinel errors that cross the file gateway's files API,
+// whose text is their code there, in the order ErrorCode checks them.
+var coded = []error{
+	ErrInvalidPath, ErrNotMounted, ErrNotSupported, ErrReadOnly, ErrNotExist,
+	ErrNotDir, ErrIsDir, ErrExist, ErrNotEmpty, ErrPermission, ErrTooLarge,
+}
+
+// ErrorCode is the code of err on the file gateway's files API: the text
+// of the sentinel error it is, or "" for any other error.
+func ErrorCode(err error) string {
+	for _, s := range coded {
+		if errors.Is(err, s) {
+			return s.Error()
+		}
+	}
+	return ""
+}

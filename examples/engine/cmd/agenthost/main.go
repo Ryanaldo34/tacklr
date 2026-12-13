@@ -7,7 +7,11 @@
 // go run ./examples/engine/cmd/certs -out examples/engine/certs, then
 // MODEL_API_KEY=... docker compose -f examples/engine/compose.yaml up --build
 // starts Postgres, the engine and this agent host. Applications reach the
-// host API at https://localhost:8443 with certs/app.pem and its key.
+// host API at https://localhost:8443 with certs/app.pem and its key. On a
+// Linux host with /dev/kvm, make supervisor-image, then compose.sandbox.yaml
+// adds a sandbox supervisor and a file gateway, and the support agent runs
+// scripts with run_command on a /workspace with the gateway's scratch
+// mount.
 //
 // Its environment:
 //
@@ -18,6 +22,10 @@
 //	MODEL_ID                       the provider's model (claude-opus-5-5)
 //	MODEL_ENDPOINT                 the provider's base URL (the provider's own)
 //	MODEL_API_KEY                  required: the provider's API key
+//	SANDBOX_SUPERVISOR             the sandbox supervisor, host:port (none: no sandbox)
+//	SANDBOX_GATEWAY                with a supervisor, required: the file gateway, host:port
+//	SANDBOX_CA                     with a supervisor, required: the CA bundle of both
+//	SANDBOX_CERT, _KEY             with a supervisor, required: the engine's client certificate and key of both
 package main
 
 import (
@@ -55,9 +63,35 @@ func start() error {
 	if profile.APIKey == "" {
 		return errors.New("MODEL_API_KEY is required")
 	}
+	sandbox, err := sandboxOf(os.Getenv)
+	if err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	return tacklr.Serve(ctx, link, support(profile))
+	return tacklr.Serve(ctx, link, support(profile, sandbox))
+}
+
+// sandboxOf is the sandbox the environment getenv reads names, or nil when
+// it names no supervisor: the supervisor and the file gateway, which the
+// engine verifies with the CA bundle in SANDBOX_CA and dials with the
+// client certificate in SANDBOX_CERT and SANDBOX_KEY.
+func sandboxOf(getenv func(string) string) (*tacklr.Sandbox, error) {
+	if getenv("SANDBOX_SUPERVISOR") == "" {
+		return nil, nil
+	}
+	var pems [3]string
+	for i, name := range []string{"SANDBOX_CA", "SANDBOX_CERT", "SANDBOX_KEY"} {
+		b, err := os.ReadFile(getenv(name))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		pems[i] = string(b)
+	}
+	server := func(address string) tacklr.SandboxServer {
+		return tacklr.SandboxServer{Address: address, CA: pems[0], Cert: pems[1], Key: pems[2]}
+	}
+	return &tacklr.Sandbox{Supervisor: server(getenv("SANDBOX_SUPERVISOR")), Gateway: server(getenv("SANDBOX_GATEWAY"))}, nil
 }
 
 // linkOf is the link to the engine the environment getenv reads names:
@@ -105,8 +139,8 @@ type refundArgs struct {
 
 // support is the agent host of the support agent on profile, with its
 // tools: lookup_order reads an order, and refund_order refunds one, once
-// however often its call runs again.
-func support(profile tacklr.ModelProfile) tacklr.AgentHost {
+// however often its call runs again; and with sandbox, run_command.
+func support(profile tacklr.ModelProfile, sandbox *tacklr.Sandbox) tacklr.AgentHost {
 	lookup := tacklr.NewTool(tacklr.ToolConfig{
 		Name:        "lookup_order",
 		Description: "Look up an order of the shop by its id.",
@@ -141,6 +175,7 @@ func support(profile tacklr.ModelProfile) tacklr.AgentHost {
 		Version: "1",
 		Models:  []tacklr.ModelProfile{profile},
 		Tools:   []*tacklr.Tool{lookup, refund},
+		Sandbox: sandbox,
 		Agents: []tacklr.HostedAgent{{
 			Name: "support", Default: true, Model: profile.Name,
 			Instructions: "You are the shop's support agent. Look orders up before you answer about them, and refund one only when the customer asks.",

@@ -1,0 +1,57 @@
+# The sandbox of the engine example, over compose.yaml: a file gateway
+# with a scratch mount, and a sandbox supervisor, on which the agent host's
+# run_command runs. It needs a Linux host with /dev/kvm, the image of make
+# supervisor-image, and KVM_GID, the group of /dev/kvm (stat -c %g
+# /dev/kvm):
+#
+#	docker compose -f compose.yaml -f compose.sandbox.yaml up --build
+services:
+  agenthost:
+    environment:
+      SANDBOX_SUPERVISOR: supervisor:9444
+      SANDBOX_GATEWAY: gateway:9443
+      SANDBOX_CA: /certs/sandbox-ca.pem
+      SANDBOX_CERT: /certs/sandbox-client.pem
+      SANDBOX_KEY: /certs/sandbox-client-key.pem
+    depends_on:
+      - supervisor
+      - gateway
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: cmd/tacklr-gateway/Dockerfile
+    environment:
+      TACKLR_GATEWAY_TLS_CERT: /certs/gateway.pem
+      TACKLR_GATEWAY_TLS_KEY: /certs/gateway-key.pem
+      TACKLR_GATEWAY_CLIENT_CA: /certs/sandbox-ca.pem
+      TACKLR_GATEWAY_ENGINE_IDS: spiffe://tacklr.example/engine
+      TACKLR_GATEWAY_MOUNTS: '[{"name":"scratch","kind":"local","dir":"/data"}]'
+    volumes:
+      - ./certs:/certs:ro
+      - scratch:/data
+    restart: on-failure
+
+  # The supervisor boots Firecracker microVMs: /dev/kvm, and seccomp and
+  # AppArmor unconfined so it may make user namespaces. Development only.
+  supervisor:
+    image: tacklr-supervisor
+    environment:
+      TACKLR_SUPERVISOR_TLS_CERT: /certs/supervisor.pem
+      TACKLR_SUPERVISOR_TLS_KEY: /certs/supervisor-key.pem
+      TACKLR_SUPERVISOR_CLIENT_CA: /certs/sandbox-ca.pem
+      TACKLR_SUPERVISOR_CLIENT_IDS: spiffe://tacklr.example/engine
+      TACKLR_SUPERVISOR_GATEWAY_CA: /certs/sandbox-ca.pem
+    devices:
+      - /dev/kvm
+    group_add:
+      - "${KVM_GID:?set KVM_GID to the group of /dev/kvm: stat -c %g /dev/kvm}"
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    volumes:
+      - ./certs:/certs:ro
+    restart: on-failure
+
+volumes:
+  scratch:

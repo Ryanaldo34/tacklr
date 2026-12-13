@@ -11,13 +11,15 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ryanaldo34/tacklr/internal/awsauth"
 )
 
 // sign signs r, whose body is body, for service in region with creds at
 // now (AWS Signature Version 4): it sets X-Amz-Date, X-Amz-Security-Token
 // for temporary credentials, and Authorization, over the host, the
 // content type and every X-Amz header.
-func sign(r *http.Request, body []byte, creds creds, region, service string, now time.Time) {
+func sign(r *http.Request, body []byte, creds awsauth.Credentials, region, service string, now time.Time) {
 	stamp := now.UTC().Format("20060102T150405Z")
 	r.Header.Set("X-Amz-Date", stamp)
 	if creds.Token != "" {

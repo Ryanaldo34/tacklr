@@ -1,38 +1,48 @@
 // Package sandbox is the session runtime's client for sandboxed workers.
 //
-// A supervisor (package sandbox/supervisor) runs on each sandbox host. The
-// client opens one HTTP/2 stream over mTLS to it for each worker. The
-// worker is a Firecracker microVM with no network: it runs untrusted,
-// agent-written code. Run runs a bash script in the VM's /workspace,
-// which the supervisor serves from the session's tree, opened with the
-// bindings of the run; its folders ask the client for their credentials,
-// which it gets from its own source for the root of the session's tree.
+// A supervisor (package sandbox/supervisor) runs on each sandbox host, and
+// a file gateway (package sandbox/gateway) serves the workers' files. For
+// each worker the client opens one HTTP/2 stream over mTLS to each: a
+// grant on the gateway, then the worker on the supervisor, which it tells
+// the gateway and the grant. The worker is a Firecracker microVM with no
+// network: it runs untrusted, agent-written code. Run runs a bash script
+// in the VM's /workspace, which the supervisor serves from the tree the
+// gateway opens with the bindings of the run; its folders ask the client
+// for their credentials on the grant stream, which it gets from its own
+// source for the root of the session's tree, so no credential reaches the
+// sandbox host.
 //
-//	client := sandbox.NewClient("worker-host:7443", tlsConfig, creds)
+//	client := sandbox.NewClient(sandbox.Endpoint{Address: "worker-host:7443", TLS: supervisorTLS},
+//		sandbox.Endpoint{Address: "gateway:7443", TLS: gatewayTLS}, creds)
 //	worker, err := client.Start(ctx, sessionID, rootID)
 //	if err != nil { ... }
 //	defer worker.Close()
 //	code, err := worker.Run(ctx, "ls work | wc -l", bindings, &stdout, &stderr)
 //
-// A worker lives as long as its stream. Close ends the stream, and the
-// supervisor then kills the worker.
+// A worker lives as long as its streams. Close ends them: the supervisor
+// then kills the worker, and the gateway ends its grant. A worker whose
+// grant ends first is closed.
 package sandbox
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 
 	"github.com/ryanaldo34/tacklr/internal/telemetry"
 	"github.com/ryanaldo34/tacklr/internal/wire/fault"
 	"github.com/ryanaldo34/tacklr/internal/wire/frame"
+	gw "github.com/ryanaldo34/tacklr/internal/wire/gateway"
 	wire "github.com/ryanaldo34/tacklr/internal/wire/sandbox"
 	"github.com/ryanaldo34/tacklr/vfs/mount"
 )
@@ -63,8 +73,9 @@ func (e *ExitError) Unwrap() error {
 }
 
 // RunError is the error of Run when the worker's runtime could not run the
-// script, or the session's tree could not open with the run's bindings: a
-// reason other than the script's exit. The worker stays up.
+// script, or the session's tree could not open, on the file gateway with
+// the run's bindings or on the supervisor: a reason other than the
+// script's exit. The worker stays up.
 type RunError struct {
 	Message string
 }
@@ -73,16 +84,18 @@ func (e *RunError) Error() string {
 	return "sandbox: the worker could not run the script: " + e.Message
 }
 
-// RefusedError is the error of Start when the supervisor refuses to start a
-// worker: 400 when the stream does not start with open, 403 when the client
-// is not authorized, 500 when its VM cannot boot.
+// RefusedError is the error of Start when the file gateway refuses the
+// worker's grant or the supervisor refuses to start it (By, "gateway" or
+// "supervisor"): 400 when the stream does not start with open, 403 when
+// the client is not authorized, 500 when its VM cannot boot.
 type RefusedError struct {
+	By         string
 	StatusCode int
 	Message    string
 }
 
 func (e *RefusedError) Error() string {
-	return fmt.Sprintf("sandbox: the supervisor refused the worker: %d %s", e.StatusCode, e.Message)
+	return fmt.Sprintf("sandbox: the %s refused the worker: %d %s", e.By, e.StatusCode, e.Message)
 }
 
 // Credentials is the source of the users' credentials the workers'
@@ -92,76 +105,133 @@ func (e *RefusedError) Error() string {
 // fault.ErrAuthExpired when the user must reconnect. Any other error is
 // transient.
 type Credentials interface {
-	Get(ctx context.Context, root, name string) (wire.Credential, error)
-	Refresh(ctx context.Context, root string, stale wire.Credential) (wire.Credential, error)
+	Get(ctx context.Context, root, name string) (gw.Credential, error)
+	Refresh(ctx context.Context, root string, stale gw.Credential) (gw.Credential, error)
 }
 
-// Client starts workers on one supervisor, and answers their folders'
-// credential requests from creds.
+// Endpoint is where the client dials a supervisor or a file gateway: its
+// address, host:port, and the TLS configuration with the client
+// certificate and the roots that verify it. Its server name, TLS's
+// ServerName or else the address's host, is the name the server's
+// certificate is valid for.
+type Endpoint struct {
+	Address string
+	TLS     *tls.Config
+}
+
+// Client starts workers on one supervisor, whose files one file gateway
+// serves, and answers their folders' credential requests from creds.
 type Client struct {
-	url   *url.URL
-	http  *http.Client
-	creds Credentials
+	supervisor, grant *url.URL
+	// gateway is the gateway's address, which the supervisor dials, and
+	// name the supervisor's server name, which the grant pins.
+	gateway, gatewayName, name string
+	supervisorHTTP, grantHTTP  *http.Client
+	creds                      Credentials
 }
 
-// NewClient returns a client for the supervisor at address (host:port).
-// config must have the client certificate and the roots that verify the
-// supervisor. The client requires TLS 1.3 and HTTP/2. creds is where the
-// workers' folders get their credentials, for the root of the session's
-// tree: the supervisor holds none, and asks the client on the worker's
-// stream.
-func NewClient(address string, config *tls.Config, creds Credentials) *Client {
+// NewClient returns a client for supervisor, whose workers' files gateway
+// serves. Each TLS configuration must have the client certificate and the
+// roots that verify the server. The client requires TLS 1.3 and HTTP/2.
+// creds is where the workers' folders get their credentials, for the
+// root of the session's tree: the gateway holds none, and asks the client
+// on the worker's grant stream.
+func NewClient(supervisor, gateway Endpoint, creds Credentials) *Client {
+	name := supervisor.TLS.ServerName
+	if name == "" {
+		name, _, _ = net.SplitHostPort(supervisor.Address)
+	}
+	return &Client{
+		supervisor:     &url.URL{Scheme: "https", Host: supervisor.Address, Path: wire.StreamPath},
+		grant:          &url.URL{Scheme: "https", Host: gateway.Address, Path: gw.GrantPath},
+		gateway:        gateway.Address,
+		gatewayName:    gateway.TLS.ServerName,
+		name:           name,
+		supervisorHTTP: http2Client(supervisor.TLS),
+		grantHTTP:      http2Client(gateway.TLS),
+		creds:          creds,
+	}
+}
+
+// http2Client is an HTTP/2 client over config, with TLS 1.3 at least.
+func http2Client(config *tls.Config) *http.Client {
 	clientTLS := config.Clone()
 	clientTLS.MinVersion = tls.VersionTLS13
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
-	return &Client{
-		creds: creds,
-		url:   &url.URL{Scheme: "https", Host: address, Path: wire.StreamPath},
-		http: &http.Client{Transport: &http.Transport{
-			TLSClientConfig: clientTLS,
-			Protocols:       protocols,
-		}},
-	}
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: clientTLS, Protocols: protocols}}
 }
 
-// Start starts a worker for session, of the tree whose root is root,
-// whose credentials the client gives the supervisor's tree, and returns
-// when it is ready. The worker's /workspace is empty until its first run. ctx limits
-// only the wait, and its trace has the VM's boot. The worker lives until
-// Close, or until it ends.
-//
-// Start returns a *RefusedError if the supervisor refuses the worker, an
-// *ExitError if the worker ends before it is ready, and ctx.Err() if ctx
-// ends first.
-func (c *Client) Start(ctx context.Context, session, root string) (*Worker, error) {
-	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	var open bytes.Buffer
-	_ = wire.Write(wire.NewWriter(&open), wire.ClientMessage{Type: wire.TypeOpen, Session: session, Trace: telemetry.Inject(ctx)})
-	requests, send := io.Pipe()
+// stream is one open HTTP/2 stream: what the client sends (pipe), and what
+// the server answers (body) with its response's header.
+type stream struct {
+	pipe   *io.PipeWriter
+	body   io.ReadCloser
+	header http.Header
+}
+
+// open opens a stream to u through client, in ctx, whose first message is
+// first, and returns it once the server, by, answers 200. A refusal is a
+// *RefusedError; any other failure an error that names by.
+func open(ctx context.Context, client *http.Client, u *url.URL, by string, first []byte) (stream, error) {
+	requests, pipe := io.Pipe()
 	request := (&http.Request{
 		Method: http.MethodPost,
-		URL:    c.url,
+		URL:    u,
 		Header: http.Header{},
 		Body: struct {
 			io.Reader
 			io.Closer
-		}{io.MultiReader(&open, requests), requests},
-	}).WithContext(streamCtx)
-	stopWaiting := context.AfterFunc(ctx, cancel)
-	defer stopWaiting()
-	response, err := c.http.Do(request)
+		}{io.MultiReader(bytes.NewReader(first), requests), requests},
+	}).WithContext(ctx)
+	response, err := client.Do(request)
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("sandbox: start a worker: %w", err)
+		return stream{}, fmt.Errorf("sandbox: start a worker on the %s: %w", by, err)
 	}
 	if response.StatusCode != http.StatusOK {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, maxRefusal))
 		_ = response.Body.Close()
-		cancel()
-		return nil, &RefusedError{StatusCode: response.StatusCode, Message: strings.TrimSpace(string(message))}
+		return stream{}, &RefusedError{By: by, StatusCode: response.StatusCode, Message: strings.TrimSpace(string(message))}
 	}
-	w := &Worker{root: root, creds: c.creds, cancel: cancel, pipe: send, send: wire.NewWriter(send), body: response.Body, recv: wire.NewReader(response.Body)}
+	return stream{pipe: pipe, body: response.Body, header: response.Header}, nil
+}
+
+// Start starts a worker for session, of the tree whose root is root,
+// whose credentials the client gives the gateway, and returns when it is
+// ready: it opens the worker's grant on the gateway, then the worker on
+// the supervisor. The worker's /workspace is empty until its first run.
+// ctx limits only the wait, and its trace has the VM's boot. The worker
+// lives until Close, or until it or its grant ends.
+//
+// Start returns a *RefusedError if the gateway or the supervisor refuses
+// the worker, an *ExitError if the worker ends before it is ready, and
+// ctx.Err() if ctx ends first.
+func (c *Client) Start(ctx context.Context, session, root string) (*Worker, error) {
+	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopWaiting := context.AfterFunc(ctx, cancel)
+	defer stopWaiting()
+	var first bytes.Buffer
+	_ = gw.Write(gw.NewWriter(&first), gw.Message{Type: gw.TypeOpen, Session: session, Root: root, Supervisor: c.name, Trace: telemetry.Inject(ctx)})
+	grant, err := open(streamCtx, c.grantHTTP, c.grant, "gateway", first.Bytes())
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	first.Reset()
+	_ = wire.Write(wire.NewWriter(&first), wire.ClientMessage{Type: wire.TypeOpen, Session: session, Gateway: c.gateway, GatewayName: c.gatewayName, Grant: grant.header.Get(gw.GrantHeader), Trace: telemetry.Inject(ctx)})
+	worker, err := open(streamCtx, c.supervisorHTTP, c.supervisor, "supervisor", first.Bytes())
+	if err != nil {
+		_ = grant.body.Close()
+		cancel()
+		return nil, err
+	}
+	w := &Worker{
+		root: root, creds: c.creds, cancel: cancel,
+		pipe: worker.pipe, send: wire.NewWriter(worker.pipe), body: worker.body, recv: wire.NewReader(worker.body),
+		grantPipe: grant.pipe, grantSend: gw.NewWriter(grant.pipe), grantBody: grant.body,
+		bound: make(chan gw.Message, 1),
+	}
+	go w.serveGrant(streamCtx, gw.NewReader(grant.body))
 	if _, err := w.read(ctx, io.Discard, io.Discard); err != nil {
 		return nil, err
 	}
@@ -170,7 +240,7 @@ func (c *Client) Start(ctx context.Context, session, root string) (*Worker, erro
 
 // Worker is one running worker of a session of the tree whose root is
 // root, whose folders get their credentials from creds. Runs on it go one
-// at a time (running).
+// at a time (running), and so do the binds of its grant.
 type Worker struct {
 	root   string
 	creds  Credentials
@@ -180,29 +250,42 @@ type Worker struct {
 	body   io.ReadCloser
 	recv   *frame.Reader
 
-	running sync.Mutex
+	grantPipe *io.PipeWriter
+	grantSend *frame.Writer
+	grantBody io.ReadCloser
+	bound     chan gw.Message
+
+	running  sync.Mutex
+	binds    uint64
+	isBound  bool
+	bindings []mount.Binding
 }
 
 // Run runs script with bash in the worker's /workspace and returns its exit
-// code. The supervisor serves /workspace from the session's tree opened
-// with bindings, the run's own (the turn's mounts, which hold no secret),
-// and opens it again only when they differ from the last run's. The
+// code. The gateway serves /workspace from the session's tree opened with
+// bindings, the run's own (the turn's mounts, which hold no secret), and
+// opens it again only when they differ from the last bound run's. The
 // script's stdout and stderr go to stdout and stderr as they come, one
 // write at a time. Runs on one worker go one at a time.
 //
-// Run returns an error that is frame.ErrTooLarge if script and bindings
-// are larger than a message (1 MiB); a *fault.Expired naming the credentials that lapsed during the
-// run, the names of their folders, which the supervisor stopped at the
-// first; and a *RunError if the worker's runtime could not run the script
-// or the tree could not open with bindings. After these, the worker stays
-// up. Run returns an error that is ErrExited if the worker has ended or
-// ends first. A run cannot be stopped part way: if ctx ends first, Run
-// closes the worker and returns ctx.Err(). After these, the worker is
-// closed.
+// Run returns an error that is frame.ErrTooLarge if script or bindings
+// are larger than a message (1 MiB); a *fault.Expired naming the
+// credentials that lapsed while the tree opened or during the run, the
+// names of their folders, which the supervisor stopped at the first; and
+// a *RunError if the worker's runtime could not run the script or the
+// tree could not open. After these, the worker stays up. Run returns an
+// error that is ErrExited if the worker or its grant has ended or ends
+// first. A run cannot be stopped part way: if ctx ends first, Run closes
+// the worker and returns ctx.Err(). After these, the worker is closed.
 func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Binding, stdout, stderr io.Writer) (int, error) {
 	w.running.Lock()
 	defer w.running.Unlock()
-	err := wire.Write(w.send, wire.ClientMessage{Type: wire.TypeRun, Script: script, Bindings: bindings, Trace: telemetry.Inject(ctx)})
+	if !w.isBound || !reflect.DeepEqual(bindings, w.bindings) {
+		if err := w.bind(ctx, bindings); err != nil {
+			return -1, err
+		}
+	}
+	err := wire.Write(w.send, wire.ClientMessage{Type: wire.TypeRun, Script: script, Trace: telemetry.Inject(ctx)})
 	switch {
 	case errors.Is(err, frame.ErrTooLarge):
 		return -1, err
@@ -223,18 +306,67 @@ func (w *Worker) Run(ctx context.Context, script string, bindings []mount.Bindin
 	return done.Code, nil
 }
 
-// Close ends the stream, so the supervisor kills the worker. Call it when
-// done with the worker.
-func (w *Worker) Close() {
-	_ = w.pipe.CloseWithError(ErrExited)
-	w.cancel()
-	_ = w.body.Close()
+// bind has the gateway open the session's tree with bindings, and waits
+// for it to answer.
+func (w *Worker) bind(ctx context.Context, bindings []mount.Binding) error {
+	w.binds++
+	err := gw.Write(w.grantSend, gw.Message{Type: gw.TypeBind, ID: w.binds, Bindings: bindings, Trace: telemetry.Inject(ctx)})
+	if errors.Is(err, frame.ErrTooLarge) {
+		return err
+	}
+	select {
+	case m, ok := <-w.bound:
+		switch {
+		case !ok:
+			return fmt.Errorf("%w: the grant ended", ErrExited)
+		case len(m.Expired) > 0:
+			return &fault.Expired{Credentials: m.Expired}
+		case m.Error != "":
+			return &RunError{Message: "the workspace could not open: " + m.Error}
+		}
+		w.isBound, w.bindings = true, bindings
+		return nil
+	case <-ctx.Done():
+		w.Close()
+		return ctx.Err()
+	}
 }
 
-// read takes the supervisor's frames, writes a run's output to stdout
-// and stderr and answers its folders' credential requests, until ready or
-// done, which it returns. It closes the worker and returns an error when
-// the worker ends, the stream fails, or ctx ends first.
+// Close ends the streams, so the supervisor kills the worker and the
+// gateway ends its grant. Call it when done with the worker.
+func (w *Worker) Close() {
+	_ = w.pipe.CloseWithError(ErrExited)
+	_ = w.grantPipe.CloseWithError(ErrExited)
+	w.cancel()
+	_ = w.body.Close()
+	_ = w.grantBody.Close()
+}
+
+// serveGrant takes the gateway's messages on the grant stream from recv
+// until it ends, which closes the worker and bound: it answers each
+// credentials request, and hands each bound to the bind that waits for
+// it. A worker has one bind at a time, so a bound never waits for bound's
+// room.
+func (w *Worker) serveGrant(ctx context.Context, recv *frame.Reader) {
+	defer close(w.bound)
+	defer w.Close()
+	for {
+		m, err := gw.Read(recv)
+		switch {
+		case err != nil:
+			return
+		case m.Type == gw.TypeBound:
+			w.bound <- m
+		case m.Type == gw.TypeCredentialsGet || m.Type == gw.TypeCredentialsRefresh:
+			_ = gw.Write(w.grantSend, w.answer(ctx, m))
+		}
+	}
+}
+
+// read takes the supervisor's frames and writes a run's output to stdout
+// and stderr, until ready or done, which it returns. It closes the worker
+// and returns an error when the worker ends, the stream fails, or ctx ends
+// first.
 func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.ClientMessage, error) {
 	stop := context.AfterFunc(ctx, w.Close)
 	defer stop()
@@ -242,21 +374,14 @@ func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.Clien
 		f, err := wire.Read[wire.ClientMessage](w.recv)
 		m := f.Message
 		switch {
-		case err != nil && ctx.Err() != nil:
-			err = ctx.Err()
 		case err != nil:
-			err = fmt.Errorf("%w: the stream ended before the worker's exit: %w", ErrExited, err)
+			err = cmp.Or(ctx.Err(), fmt.Errorf("%w: the stream ended before the worker's exit: %w", ErrExited, err))
 		case f.Kind == wire.KindStdout:
 			_, _ = stdout.Write(f.Data)
 			continue
 		case f.Kind == wire.KindStderr:
 			_, _ = stderr.Write(f.Data)
 			continue
-		case m.Type == wire.TypeCredentialsGet || m.Type == wire.TypeCredentialsRefresh:
-			if err = wire.Write(w.send, w.answer(ctx, m)); err == nil {
-				continue
-			}
-			err = fmt.Errorf("%w: a credentials answer could not be sent: %w", ErrExited, err)
 		case m.Type == wire.TypeExit:
 			err = &ExitError{Exit: *m.Exit}
 		default:
@@ -267,19 +392,19 @@ func (w *Worker) read(ctx context.Context, stdout, stderr io.Writer) (wire.Clien
 	}
 }
 
-// answer is the answer to the supervisor's credentials request m, for the
-// root of the worker's tree: the credential its creds give, Expired naming
-// it when the user has none or must reconnect, or the error of one it
-// could not get.
-func (w *Worker) answer(ctx context.Context, m wire.ClientMessage) wire.ClientMessage {
-	var c wire.Credential
+// answer is the answer to the gateway's credentials request m, for the
+// root of the worker's tree: the credential its creds give, Expired
+// naming it when the user has none or must reconnect, or the error of one
+// it could not get.
+func (w *Worker) answer(ctx context.Context, m gw.Message) gw.Message {
+	var c gw.Credential
 	var err error
-	if m.Type == wire.TypeCredentialsGet {
+	if m.Type == gw.TypeCredentialsGet {
 		c, err = w.creds.Get(ctx, w.root, m.Name)
 	} else {
 		c, err = w.creds.Refresh(ctx, w.root, m.Credential)
 	}
-	a := wire.ClientMessage{Type: wire.TypeCredentials, Re: m.ID, Credential: c}
+	a := gw.Message{Type: gw.TypeCredentials, Re: m.ID, Credential: c}
 	switch {
 	case errors.Is(err, fault.ErrAuthExpired):
 		a.Expired = []string{m.Name}
