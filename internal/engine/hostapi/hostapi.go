@@ -38,7 +38,8 @@ import (
 	"github.com/ryanaldo34/tacklr/session"
 )
 
-// maxBody is the largest request body the HTTP surface reads.
+// maxBody is the largest request body, and the largest socket message, the
+// host API reads.
 const maxBody = 32 << 20
 
 // Config is the host API's configuration.
@@ -337,6 +338,7 @@ func (s *Server) subscribe(w http.ResponseWriter, r *http.Request, caller agenth
 	if err != nil {
 		return nil
 	}
+	conn.SetReadLimit(maxBody)
 	read := make(chan struct{})
 	go func() {
 		defer close(read)
