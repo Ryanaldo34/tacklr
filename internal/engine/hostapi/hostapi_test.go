@@ -344,9 +344,9 @@ func TestHostAPI_eachRouteRunsItsCommandOnTheEngine(t *testing.T) {
 }
 
 // TestHostAPI_aSocketStreamsItsSessionAndTakesItsCommandsUntilItIsDeleted:
-// a socket streams its session's events, runs a prompt sent on it and
-// refuses a delete as invalid, and ends as not found once the session's
-// tree is deleted.
+// a socket streams its session's events, runs a prompt with a megabyte of
+// state sent on it and refuses a delete as invalid, and ends as not found
+// once the session's tree is deleted.
 func TestHostAPI_aSocketStreamsItsSessionAndTakesItsCommandsUntilItIsDeleted(t *testing.T) {
 	t.Parallel()
 	// Arrange
@@ -357,7 +357,7 @@ func TestHostAPI_aSocketStreamsItsSessionAndTakesItsCommandsUntilItIsDeleted(t *
 	s := a.opened(t, "s1")
 
 	// Act
-	promptErr := s.send(t, wire.Command{Action: wire.ActionPrompt, Prompt: session.Prompt{Text: "hi"}})
+	promptErr := s.send(t, wire.Command{Action: wire.ActionPrompt, Prompt: session.Prompt{Text: "hi", State: map[string]any{"doc": strings.Repeat("x", 1<<20)}}})
 	evs := s.until(t, ended)
 	deleteErr := s.send(t, wire.Command{Action: wire.ActionDelete})
 	deleted := a.do(t, http.MethodDelete, wire.PathSession, "s1", nil, nil, nil)
