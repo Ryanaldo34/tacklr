@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up the toolchain
         uses: ./.github/actions/toolchain
@@ -59,7 +59,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up the toolchain
         uses: ./.github/actions/toolchain
@@ -73,7 +73,7 @@ jobs:
 
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-${{ inputs.name }}-${{ github.sha }}
           path: |
@@ -88,7 +88,7 @@ jobs:
 
       - name: Upload the badge
         if: steps.badge.outputs.path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: badge-${{ inputs.name }}
           path: ${{ steps.badge.outputs.path }}
@@ -97,7 +97,7 @@ jobs:
         if: >
           always() && github.event_name == 'pull_request' &&
           hashFiles(format('{0}/coverage-summary.md', inputs.directory)) != ''
-        uses: marocchino/sticky-pull-request-comment@v2
+        uses: marocchino/sticky-pull-request-comment@v4
         with:
           header: coverage-${{ inputs.name }}
           recreate: true
@@ -106,7 +106,7 @@ jobs:
       # Optional: add repository secret CODECOV_TOKEN to publish to Codecov.
       - name: Upload to Codecov
         continue-on-error: true
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           directory: ${{ inputs.directory }}
           flags: ${{ inputs.name }}
