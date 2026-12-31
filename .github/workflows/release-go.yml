@@ -1,0 +1,45 @@
+# Publishes a release tag of the Go SDK, the root module (v*). The tag is the
+# release: the Go module proxy serves the module from it.
+
+name: Release Go SDK
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/component-release.yml
+    with:
+      title: Go SDK
+      directory: .
+      paths: ". :!engine :!sdk :!scripts :!docs :!.github"
+      tag: ${{ github.ref_name }}
+
+  proxy:
+    name: Go module proxy
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Fetch the module
+        env:
+          GOPROXY: https://proxy.golang.org
+          VERSION: ${{ needs.release.outputs.version }}
+        run: go mod download -json "github.com/ryanaldo34/tacklr@v$VERSION"

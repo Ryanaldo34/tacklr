@@ -1,7 +1,8 @@
 # Tacklr
 
 [![CI](https://github.com/Ryanaldo34/tacklr/actions/workflows/ci.yml/badge.svg)](https://github.com/Ryanaldo34/tacklr/actions/workflows/ci.yml)
-[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Ryanaldo34/tacklr/main/docs/badges/coverage.json)](https://github.com/Ryanaldo34/tacklr/blob/main/.testcoverage.yml)
+[![SDK coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Ryanaldo34/tacklr/main/docs/badges/coverage.json&label=SDK%20coverage)](https://github.com/Ryanaldo34/tacklr/blob/main/.testcoverage.yml)
+[![Engine coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Ryanaldo34/tacklr/main/docs/badges/engine.json&label=engine%20coverage)](https://github.com/Ryanaldo34/tacklr/blob/main/engine/.testcoverage.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/ryanaldo34/tacklr.svg)](https://pkg.go.dev/github.com/ryanaldo34/tacklr)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/Ryanaldo34/tacklr)](https://github.com/Ryanaldo34/tacklr/blob/main/go.mod)
 [![License](https://img.shields.io/github/license/Ryanaldo34/tacklr)](https://github.com/Ryanaldo34/tacklr/blob/main/LICENSE)
@@ -126,9 +127,9 @@ API reference: [pkg.go.dev/github.com/ryanaldo34/tacklr](https://pkg.go.dev/gith
 Read [AGENTS.md](AGENTS.md) for the coding and testing standards. Tacklr supports Linux only; on a Mac, use a Linux VM.
 
 ```bash
-make cover          # all tests with the race detector, and the coverage gate
-make lint
-make e2e            # real Firecracker microVMs: builds the sandbox image, needs /dev/kvm
+make lint cover             # the Go SDK: lint, all tests with the race detector, and the coverage gate
+make -C engine lint cover   # the same for the engine, the file gateway and the sandbox supervisor
+make e2e                    # real Firecracker microVMs: builds the sandbox image, needs /dev/kvm
 ```
 
 The tests need Docker. The e2e tests are not part of the suite and never run in CI.

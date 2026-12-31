@@ -2,6 +2,7 @@ package tacklr_test
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +44,28 @@ func TestClient_aClientOfNoEngineFailsWithItsConnectionsError(t *testing.T) {
 		if _, ok := errors.AsType[*session.Rejection](err); err == nil || ok {
 			t.Fatalf("a client of no engine %v; want what went wrong", err)
 		}
+	}
+}
+
+// TestClient_aRefusedRequestFailsWithTheEnginesRejection: the caller gets
+// the refusal's kind and why, and the engine to send the session to.
+func TestClient_aRefusedRequestFailsWithTheEnginesRejection(t *testing.T) {
+	t.Parallel()
+	// Arrange
+	want := session.Rejection{Kind: session.RejectUnavailable, Text: "another engine owns it", Owner: "engine-2"}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(want)
+	}))
+	t.Cleanup(srv.Close)
+
+	// Act
+	err := tacklr.NewClient(srv.URL, srv.Client().Transport.(*http.Transport).TLSClientConfig).Prompt(t.Context(), "s1", session.Prompt{})
+
+	// Assert
+	got, ok := errors.AsType[*session.Rejection](err)
+	if !ok || *got != want || err.Error() != "unavailable: another engine owns it" {
+		t.Fatalf("a refused prompt = %v; want %v", err, &want)
 	}
 }
 
@@ -116,13 +139,16 @@ func TestClient_eachRequestGoesToItsPathOfTheHostAPI(t *testing.T) {
 
 	// Act
 	errs := []error{
+		c.Prompt(ctx, "s1", session.Prompt{Text: "hi"}),
 		c.Resume(ctx, "s1", session.Resume{}),
 		c.Interrupt(ctx, "s1", session.Interrupt{StopJobs: true}),
 		c.Close(ctx, "s1"),
 		c.Delete(ctx, "s1"),
 		c.Renewed(ctx, "s1", "drive"),
 	}
-	_, err := c.Jobs(ctx, "s1")
+	_, err := c.Create(ctx, session.Create{ID: "s1"})
+	errs = append(errs, err)
+	_, err = c.Jobs(ctx, "s1")
 	errs = append(errs, err)
 	_, err = c.Head(ctx, "s1")
 	errs = append(errs, err)
@@ -135,7 +161,7 @@ func TestClient_eachRequestGoesToItsPathOfTheHostAPI(t *testing.T) {
 	if err := errors.Join(errs...); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"POST /v1/sessions/s1/resume", "POST /v1/sessions/s1/interrupt", "POST /v1/sessions/s1/close", "DELETE /v1/sessions/s1", "POST /v1/sessions/s1/renewed", "GET /v1/sessions/s1/jobs", "GET /v1/sessions/s1/head", "GET /v1/sessions/s1/events after=4&limit=10", "PUT /v1/knowledge/files"}
+	want := []string{"POST /v1/sessions/s1/prompt", "POST /v1/sessions/s1/resume", "POST /v1/sessions/s1/interrupt", "POST /v1/sessions/s1/close", "DELETE /v1/sessions/s1", "POST /v1/sessions/s1/renewed", "PUT /v1/sessions/s1", "GET /v1/sessions/s1/jobs", "GET /v1/sessions/s1/head", "GET /v1/sessions/s1/events after=4&limit=10", "PUT /v1/knowledge/files"}
 	for i, w := range want {
 		if !strings.HasPrefix(got[i], w) {
 			t.Fatalf("requests %q; want %q", got, want)

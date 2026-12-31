@@ -5,11 +5,11 @@ version: 2
 updates:
   - package-ecosystem: docker
     directories:
-      - /cmd/tacklr-engine
-      - /cmd/tacklr-gateway
-      - /cmd/tacklr-supervisor
-      - /examples/engine/cmd/agenthost
-      - /sandbox/image
+      - /engine/cmd/tacklr-engine
+      - /engine/cmd/tacklr-gateway
+      - /engine/cmd/tacklr-supervisor
+      - /engine/example/cmd/agenthost
+      - /engine/sandbox/image
     schedule:
       interval: weekly
     groups:

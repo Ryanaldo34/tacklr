@@ -1,0 +1,23 @@
+# Sets up a component's language toolchain and its dependency cache. A new
+# language is a new value of toolchain, with the steps it needs.
+name: Toolchain
+description: Sets up the language toolchain of a component
+
+inputs:
+  toolchain:
+    description: "The component's language: go"
+    required: true
+  directory:
+    description: The component's directory
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      if: inputs.toolchain == 'go'
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.27.x"
+        check-latest: true
+        cache-dependency-path: ${{ inputs.directory }}/go.sum

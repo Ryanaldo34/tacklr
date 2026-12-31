@@ -2,8 +2,8 @@
 .bin
 bin
 docs
-sandbox/image/out
-sandbox/worker/target
-examples/engine/certs
+engine/sandbox/image/out
+engine/sandbox/worker/target
+engine/example/certs
 *.out
 coverage*

@@ -1,0 +1,30 @@
+# Test coverage gates for the engine module.
+# Enforced by make cover via go-test-coverage (https://github.com/vladopajic/go-test-coverage).
+#
+# Every package and the total are held at 90%; the floor does not move.
+# Aim for 100%.
+
+profile: coverage.out
+
+threshold:
+  file: 0
+  package: 90
+  # Library total after the excludes below.
+  total: 90
+
+exclude:
+  # Module-relative paths (matched as regexes against file paths).
+  # cmd/*: mains / local harnesses. openaitest: test doubles.
+  paths:
+    - cmd/
+    - openai/openaitest
+    # Store isolation contract, run from each store's tests.
+    - brain/storetest
+    # Ledger store contract, run from each ledger store's tests.
+    - ledger/ledgertest
+    - internal/pgtest
+    - engine/bus/bustest
+    # The sandbox supervisor and worker for tests.
+    - sandbox/sandboxtest
+    # Boots real microVMs: the e2e tests (make e2e) cover it.
+    - sandbox/supervisor/firecracker.go

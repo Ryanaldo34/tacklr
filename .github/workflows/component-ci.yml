@@ -1,0 +1,115 @@
+# The checks of one component, whatever its language. The component's
+# directory has a Makefile with two targets:
+#
+#	lint	formatting, lock files and static analysis
+#	cover	every test and the coverage gate; it writes coverage-summary.md
+#		in the directory and the component's badge in docs/badges
+#
+# To add a component, give it that Makefile, an entry in ci.yml's matrix and
+# a release workflow that starts with component-release.yml. A new language
+# also needs its steps in .github/actions/toolchain.
+
+name: Component CI
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: The component's name in checks, artifacts and comments
+        type: string
+        required: true
+      directory:
+        description: The component's directory
+        type: string
+        required: true
+      toolchain:
+        description: The component's language, of .github/actions/toolchain
+        type: string
+        required: true
+    secrets:
+      CODECOV_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up the toolchain
+        uses: ./.github/actions/toolchain
+        with:
+          toolchain: ${{ inputs.toolchain }}
+          directory: ${{ inputs.directory }}
+
+      - name: Lint
+        working-directory: ${{ inputs.directory }}
+        run: make lint
+
+  test:
+    name: Test & Coverage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up the toolchain
+        uses: ./.github/actions/toolchain
+        with:
+          toolchain: ${{ inputs.toolchain }}
+          directory: ${{ inputs.directory }}
+
+      - name: Test and enforce the coverage gate
+        working-directory: ${{ inputs.directory }}
+        run: make cover
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ inputs.name }}-${{ github.sha }}
+          path: |
+            ${{ inputs.directory }}/coverage.*
+            ${{ inputs.directory }}/coverage-summary.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Find the badge
+        id: badge
+        run: echo "path=$(git status --porcelain -- docs/badges | cut -c4-)" >>"$GITHUB_OUTPUT"
+
+      - name: Upload the badge
+        if: steps.badge.outputs.path != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: badge-${{ inputs.name }}
+          path: ${{ steps.badge.outputs.path }}
+
+      - name: Comment coverage on PR
+        if: >
+          always() && github.event_name == 'pull_request' &&
+          hashFiles(format('{0}/coverage-summary.md', inputs.directory)) != ''
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: coverage-${{ inputs.name }}
+          recreate: true
+          path: ${{ inputs.directory }}/coverage-summary.md
+
+      # Optional: add repository secret CODECOV_TOKEN to publish to Codecov.
+      - name: Upload to Codecov
+        continue-on-error: true
+        uses: codecov/codecov-action@v5
+        with:
+          directory: ${{ inputs.directory }}
+          flags: ${{ inputs.name }}
+          name: ${{ inputs.name }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false

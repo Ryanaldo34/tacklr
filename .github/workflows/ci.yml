@@ -1,6 +1,8 @@
 # Continuous integration for Tacklr.
 # Runs on pushes to main and on every pull request, also one stacked on
-# another branch: format, lint, build, test, coverage.
+# another branch. Each component of the repository, which has its own
+# version and release workflow (release-*.yml), is one entry of the matrix
+# and runs component-ci.yml.
 
 name: CI
 
@@ -17,153 +19,60 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  GO_VERSION: "1.27.x"
-  GOLANGCI_LINT_VERSION: v2.14.0
-  # Keep in sync with the Makefile's cover target.
-  GO_TEST_COVERAGE_VERSION: v2.21.0
-
 jobs:
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+  component:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: go-sdk
+            directory: .
+            toolchain: go
+          - name: engine
+            directory: engine
+            toolchain: go
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/component-ci.yml
+    with:
+      name: ${{ matrix.name }}
+      directory: ${{ matrix.directory }}
+      toolchain: ${{ matrix.toolchain }}
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          check-latest: true
-          cache: true
-
-      - name: Format (gofmt)
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "The following files are not gofmt'd:"
-            echo "$unformatted"
-            exit 1
-          fi
-
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v8
-        with:
-          version: ${{ env.GOLANGCI_LINT_VERSION }}
-          args: --timeout=5m
-          only-new-issues: false
-
-      # Functions nothing reaches (tests and mains as roots) fail the build.
-      - name: Dead code
-        run: make deadcode
-
-  test:
-    name: Build, Test & Coverage
+  # Update shields.io badge JSON on the PR branch only. Direct pushes to main
+  # are blocked by branch protection (PR-only + CodeQL); do not auto-commit on
+  # main. One job commits every component's badge, so they do not race.
+  badges:
+    name: Coverage badges
+    needs: component
+    if: >
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: write
     steps:
-      - name: Checkout
+      - name: Checkout the PR's branch
         uses: actions/checkout@v4
         with:
-          # PR badge commits must land on the PR head (not the merge ref).
-          # Skip token elevation for fork PRs (cannot push).
-          ref: ${{ github.head_ref || github.ref_name }}
-          fetch-depth: 0
+          ref: ${{ github.head_ref }}
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Collect
+        uses: actions/download-artifact@v4
         with:
-          go-version: ${{ env.GO_VERSION }}
-          check-latest: true
-          cache: true
+          pattern: badge-*
+          merge-multiple: true
+          path: docs/badges
 
-      - name: Verify go.mod tidy
-        run: |
-          go mod tidy
-          git diff --exit-code -- go.mod go.sum
-
-      - name: Test (race + coverage)
-        run: |
-          go test -race -count=1 -covermode=atomic -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
-          go tool cover -func=coverage.out | tail -1
-          go tool cover -html=coverage.out -o coverage.html
-
-      - name: Coverage summary (markdown)
-        id: cov_summary
-        run: |
-          chmod +x scripts/coverage-summary.sh scripts/update-coverage-badge.sh
-          scripts/coverage-summary.sh coverage.out | tee coverage-summary.md
-          scripts/update-coverage-badge.sh coverage.out docs/badges/coverage.json
-          {
-            echo "body<<EOF"
-            cat coverage-summary.md
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Enforce coverage thresholds
-        id: coverage
-        # Continue so we still upload artifacts / comment when thresholds fail.
-        continue-on-error: true
-        uses: vladopajic/go-test-coverage@v2.21.0
-        with:
-          config: ./.testcoverage.yml
-
-      - name: Fail if coverage below threshold
-        if: steps.coverage.outcome == 'failure'
-        run: |
-          echo "::error::Coverage thresholds not met (see .testcoverage.yml)."
-          exit 1
-
-      - name: Upload coverage artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-${{ github.sha }}
-          path: |
-            coverage.out
-            coverage.html
-            coverage-summary.md
-            docs/badges/coverage.json
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Comment coverage on PR
-        if: github.event_name == 'pull_request' && always()
-        uses: marocchino/sticky-pull-request-comment@v2
-        with:
-          header: coverage
-          recreate: true
-          message: |
-            ## Test coverage
-            ${{ steps.cov_summary.outputs.body }}
-
-            Gates are defined in `.testcoverage.yml` (library total after excludes).
-            Download the **coverage.html** workflow artifact for a line-level report.
-
-      # Update shields.io badge JSON on the PR branch only. Direct pushes to main
-      # are blocked by branch protection (PR-only + CodeQL); do not auto-commit on main.
-      - name: Commit coverage badge
-        if: >
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
+      - name: Commit
         uses: stefanzweifel/git-auto-commit-action@v6
         with:
-          commit_message: "chore: update coverage badge [skip ci]"
-          file_pattern: docs/badges/coverage.json
+          commit_message: "chore: update coverage badges [skip ci]"
+          file_pattern: docs/badges/*.json
           commit_user_name: github-actions[bot]
           commit_user_email: 41898282+github-actions[bot]@users.noreply.github.com
         continue-on-error: true
-
-      # Optional: add repository secret CODECOV_TOKEN to publish to Codecov.
-      - name: Upload to Codecov
-        continue-on-error: true
-        uses: codecov/codecov-action@v5
-        with:
-          files: coverage.out
-          flags: unittests
-          name: tacklr
-          token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: false

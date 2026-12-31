@@ -1,0 +1,78 @@
+# The start of every component's release. A component's versions are the tags
+# <directory>/vX.Y.Z, or vX.Y.Z for the root's, the Go SDK: the names Go
+# gives the modules of a repository. It checks that the tag is one, and
+# makes its draft GitHub release, whose notes list the commits that changed
+# the component since its last release.
+#
+# A component's own workflow (release-*.yml) runs on its tags, calls this
+# one, and then publishes. The jobs that publish to a registry belong there
+# and not here: npm's and PyPI's trusted publishers know a workflow by the
+# file that starts the run, and PyPI refuses a reusable one. A published
+# release is immutable: write its notes and publish the draft once the run
+# is done.
+
+name: Component release
+
+on:
+  workflow_call:
+    inputs:
+      title:
+        description: The component's name in the release's title
+        type: string
+        required: true
+      directory:
+        description: The component's directory
+        type: string
+        required: true
+      paths:
+        description: Git pathspecs, separated by spaces, of what the component is built from
+        type: string
+        required: true
+      tag:
+        description: The release tag
+        type: string
+        required: true
+      draft:
+        description: Whether to make the draft release
+        type: boolean
+        default: true
+    outputs:
+      version:
+        description: The tag's version, such as 0.7.0
+        value: ${{ jobs.draft.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    name: Draft release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      TAG: ${{ inputs.tag }}
+      DIRECTORY: ${{ inputs.directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(scripts/release-version.sh "$TAG" "$DIRECTORY")
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+      - name: Draft the tag's release
+        if: inputs.draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ inputs.title }}
+          PATHS: ${{ inputs.paths }}
+        run: |
+          read -ra paths <<<"$PATHS"
+          scripts/draft-release.sh "$TAG" "$DIRECTORY" "$TITLE" "${paths[@]}"

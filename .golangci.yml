@@ -179,7 +179,7 @@ linters:
           - bodyclose
           - gocritic
 
-      - path: ^cmd/
+      - path: ^engine/cmd/
         linters:
           - revive
           - gosec
